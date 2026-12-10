@@ -1,0 +1,8 @@
+# Generic API key look-alikes in upstream Pi federation/Bedrock assertions and
+# JSON parser test vectors. These files match yannelli/pi-rust at
+# d6976c336945d3a60498be5d1d319ea51ea6b31c. Suppress only the original Git findings.
+7b95359fa98efb7f62c7bd0877cc6d3a54691709:third_party/pi-rust/crates/pi-ai/src/providers/anthropic/tests_federation.rs:generic-api-key:67
+7b95359fa98efb7f62c7bd0877cc6d3a54691709:third_party/pi-rust/crates/pi-ai/src/providers/bedrock/tests.rs:generic-api-key:421
+7b95359fa98efb7f62c7bd0877cc6d3a54691709:third_party/pi-rust/crates/pi-ai/tests/data/json-test-suite.json:generic-api-key:258
+7b95359fa98efb7f62c7bd0877cc6d3a54691709:third_party/pi-rust/crates/pi-ai/tests/data/json-test-suite.json:generic-api-key:259
+7b95359fa98efb7f62c7bd0877cc6d3a54691709:third_party/pi-rust/crates/pi-ai/tests/data/json-test-suite.json:generic-api-key:262

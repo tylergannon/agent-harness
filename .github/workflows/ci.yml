@@ -19,7 +19,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # rustup installs the toolchain and components pinned in rust-toolchain.toml.
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install

@@ -1,5 +1,9 @@
 # Agent Harness
 
+[![Security checks on main](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml)
+[![CodeQL analysis on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
+
 Agent Harness is a headless Rust library and the `agent` command. It starts, resumes, and closes sessions with Antigravity, Claude Code, Codex CLI, Codex app-server, and the embedded Pi runtime. The public Rust API exposes turn events, steering on supported routes, cancellation, and session ownership.
 
 ## Quick start
@@ -44,3 +48,7 @@ AGENT_GO_ORACLE=/path/to/agent cargo test -p agent-cli --locked
 ```
 
 The model catalog is exported from the Go `modelcatalog` package with `tools/catalog-export/export.sh GO_SOURCE_DIR COMMIT > crates/agent-harness/catalog/go-catalog.json`.
+
+## Security
+
+The badges link to public run histories and the OpenSSF repository practices report. See [scan coverage and vulnerability reporting](SECURITY.md).
