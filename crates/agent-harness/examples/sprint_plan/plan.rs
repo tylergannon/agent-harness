@@ -214,12 +214,17 @@ pub(crate) fn stage_candidate(destination: &Path, markdown: &str) -> Result<Cand
 pub(crate) fn publish_candidate(candidate: &Candidate, destination: &Path) -> Result<()> {
     let cand = candidate.path.display();
     let dest = destination.display();
-    let current = fs::read(&candidate.path)
-        .with_context(|| format!("read candidate {cand} before publish ({dest} left untouched)"))?;
-    ensure!(
-        current == candidate.offered_bytes,
-        "candidate {cand} changed after review; preserving both {cand} and {dest}"
-    );
+    let verify_candidate = || -> Result<()> {
+        let current = fs::read(&candidate.path).with_context(|| {
+            format!("read candidate {cand} before publish ({dest} left untouched)")
+        })?;
+        ensure!(
+            current == candidate.offered_bytes,
+            "candidate {cand} changed after review; preserving both {cand} and {dest}"
+        );
+        Ok(())
+    };
+    verify_candidate()?;
     let parent = match destination.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             fs::create_dir_all(p).with_context(|| {
@@ -243,6 +248,7 @@ pub(crate) fn publish_candidate(candidate: &Candidate, destination: &Path) -> Re
         .with_context(|| {
             format!("write staging file for {dest} (candidate preserved at {cand})")
         })?;
+    verify_candidate()?;
     match fs::hard_link(tmp.path(), destination) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

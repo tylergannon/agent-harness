@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::json;
 
 use crate::plan::AnsweredQuestion;
@@ -18,7 +20,35 @@ pub(crate) struct Exchange {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnswersReply {
+    #[serde(deserialize_with = "deserialize_unique_map")]
     answers: BTreeMap<String, String>,
+}
+
+fn deserialize_unique_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    struct UniqueMapVisitor;
+    impl<'de> Visitor<'de> for UniqueMapVisitor {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object with unique string keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, String>()? {
+                if out.insert(k.clone(), v).is_some() {
+                    return Err(de::Error::custom(format!("duplicate answer key {k:?}")));
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(UniqueMapVisitor)
 }
 
 #[derive(Deserialize)]
