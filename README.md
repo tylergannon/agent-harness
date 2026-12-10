@@ -22,7 +22,7 @@ target/release/agent --provider codex --access read-only 'Find the entry point f
 
 `--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, access, and any role tool filter before starting a session.
 
-New sessions run with `full` access and the harness's configured tools. `--access workspace` confines writes to the working directory, and `--access read-only` prevents edits. Access comes from `--access`, then the role, then `access` in the config file. A role may omit its model and may narrow tools with one `allow` or `deny` list of native tool names:
+New sessions run with `full` access and the harness's configured tools. `--access workspace` confines writes to the working directory on the Codex routes, and `--access read-only` prevents edits. Access comes from `--access`, then the role, then `access` in the config file. A role may omit its model and may narrow tools with one `allow` or `deny` list of native tool names:
 
 ```json
 {
@@ -35,6 +35,15 @@ New sessions run with `full` access and the harness's configured tools. `--acces
 ```
 
 `agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. Resume and fork keep the session's access and filter.
+
+| Route | Access | Role tool filter |
+| --- | --- | --- |
+| Codex exec, Codex app server | full, workspace, read-only (native sandbox) | not supported |
+| Claude | full, read-only (plan mode) | exact built-in names; an `allow` list drops MCP servers, so it cannot name MCP tools |
+| Pi | full, read-only (keeps `read`, `grep`, `find` and `ls`) | exact names over the configured `defaultTools`, or Pi's default tools |
+| Antigravity | full | not supported |
+
+Filters only narrow what the route already offers; they never turn tools on. Claude sessions load the user's configured tools and settings unless an embedder turns `user_configuration` off.
 
 Answers go to stdout. Session details and the continuation command go to stderr. Use the same state directory when continuing or closing a session.
 
