@@ -2,51 +2,29 @@
 
 ## Pyramid index
 
-- **L0** A coding agent runs one Rust process, answers its planning questions, inspects a candidate, and decides whether that exact sprint file gets published.
-- **L1** Start with the saved Sprint 0010 drafts. Give each live critic the shared brief and its peers’ drafts through a child Scope. Synthesize after the caller answers.
-- **L2** [Workflow and ownership](#workflow-and-ownership) defines the Rust boundaries. [Implementation plan](#implementation-plan) orders the work. [Definition of done](#definition-of-done) specifies what someone must observe.
+- **L0** Give Rust programs a small workflow API and show how to use it in a complete, readable sprint planner.
+- **L1** The example starts with saved drafts, runs peer reviews in the caller’s project, asks the caller one batch of questions, and publishes the exact sprint file the caller approves.
+- **L2** [Workflow API](#workflow-api) describes the library. [Planner example](#planner-example) describes its consumer. [Trying it in practice](#trying-it-in-practice) describes how to use it on real work.
 
-## Overview and use cases
+## Workflow API
 
-The [proposed command](../../ephemeral/sprint-planner-proposal/sprint_plan.rs) describes a complete replacement for the planning skill. This sprint exercises its distinctive parts in a small compiled consumer. The caller supplies an intent, author-labelled Markdown drafts, and a destination. It can answer several questions at once, inspect the resulting document in another tool while the process waits, and accept or decline it. A fresh invocation starts from the saved inputs.
+Start with the critic loop in the [original proposal](../../ephemeral/sprint-planner-proposal/sprint_plan.rs). A workflow author should be able to take a child scope, bind the peers’ drafts, and ask the model for a typed review in a few lines of ordinary Rust.
 
-The first fixture is Sprint 0010. Its drafts differ on what counts as sufficient proof for local Git review and live search. That gives the interview a real job. A reader should be able to point to a stakeholder answer, a task that implements it, and a completion criterion that tests it.
+Expose named Serde bindings, child scopes, deterministic prompt rendering, and a typed model turn in the harness’s Unix workflow module. A child inherits the parent’s bindings when created. Changes in the child stay local. Derive the response schema from the Rust type with Schemars, use the existing harness to run and validate a fresh plan-mode turn in the supplied worktree, and decode the result. Close the session on success or failure. Reuse the harness’s [session](../../crates/agent-harness/src/session.rs) and [schema](../../crates/agent-harness/src/turn.rs) APIs.
 
-## Workflow and ownership
+Keep public API additions tied to calls the example actually makes. The example owns its prompts, route choices, parallelism, caller exchange, and file handling.
 
-| Owner | Responsibility |
-| --- | --- |
-| Rust harness | Expose a small Unix workflow module with named Scope bindings, child scopes, deterministic prompt rendering and a typed model turn. A child inherits its parent's visible bindings at creation. Child writes stay local. Use existing selection, session, validation and close behavior. |
-| Compiled planner | Own lane-to-route mapping, prompts, response types, review validation, interview, Markdown rendering and the single-file publish decision. Ordinary Rust controls ordering and failures. |
-| Coding-agent caller | Launch once, keep stdin open, answer a question batch, inspect the file named by the later approval request, relay an explicit boolean and consume the final result. |
+## Planner example
 
-For two enabled authors the useful path costs four model turns: two reviews, one interview and one synthesis. A third critic adds one turn. Keep model turns fresh. The root begins with the brief. Each critic child gets the other enabled authors’ original Markdown and returns one review per target. Attribute the critic from the lane that ran. Reject missing, duplicate or unknown target IDs. Only after every critic succeeds does the parent add the full draft and review sets for the editor. The editor produces a typed interview, then a fresh turn receives the briefing, questions and answers to synthesize ordered tasks, affected files and observable acceptance checks.
+Deliver a Cargo example under `crates/agent-harness/examples/sprint_plan/` that a caller can point at another project.
 
-## Implementation plan
+Reuse and simplify the peer review loop, batched interview, and candidate publication code from the [previous implementation](https://github.com/tylergannon/agent-harness/pull/11).
 
-1. **Start with a downstream consumer and a representative critic.** Add a Cargo example under `crates/agent-harness/examples/sprint_plan/`. Copy the historical intent and original drafts from `c9143c098f1514afcd9cda240cefea53e790f9f8:docs/sprints/drafts/` into a small fixture with provenance. Accept nonblank Markdown and unique author IDs, preserving original text and headings. Resolve the participating routes through the existing harness configuration. Run models in a scratch project with the relevant source available for inspection. Keep the historical final plan, answer material, drafts and harness state outside the turn workdir. Supply drafts through Scope. Record the submitted prompts and check any observed file reads in the live run. Scope controls prompt inputs. The scratch layout avoids putting answer material in the normal research path.
-2. **Exercise the real typed turn path.** Add `workflow` to `crates/agent-harness/src/lib.rs` and a focused module beside `session.rs`. Serialize named inputs with Serde. Derive schemas from the same Rust response types with Schemars, compile an `OutputSchema`, start a fresh plan-mode session, call `run_turn_with_schema`, then decode the validated result. Close each owned session on success and failure using the existing lifecycle. Surface a lane-specific error and finish joining any started workers before exiting. Check an actual nested review schema early. Emit ordinary progress and optional scope assignments and results to stderr.
-3. **Finish the foreground exchange.** Reuse the [proposal's JSONL messages](../../ephemeral/sprint-planner-proposal/README.md#caller-exchange). A nonempty interview emits one flushed line containing the briefing and up to four questions with stable IDs. One reply must contain exactly those IDs. Blank answers are valid. An empty interview skips this exchange. Produce a persistent candidate on the destination filesystem and flush an approval request naming both paths. The caller owns the time between request and reply. Keep stdin with the planner for the life of the process.
-4. **Publish once.** A strictly typed true approval publishes the offered bytes to a previously absent destination using a same-filesystem no-overwrite operation on a fully written private staging file containing the reviewed bytes. Remove the public candidate after publication. Retain the bytes rendered for inspection and handle an edited candidate or destination collision without overwriting either path. False returns a declined result and exit 2. EOF or malformed input at approval exits 1 and reports the retained candidate on stderr. Success emits the published result and exits 0. The prototype writes one canonical output. Additional sprint artifacts and ledgers belong to the full command.
-5. **Exercise the whole flow offline, then live.** Drive the compiled process through real pipes. Reuse the [fake app-server](../../crates/fake-app-server/src/lib.rs) or the downstream subprocess fixture and the public harness. Capture submitted prompts or actual turn requests. Run the live proof from a coding-agent chat with ordinary harness routes. Record the candidate content before approval and compare it with the published file.
+1. Read the supplied intent and author-labelled Markdown drafts. Validate them and resolve the participating routes using existing harness configuration. Use the caller’s project directory directly as the model workdir.
+2. Put the intent in the root scope. Run Claude and Codex peer reviews in parallel, with an optional third critic when a Gemini draft participates. Bind just the other authors’ drafts in each critic’s child scope. Check that each review covers its assigned peers and attribute it to the critic that ran.
+3. Give the editor the drafts and reviews. It returns a briefing and up to four questions. Send the whole batch to the caller and match replies by question ID. Skip the exchange when the batch is empty. Use a fresh editor turn to synthesize the sprint from this material and the caller’s answers.
+4. Render a candidate the caller can open while the planner waits. On explicit approval, publish the exact offered bytes to a new destination. If the candidate changes or the destination exists, preserve both paths and report the problem. Decline or interrupted approval leaves the candidate available. Use the existing [JSONL exchange](../../ephemeral/sprint-planner-proposal/README.md#caller-exchange) on stdin and stdout, with progress on stderr.
 
-## Files summary and dependencies
+## Trying it in practice
 
-The harness module and its unit tests own scope and typed turns. Planner-specific stages, caller exchange, and rendering live with the example. Focused process tests and the 0010 fixture exercise the public boundary. Update the harness manifest and lockfile for Schemars. Existing references include the [turn API](../../crates/agent-harness/src/session.rs), [schema validation](../../crates/agent-harness/src/turn.rs), and [downstream tests](../../consumers/downstream/tests/sessions.rs). Live proof requires authenticated critic and editor routes. Routine tests use local fixtures.
-
-## Definition of done
-
-- At the turn boundary, each critic receives the same brief and exactly the expected peer markers. Parallel completion order preserves attribution. An invalid review stops the workflow before interview or publication.
-- A scripted caller verifies batched questions, empty interviews, exact answer IDs, JSONL-only stdout, approval/decline/EOF, and no overwrite after a collision. A caller can open the candidate while the process waits. Approved bytes match the bytes read. Decline and interrupted approval leave the candidate available.
-- A coding agent drives a live replay. Supply a deliberate route-count answer that differs from the historical recommendation. Quote that answer, the resulting implementation task, and the corresponding acceptance clause. The plan must remain internally consistent. Record the actual routes, the peer assignments, the inspected candidate and the published-byte check. For a contrasting answer, reuse the same captured drafts, reviews and questions in a second fresh synthesis. Compare the resulting task and acceptance wording. This needs one additional live turn and no new workflow feature. A canned model response qualifies only the plumbing.
-- Run pinned formatting, strict workspace Clippy and locked workspace tests. Keep live evidence distinct from deterministic fixture results.
-
-## Risks and scope
-
-Model output can meet a schema while overlooking the stakeholder's decision. The live read-through is the check for that failure. A critic working in a checkout full of historical artifacts could read the answer key. Prepare the model workdir separately from the fixture archive. An ordinary replacing rename could destroy an existing file. Exercise the collision at the actual publish step.
-
-Live draft generation, orientation and research automation, chapter selection, ledger updates, UI, and workflow recovery remain future work. The existing harness continues to own its native session records. This planning sprint authorizes a document for review. Implementation is a separate decision.
-
-## Approved scope
-
-Deliver the first planner as a Cargo example. Qualify it live with Claude and Codex as peer critics, with either route serving as editor. Gemini is optional when a third saved draft participates.
+Run the example by hand with real models and saved drafts. Answer its questions, inspect the candidate, and check that approval publishes the file you reviewed. Leave the historical replay, repository copier, and automated example tests out of this implementation.
