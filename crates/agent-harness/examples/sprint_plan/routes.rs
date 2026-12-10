@@ -8,9 +8,8 @@ use agent_harness::app_server::AppServerConfig;
 use agent_harness::claude::ClaudeConfig;
 use agent_harness::codex_exec::CodexConfig;
 use agent_harness::config::{self, UserConfig, valid_provider};
-use agent_harness::policy::Access;
 use agent_harness::selection::{self, Request, Selection};
-use agent_harness::session::Store;
+use agent_harness::session::{MODE_PLAN, Store};
 
 /// Resolved harness routes for every participating critic lane plus the editor.
 #[derive(Debug, Clone)]
@@ -124,7 +123,7 @@ fn resolve_default_author(
 ) -> Result<Selection> {
     let role_key = format!("df-sprint-plan/{author}");
     let mut req = Request {
-        access: Some(Access::ReadOnly.to_string()),
+        mode: Some(MODE_PLAN.to_owned()),
         ..Request::default()
     };
     if cfg.roles.contains_key(&role_key) {
@@ -156,7 +155,7 @@ pub(crate) fn resolve_spec(
     let spec = spec.trim();
     ensure!(!spec.is_empty(), "route spec must be nonblank");
     let mut req = Request {
-        access: Some(Access::ReadOnly.to_string()),
+        mode: Some(MODE_PLAN.to_owned()),
         ..Request::default()
     };
     if let Some(role) = spec.strip_prefix("role:") {
@@ -217,11 +216,11 @@ mod tests {
         let routes =
             resolve_routes(dir.path(), &authors, &BTreeMap::new(), None, "shell").expect("resolve");
         assert_eq!(routes.critics["claude"].provider, "claude");
-        assert_eq!(routes.critics["claude"].policy.access, Access::ReadOnly);
+        assert_eq!(routes.critics["claude"].mode, MODE_PLAN);
         assert_eq!(routes.critics["codex"].provider, "codex");
-        assert_eq!(routes.critics["codex"].policy.access, Access::ReadOnly);
+        assert_eq!(routes.critics["codex"].mode, MODE_PLAN);
         assert_eq!(routes.editor.provider, "claude");
-        assert_eq!(routes.editor.policy.access, Access::ReadOnly);
+        assert_eq!(routes.editor.mode, MODE_PLAN);
     }
 
     #[test]
@@ -241,8 +240,8 @@ mod tests {
         )
         .expect("resolve");
         assert_eq!(routes.critics["gemini"].provider, "agy");
-        assert_eq!(routes.critics["gemini"].policy.access, Access::ReadOnly);
+        assert_eq!(routes.critics["gemini"].mode, MODE_PLAN);
         assert_eq!(routes.editor.provider, "codex");
-        assert_eq!(routes.editor.policy.access, Access::ReadOnly);
+        assert_eq!(routes.editor.mode, MODE_PLAN);
     }
 }

@@ -7,7 +7,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use agent_harness::claude::{ClaudeAuth, ClaudeConfig};
-use agent_harness::policy::{Access, ToolFilter};
 use agent_harness::selection::{Request, Selection};
 use agent_harness::session::{
     OpenSession, Progress, ResumeRequest, SessionErrorKind, Store, TurnReport,
@@ -42,13 +41,13 @@ impl Lab {
         }
     }
 
-    fn selection(&self, model: &str, access: Access) -> Selection {
+    fn selection(&self, model: &str, mode: &str) -> Selection {
         agent_harness::fresh_selection(
             &self.work,
             &Request {
                 provider: "claude".into(),
                 model: model.into(),
-                access: Some(access.as_str().into()),
+                mode: Some(mode.into()),
                 ..Request::default()
             },
             "shell",
@@ -58,7 +57,7 @@ impl Lab {
 
     fn start(&self, model: &str) -> OpenSession {
         self.store
-            .start(&self.selection(model, Access::Full), &self.work)
+            .start(&self.selection(model, "run"), &self.work)
             .expect("start")
     }
 
@@ -122,7 +121,7 @@ fn projects_usage_and_streams_only_the_admitted_assignment() {
             "session.step.ended"
         ]
     );
-    assert_eq!(lab.call()["settings"], Value::Null);
+    assert_eq!(lab.call()["settings"], "--setting-sources=project,local");
     assert_eq!(lab.call()["bypass"], true);
 }
 
@@ -134,7 +133,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     assert!(run(session, "witness", None).resumable);
     let parent = lab.call()["id"].clone();
     let req = ResumeRequest {
-        access: Some(Access::ReadOnly),
+        mode: Some("plan".into()),
         ..ResumeRequest::default()
     };
     let session = lab.store.resume(&id, &req).expect("resume");
@@ -143,18 +142,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
         r#""witness""#
     );
     assert_eq!(lab.call()["id"], parent);
-    assert_eq!(lab.call()["tools"], Value::Null);
-    assert!(
-        lab.call()["disallowedTools"]
-            .as_str()
-            .is_some_and(|d| d.contains("Edit") && d.contains("Write") && d.contains("Bash"))
-    );
-    assert_eq!(lab.call()["snapshotMode"], "off");
-    assert!(
-        lab.call()["appendSystemPrompt"]
-            .as_str()
-            .is_some_and(|s| s.contains("Local Git review snapshot"))
-    );
+    assert_eq!(lab.call()["tools"], "Read,Glob,Grep");
     let wrong = ResumeRequest {
         workdir: Some(lab.work.join("private-state")),
         ..ResumeRequest::default()
@@ -180,12 +168,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     assert_ne!(call["id"], parent);
     assert_eq!(call["parent"], parent);
     assert_eq!(call["fork"], true);
-    assert_eq!(call["tools"], Value::Null);
-    assert!(
-        call["disallowedTools"]
-            .as_str()
-            .is_some_and(|d| d.contains("Edit") && d.contains("Write") && d.contains("Bash"))
-    );
+    assert_eq!(call["tools"], "Read,Glob,Grep");
     for id in [&child, &id] {
         for _ in 0..2 {
             assert!(
@@ -336,7 +319,7 @@ fn wait_file(path: &Path) {
 }
 
 #[test]
-fn user_settings_are_preserved_by_default_and_isolation_is_enforced() {
+fn user_settings_are_explicit_and_plan_still_isolates() {
     let lab = Lab::new();
     let user = lab.work.join("fixture-user");
     fs::create_dir(&user).expect("synthetic user settings directory");
@@ -345,29 +328,21 @@ fn user_settings_are_preserved_by_default_and_isolation_is_enforced() {
         r#"{"env":{"PRIVATE_SETTING_MARKER":"planted"}}"#,
     )
     .expect("plant synthetic settings");
-    // By default Claude preserves user configuration in both full and read-only access.
-    for access in [Access::Full, Access::ReadOnly] {
-        let session = lab
-            .store
-            .start(&lab.selection("sonnet", access), &lab.work)
-            .expect("start");
-        assert!(run(session, "default", None).resumable);
-        assert_eq!(lab.call()["userMarker"], true);
-    }
+    assert!(run(lab.start("sonnet"), "default", None).resumable);
+    assert_eq!(lab.call()["userMarker"], false);
 
-    let isolated = lab.store.clone().with_claude(ClaudeConfig {
+    let opted = lab.store.clone().with_claude(ClaudeConfig {
         program: FIXTURE.into(),
-        user_configuration: false,
+        user_configuration: true,
         ..ClaudeConfig::default()
     });
-    for access in [Access::Full, Access::ReadOnly] {
-        let session = isolated
-            .start(&lab.selection("sonnet", access), &lab.work)
+    for (mode, loads_user) in [("run", true), ("plan", false)] {
+        let session = opted
+            .start(&lab.selection("sonnet", mode), &lab.work)
             .expect("start");
         let id = session.id().to_owned();
-        assert!(run(session, "isolated", None).resumable);
-        assert_eq!(lab.call()["userMarker"], false);
-        assert_eq!(lab.call()["settings"], "--setting-sources=project,local");
+        assert!(run(session, "opt in", None).resumable);
+        assert_eq!(lab.call()["userMarker"], loads_user);
         assert_eq!(
             lab.store
                 .resume(&id, &ResumeRequest::default())
@@ -376,79 +351,6 @@ fn user_settings_are_preserved_by_default_and_isolation_is_enforced() {
             SessionErrorKind::Invalid
         );
     }
-}
-
-#[test]
-fn profile_tool_filters_translate_to_claude_selectors_and_fail_closed_for_mcp_allow() {
-    let lab = Lab::new();
-    let mut allow = lab.selection("sonnet", Access::Full);
-    allow.policy.tools = ToolFilter::Allow(vec!["Read".into(), "Grep".into()]);
-    let session = lab.store.start(&allow, &lab.work).expect("allow start");
-    assert!(run(session, "allow", None).resumable);
-    let call = lab.call();
-    assert_eq!(call["tools"], "Read,Grep");
-    assert_eq!(call["disallowedTools"], "mcp__*");
-
-    let mut empty = lab.selection("sonnet", Access::Full);
-    empty.policy.tools = ToolFilter::Allow(Vec::new());
-    let session = lab.store.start(&empty, &lab.work).expect("empty allow");
-    assert!(run(session, "empty", None).resumable);
-    let call = lab.call();
-    assert_eq!(call["noTools"], true);
-    assert_eq!(call["disallowedTools"], "mcp__*");
-
-    let mut deny = lab.selection("sonnet", Access::Full);
-    deny.policy.tools = ToolFilter::Deny(vec!["Bash".into(), "mcp__srv__tool".into()]);
-    let session = lab.store.start(&deny, &lab.work).expect("deny");
-    assert!(run(session, "deny", None).resumable);
-    let call = lab.call();
-    assert_eq!(call["tools"], Value::Null);
-    assert_eq!(call["disallowedTools"], "Bash,mcp__srv__tool");
-
-    let mut mcp_allow = lab.selection("sonnet", Access::Full);
-    mcp_allow.policy.tools = ToolFilter::Allow(vec!["Read".into(), "mcp__srv__tool".into()]);
-    let err = lab
-        .store
-        .start(&mcp_allow, &lab.work)
-        .expect_err("mcp allow fails closed");
-    assert_eq!(err.kind, SessionErrorKind::Unsupported);
-    assert!(err.to_string().contains("mcp__*"), "{err}");
-
-    // Non-exact literals (commas, wildcards, matchers, "default") must never split
-    // into multiple tools or activate Claude native wildcards.
-    let mut literal_allow = lab.selection("sonnet", Access::Full);
-    literal_allow.policy.tools = ToolFilter::Allow(vec![
-        "Read,Write".into(),
-        "default".into(),
-        "*".into(),
-        "mcp__*".into(),
-        "Bash(git *)".into(),
-    ]);
-    let session = lab
-        .store
-        .start(&literal_allow, &lab.work)
-        .expect("literal allow start");
-    assert!(run(session, "literal-allow", None).resumable);
-    let call = lab.call();
-    assert_eq!(call["noTools"], true);
-    assert_eq!(call["tools"], Value::Null);
-    assert_eq!(call["disallowedTools"], "mcp__*");
-
-    let mut literal_deny = lab.selection("sonnet", Access::Full);
-    literal_deny.policy.tools = ToolFilter::Deny(vec![
-        "Read,Write".into(),
-        "*".into(),
-        "mcp__*".into(),
-        "Bash(git *)".into(),
-    ]);
-    let session = lab
-        .store
-        .start(&literal_deny, &lab.work)
-        .expect("literal deny start");
-    assert!(run(session, "literal-deny", None).resumable);
-    let call = lab.call();
-    assert_eq!(call["tools"], Value::Null);
-    assert_eq!(call["disallowedTools"], Value::Null);
 }
 
 fn events(report: &TurnReport) -> Vec<Value> {
@@ -489,7 +391,7 @@ fn explicit_claude_auth_reaches_only_the_claude_child_and_stays_redacted() {
     assert!(!format!("{config:?}").contains("explicit.invalid"));
     let store = lab.store.clone().with_claude(config);
     let session = store
-        .start(&lab.selection("sonnet", Access::Full), &lab.work)
+        .start(&lab.selection("sonnet", "run"), &lab.work)
         .expect("start");
     assert!(run(session, "witness", None).result.is_ok());
     let call = lab.call();

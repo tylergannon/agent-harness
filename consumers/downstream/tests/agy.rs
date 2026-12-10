@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_harness::agy::AgyConfig;
-use agent_harness::policy::Access;
 use agent_harness::selection::{Request, Selection};
 use agent_harness::session::{
     OpenSession, Progress, ResumeRequest, SessionErrorKind, Store, TurnReport,
@@ -40,13 +39,13 @@ impl Lab {
         }
     }
 
-    fn selection(&self, access: Access) -> Selection {
+    fn selection(&self, mode: &str) -> Selection {
         agent_harness::fresh_selection(
             &self.work,
             &Request {
                 provider: "agy".into(),
                 model: "gemini-test".into(),
-                access: Some(access.as_str().into()),
+                mode: Some(mode.into()),
                 ..Request::default()
             },
             "shell",
@@ -54,9 +53,9 @@ impl Lab {
         .expect("select Antigravity")
     }
 
-    fn start(&self, access: Access) -> OpenSession {
+    fn start(&self, mode: &str) -> OpenSession {
         self.store
-            .start(&self.selection(access), &self.work)
+            .start(&self.selection(mode), &self.work)
             .expect("start")
     }
 
@@ -99,23 +98,20 @@ fn event_data(report: &TurnReport, kind: &str) -> Vec<Value> {
 #[test]
 fn plan_schema_resume_fork_and_idempotent_close() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let id = session.id().to_owned();
     let first = run(session, "first witness", None);
     assert!(first.resumable);
     assert_eq!(first.result.expect("answer").output, r#""first witness""#);
     assert!(first.pending_run.is_none());
 
-    let read_only = ResumeRequest {
-        access: Some(Access::ReadOnly),
+    let plan = ResumeRequest {
+        mode: Some("plan".into()),
         ..ResumeRequest::default()
     };
-    let fork = lab
-        .store
-        .fork(&id, &read_only)
-        .expect_err("no print-mode fork");
+    let fork = lab.store.fork(&id, &plan).expect_err("no print-mode fork");
     assert!(fork.to_string().contains("fork is unavailable"), "{fork}");
-    let session = lab.store.resume(&id, &read_only).expect("resume");
+    let session = lab.store.resume(&id, &plan).expect("resume");
     let schema =
         r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#;
     let report = run(session, "recall", Some(schema));
@@ -141,7 +137,7 @@ fn plan_schema_resume_fork_and_idempotent_close() {
 #[test]
 fn a_steer_before_init_is_refused_and_never_replaces_the_prompt() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let id = session.id().to_owned();
     let steer = session.steering();
     assert_eq!(steer.provider(), Some("agy"));
@@ -181,7 +177,7 @@ fn a_steer_before_init_is_refused_and_never_replaces_the_prompt() {
 #[test]
 fn an_active_steer_interrupts_and_resumes_the_same_conversation() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let steer = session.steering();
     let thread = std::thread::spawn(move || run(session, "WAIT", None));
     wait_file(&lab.work.join("agy.ready"));
@@ -210,7 +206,7 @@ fn an_active_steer_interrupts_and_resumes_the_same_conversation() {
 #[test]
 fn a_steer_racing_the_result_is_delivered_not_lost() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let steer = session.steering();
     let barrier = lab.work.join("result.emitted");
     let mut late = None;
@@ -244,7 +240,7 @@ fn a_steer_racing_the_result_is_delivered_not_lost() {
 #[test]
 fn a_queued_steer_cannot_continue_a_foreign_result_without_init() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let id = session.id().to_owned();
     let steer = session.steering();
     let thread = std::thread::spawn(move || run(session, "WAIT", None));
@@ -288,7 +284,7 @@ fn a_queued_steer_cannot_continue_a_foreign_result_without_init() {
 #[test]
 fn a_steer_queued_after_reap_cannot_recover_a_missing_result() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let steer = session.steering();
     let report = session.run_turn(
         "NO_RESULT_AFTER_REAP",
@@ -320,7 +316,7 @@ fn a_steer_queued_after_reap_cannot_recover_a_missing_result() {
 #[test]
 fn verified_init_remains_accepted_when_its_checkpoint_write_fails() {
     let lab = Lab::new();
-    let session = lab.start(Access::Full);
+    let session = lab.start("run");
     let id = session.id().to_owned();
     let checkpoint = session.dir().join("native.json");
     let steer = session.steering();
@@ -370,7 +366,7 @@ fn verified_init_remains_accepted_when_its_checkpoint_write_fails() {
 fn an_expired_deadline_discards_queued_steers_without_new_work() {
     let lab = Lab::new();
     let session = lab
-        .start(Access::Full)
+        .start("run")
         .with_deadline(Instant::now() + Duration::from_millis(300));
     let id = session.id().to_owned();
     let steer = session.steering();
@@ -401,7 +397,7 @@ fn an_expired_deadline_discards_queued_steers_without_new_work() {
 fn a_slow_observer_sees_every_tool_outcome_in_order() {
     let lab = Lab::new();
     let mut kinds = Vec::new();
-    let report = lab.start(Access::Full).run_turn(
+    let report = lab.start("run").run_turn(
         "TOOLS",
         None,
         &mut |progress| {
@@ -425,13 +421,13 @@ fn a_slow_observer_sees_every_tool_outcome_in_order() {
 #[test]
 fn definite_and_unresolved_failures_are_distinguished() {
     let lab = Lab::new();
-    let failed = run(lab.start(Access::Full), "FAIL_STATUS", None);
+    let failed = run(lab.start("run"), "FAIL_STATUS", None);
     assert!(
         matches!(&failed.result, Err(TurnError::Failed(reason)) if reason.contains("synthetic native failure")),
         "{:?}",
         failed.result
     );
-    let crash = run(lab.start(Access::Full), "CRASH", None);
+    let crash = run(lab.start("run"), "CRASH", None);
     assert!(
         matches!(&crash.result, Err(TurnError::DeliveryUncertain { accepted: true, reason, .. })
         if reason.contains("synthetic crash")),
@@ -439,10 +435,10 @@ fn definite_and_unresolved_failures_are_distinguished() {
         crash.result
     );
     assert!(crash.pending_run.is_some());
-    let foreign = run(lab.start(Access::Full), "BAD_INIT", None);
+    let foreign = run(lab.start("run"), "BAD_INIT", None);
     assert!(foreign.result.expect_err("bad init").is_uncertain());
     let invalid = run(
-        lab.start(Access::Full),
+        lab.start("run"),
         "NO_STRUCTURED",
         Some(r#"{"type":"object"}"#),
     );

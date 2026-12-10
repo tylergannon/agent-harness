@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 
 use agent_harness::go_quote;
+use agent_harness::selection::{Policy, PolicyFlag};
 use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
@@ -42,7 +43,7 @@ const fn spec(name: &'static str, kind: Kind, default: &'static str) -> Spec {
     }
 }
 
-const FLAGS: [Spec; 20] = [
+const FLAGS: [Spec; 27] = [
     spec("state-dir", Kind::String, ""),
     spec("resume", Kind::String, ""),
     spec("fork", Kind::String, ""),
@@ -56,11 +57,18 @@ const FLAGS: [Spec; 20] = [
     spec("role", Kind::String, ""),
     spec("create-config", Kind::Bool, "false"),
     spec("explain", Kind::Bool, "false"),
-    spec("access", Kind::String, ""),
+    spec("mode", Kind::String, ""),
     spec("harness-args", Kind::String, ""),
     spec("effort", Kind::String, ""),
     spec("timeout", Kind::Duration, "20m0s"),
     spec("output-schema", Kind::String, ""),
+    spec("codex-sandbox", Kind::String, "read-only"),
+    spec("claude-permission", Kind::String, "default"),
+    spec("claude-text-only", Kind::Bool, "false"),
+    spec("pi-tools", Kind::String, "none"),
+    spec("agy-mode", Kind::String, ""),
+    spec("agy-sandbox", Kind::Bool, "false"),
+    spec("agy-skip-tool-approval", Kind::Bool, "false"),
     Spec {
         name: "help",
         short: Some('h'),
@@ -236,13 +244,14 @@ pub(crate) struct Options {
     pub(crate) role: String,
     pub(crate) create_config: bool,
     pub(crate) explain: bool,
-    pub(crate) access: String,
+    pub(crate) mode: String,
     pub(crate) output_schema: String,
     pub(crate) harness_args: String,
     pub(crate) effort: String,
     pub(crate) timeout_ns: i64,
     pub(crate) help: bool,
     pub(crate) version: bool,
+    pub(crate) policy: Policy,
     /// The names of the flags given on the command line.
     pub(crate) set: BTreeSet<&'static str>,
     pub(crate) args: Vec<String>,
@@ -251,6 +260,14 @@ pub(crate) struct Options {
 impl Options {
     pub(crate) fn is_set(&self, name: &str) -> bool {
         self.set.contains(name)
+    }
+
+    /// The legacy permission flags that were given.
+    pub(crate) fn policy_flags(&self) -> BTreeSet<PolicyFlag> {
+        PolicyFlag::ALL
+            .into_iter()
+            .filter(|f| self.is_set(f.name()))
+            .collect()
     }
 
     /// A string flag's value by name.
@@ -267,7 +284,6 @@ impl Options {
             "router" => &self.router,
             "api-key-env" => &self.api_key_env,
             "role" => &self.role,
-            "access" => &self.access,
             _ => "",
         }
     }
@@ -300,13 +316,22 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         role: s("role"),
         create_config: b("create-config"),
         explain: b("explain"),
-        access: s("access"),
+        mode: s("mode"),
         output_schema: s("output-schema"),
         harness_args: s("harness-args"),
         effort: s("effort"),
         timeout_ns: m.get_one::<i64>("timeout").copied().unwrap_or_default(),
         help: b("help"),
         version: b("version"),
+        policy: Policy {
+            codex_sandbox: s("codex-sandbox"),
+            claude_permission: s("claude-permission"),
+            claude_text_only: b("claude-text-only"),
+            pi_tools: s("pi-tools"),
+            agy_mode: s("agy-mode"),
+            agy_sandbox: b("agy-sandbox"),
+            agy_skip_tool_approval: b("agy-skip-tool-approval"),
+        },
         set,
         args: prompt_args(&m),
     })

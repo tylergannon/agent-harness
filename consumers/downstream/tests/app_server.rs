@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_harness::app_server::AppServerConfig;
-use agent_harness::policy::Access;
 use agent_harness::selection::{Request, Selection};
 use agent_harness::session::{Progress, ResumeRequest, Store, TurnReport};
 use agent_harness::turn::{CancelToken, TurnError};
@@ -125,7 +124,7 @@ fn sessions_in_one_store_share_a_connection_steer_fork_and_close() {
         .resume(
             &held_id,
             &ResumeRequest {
-                access: Some(Access::ReadOnly),
+                mode: Some("plan".into()),
                 ..ResumeRequest::default()
             },
         )
@@ -134,31 +133,14 @@ fn sessions_in_one_store_share_a_connection_steer_fork_and_close() {
     assert_eq!(answer(&report), "hello <world>");
 
     let branch = store
-        .fork(
-            &held_id,
-            &ResumeRequest {
-                access: Some(Access::Workspace),
-                ..ResumeRequest::default()
-            },
-        )
+        .fork(&held_id, &ResumeRequest::default())
         .expect("fork");
-    assert_eq!(branch.turn_policy().access, Access::Workspace);
     let branch_id = branch.id().to_owned();
     assert_eq!(
         answer(&branch.run_turn("branch work", None, &mut quiet, &CancelToken::new())),
         "hello <world>"
     );
     assert_eq!(lab.daemon.fake.calls("thread/fork").len(), 1);
-    assert_eq!(
-        lab.daemon.fake.calls("thread/fork")[0]["sandbox"],
-        "workspace-write"
-    );
-    // Parent retains its own confirmed read-only policy rather than the child's fork override.
-    let parent_again = store
-        .resume(&held_id, &ResumeRequest::default())
-        .expect("resume parent");
-    assert_eq!(parent_again.turn_policy().access, Access::ReadOnly);
-    drop(parent_again);
 
     for id in [&branch_id, &held_id, &other_id] {
         let closed = store.close(id, Duration::from_secs(5)).expect("close");

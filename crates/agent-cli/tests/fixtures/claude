@@ -51,10 +51,7 @@ assert "DIFFUSION_API_KEY" not in os.environ and "OPENAI_API_KEY" not in os.envi
 assert not any(v.startswith("planted-ambient") for k, v in os.environ.items()), "ambient auth"
 Path("native-call.json").write_text(json.dumps({
     "pid": os.getpid(), "cwd": os.getcwd(), "id": identity, "parent": resume,
-    "settings": settings, "tools": arg("--tools"), "disallowedTools": arg("--disallowedTools"),
-    "flagSettings": arg("--settings"),
-    "appendSystemPrompt": arg("--append-system-prompt"),
-    "snapshotMode": arg("--system-prompt-snapshot"),
+    "settings": settings, "tools": arg("--tools"), "flagSettings": arg("--settings"),
     "noTools": "--tools=" in sys.argv, "permission": arg("--permission-mode"),
     "bypass": "--dangerously-skip-permissions" in sys.argv, "fork": "--fork-session" in sys.argv,
     "auth": {k: os.environ.get(k) for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
@@ -74,7 +71,13 @@ request = read()
 if request is None:
     sys.exit(0)
 text = prompt(request)
-assert not text.startswith("Plan mode:"), "read-only must not inject Plan mode prefix"
+if text.startswith("Plan mode:"):
+    assert settings == "--setting-sources="
+    assert arg("--tools") == "Read,Glob,Grep"
+    assert "--disable-slash-commands" in sys.argv
+    assert json.loads(arg("--settings"))["disableAllHooks"]
+    assert "--dangerously-skip-permissions" not in sys.argv
+    text = text.split("\n\n", 1)[1]
 if text == "foreign":
     emit("system", subtype="init", session_id="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
     sys.exit(0)

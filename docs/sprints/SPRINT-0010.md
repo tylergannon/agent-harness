@@ -74,33 +74,13 @@ These are implementation targets. Existing native sandbox probes establish feasi
 
 ## Definition of done
 
-- [x] All five routes run ordinary unattended coding and local read-only Git review. Seed distinguishable status, diff and history facts, alter the checkout between turns, and verify the new facts on resume. Exercise actual denied writes with unchanged disposable files and verify that selecting read-only does not independently switch off a configured research tool compatible with that access.
-- [x] Both Codex routes edit and pass an offline build/test with caches inside allowed roots. A sibling file and an outside target reached through a symlink remain unchanged. Show what happens to staging, network and scratch on the tested platform.
-- [x] Demonstrate that an unfiltered run retains a configured optional tool and does not enable a tool disabled in native settings. On Claude and Pi compare the actual model-visible menus for inherit, allow and deny. Cover empty lists, unmatched names, malformed lists, explicit unsupported routes and a changed profile on resume. If a selector covers only part of the inventory, report that limitation before applying an explicit filter. Search is an ordinary configured tool.
-- [x] Cover flag/role/config precedence and typed errors through the binary. Demonstrate that explain and dispatch agree on unsupported combinations and configured workdir. No substitute model, weaker policy or prompt dispatch on rejection. The public Rust API cannot skip the admission check.
-- [x] Prove fork isolation where supported, config edits between invocations, retained access and role filter, retained native argv, definite failure, uncertain delivery without replay, and clean close. Verify ordinary stdout remains usable for text and schema output.
-- [x] Check supported raw argv on all three child-process adapters, rejection on RPC/embedded routes, explicit effort on a model that honors it, and a clear error on a model that cannot. Record live checks separately from fixture results.
-- [x] Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --locked`. Use the repository’s existing platform checks; qualify live guarantees only where exercised.
-
-## Execution qualification
-
-The integrated code revision was `6b6f75e`. Verification used macOS 27.2.1 arm64, Rust 1.99.0, Codex 0.175.0, Claude Code 2.1.340, and Antigravity 1.5.27.
-
-| Route | Observed behavior |
-|---|---|
-| Codex exec | An enabled MCP canary answered and a disabled canary stayed inactive. Workspace editing and offline Cargo tests passed in ordinary Git, linked-worktree, and non-Git directories. Both outside write paths were denied outside native scratch space. The experiments also confirmed writable scratch and denied Git staging and TCP. Read-only review refreshed Git facts on resume and denied a local write. Full-access native arguments were retained across resume. |
-| Codex app-server | Workspace editing and offline Cargo passed. Sibling and symlink targets outside writable roots were preserved, and loopback TCP was denied. Reattach preserved the enabled read-only MCP canary and kept the disabled canary inactive. Read-only review refreshed Git facts on resume. A fork wrote under its own access policy while its parent retained read-only access. |
-| Claude | Full access wrote a file and called a configured MCP tool, and native arguments survived resume. Read-only snapshots refreshed and built-in write and command tools were withheld. The native menu retained Read, WebSearch, and WebFetch. Exact allow and deny entries narrowed the menu and survived resume. Commas, wildcards, and matcher syntax in configured literals did not broaden or narrow the menu. An empty allowlist preserved schema completion. The fork kept its own access policy. |
-| Antigravity | Full access wrote a file and completed structured output with the native inventory. Read-only review refreshed a private Git snapshot on resume and the built-in write tool returned a permission denial. Native arguments and supported effort qualified through the binary. |
-| Embedded Pi | The built binary used a disposable loopback router to exercise coding, configured defaults, read-only Git commands, denied writes, and fresh Git information on resume. The wire declarations reflected exact allow and deny filters, and a fork kept its own policy. |
-
-The isolated Git reader reported the raw working-tree changes and skipped a harmless repository-configured clean filter. A regression covers ordinary and linked Git worktrees. The compiled Sprint 11 planner now uses typed read-only access and preserves the submitted prompt.
-
-`just check` passed formatting, strict Clippy, and locked workspace tests. The public Rust API and the compiled planner are covered by integration tests. The optimized binary passed `just dist-smoke`. The integrated release build also repeated live read-only review on both Codex routes, Claude, and Antigravity, plus workspace editing and offline tests on both Codex routes.
-
-Workspace access is available on the two qualified Codex routes. Effective profile filters are available on Claude and Pi. Claude's native allow selector covers built-in tools. Its deny selector also supports exact MCP tool names. Configured third-party tools use their own authority.
-
-Live Diffusion Pi and Linux native sandbox verification were outside this run's evidence. Antigravity's third-party MCP on/off behavior was not separately exercised.
+- [ ] All five routes run ordinary unattended coding and local read-only Git review. Seed distinguishable status, diff and history facts, alter the checkout between turns, and verify the new facts on resume. Exercise actual denied writes with unchanged disposable files and verify that selecting read-only does not independently switch off a configured research tool compatible with that access.
+- [ ] Both Codex routes edit and pass an offline build/test with caches inside allowed roots. A sibling file and an outside target reached through a symlink remain unchanged. Show what happens to staging, network and scratch on the tested platform.
+- [ ] Demonstrate that an unfiltered run retains a configured optional tool and does not enable a tool disabled in native settings. On Claude and Pi compare the actual model-visible menus for inherit, allow and deny. Cover empty lists, unmatched names, malformed lists, explicit unsupported routes and a changed profile on resume. If a selector covers only part of the inventory, report that limitation before applying an explicit filter. Search is an ordinary configured tool.
+- [ ] Cover flag/role/config precedence and typed errors through the binary. Demonstrate that explain and dispatch agree on unsupported combinations and configured workdir. No substitute model, weaker policy or prompt dispatch on rejection. The public Rust API cannot skip the admission check.
+- [ ] Prove fork isolation where supported, config edits between invocations, retained access and role filter, retained native argv, definite failure, uncertain delivery without replay, and clean close. Verify ordinary stdout remains usable for text and schema output.
+- [ ] Check supported raw argv on all three child-process adapters, rejection on RPC/embedded routes, explicit effort on a model that honors it, and a clear error on a model that cannot. Record live checks separately from fixture results.
+- [ ] Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --locked`. Use the repository’s existing platform checks; qualify live guarantees only where exercised.
 
 ## Risks, dependencies and open questions
 

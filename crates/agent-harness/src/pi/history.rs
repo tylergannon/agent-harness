@@ -279,6 +279,10 @@ impl History {
         self.rows < MAX_ROWS && bytes <= MAX_HISTORY.saturating_sub(self.bytes)
     }
 
+    pub(super) fn new_entry_id(&self) -> io::Result<String> {
+        new_entry_id(&self.ids)
+    }
+
     pub(super) fn into_ids(self) -> HashSet<String> {
         self.ids
     }

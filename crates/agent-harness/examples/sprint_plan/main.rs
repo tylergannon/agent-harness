@@ -182,7 +182,7 @@ fn run() -> Result<ExitCode> {
                 provider: capture.provider.clone(),
                 transport: capture.transport.clone(),
                 model: capture.model.clone(),
-                access: capture.access,
+                mode: capture.mode.clone(),
                 workdir: capture.workdir.display().to_string(),
                 prompt_file,
                 session_id: Some(capture.session_id.clone()),

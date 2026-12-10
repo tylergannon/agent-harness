@@ -96,24 +96,17 @@ assert ("--new-project" in sys.argv) != (resume is not None)
 settings = json.loads(arg("--settings")) if arg("--settings") else None
 agent = arg("--agent")
 tools = None
-review_snapshot = None
-extra_dirs = args("--add-dir")
 if agent:
-    root = extra_dirs[1]
+    root = args("--add-dir")[1]
     definition = Path(root, ".agents", "agents", agent + ".md").read_text()
     assert definition.startswith(f"---\nname: {agent}\n")
     tools = next(l for l in definition.splitlines() if l.startswith("tools: "))
-elif len(extra_dirs) > 1:
-    snap = Path(extra_dirs[1], ".agents", "rules", "git-snapshot.md")
-    if snap.exists():
-        review_snapshot = snap.read_text()
-assert not prompt.startswith("Plan mode:"), "read-only must not inject Plan mode prefix"
-read_only = settings is not None and "permissions" in settings
-if read_only:
+plan = prompt.startswith("Plan mode:")
+if plan:
     assert settings["permissions"]["deny"][0] == "write_file(*)"
-    assert "edit_file(*)" in settings["permissions"]["deny"]
     assert settings["toolPermission"] == "request-review"
     assert "--dangerously-skip-permissions" not in sys.argv
+    prompt = prompt.split("\n\n", 1)[1]
 elif settings is not None:
     assert "permissions" not in settings
     assert "--dangerously-skip-permissions" in sys.argv
@@ -121,8 +114,7 @@ elif settings is not None:
 with open("agy-calls.jsonl", "a") as calls:
     calls.write(json.dumps({
         "argv": sys.argv[1:], "cwd": workdir, "pid": os.getpid(), "prompt": prompt,
-        "plan": read_only, "readOnly": read_only, "tools": tools,
-        "reviewSnapshot": review_snapshot, "conversation": resume,
+        "plan": plan, "tools": tools, "conversation": resume,
         "printTimeout": arg("--print-timeout"), "env": sorted(os.environ),
     }) + "\n")
 

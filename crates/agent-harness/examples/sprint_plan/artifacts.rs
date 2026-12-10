@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use agent_harness::policy::Access;
 use agent_harness::selection::Selection;
 use agent_harness::turn::Event;
 
@@ -20,7 +19,7 @@ pub(crate) struct RecordedTurn {
     pub(crate) provider: String,
     pub(crate) transport: String,
     pub(crate) model: String,
-    pub(crate) access: Access,
+    pub(crate) mode: String,
     pub(crate) workdir: String,
     pub(crate) prompt_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,7 +102,7 @@ fn route_summary(sel: &Selection) -> Value {
         "model": sel.model,
         "effort": sel.effort,
         "source": sel.source,
-        "access": sel.policy.access,
+        "mode": sel.mode,
     })
 }
 

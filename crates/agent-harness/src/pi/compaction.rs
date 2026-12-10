@@ -27,10 +27,6 @@ impl Settings {
         Ok(Self(merged))
     }
 
-    pub(super) fn load_workspace(workdir: &Path) -> io::Result<Self> {
-        Ok(Self(read_settings(&workdir.join(".pi"))?))
-    }
-
     pub(super) fn default_tools(&self) -> Option<Vec<&str>> {
         Some(
             self.0["defaultTools"]
@@ -165,7 +161,6 @@ pub(super) struct Compact<'a> {
     pub(super) authority: &'a Authority,
     pub(super) journal: &'a Journal,
     pub(super) settings: &'a Settings,
-    pub(super) effort: Option<ThinkingLevel>,
     pub(super) native_id: &'a str,
     pub(super) cancel: &'a CancellationToken,
 }
@@ -276,10 +271,8 @@ impl Compact<'_> {
         let options = pi_ai::StreamOptions {
             cancel: self.cancel.clone(),
             session_id: Some(self.native_id.into()),
-            reasoning: super::transport::reasoning(&self.authority.model).map(|_| {
-                self.effort
-                    .unwrap_or_else(|| self.settings.thinking(&self.authority.model, projection))
-            }),
+            reasoning: super::transport::reasoning(&self.authority.model)
+                .map(|_| self.settings.thinking(&self.authority.model, projection)),
             max_tokens: (cap > 0).then_some(cap.min(self.authority.model.max_tokens)),
             ..self.authority.options.clone()
         };

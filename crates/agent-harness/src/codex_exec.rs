@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::policy::{Access, ToolFilter, TurnPolicy, validate_harness_args};
 use crate::process::{
     FrameError, ProcessIo, WAIT_DELAY, capped, map_lease, output_pipes, read_frame,
     set_nonblocking, with_io_status,
@@ -110,28 +109,28 @@ pub struct TurnInput<'a> {
     pub schema: Option<&'a str>,
 }
 
-/// The direct Codex adapter for one access policy and native argument list.
+/// The direct Codex adapter for one mode and argument list.
 #[derive(Debug, Clone)]
 pub struct CodexExec {
-    access: Access,
+    plan: bool,
     args: Vec<String>,
     config: CodexConfig,
 }
 
 impl CodexExec {
-    /// Builds the adapter, rejecting native arguments that conflict with
-    /// gateway-owned routing, workdir, framing, or non-full access.
-    pub fn new(access: Access, args: Vec<String>, config: CodexConfig) -> Result<Self, String> {
-        let policy = TurnPolicy {
-            access,
-            tools: ToolFilter::Inherit,
-        };
-        validate_harness_args("codex-exec", &policy, &args)?;
-        Ok(Self {
-            access,
-            args,
-            config,
-        })
+    /// Builds the adapter, rejecting native arguments that would redirect
+    /// session routing.
+    pub fn new(plan: bool, args: Vec<String>, config: CodexConfig) -> Result<Self, String> {
+        if let Some(arg) = args
+            .iter()
+            .find(|a| matches!(a.as_str(), "--" | "resume" | "fork" | "review"))
+        {
+            return Err(format!(
+                "Codex exec argument {} conflicts with Agent Harness session routing; use --flag=value when passing it as an option value",
+                crate::go_quote(arg)
+            ));
+        }
+        Ok(Self { plan, args, config })
     }
 
     /// Reserves a session. The native thread is allocated by the first turn.
@@ -166,10 +165,10 @@ impl CodexExec {
 
     /// The literal native argument vector for a turn.
     pub fn command_args(&self, s: &NativeSession, schema_path: Option<&Path>) -> Vec<OsString> {
-        let sandbox = match self.access {
-            Access::Full => "danger-full-access",
-            Access::Workspace => "workspace-write",
-            Access::ReadOnly => "read-only",
+        let sandbox = if self.plan {
+            "read-only"
+        } else {
+            "danger-full-access"
         };
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |a: &str| args.push(OsString::from(a));
@@ -192,6 +191,40 @@ impl CodexExec {
                 "model_reasoning_effort={}",
                 crate::go_quote(&s.effort)
             ));
+        }
+        if self.plan {
+            for a in [
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--disable",
+                "hooks",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "multi_agent",
+                "--disable",
+                "multi_agent_v2",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "browser_use_external",
+                "--disable",
+                "in_app_browser",
+                "--disable",
+                "image_generation",
+                "--disable",
+                "skill_mcp_dependency_install",
+                "-c",
+                "agents.enabled=false",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "web_search=\"disabled\"",
+            ] {
+                rest.push(a.to_owned());
+            }
         }
         args.extend(rest.into_iter().map(OsString::from));
         if let Some(path) = schema_path {
@@ -742,9 +775,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_argument_vectors_and_preserves_native_inventory() {
-        let a = CodexExec::new(Access::Full, vec!["--x=1".into()], CodexConfig::default())
-            .expect("new");
+    fn builds_go_argument_vectors() {
+        let a = CodexExec::new(false, vec!["--x=1".into()], CodexConfig::default()).expect("new");
         let mut s = session();
         assert_eq!(
             strings(a.command_args(&s, Some(Path::new("/s.json")))),
@@ -769,47 +801,20 @@ mod tests {
                 "-"
             ]
         );
-        let ws = CodexExec::new(Access::Workspace, vec![], CodexConfig::default()).expect("ws");
-        let ws_args = strings(ws.command_args(&s, None));
-        assert!(ws_args.contains(&"workspace-write".to_owned()));
-        assert!(!ws_args.contains(&"--ignore-user-config".to_owned()));
-
         s.native_id = "01a25d32-e778-7f43-a411-59f248a668be".into();
-        let ro = CodexExec::new(Access::ReadOnly, vec![], CodexConfig::default()).expect("ro");
-        let args = strings(ro.command_args(&s, None));
+        let plan = CodexExec::new(true, vec![], CodexConfig::default()).expect("new");
+        let args = strings(plan.command_args(&s, None));
         assert!(args.contains(&"read-only".to_owned()));
-        assert!(!args.contains(&"--ignore-user-config".to_owned()));
-        assert!(!args.iter().any(|arg| arg.contains("mcp_servers")));
-        assert!(!args.iter().any(|arg| arg.contains("web_search")));
+        assert!(args.contains(&"--ignore-user-config".to_owned()));
         assert_eq!(
             &args[args.len() - 4..],
             ["resume", "--", "01a25d32-e778-7f43-a411-59f248a668be", "-"]
         );
         for reserved in ["--", "resume", "fork", "review"] {
-            let err = CodexExec::new(Access::Full, vec![reserved.into()], CodexConfig::default())
+            let err = CodexExec::new(false, vec![reserved.into()], CodexConfig::default())
                 .expect_err(reserved);
             assert!(err.contains("conflicts with Agent Harness session routing"));
         }
-        for owned in [
-            "-C",
-            "--cd=/tmp",
-            "--json",
-            "--output-schema=/s.json",
-            "--ephemeral",
-        ] {
-            assert!(
-                CodexExec::new(Access::Full, vec![owned.into()], CodexConfig::default()).is_err(),
-                "{owned}"
-            );
-        }
-        assert!(
-            CodexExec::new(
-                Access::Workspace,
-                vec!["--profile=review".into()],
-                CodexConfig::default()
-            )
-            .is_err()
-        );
     }
 
     #[test]

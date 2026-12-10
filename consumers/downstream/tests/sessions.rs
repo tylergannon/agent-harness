@@ -9,7 +9,6 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use agent_harness::codex_exec::{CodexConfig, CodexExec, TurnInput};
-use agent_harness::policy::{Access, ToolFilter};
 use agent_harness::selection::{Request, Selection};
 use agent_harness::session::{
     Progress, ResumeRequest, RunRecord, SessionErrorKind, Store, TurnReport,
@@ -153,12 +152,12 @@ fn resume_from_another_handle_and_close() {
     // A second store over the same root, as another process would open it.
     let other = lab.store();
     let req = ResumeRequest {
-        access: Some(Access::ReadOnly),
+        mode: Some("plan".into()),
         workdir: Some(lab.work()),
         ..ResumeRequest::default()
     };
     let session = other.resume(&id, &req).expect("resume");
-    assert_eq!(session.turn_policy().access, Access::ReadOnly);
+    assert_eq!(session.turn_mode(), "plan");
     // The owner excludes every other handle until its turn ends.
     let busy = store
         .resume(&id, &ResumeRequest::default())
@@ -303,7 +302,7 @@ fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
     let native = fs::read(&native_path).expect("native checkpoint");
 
     let req = ResumeRequest {
-        access: Some(Access::ReadOnly),
+        mode: Some("plan".into()),
         ..ResumeRequest::default()
     };
     let session = store.resume(&id, &req).expect("resume");
@@ -323,23 +322,8 @@ fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
     let session = store
         .resume(&id, &ResumeRequest::default())
         .expect("resume again");
-    assert_eq!(session.turn_policy().access, Access::Full);
+    assert_eq!(session.turn_mode(), "run");
     assert_eq!(read(&lab.codex().join("calls")).lines().count(), 1);
-}
-
-#[test]
-fn store_admission_enforces_shared_route_qualification() {
-    let lab = Lab::new();
-    let store = lab.store();
-    let mut filtered = lab.selection();
-    filtered.policy.tools = ToolFilter::Allow(vec!["read".into()]);
-    filtered.tools_source = r#"roles["review"].tools"#.into();
-    let err = store
-        .start(&filtered, &lab.work())
-        .expect_err("codex tool filter rejected at store admission");
-    assert_eq!(err.kind, SessionErrorKind::Unsupported);
-    assert!(err.to_string().contains("tool filtering"), "{err}");
-    assert!(!lab.codex().join("calls").exists());
 }
 
 #[test]
@@ -347,7 +331,7 @@ fn both_public_turn_entry_points_reject_invalid_schema_before_dispatch() {
     let lab = Lab::new();
     let store = lab.store();
     let adapter =
-        CodexExec::new(Access::Full, Vec::new(), lab.config(Path::new(FIXTURE))).expect("adapter");
+        CodexExec::new(false, Vec::new(), lab.config(Path::new(FIXTURE))).expect("adapter");
     let mut native = adapter
         .create_session("m", "", &lab.work())
         .expect("native");

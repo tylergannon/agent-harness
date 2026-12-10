@@ -13,17 +13,12 @@ use serde::de::DeserializeOwned;
 pub(crate) fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let mut raw = serde_json::to_vec(value).map_err(io::Error::other)?;
     raw.push(b'\n');
-    write_bytes(path, &raw)
-}
-
-/// Atomically replaces `path` with private `raw` bytes (0600 on Unix).
-pub(crate) fn write_bytes(path: &Path, raw: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     // tempfile creates the file with mode 0600 on Unix.
     let mut tmp = tempfile::Builder::new()
         .prefix(".write-")
         .tempfile_in(dir)?;
-    tmp.write_all(raw)?;
+    tmp.write_all(&raw)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     sync_dir(dir)

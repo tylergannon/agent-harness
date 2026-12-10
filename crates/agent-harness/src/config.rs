@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use crate::catalog;
 pub use crate::decode::DecodeError;
 use crate::gotext::{clean_path, path_error, quote};
-use crate::policy::{Access, ToolFilter};
 use crate::router::Router;
 
 /// The starter configuration, byte-for-byte as the Go harness writes it.
@@ -60,13 +59,11 @@ pub const CREATED_SUMMARY: &str = "Shell default: sol. Configured defaults for C
 pub struct UserConfig {
     /// The shell default model (`default`).
     pub default: String,
-    /// The top-level filesystem access default (`access`), empty for built-in `full`.
-    pub access: String,
     /// Default models by provider (`providers`).
     pub providers: BTreeMap<String, String>,
     /// Default models by detected caller (`callers`).
     pub callers: BTreeMap<String, String>,
-    /// Named model, effort, access, and tool selections (`roles`).
+    /// Named model and effort selections (`roles`).
     pub roles: BTreeMap<String, RoleConfig>,
     /// Native model pins by family (`aliases`).
     pub aliases: BTreeMap<String, String>,
@@ -76,17 +73,13 @@ pub struct UserConfig {
     pub routers: BTreeMap<String, Router>,
 }
 
-/// A named role profile with optional model, effort, access, and tool filter.
+/// A named model and optional effort.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleConfig {
-    /// The model shorthand or native ID, empty to inherit normal selection.
+    /// The model shorthand or native ID.
     pub model: String,
-    /// The reasoning effort, empty for the provider default.
+    /// The native reasoning effort, empty for the provider default.
     pub effort: String,
-    /// The filesystem access level, empty to inherit config/built-in default.
-    pub access: String,
-    /// Optional profile tool filter (`allow` or `deny`).
-    pub tools: Option<ToolFilter>,
 }
 
 /// The providers a selection may name.
@@ -254,27 +247,13 @@ impl UserConfig {
         }
         for (name, role) in &self.roles {
             validate_name("role name", name)?;
-            if !role.model.is_empty() {
-                validate_name(&format!("roles[{}].model", quote(name)), &role.model)?;
-            }
+            validate_name(&format!("roles[{}].model", quote(name)), &role.model)?;
             if !role.effort.is_empty() {
                 validate_name(&format!("roles[{}].effort", quote(name)), &role.effort)?;
-            }
-            if !role.access.is_empty() {
-                Access::parse(&role.access)
-                    .map_err(|e| ValidationError(format!("roles[{}].access: {e}", quote(name))))?;
-            }
-            if let Some(tools) = &role.tools {
-                tools
-                    .validate(&format!("roles[{}].tools", quote(name)))
-                    .map_err(ValidationError)?;
             }
         }
         if !self.default.is_empty() {
             validate_name("default", &self.default)?;
-        }
-        if !self.access.is_empty() {
-            Access::parse(&self.access).map_err(|e| ValidationError(format!("access: {e}")))?;
         }
         for (name, router) in &self.routers {
             validate_name("router name", name)?;
@@ -506,28 +485,6 @@ mod tests {
             r#"router "missing" has no entry in routers"#
         );
         assert!(UserConfig::parse(br#"{"router":"diffusion","default":""}"#).is_ok());
-        assert!(
-            UserConfig::parse(
-                br#"{"access":"workspace","roles":{"reviewer":{"access":"read-only"},"reader":{"model":"sonnet","access":"full","tools":{"allow":["Read","Glob","Grep"]}},"no-bash":{"model":"sonnet","tools":{"deny":["Bash"]}},"empty":{"tools":{"allow":[]}}}}"#
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            invalid(r#"{"access":"unsafe"}"#),
-            r#"access: invalid access "unsafe" (choose full, workspace or read-only)"#
-        );
-        assert_eq!(
-            invalid(r#"{"roles":{"r":{"access":"plan"}}}"#),
-            r#"roles["r"].access: invalid access "plan" (choose full, workspace or read-only)"#
-        );
-        assert_eq!(
-            invalid(r#"{"roles":{"r":{"tools":{"allow":["Read",""]}}}}"#),
-            r#"roles["r"].tools.allow[1] must be a nonempty tool name"#
-        );
-        assert_eq!(
-            invalid(r#"{"roles":{"r":{"tools":{"deny":["  "]}}}}"#),
-            r#"roles["r"].tools.deny[0] must be a nonempty tool name"#
-        );
     }
 
     #[test]

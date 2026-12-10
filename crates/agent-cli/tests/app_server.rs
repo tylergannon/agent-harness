@@ -136,13 +136,16 @@ fn run_plan_structured_fork_and_close_across_processes() {
         (&json!(true), &json!(2), &json!("thread-1"))
     );
 
-    let out = lab.run(&["--resume", &id, "--access", "read-only", "think"]);
+    let out = lab.run(&["--resume", &id, "--mode", "plan", "think"]);
     ok(&out);
     let start = &lab.calls("turn/start")[1];
     assert_eq!(start["sandboxPolicy"]["type"], "readOnly");
-    assert_eq!(start["input"][0]["text"], "think");
+    assert!(
+        start["input"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Plan mode:") && t.ends_with("think"))
+    );
     assert_eq!(lab.calls("thread/resume")[0]["sandbox"], "read-only");
-    assert!(lab.calls("thread/resume")[0].get("config").is_none());
 
     lab.daemon.fake.world().answer = r#"{"n":1}"#.into();
     let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
@@ -150,22 +153,13 @@ fn run_plan_structured_fork_and_close_across_processes() {
     ok(&out);
     assert_eq!(stdout(&out), "{\"n\":1}\n");
 
-    let out = lab.run(&["--fork", &id, "--access", "workspace", "branch"]);
+    let out = lab.run(&["--fork", &id, "branch"]);
     ok(&out);
     let fork = session_id(&stderr(&out));
     assert_ne!(fork, id);
     let forked = read_json(&lab.session_dir(&fork).join("native.json"));
     assert_ne!(forked["ID"], native["ID"]);
     assert_eq!(lab.calls("thread/fork")[0]["threadId"], "thread-1");
-    assert_eq!(lab.calls("thread/fork")[0]["sandbox"], "workspace-write");
-    assert_eq!(
-        read_json(&lab.session_dir(&id).join("session.json"))["TurnPolicy"]["access"],
-        "read-only"
-    );
-    assert_eq!(
-        read_json(&lab.session_dir(&fork).join("session.json"))["TurnPolicy"]["access"],
-        "workspace"
-    );
 
     for session in [&fork, &id] {
         let out = lab.run(&["--close", session]);
@@ -184,13 +178,13 @@ fn run_plan_structured_fork_and_close_across_processes() {
 }
 
 #[test]
-fn workspace_access_configures_app_server_sandbox_without_masking_native_config() {
+fn legacy_sandbox_flags_select_the_app_server_route() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
-        "codex-app-server",
-        "--access",
-        "workspace",
+        "codex",
+        "--codex-sandbox",
+        "workspace-write",
         "--model",
         "gpt-test",
         "x",
@@ -199,23 +193,12 @@ fn workspace_access_configures_app_server_sandbox_without_masking_native_config(
     let start = &lab.calls("thread/start")[0];
     assert_eq!(start["sandbox"], "workspace-write");
     assert!(start.get("config").is_none());
-    let turn = &lab.calls("turn/start")[0];
-    assert_eq!(
-        turn["sandboxPolicy"],
-        json!({
-            "type": "workspaceWrite",
-            "writableRoots": [lab.root.join("work").display().to_string()],
-            "networkAccess": false,
-        })
-    );
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
     assert_eq!(
-        (&native["CommonPolicy"], &native["Sandbox"]),
-        (&json!(true), &json!(1))
+        (native.get("CommonPolicy"), &native["Sandbox"]),
+        (None, &json!(1))
     );
-    let session = read_json(&lab.session_dir(&id).join("session.json"));
-    assert_eq!(session["TurnPolicy"]["access"], "workspace");
 }
 
 #[test]
