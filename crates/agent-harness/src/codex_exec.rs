@@ -25,6 +25,7 @@ use crate::process::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::selection::{Access, check_harness_args};
 use crate::turn::{
     CancelToken, Event, OutputSchema, TurnError, TurnResult, Usage, validate_prepared_result,
 };
@@ -109,28 +110,30 @@ pub struct TurnInput<'a> {
     pub schema: Option<&'a str>,
 }
 
-/// The direct Codex adapter for one mode and argument list.
+/// The direct Codex adapter. Access and native arguments apply only to the
+/// invocation that opens the native thread; a resume leaves permissions to
+/// Codex.
 #[derive(Debug, Clone)]
 pub struct CodexExec {
-    plan: bool,
+    access: Option<Access>,
     args: Vec<String>,
     config: CodexConfig,
 }
 
 impl CodexExec {
     /// Builds the adapter, rejecting native arguments that would redirect
-    /// session routing.
-    pub fn new(plan: bool, args: Vec<String>, config: CodexConfig) -> Result<Self, String> {
-        if let Some(arg) = args
-            .iter()
-            .find(|a| matches!(a.as_str(), "--" | "resume" | "fork" | "review"))
-        {
-            return Err(format!(
-                "Codex exec argument {} conflicts with Agent Harness session routing; use --flag=value when passing it as an option value",
-                crate::go_quote(arg)
-            ));
-        }
-        Ok(Self { plan, args, config })
+    /// session routing or override a setting the session owns.
+    pub fn new(
+        access: Option<Access>,
+        args: Vec<String>,
+        config: CodexConfig,
+    ) -> Result<Self, String> {
+        check_harness_args("codex-exec", &args, false)?;
+        Ok(Self {
+            access,
+            args,
+            config,
+        })
     }
 
     /// Reserves a session. The native thread is allocated by the first turn.
@@ -165,26 +168,26 @@ impl CodexExec {
 
     /// The literal native argument vector for a turn.
     pub fn command_args(&self, s: &NativeSession, schema_path: Option<&Path>) -> Vec<OsString> {
-        let sandbox = if self.plan {
-            "read-only"
-        } else {
-            "danger-full-access"
-        };
+        let opening = s.native_id.is_empty();
         let mut args: Vec<OsString> = Vec::new();
         let mut push = |a: &str| args.push(OsString::from(a));
         for a in ["exec", "--skip-git-repo-check", "-C"] {
             push(a);
         }
         args.push(s.workdir.clone().into_os_string());
-        let mut rest = vec![
-            "--sandbox".to_owned(),
-            sandbox.to_owned(),
-            "--json".to_owned(),
-            "--model".to_owned(),
-            s.model.clone(),
-            "-c".to_owned(),
-            "approval_policy=never".to_owned(),
-        ];
+        let mut rest = Vec::new();
+        let sandbox = self.access.filter(|_| opening).map(|access| match access {
+            Access::Full => "danger-full-access",
+            Access::Workspace => "workspace-write",
+            Access::ReadOnly => "read-only",
+        });
+        if let Some(sandbox) = sandbox {
+            rest.extend(["--sandbox".to_owned(), sandbox.to_owned()]);
+        }
+        rest.extend(["--json".to_owned(), "--model".to_owned(), s.model.clone()]);
+        if sandbox.is_some() {
+            rest.extend(["-c".to_owned(), "approval_policy=never".to_owned()]);
+        }
         if !s.effort.is_empty() {
             rest.push("-c".to_owned());
             rest.push(format!(
@@ -192,47 +195,15 @@ impl CodexExec {
                 crate::go_quote(&s.effort)
             ));
         }
-        if self.plan {
-            for a in [
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--disable",
-                "hooks",
-                "--disable",
-                "apps",
-                "--disable",
-                "plugins",
-                "--disable",
-                "multi_agent",
-                "--disable",
-                "multi_agent_v2",
-                "--disable",
-                "browser_use",
-                "--disable",
-                "browser_use_external",
-                "--disable",
-                "in_app_browser",
-                "--disable",
-                "image_generation",
-                "--disable",
-                "skill_mcp_dependency_install",
-                "-c",
-                "agents.enabled=false",
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                "web_search=\"disabled\"",
-            ] {
-                rest.push(a.to_owned());
-            }
-        }
         args.extend(rest.into_iter().map(OsString::from));
         if let Some(path) = schema_path {
             args.push(OsString::from("--output-schema"));
             args.push(path.as_os_str().to_owned());
         }
-        args.extend(self.args.iter().map(OsString::from));
-        if s.native_id.is_empty() {
+        if opening {
+            args.extend(self.args.iter().map(OsString::from));
+        }
+        if opening {
             args.extend(["--", "-"].map(OsString::from));
         } else {
             args.extend(["resume", "--", &s.native_id, "-"].map(OsString::from));
@@ -776,7 +747,12 @@ mod tests {
 
     #[test]
     fn builds_go_argument_vectors() {
-        let a = CodexExec::new(false, vec!["--x=1".into()], CodexConfig::default()).expect("new");
+        let a = CodexExec::new(
+            Some(Access::Full),
+            vec!["--x=1".into()],
+            CodexConfig::default(),
+        )
+        .expect("new");
         let mut s = session();
         assert_eq!(
             strings(a.command_args(&s, Some(Path::new("/s.json")))),
@@ -801,18 +777,50 @@ mod tests {
                 "-"
             ]
         );
+        for (access, sandbox) in [
+            (Access::ReadOnly, "read-only"),
+            (Access::Workspace, "workspace-write"),
+        ] {
+            let args = strings(
+                CodexExec::new(Some(access), vec![], CodexConfig::default())
+                    .expect("new")
+                    .command_args(&s, None),
+            );
+            assert_eq!(args[4..6], ["--sandbox", sandbox]);
+            // The configured inventory is left alone.
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == "--disable" || a == "--ignore-user-config")
+            );
+        }
+        // A resume leaves permissions and the opening arguments to Codex.
         s.native_id = "01a25d32-e778-7f43-a411-59f248a668be".into();
-        let plan = CodexExec::new(true, vec![], CodexConfig::default()).expect("new");
-        let args = strings(plan.command_args(&s, None));
-        assert!(args.contains(&"read-only".to_owned()));
-        assert!(args.contains(&"--ignore-user-config".to_owned()));
         assert_eq!(
-            &args[args.len() - 4..],
-            ["resume", "--", "01a25d32-e778-7f43-a411-59f248a668be", "-"]
+            strings(a.command_args(&s, None)),
+            [
+                "exec",
+                "--skip-git-repo-check",
+                "-C",
+                "/w",
+                "--json",
+                "--model",
+                "m",
+                "-c",
+                "model_reasoning_effort=\"low\"",
+                "resume",
+                "--",
+                "01a25d32-e778-7f43-a411-59f248a668be",
+                "-"
+            ]
         );
         for reserved in ["--", "resume", "fork", "review"] {
-            let err = CodexExec::new(false, vec![reserved.into()], CodexConfig::default())
-                .expect_err(reserved);
+            let err = CodexExec::new(
+                Some(Access::Full),
+                vec![reserved.into()],
+                CodexConfig::default(),
+            )
+            .expect_err(reserved);
             assert!(err.contains("conflicts with Agent Harness session routing"));
         }
     }

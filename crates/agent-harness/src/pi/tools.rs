@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Journal, transport::Credential};
+use crate::selection::Access;
 use crate::turn::CancelToken;
 
 pub(super) const RUN: &[&str] = &["read", "bash", "edit", "write"];
@@ -22,29 +23,12 @@ const ALL: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2000;
 
-pub(super) fn selection(mode: &str, legacy: &str) -> Result<Vec<&'static str>, String> {
-    match (mode, legacy) {
-        ("run", _) | ("", "default") => Ok(RUN.to_vec()),
-        ("plan", _) => Ok(PLAN.to_vec()),
-        ("", "none") => Ok(Vec::new()),
-        ("", list) => {
-            let mut names = Vec::new();
-            for name in list.split(',') {
-                let name = ALL
-                    .iter()
-                    .copied()
-                    .find(|known| *known == name)
-                    .ok_or_else(|| format!("unknown Pi tool {}", crate::go_quote(name)))?;
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            Ok(names)
-        }
-        _ => Err(format!(
-            "pi: invalid execution mode {}",
-            crate::go_quote(mode)
-        )),
+/// The tools in `registry` that `access` permits; read-only keeps only
+/// tools that cannot write.
+pub(super) fn for_access(registry: Vec<&'static str>, access: Access) -> Vec<&'static str> {
+    match access {
+        Access::ReadOnly => registry.into_iter().filter(|n| PLAN.contains(n)).collect(),
+        Access::Full | Access::Workspace => registry,
     }
 }
 
@@ -402,6 +386,35 @@ fn number(args: &Value, name: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ToolFilter;
+
+    #[test]
+    fn access_selects_the_registry_and_a_role_narrows_it() {
+        let full = for_access(RUN.to_vec(), Access::Full);
+        assert_eq!(full, RUN);
+        assert_eq!(for_access(RUN.to_vec(), Access::ReadOnly), ["read"]);
+        assert_eq!(for_access(ALL.to_vec(), Access::ReadOnly), PLAN);
+        let deny = ToolFilter {
+            allow: None,
+            deny: Some(vec!["bash".into()]),
+        };
+        assert_eq!(deny.apply(&full), ["read", "edit", "write"]);
+        let allow = ToolFilter {
+            allow: Some(vec!["grep".into(), "bash".into()]),
+            deny: None,
+        };
+        assert_eq!(allow.apply(PLAN), ["grep"]);
+        let empty = ToolFilter {
+            allow: Some(Vec::new()),
+            deny: None,
+        };
+        assert!(empty.apply(&full).is_empty());
+        let none_denied = ToolFilter {
+            allow: None,
+            deny: Some(Vec::new()),
+        };
+        assert_eq!(none_denied.apply(&full), full);
+    }
 
     #[tokio::test]
     async fn a_mutation_lock_covers_symlink_aliases_only_for_the_same_file() {

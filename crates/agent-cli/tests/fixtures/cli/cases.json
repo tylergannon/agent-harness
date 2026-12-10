@@ -2,7 +2,7 @@
   {
     "name": "help-no-arguments",
     "args": [],
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to full access for unattended coding with the\nharness's configured tools. Use --access workspace to confine writes to the\nworking directory (Codex routes), or --access read-only for inspection\n(Antigravity supports full access only). Access comes from\n--access, then the role, then \"access\" in the config file, then full.\nA route that cannot honor the access or a role's tool filter says so before\nany session starts.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Access and a role's tool filter\napply when a session starts; on resume the provider keeps its own\npermissions and tools.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'\n  agent --role reviewer 'Review my changes.'\n  agent --resume SESSION_ID 'Apply the fix.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --access string          Filesystem access for a new session (full, workspace, or read-only)\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run\n  -h, --help                   help for agent\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -12,7 +12,7 @@
       "--help"
     ],
     "config": "@starter",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to full access for unattended coding with the\nharness's configured tools. Use --access workspace to confine writes to the\nworking directory (Codex routes), or --access read-only for inspection\n(Antigravity supports full access only). Access comes from\n--access, then the role, then \"access\" in the config file, then full.\nA route that cannot honor the access or a role's tool filter says so before\nany session starts.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Access and a role's tool filter\napply when a session starts; on resume the provider keeps its own\npermissions and tools.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'\n  agent --role reviewer 'Review my changes.'\n  agent --resume SESSION_ID 'Apply the fix.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --access string          Filesystem access for a new session (full, workspace, or read-only)\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run\n  -h, --help                   help for agent\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -23,7 +23,7 @@
       "-h"
     ],
     "config": "@starter",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to full access for unattended coding with the\nharness's configured tools. Use --access workspace to confine writes to the\nworking directory (Codex routes), or --access read-only for inspection\n(Antigravity supports full access only). Access comes from\n--access, then the role, then \"access\" in the config file, then full.\nA route that cannot honor the access or a role's tool filter says so before\nany session starts.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Access and a role's tool filter\napply when a session starts; on resume the provider keeps its own\npermissions and tools.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'\n  agent --role reviewer 'Review my changes.'\n  agent --resume SESSION_ID 'Apply the fix.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --access string          Filesystem access for a new session (full, workspace, or read-only)\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run\n  -h, --help                   help for agent\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -33,7 +33,7 @@
       "-hv"
     ],
     "config": "@starter",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to full access for unattended coding with the\nharness's configured tools. Use --access workspace to confine writes to the\nworking directory (Codex routes), or --access read-only for inspection\n(Antigravity supports full access only). Access comes from\n--access, then the role, then \"access\" in the config file, then full.\nA route that cannot honor the access or a role's tool filter says so before\nany session starts.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Access and a role's tool filter\napply when a session starts; on resume the provider keeps its own\npermissions and tools.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'\n  agent --role reviewer 'Review my changes.'\n  agent --resume SESSION_ID 'Apply the fix.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --access string          Filesystem access for a new session (full, workspace, or read-only)\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run\n  -h, --help                   help for agent\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -43,7 +43,7 @@
       "-h=1"
     ],
     "config": "@starter",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to full access for unattended coding with the\nharness's configured tools. Use --access workspace to confine writes to the\nworking directory (Codex routes), or --access read-only for inspection\n(Antigravity supports full access only). Access comes from\n--access, then the role, then \"access\" in the config file, then full.\nA route that cannot honor the access or a role's tool filter says so before\nany session starts.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Access and a role's tool filter\napply when a session starts; on resume the provider keeps its own\npermissions and tools.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'\n  agent --role reviewer 'Review my changes.'\n  agent --resume SESSION_ID 'Apply the fix.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --access string          Filesystem access for a new session (full, workspace, or read-only)\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run\n  -h, --help                   help for agent\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -76,7 +76,7 @@
       "sonnet"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -312,7 +312,7 @@
       "opus"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -325,7 +325,7 @@
       "sonnet"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -516,7 +516,7 @@
       "--explain"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -529,7 +529,7 @@
     "env": {
       "CLAUDECODE": "1"
     },
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -542,7 +542,7 @@
     "env": {
       "CLAUDE_CODE_SESSION_ID": "x"
     },
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -555,7 +555,7 @@
     "env": {
       "CODEX_THREAD_ID": "x"
     },
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -569,7 +569,7 @@
       "AGENT_CALLER": "codex",
       "CLAUDECODE": "1"
     },
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -583,7 +583,7 @@
       "AGENT_CALLER": "robot",
       "CODEX_THREAD_ID": "x"
     },
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -597,7 +597,7 @@
       "CLAUDECODE": "1",
       "CODEX_THREAD_ID": "x"
     },
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"conflicting-markers\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"conflicting-markers\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -610,7 +610,7 @@
     "env": {
       "CLAUDECODE": ""
     },
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -622,7 +622,7 @@
       "codex"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -634,7 +634,7 @@
       "codex-app-server"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex-app-server\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex-app-server\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -646,7 +646,7 @@
       "claude"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -658,7 +658,7 @@
       "agy"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -670,7 +670,7 @@
       "pi"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -682,7 +682,7 @@
       "df-sprint-plan/claude"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -694,7 +694,7 @@
       "df-sprint-plan/codex"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/codex\\\"].model\",\"role\":\"df-sprint-plan/codex\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/codex\\\"].model\",\"role\":\"df-sprint-plan/codex\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -720,7 +720,7 @@
       "opus"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -734,7 +734,7 @@
       "luna"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6-luna\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6-luna\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -754,7 +754,7 @@
       "--model",
       "sonnet"
     ],
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -873,7 +873,7 @@
       "flash-3.8"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-3.8-flash-medium\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-3.8-flash-medium\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -885,7 +885,7 @@
       "claude-sonnet"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -897,7 +897,7 @@
       "claude-neon"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-neon\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-neon\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -909,7 +909,7 @@
       "o3-mini"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"o3-mini\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"o3-mini\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -923,7 +923,7 @@
       "codex"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"custom-model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"custom-model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -935,7 +935,7 @@
       "sonnet"
     ],
     "config": "{\"aliases\": {\"sonnet\": \"claude-sonnet-4-5\"}}",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -975,7 +975,7 @@
       "codex-app-server"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -999,7 +999,7 @@
       "r"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"roles[\\\"r\\\"].effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"roles[\\\"r\\\"].effort\",\"role\":\"r\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1013,7 +1013,7 @@
       "low"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"low\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"--effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"low\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"--effort\",\"role\":\"r\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1026,7 +1026,7 @@
       "--effort="
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1040,7 +1040,7 @@
       "none"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"none\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"none\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1082,7 +1082,7 @@
       "low"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"low\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"low\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1180,7 +1180,7 @@
       "vendor/model"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"vendor/model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example/v1\",\"apiKeyEnv\":\"GW_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"vendor/model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://gw.example/v1\",\"apiKeyEnv\":\"GW_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1210,7 +1210,7 @@
       "deepseek-flash"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1224,7 +1224,7 @@
       "OTHER_KEY"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"OTHER_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"OTHER_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1238,7 +1238,7 @@
       "any-id"
     ],
     "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"any-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"any-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1252,7 +1252,7 @@
       "m"
     ],
     "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\", \"contextWindow\": 128000, \"maxTokens\": 4096}}}",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\",\"contextWindow\":128000,\"maxTokens\":4096}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\",\"contextWindow\":128000,\"maxTokens\":4096}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1280,7 +1280,7 @@
       "exact-id"
     ],
     "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"exact-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"exact-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1292,7 +1292,7 @@
       "deepseek-flash"
     ],
     "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"deepseek-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"deepseek-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1304,7 +1304,7 @@
       "deepseek-flash"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1334,7 +1334,7 @@
       "m"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1350,7 +1350,7 @@
       "m"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://127.0.0.1:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://127.0.0.1:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1366,7 +1366,7 @@
       "m"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://[::1]:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"http://[::1]:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1558,7 +1558,7 @@
       "m"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example:99999/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://gw.example:99999/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1638,7 +1638,7 @@
       "m"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"HTTPS://gw.example/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"HTTPS://gw.example/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1650,7 +1650,7 @@
       "a<b>&c"
     ],
     "config": "{\"roles\": {\"a<b>&c\": {\"model\": \"sonnet\"}}}",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"a\\u003cb\\u003e\\u0026c\\\"].model\",\"role\":\"a\\u003cb\\u003e\\u0026c\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"a\\u003cb\\u003e\\u0026c\\\"].model\",\"role\":\"a\\u003cb\\u003e\\u0026c\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1662,12 +1662,237 @@
       "r s"
     ],
     "config": "{\"roles\": {\"r\\u2028s\": {\"model\": \"sonnet\"}}}",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"r\\\\u2028s\\\"].model\",\"role\":\"r\\u2028s\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"r\\\\u2028s\\\"].model\",\"role\":\"r\\u2028s\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
   {
-    "name": "mode-plan",
+    "name": "access-read-only",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--access",
+      "read-only"
+    ],
+    "config": "@starter",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"read-only\",\"accessSource\":\"--access\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-workspace-codex",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--access",
+      "workspace"
+    ],
+    "config": "@starter",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"access\":\"workspace\",\"accessSource\":\"--access\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-invalid",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--access",
+      "fast"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: invalid --access \"fast\" (choose full, workspace or read-only)\n",
+    "exit": 1
+  },
+  {
+    "name": "access-empty",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--access="
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: --access requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "access-from-config",
+    "args": [
+      "--explain",
+      "--model",
+      "sol"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"workspace\",\"accessSource\":\"access\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-from-role",
+    "args": [
+      "--explain",
+      "--role",
+      "reviewer"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"default\",\"role\":\"reviewer\",\"caller\":\"shell\",\"access\":\"read-only\",\"accessSource\":\"roles[\\\"reviewer\\\"].access\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-flag-over-role",
+    "args": [
+      "--explain",
+      "--role",
+      "reviewer",
+      "--access",
+      "full"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"default\",\"role\":\"reviewer\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"--access\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-role-over-config",
+    "args": [
+      "--explain",
+      "--role",
+      "reader"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"reader\\\"].model\",\"role\":\"reader\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"roles[\\\"reader\\\"].access\",\"tools\":{\"allow\":[\"Read\",\"Grep\"]}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "access-config-invalid",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "config": "{\"access\":\"open\"}",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: access must be full, workspace or read-only\n",
+    "exit": 1
+  },
+  {
+    "name": "access-workspace-pi",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--access",
+      "workspace"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: pi cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n",
+    "exit": 1
+  },
+  {
+    "name": "access-workspace-agy",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--access",
+      "workspace"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: agy cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-deny-claude",
+    "args": [
+      "--explain",
+      "--role",
+      "quiet",
+      "--access",
+      "full"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"quiet\\\"].model\",\"role\":\"quiet\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"--access\",\"tools\":{\"deny\":[\"Bash\"]}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-tools-deny-codex",
+    "args": [
+      "--explain",
+      "--role",
+      "codex-quiet",
+      "--access",
+      "full"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: codex-exec cannot honor roles[\"codex-quiet\"].tools.deny: it has no native tool selector\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-app-server",
+    "args": [
+      "--explain",
+      "--role",
+      "codex-quiet",
+      "--provider",
+      "codex-app-server",
+      "--access",
+      "full"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: codex-app-server cannot honor roles[\"codex-quiet\"].tools.deny: it has no native tool selector\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-pi",
+    "args": [
+      "--explain",
+      "--role",
+      "pi-reader"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"roles[\\\"pi-reader\\\"].model\",\"role\":\"pi-reader\",\"caller\":\"shell\",\"access\":\"read-only\",\"accessSource\":\"roles[\\\"pi-reader\\\"].access\",\"tools\":{\"allow\":[\"read\",\"grep\"]},\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-tools-pi-unmatched",
+    "args": [
+      "--explain",
+      "--role",
+      "pi-typo"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"roles[\\\"pi-typo\\\"].model\",\"role\":\"pi-typo\",\"caller\":\"shell\",\"access\":\"read-only\",\"accessSource\":\"roles[\\\"pi-typo\\\"].access\",\"tools\":{\"allow\":[\"Read\"]},\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-tools-both",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "config": "{\"roles\":{\"r\":{\"tools\":{\"allow\":[\"Read\"],\"deny\":[\"Bash\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].tools may set allow or deny, not both\n",
+    "exit": 1
+  },
+  {
+    "name": "removed-mode-flag",
     "args": [
       "--explain",
       "--model",
@@ -1676,35 +1901,308 @@
       "plan"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"plan\"}\n",
+    "stdout": "",
+    "stderr": "agent: unknown flag: --mode\n",
+    "exit": 1
+  },
+  {
+    "name": "removed-legacy-flag",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--codex-sandbox",
+      "read-only"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: unknown flag: --codex-sandbox\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-read-only",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--access",
+      "read-only",
+      "--harness-args",
+      "x"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: --harness-args requires full access (--access selected read-only)\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-agy-owned",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "--sandbox"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: agy: native argument --sandbox overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex-owned-config",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "-c sandbox_mode=read-only"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: Codex exec argument -c sandbox_mode overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex-owned-option",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "--sandbox=read-only"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: codex-exec: native argument --sandbox overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude-owned",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--harness-args",
+      "--permission-mode=plan"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: claude: native argument --permission-mode overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude-filtered",
+    "args": [
+      "--explain",
+      "--role",
+      "reader",
+      "--harness-args",
+      "--allowedTools=Bash"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: claude: native argument --allowedTools overrides the role's tool filter\n",
+    "exit": 1
+  },
+  {
+    "name": "access-workspace-claude",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--access",
+      "workspace"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: claude cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n",
+    "exit": 1
+  },
+  {
+    "name": "access-read-only-agy",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--access",
+      "read-only"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: agy cannot honor access \"read-only\" from --access: its native modes do not enforce read-only; choose full\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-agy",
+    "args": [
+      "--explain",
+      "--role",
+      "agy-list"
+    ],
+    "config": "{\"roles\": {\"rule\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"deny\": [\"Bash(git:*)\"]}}, \"mcp\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"mcp__docs__search\"]}}, \"none\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": []}}, \"agy-list\": {\"model\": \"neon\", \"access\": \"full\", \"tools\": {\"allow\": [\"read_file\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: agy cannot honor roles[\"agy-list\"].tools.allow: it has no native tool selector\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-claude-rule",
+    "args": [
+      "--explain",
+      "--role",
+      "rule"
+    ],
+    "config": "{\"roles\": {\"rule\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"deny\": [\"Bash(git:*)\"]}}, \"mcp\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"mcp__docs__search\"]}}, \"none\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": []}}, \"agy-list\": {\"model\": \"neon\", \"access\": \"full\", \"tools\": {\"allow\": [\"read_file\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: claude cannot honor roles[\"rule\"].tools.deny: \"Bash(git:*)\" is not an exact tool name\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-claude-mcp-allow",
+    "args": [
+      "--explain",
+      "--role",
+      "mcp"
+    ],
+    "config": "{\"roles\": {\"rule\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"deny\": [\"Bash(git:*)\"]}}, \"mcp\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"mcp__docs__search\"]}}, \"none\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": []}}, \"agy-list\": {\"model\": \"neon\", \"access\": \"full\", \"tools\": {\"allow\": [\"read_file\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: claude cannot honor roles[\"mcp\"].tools.allow: it cannot keep MCP tool \"mcp__docs__search\" while selecting built-in tools\n",
+    "exit": 1
+  },
+  {
+    "name": "role-tools-claude-empty-allow",
+    "args": [
+      "--explain",
+      "--role",
+      "none"
+    ],
+    "config": "{\"roles\": {\"rule\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"deny\": [\"Bash(git:*)\"]}}, \"mcp\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"mcp__docs__search\"]}}, \"none\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": []}}, \"agy-list\": {\"model\": \"neon\", \"access\": \"full\", \"tools\": {\"allow\": [\"read_file\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"none\\\"].model\",\"role\":\"none\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"roles[\\\"none\\\"].access\",\"tools\":{\"allow\":[]}}\n",
     "stderr": "",
     "exit": 0
   },
   {
-    "name": "mode-invalid",
+    "name": "harness-args-codex-attached-short",
     "args": [
       "--explain",
-      "--model",
-      "sonnet",
-      "--mode",
-      "fast"
+      "--provider",
+      "codex",
+      "--harness-args",
+      "-mgpt-5"
     ],
     "config": "@starter",
     "stdout": "",
-    "stderr": "agent: invalid --mode \"fast\" (choose run or plan)\n",
+    "stderr": "agent: codex-exec: native argument -mgpt-5 overrides a setting the session owns\n",
     "exit": 1
   },
   {
-    "name": "mode-empty",
+    "name": "harness-args-codex-attached-config",
     "args": [
       "--explain",
-      "--model",
-      "sonnet",
-      "--mode="
+      "--provider",
+      "codex",
+      "--harness-args",
+      "-csandbox_mode=read-only"
     ],
     "config": "@starter",
     "stdout": "",
-    "stderr": "agent: invalid --mode \"\" (choose run or plan)\n",
+    "stderr": "agent: Codex exec argument -c sandbox_mode overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude-attached-short",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--harness-args",
+      "-rabc"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: claude: native argument -rabc overrides a setting the session owns\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude-terminator",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--harness-args",
+      "--"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: claude: native argument -- would turn the options the session owns into operands\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-agy-terminator",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "--"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: agy: native argument -- would turn the options the session owns into operands\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude-mcp-filtered",
+    "args": [
+      "--explain",
+      "--role",
+      "reader",
+      "--harness-args",
+      "--mcp-config=m.json"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: claude: native argument --mcp-config overrides the role's tool filter\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-access",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--access",
+      "full",
+      "x"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: --access applies to new sessions; resume leaves permissions to the provider\n",
+    "exit": 1
+  },
+  {
+    "name": "run-unsupported-access",
+    "args": [
+      "--provider",
+      "pi",
+      "--access",
+      "workspace",
+      "x"
+    ],
+    "config": "@starter",
+    "stdout": "",
+    "stderr": "agent: pi cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n",
+    "exit": 1
+  },
+  {
+    "name": "run-unsupported-tool-filter",
+    "args": [
+      "--role",
+      "codex-quiet",
+      "x"
+    ],
+    "config": "{\"default\": \"sonnet\", \"providers\": {\"codex\": \"sol\", \"pi\": \"deepseek-flash\", \"agy\": \"neon\"}, \"access\": \"workspace\", \"roles\": {\"reviewer\": {\"access\": \"read-only\"}, \"reader\": {\"model\": \"sonnet\", \"access\": \"full\", \"tools\": {\"allow\": [\"Read\", \"Grep\"]}}, \"quiet\": {\"model\": \"sonnet\", \"tools\": {\"deny\": [\"Bash\"]}}, \"codex-quiet\": {\"model\": \"sol\", \"tools\": {\"deny\": [\"shell\"]}}, \"pi-reader\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"read\", \"grep\"]}}, \"pi-typo\": {\"model\": \"deepseek-flash\", \"access\": \"read-only\", \"tools\": {\"allow\": [\"Read\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: codex-exec cannot honor roles[\"codex-quiet\"].tools.deny: it has no native tool selector\n",
     "exit": 1
   },
   {
@@ -1717,7 +2215,7 @@
       "-c 'model_reasoning_summary=\"none\"'"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1728,10 +2226,10 @@
       "--provider",
       "agy",
       "--harness-args",
-      "--sandbox"
+      "--log-file=x"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1746,7 +2244,7 @@
     ],
     "config": "@starter",
     "stdout": "",
-    "stderr": "agent: --harness-args requires Codex exec; use --provider codex\n",
+    "stderr": "agent: --harness-args is not supported for codex-app-server; use codex, claude or agy\n",
     "exit": 1
   },
   {
@@ -1759,25 +2257,9 @@
       "x"
     ],
     "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --harness-args is not supported for claude\n",
-    "exit": 1
-  },
-  {
-    "name": "harness-args-plan",
-    "args": [
-      "--explain",
-      "--provider",
-      "codex",
-      "--mode",
-      "plan",
-      "--harness-args",
-      "x"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --harness-args is available only in run mode\n",
-    "exit": 1
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
+    "stderr": "",
+    "exit": 0
   },
   {
     "name": "harness-args-unclosed",
@@ -1859,7 +2341,7 @@
       "--profile=review"
     ],
     "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n",
     "stderr": "",
     "exit": 0
   },
@@ -1904,205 +2386,6 @@
     "stdout": "",
     "stderr": "agent: agy: native argument -resume overrides the retained conversation identity; use agent --resume\n",
     "exit": 1
-  },
-  {
-    "name": "legacy-codex",
-    "args": [
-      "--explain",
-      "--provider",
-      "codex",
-      "--codex-sandbox",
-      "workspace-write"
-    ],
-    "config": "@starter",
-    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\"}\n",
-    "stderr": "",
-    "exit": 0
-  },
-  {
-    "name": "legacy-codex-invalid",
-    "args": [
-      "--explain",
-      "--provider",
-      "codex",
-      "--codex-sandbox",
-      "open"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Codex sandbox \"open\"\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-codex-on-app-server",
-    "args": [
-      "--explain",
-      "--provider",
-      "codex-app-server",
-      "--codex-sandbox",
-      "read-only"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --codex-sandbox requires --provider codex\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-claude",
-    "args": [
-      "--explain",
-      "--provider",
-      "claude",
-      "--claude-permission",
-      "acceptEdits",
-      "--claude-text-only"
-    ],
-    "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
-    "stderr": "",
-    "exit": 0
-  },
-  {
-    "name": "legacy-claude-invalid",
-    "args": [
-      "--explain",
-      "--provider",
-      "claude",
-      "--claude-permission",
-      "yolo"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-pi-tools",
-    "args": [
-      "--explain",
-      "--provider",
-      "pi",
-      "--pi-tools",
-      "read,grep"
-    ],
-    "config": "@starter",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
-    "stderr": "",
-    "exit": 0
-  },
-  {
-    "name": "legacy-pi-tools-invalid",
-    "args": [
-      "--explain",
-      "--provider",
-      "pi",
-      "--pi-tools",
-      "read,teleport"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Pi tool \"teleport\"\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-pi-tools-empty",
-    "args": [
-      "--explain",
-      "--provider",
-      "pi",
-      "--pi-tools="
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Pi tool \"\"\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-agy",
-    "args": [
-      "--explain",
-      "--provider",
-      "agy",
-      "--agy-mode",
-      "auto",
-      "--agy-sandbox"
-    ],
-    "config": "@starter",
-    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\"}\n",
-    "stderr": "",
-    "exit": 0
-  },
-  {
-    "name": "legacy-agy-invalid",
-    "args": [
-      "--explain",
-      "--provider",
-      "agy",
-      "--agy-mode",
-      "yolo"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Antigravity mode \"yolo\"\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-wrong-provider",
-    "args": [
-      "--explain",
-      "--model",
-      "sonnet",
-      "--codex-sandbox",
-      "read-only"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --codex-sandbox requires --provider codex\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-with-mode",
-    "args": [
-      "--explain",
-      "--provider",
-      "codex",
-      "--codex-sandbox",
-      "read-only",
-      "--mode",
-      "run"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --codex-sandbox cannot be combined with --mode or --harness-args\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-with-harness-args",
-    "args": [
-      "--explain",
-      "--provider",
-      "agy",
-      "--agy-sandbox",
-      "--harness-args",
-      "x"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --agy-sandbox cannot be combined with --mode or --harness-args\n",
-    "exit": 1
-  },
-  {
-    "name": "legacy-false-bool-counts",
-    "args": [
-      "--explain",
-      "--provider",
-      "claude",
-      "--claude-text-only=false"
-    ],
-    "config": "@starter",
-    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
-    "stderr": "",
-    "exit": 0
   },
   {
     "name": "decode-duplicate-member",
@@ -2291,7 +2574,7 @@
     ],
     "config": "{\"providers\":null,\"roles\":{\"x\":null},\"default\":null,\"routers\":null}",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: roles[\"x\"].model must be nonblank and contain no whitespace\n",
+    "stderr": "agent: no configured default model; run agent --create-config and set default, or pass --model\n",
     "exit": 1
   },
   {
@@ -2304,7 +2587,7 @@
       "m"
     ],
     "config": "{\"routers\":{\"x\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\",\"contextWindow\":-0}}}",
-    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\",\"router\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
   },
@@ -2483,7 +2766,7 @@
     "args": [
       "--explain"
     ],
-    "config": "{\"roles\": {\"r\": {}}}",
+    "config": "{\"roles\": {\"r\": {\"model\": \" \"}}}",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].model must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2754,19 +3037,6 @@
     "exit": 1
   },
   {
-    "name": "resume-legacy",
-    "args": [
-      "--resume",
-      "session_00000000000000000000000000000000",
-      "--claude-text-only",
-      "x"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: --claude-text-only applies to new sessions; resume retains the saved permissions\n",
-    "exit": 1
-  },
-  {
     "name": "resume-harness-args",
     "args": [
       "--resume",
@@ -2777,7 +3047,7 @@
     ],
     "config": "@starter",
     "stdout": "",
-    "stderr": "agent: --harness-args applies to new sessions; resume retains the saved arguments\n",
+    "stderr": "agent: --harness-args applies to new sessions; resume leaves native options to the provider\n",
     "exit": 1
   },
   {
@@ -2935,20 +3205,6 @@
     "config": "@starter",
     "stdout": "",
     "stderr": "agent: Codex exec argument \"review\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
-    "exit": 1
-  },
-  {
-    "name": "run-legacy-native-check",
-    "args": [
-      "--provider",
-      "claude",
-      "--claude-permission",
-      "yolo",
-      "x"
-    ],
-    "config": "@starter",
-    "stdout": "",
-    "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
     "exit": 1
   },
   {

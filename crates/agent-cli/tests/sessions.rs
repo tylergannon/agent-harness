@@ -101,11 +101,7 @@ impl Lab {
             "low",
             prompt,
         ]);
-        let id = stderr(&out)
-            .lines()
-            .find_map(|l| l.strip_prefix("Session: "))
-            .unwrap_or_default()
-            .to_owned();
+        let id = session_id(&out);
         (out, id)
     }
 
@@ -145,6 +141,14 @@ impl Lab {
     fn assert_no_leak(&self) {
         assert_eq!(self.control("leaks"), "", "credential reached Codex");
     }
+}
+
+fn session_id(out: &Output) -> String {
+    stderr(out)
+        .lines()
+        .find_map(|l| l.strip_prefix("Session: "))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn read_json(path: &Path) -> serde_json::Value {
@@ -187,7 +191,7 @@ fn wait_gone(pid: u32) -> bool {
 }
 
 #[test]
-fn fresh_resume_plan_and_close() {
+fn fresh_resume_access_and_close() {
     let lab = Lab::new();
     let (out, id) = lab.start("first");
     assert!(out.status.success(), "{}", stderr(&out));
@@ -203,7 +207,7 @@ fn fresh_resume_plan_and_close() {
     );
 
     let session = lab.session(&id);
-    assert_eq!(session["Mode"], "run");
+    assert!(session.get("Access").is_none(), "{session}");
     assert_eq!(session["PendingRun"], "");
     let native = read_json(&lab.state().join("sessions").join(&id).join("native.json"));
     let native_id = native["NativeID"].as_str().expect("native id").to_owned();
@@ -214,39 +218,59 @@ fn fresh_resume_plan_and_close() {
         serde_json::json!({"input": 6, "output": 5, "reasoning": 2, "cache": {"read": 4, "write": 0}})
     );
 
-    // Resume in plan mode from another directory.
+    // Resume from another directory. Only the opening call selects the
+    // sandbox; resume leaves permissions to Codex.
     let out = lab
-        .command(&["--resume", &id, "--mode", "plan", "second"])
+        .command(&["--resume", &id, "second"])
         .current_dir(lab.path("home"))
         .output()
         .expect("resume");
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "answer 2\n");
-    assert_eq!(lab.session(&id)["Mode"], "plan");
     let calls = lab.calls();
     assert!(
         calls[0].contains("--sandbox danger-full-access"),
         "{}",
         calls[0]
     );
-    assert!(calls[1].contains("--sandbox read-only"), "{}", calls[1]);
+    assert!(!calls[1].contains("--sandbox"), "{}", calls[1]);
+    assert!(!calls[1].contains("approval_policy"), "{}", calls[1]);
     assert!(
         calls[1].ends_with(&format!("resume -- {native_id} -")),
         "{}",
         calls[1]
     );
-    assert!(
-        lab.control("prompts")
-            .contains("Plan mode: inspect the project")
-    );
 
-    // The saved mode carries over until changed.
-    let out = lab.run(&["--resume", &id, "third"]);
+    // A read-only session opens in the native read-only sandbox, without an
+    // injected instruction; its resume sends no sandbox override.
+    let out = lab.run(&[
+        "--provider",
+        "codex",
+        "--model",
+        "gpt-test",
+        "--effort",
+        "low",
+        "--access",
+        "read-only",
+        "third",
+    ]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(lab.calls()[2].contains("--sandbox read-only"));
-    let out = lab.run(&["--resume", &id, "--mode", "run", "fourth"]);
+    let read_only = session_id(&out);
+    let out = lab.run(&["--resume", &read_only, "fourth"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(lab.session(&id)["Mode"], "run");
+    assert!(lab.session(&read_only).get("Access").is_none());
+    assert!(
+        lab.calls()[2].contains("--sandbox read-only"),
+        "{}",
+        lab.calls()[2]
+    );
+    assert!(!lab.calls()[3].contains("--sandbox"), "{}", lab.calls()[3]);
+    assert!(!lab.control("prompts").contains("Plan mode:"));
+    let out = lab.run(&["--resume", &read_only, "--access", "full", "x"]);
+    assert_eq!(
+        stderr(&out),
+        "agent: --access applies to new sessions; resume leaves permissions to the provider\n"
+    );
 
     // Selection conflicts are rejected without a native call.
     let out = lab.run(&["--resume", &id, "--model", "other", "x"]);
@@ -486,7 +510,8 @@ fn resumes_and_closes_a_go_shaped_direct_codex_checkpoint() {
         .expect("resume");
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "answer 1\n");
-    assert!(lab.calls()[0].contains("--sandbox read-only"));
+    // The legacy plan policy is ignored: resume sends no sandbox override.
+    assert!(!lab.calls()[0].contains("--sandbox"), "{}", lab.calls()[0]);
     assert!(lab.calls()[0].ends_with(&format!("resume -- {native_id} -")));
     let out = lab.run(&["--close", id]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -860,33 +885,40 @@ fn claude_pid(lab: &Lab, name: &str) -> u32 {
 }
 
 #[test]
-fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
+fn claude_access_and_role_filter_keep_native_login_without_ambient_credentials() {
     let lab = Lab::new();
     install_claude(&lab);
+    fs::create_dir_all(lab.path("home/.agent")).expect("config dir");
+    fs::write(
+        lab.path("home/.agent/config.json"),
+        r#"{"roles":{"reader":{"model":"sonnet","access":"read-only","tools":{"allow":["Read","Grep"]}}}}"#,
+    )
+    .expect("config");
     let run = lab
-        .command(&[
-            "--provider",
-            "claude",
-            "--model",
-            "sonnet",
-            "--claude-text-only",
-            "--claude-permission",
-            "bypassPermissions",
-            "fenced",
-        ])
+        .command(&["--provider", "claude", "--role", "reader", "fenced"])
         .env("OPENAI_API_KEY", "planted-other-provider")
         .env("DIFFUSION_API_KEY", "planted-router")
         .env("CLAUDECODE", "1")
         .env("CLAUDE_CODE_SESSION_ID", "planted-nesting")
         .env("CLAUDE_CODE_OAUTH_TOKEN", "planted-ambient-oauth")
         .output()
-        .expect("run legacy Claude");
+        .expect("run Claude");
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(stdout(&run), "fenced\n");
-    let call = read_json(&lab.path("work/native-call.json"));
-    assert_eq!(call["noTools"], true);
-    assert_eq!(call["bypass"], true);
-    assert_eq!(call["settings"], "--setting-sources=");
+    let check = || {
+        let call = read_json(&lab.path("work/native-call.json"));
+        assert_eq!(call["permission"], "plan");
+        assert_eq!(call["bypass"], false);
+        // The role's list keeps only those built-in tools, so MCP servers
+        // are dropped; the user's settings stay loaded.
+        assert_eq!(call["tools"], "Read,Grep");
+        assert_eq!(call["strict"], true);
+        assert_eq!(call["noTools"], false);
+        assert_eq!(call["settings"], serde_json::Value::Null);
+        assert_eq!(call["flagSettings"], r#"{"sandbox":{"enabled":false}}"#);
+        call
+    };
+    let call = check();
     // The CLI has no Claude credential override: an exported key, token
     // or endpoint never changes the native login or billing route.
     for key in [
@@ -898,14 +930,50 @@ fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
         assert_eq!(call["auth"][key], serde_json::Value::Null, "{key}");
     }
     assert_eq!(call["caller"], "claude");
-    let id = stderr(&run)
-        .lines()
-        .find_map(|line| line.strip_prefix("Session: "))
-        .expect("session id")
-        .to_owned();
-    let resume = lab.run(&["--resume", &id, "--mode", "plan", "x"]);
-    assert!(!resume.status.success());
-    assert!(stderr(&resume).contains("retained legacy permissions"));
+    let id = session_id(&run);
+    let resume = lab.run(&["--resume", &id, "fenced"]);
+    assert!(resume.status.success(), "{}", stderr(&resume));
+    // Resume leaves permissions and tools to Claude's own session.
+    let call = read_json(&lab.path("work/native-call.json"));
+    for key in ["permission", "tools", "flagSettings", "disallowed"] {
+        assert_eq!(call[key], serde_json::Value::Null, "{key}");
+    }
+    assert_eq!(
+        (&call["bypass"], &call["strict"]),
+        (&false.into(), &false.into())
+    );
+
+    // An ordinary full-access session keeps the user's configured tools.
+    let run = lab.run(&["--provider", "claude", "--model", "sonnet", "fenced"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let call = read_json(&lab.path("work/native-call.json"));
+    assert_eq!(call["permission"], "bypassPermissions");
+    assert_eq!(call["strict"], false);
+    assert_eq!(call["settings"], serde_json::Value::Null);
+
+    // Claude has no native setting that confines writes to the workdir.
+    let sessions = fs::read_dir(lab.path("state/sessions"))
+        .expect("sessions")
+        .count();
+    let run = lab.run(&[
+        "--provider",
+        "claude",
+        "--model",
+        "sonnet",
+        "--access",
+        "workspace",
+        "fenced",
+    ]);
+    assert_eq!(
+        stderr(&run),
+        "agent: claude cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n"
+    );
+    assert_eq!(
+        fs::read_dir(lab.path("state/sessions"))
+            .expect("sessions")
+            .count(),
+        sessions
+    );
 }
 
 #[test]

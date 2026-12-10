@@ -17,7 +17,7 @@ use std::marker::PhantomData;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::config::{RoleConfig, UserConfig};
+use crate::config::{RoleConfig, ToolFilter, UserConfig};
 use crate::gotext::quote;
 use crate::router::Router;
 
@@ -166,6 +166,9 @@ trait Kind: Sized {
     fn visit_map<'de, A: MapAccess<'de>>(ctx: Ctx<'_>, _: A) -> Result<Self::Out, A::Error> {
         Err(ctx.wrong::<Self, A::Error>("object"))
     }
+    fn visit_seq<'de, A: SeqAccess<'de>>(ctx: Ctx<'_>, _: A) -> Result<Self::Out, A::Error> {
+        Err(ctx.wrong::<Self, A::Error>("array"))
+    }
 
     fn deserialize<'de, D: Deserializer<'de>>(ctx: Ctx<'_>, d: D) -> Result<Self::Out, D::Error> {
         d.deserialize_any(KindVisitor::<Self> {
@@ -262,8 +265,8 @@ impl<'de, K: Kind> Visitor<'de> for KindVisitor<'_, K> {
         K::visit_str(self.ctx, v)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<K::Out, A::Error> {
-        Err(self.ctx.wrong::<K, A::Error>("array"))
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<K::Out, A::Error> {
+        K::visit_seq(self.ctx, seq)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<K::Out, A::Error> {
@@ -399,10 +402,51 @@ impl Kind for RoleKind {
             match name.as_str() {
                 "model" => role.model = value::<StringKind, A>(ctx, &mut map, &name)?,
                 "effort" => role.effort = value::<StringKind, A>(ctx, &mut map, &name)?,
+                "access" => role.access = value::<StringKind, A>(ctx, &mut map, &name)?,
+                "tools" => role.tools = value::<ToolsKind, A>(ctx, &mut map, &name)?,
                 _ => return Err(unknown::<Self, A::Error>(ctx, name)),
             }
         }
         Ok(role)
+    }
+}
+
+/// A list of names. `null` is an absent list; `[]` is an empty one.
+struct NamesKind;
+
+impl Kind for NamesKind {
+    type Out = Option<Vec<String>>;
+    const GO_TYPE: &'static str = "[]string";
+
+    fn visit_seq<'de, A: SeqAccess<'de>>(ctx: Ctx<'_>, mut seq: A) -> Result<Self::Out, A::Error> {
+        let mut names = Vec::new();
+        loop {
+            let pointer = child(ctx.pointer, &names.len().to_string());
+            match seq.next_element_seed(Seed::<StringKind>::new(ctx.failure, pointer))? {
+                Some(name) => names.push(name),
+                None => return Ok(Some(names)),
+            }
+        }
+    }
+}
+
+struct ToolsKind;
+
+impl Kind for ToolsKind {
+    type Out = ToolFilter;
+    const GO_TYPE: &'static str = "main.toolFilter";
+
+    fn visit_map<'de, A: MapAccess<'de>>(ctx: Ctx<'_>, mut map: A) -> Result<ToolFilter, A::Error> {
+        let mut seen = BTreeSet::new();
+        let mut tools = ToolFilter::default();
+        while let Some(name) = next_name(ctx, &mut map, &mut seen)? {
+            match name.as_str() {
+                "allow" => tools.allow = value::<NamesKind, A>(ctx, &mut map, &name)?,
+                "deny" => tools.deny = value::<NamesKind, A>(ctx, &mut map, &name)?,
+                _ => return Err(unknown::<Self, A::Error>(ctx, name)),
+            }
+        }
+        Ok(tools)
     }
 }
 
@@ -448,6 +492,7 @@ impl Kind for ConfigKind {
                 "callers" => c.callers = value::<MapKind<StringKind>, A>(ctx, &mut map, &name)?,
                 "roles" => c.roles = value::<MapKind<RoleKind>, A>(ctx, &mut map, &name)?,
                 "aliases" => c.aliases = value::<MapKind<StringKind>, A>(ctx, &mut map, &name)?,
+                "access" => c.access = value::<StringKind, A>(ctx, &mut map, &name)?,
                 "router" => c.router = value::<StringKind, A>(ctx, &mut map, &name)?,
                 "routers" => c.routers = value::<MapKind<RouterKind>, A>(ctx, &mut map, &name)?,
                 _ => return Err(unknown::<Self, A::Error>(ctx, name)),
@@ -542,6 +587,14 @@ mod tests {
         assert_eq!(
             err(r#"{"roles":{"x":"y"}}"#),
             r#"json: cannot unmarshal JSON string into Go main.roleConfig within "/roles/x""#
+        );
+        assert_eq!(
+            err(r#"{"roles":{"x":{"tools":{"allow":["Read",1]}}}}"#),
+            r#"json: cannot unmarshal JSON number into Go string within "/roles/x/tools/allow/1""#
+        );
+        assert_eq!(
+            err(r#"{"roles":{"x":{"tools":{"only":[]}}}}"#),
+            r#"json: cannot unmarshal JSON string into Go main.toolFilter: unknown object member name "only" within "/roles/x/tools""#
         );
     }
 

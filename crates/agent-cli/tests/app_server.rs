@@ -118,7 +118,7 @@ fn ok(out: &Output) {
 }
 
 #[test]
-fn run_plan_structured_fork_and_close_across_processes() {
+fn full_access_structured_fork_and_close_across_processes() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
@@ -131,21 +131,25 @@ fn run_plan_structured_fork_and_close_across_processes() {
     assert_eq!(stdout(&out), "hello <world>\n");
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
-    assert_eq!(
-        (&native["CommonPolicy"], &native["Sandbox"], &native["ID"]),
-        (&json!(true), &json!(2), &json!("thread-1"))
-    );
+    assert_eq!(native["ID"], "thread-1");
+    assert!(native.get("CommonPolicy").is_none() && native.get("Sandbox").is_none());
+    let opened = &lab.calls("thread/start")[0];
+    assert_eq!(opened["sandbox"], "danger-full-access");
+    assert_eq!(opened["approvalPolicy"], "never");
 
-    let out = lab.run(&["--resume", &id, "--mode", "plan", "think"]);
+    // The resumed thread gets the prompt as given and keeps the
+    // permissions Codex holds for it: no request overrides them, and the
+    // configured tools and servers are left alone.
+    let out = lab.run(&["--resume", &id, "think"]);
     ok(&out);
     let start = &lab.calls("turn/start")[1];
-    assert_eq!(start["sandboxPolicy"]["type"], "readOnly");
-    assert!(
-        start["input"][0]["text"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("Plan mode:") && t.ends_with("think"))
-    );
-    assert_eq!(lab.calls("thread/resume")[0]["sandbox"], "read-only");
+    assert_eq!(start["input"][0]["text"], "think");
+    let resume = &lab.calls("thread/resume")[0];
+    for call in [start, resume] {
+        for key in ["sandbox", "sandboxPolicy", "approvalPolicy", "config"] {
+            assert!(call.get(key).is_none(), "{key}: {call}");
+        }
+    }
 
     lab.daemon.fake.world().answer = r#"{"n":1}"#.into();
     let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
@@ -159,7 +163,14 @@ fn run_plan_structured_fork_and_close_across_processes() {
     assert_ne!(fork, id);
     let forked = read_json(&lab.session_dir(&fork).join("native.json"));
     assert_ne!(forked["ID"], native["ID"]);
-    assert_eq!(lab.calls("thread/fork")[0]["threadId"], "thread-1");
+    let forked_call = &lab.calls("thread/fork")[0];
+    assert_eq!(forked_call["threadId"], "thread-1");
+    assert!(forked_call.get("sandbox").is_none() && forked_call.get("approvalPolicy").is_none());
+    assert!(
+        read_json(&lab.session_dir(&fork).join("session.json"))
+            .get("Access")
+            .is_none()
+    );
 
     for session in [&fork, &id] {
         let out = lab.run(&["--close", session]);
@@ -178,13 +189,13 @@ fn run_plan_structured_fork_and_close_across_processes() {
 }
 
 #[test]
-fn legacy_sandbox_flags_select_the_app_server_route() {
+fn workspace_access_opens_the_native_sandbox_and_resume_leaves_it_to_codex() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
-        "codex",
-        "--codex-sandbox",
-        "workspace-write",
+        "codex-app-server",
+        "--access",
+        "workspace",
         "--model",
         "gpt-test",
         "x",
@@ -195,9 +206,17 @@ fn legacy_sandbox_flags_select_the_app_server_route() {
     assert!(start.get("config").is_none());
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
-    assert_eq!(
-        (native.get("CommonPolicy"), &native["Sandbox"]),
-        (None, &json!(1))
+    assert!(native.get("CommonPolicy").is_none() && native.get("Sandbox").is_none());
+    ok(&lab.run(&["--resume", &id, "y"]));
+    let resume = &lab.calls("thread/resume")[0];
+    assert!(resume.get("sandbox").is_none(), "{resume}");
+    for turn in lab.calls("turn/start") {
+        assert!(turn.get("sandboxPolicy").is_none(), "{turn}");
+    }
+    assert!(
+        read_json(&lab.session_dir(&id).join("session.json"))
+            .get("Access")
+            .is_none()
     );
 }
 

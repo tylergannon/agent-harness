@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use agent_harness::codex_exec::{CodexConfig, CodexExec, TurnInput};
-use agent_harness::selection::{Request, Selection};
+use agent_harness::selection::{Access, Request, Selection};
 use agent_harness::session::{
     Progress, ResumeRequest, RunRecord, SessionErrorKind, Store, TurnReport,
 };
@@ -152,12 +152,13 @@ fn resume_from_another_handle_and_close() {
     // A second store over the same root, as another process would open it.
     let other = lab.store();
     let req = ResumeRequest {
-        mode: Some("plan".into()),
         workdir: Some(lab.work()),
         ..ResumeRequest::default()
     };
     let session = other.resume(&id, &req).expect("resume");
-    assert_eq!(session.turn_mode(), "plan");
+    // The opening access is not saved for continuation.
+    let saved = serde_json::to_value(session.record()).expect("record");
+    assert!(saved.get("Access").is_none(), "{saved}");
     // The owner excludes every other handle until its turn ends.
     let busy = store
         .resume(&id, &ResumeRequest::default())
@@ -291,7 +292,7 @@ fn cancelled_before_dispatch_leaves_no_pending_assignment() {
 }
 
 #[test]
-fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
+fn cancelled_resume_keeps_the_access_and_identity() {
     let lab = Lab::new();
     let store = lab.store();
     let session = store.start(&lab.selection(), &lab.work()).expect("start");
@@ -301,11 +302,9 @@ fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
     let native_path = store.session_dir(&id).join("native.json");
     let native = fs::read(&native_path).expect("native checkpoint");
 
-    let req = ResumeRequest {
-        mode: Some("plan".into()),
-        ..ResumeRequest::default()
-    };
-    let session = store.resume(&id, &req).expect("resume");
+    let session = store
+        .resume(&id, &ResumeRequest::default())
+        .expect("resume");
     let cancel = CancelToken::new();
     let report = session.run_turn(
         "never sent",
@@ -322,7 +321,9 @@ fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
     let session = store
         .resume(&id, &ResumeRequest::default())
         .expect("resume again");
-    assert_eq!(session.turn_mode(), "run");
+    // The opening access is not saved for continuation.
+    let saved = serde_json::to_value(session.record()).expect("record");
+    assert!(saved.get("Access").is_none(), "{saved}");
     assert_eq!(read(&lab.codex().join("calls")).lines().count(), 1);
 }
 
@@ -330,8 +331,12 @@ fn cancelled_resume_keeps_the_last_confirmed_mode_and_identity() {
 fn both_public_turn_entry_points_reject_invalid_schema_before_dispatch() {
     let lab = Lab::new();
     let store = lab.store();
-    let adapter =
-        CodexExec::new(false, Vec::new(), lab.config(Path::new(FIXTURE))).expect("adapter");
+    let adapter = CodexExec::new(
+        Some(Access::Full),
+        Vec::new(),
+        lab.config(Path::new(FIXTURE)),
+    )
+    .expect("adapter");
     let mut native = adapter
         .create_session("m", "", &lab.work())
         .expect("native");

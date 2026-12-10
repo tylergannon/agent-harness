@@ -175,25 +175,12 @@ impl Agy {
                 TurnError::Failed(reason)
             }))
         };
-        let agent = match self.agent_definition() {
-            Ok(agent) => agent,
-            Err(e) => {
-                return before(format!("agy: configure {} mode: {e}", self.mode));
-            }
-        };
-        let name = agent.as_ref().map(|root| super::agent_name(root.path()));
-        let mut cmd = self.command(
-            &Invocation {
-                checkpoint: s,
-                prompt,
-                schema: turn.schema.map(OutputSchema::source),
-                deadline: turn.deadline,
-            },
-            agent
-                .as_ref()
-                .zip(name.as_deref())
-                .map(|(root, name)| (root.path(), name)),
-        );
+        let mut cmd = self.command(&Invocation {
+            checkpoint: s,
+            prompt,
+            schema: turn.schema.map(OutputSchema::source),
+            deadline: turn.deadline,
+        });
         cmd.stdin(Stdio::null());
         let pipes = output_pipes(&mut cmd)
             .and_then(|pipes| map_lease(&mut cmd, turn.lease).map(|()| pipes));
@@ -237,7 +224,6 @@ impl Agy {
                 signalled: process.signalled(),
             }
         });
-        drop(agent);
         settle(s, ended, turn, continued)
     }
 }

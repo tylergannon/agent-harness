@@ -170,7 +170,6 @@ pub(crate) fn dispatch(
             model: given("model", &opt.model),
             effort: given("effort", &opt.effort),
             workdir: opt.is_set("workdir").then(|| PathBuf::from(&opt.workdir)),
-            mode: given("mode", &opt.mode),
         };
         let session = if opt.fork.is_empty() {
             store.resume(&opt.resume, &resume)

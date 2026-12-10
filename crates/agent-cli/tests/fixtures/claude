@@ -53,6 +53,7 @@ Path("native-call.json").write_text(json.dumps({
     "pid": os.getpid(), "cwd": os.getcwd(), "id": identity, "parent": resume,
     "settings": settings, "tools": arg("--tools"), "flagSettings": arg("--settings"),
     "noTools": "--tools=" in sys.argv, "permission": arg("--permission-mode"),
+    "disallowed": arg("--disallowedTools"), "strict": "--strict-mcp-config" in sys.argv,
     "bypass": "--dangerously-skip-permissions" in sys.argv, "fork": "--fork-session" in sys.argv,
     "auth": {k: os.environ.get(k) for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
                                            "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")},
@@ -71,13 +72,8 @@ request = read()
 if request is None:
     sys.exit(0)
 text = prompt(request)
-if text.startswith("Plan mode:"):
-    assert settings == "--setting-sources="
-    assert arg("--tools") == "Read,Glob,Grep"
-    assert "--disable-slash-commands" in sys.argv
-    assert json.loads(arg("--settings"))["disableAllHooks"]
+if arg("--permission-mode") == "plan":
     assert "--dangerously-skip-permissions" not in sys.argv
-    text = text.split("\n\n", 1)[1]
 if text == "foreign":
     emit("system", subtype="init", session_id="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
     sys.exit(0)

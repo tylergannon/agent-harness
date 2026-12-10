@@ -17,8 +17,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::selection::Selection;
-use crate::session::{MODE_PLAN, Progress, SessionError, Store};
+use crate::selection::{Access, Selection};
+use crate::session::{Progress, SessionError, Store};
 use crate::turn::{CancelToken, OutputSchema};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -151,7 +151,8 @@ impl Scope {
             )));
         }
         let mut plan_route = route.clone();
-        plan_route.mode = MODE_PLAN.to_owned();
+        plan_route.access = Access::ReadOnly;
+        plan_route.access_source = format!("workflow {}", self.name);
         plan_route.check_native().map_err(|e| {
             Error::msg(format!(
                 "workflow {}: invalid plan-mode route: {e}",
@@ -284,7 +285,7 @@ mod tests {
         let req = Request {
             provider: "codex-app-server".to_owned(),
             model: "sol".to_owned(),
-            mode: Some(MODE_PLAN.to_owned()),
+            access: Some("read-only".to_owned()),
             ..Default::default()
         };
         let path = PathBuf::from("/tmp/config.json");
@@ -385,8 +386,8 @@ mod tests {
         scope.set("intent", &"Ship Sprint 11").expect("set intent");
 
         let mut route = app_server_route();
-        // Verify workflow enforces plan mode even if caller passed run mode.
-        route.mode = "run".to_owned();
+        // Verify workflow requests read-only even if the caller passed full.
+        route.access = Access::Full;
 
         let verdict: Verdict = scope
             .child("critic")
@@ -402,10 +403,16 @@ mod tests {
 
         let record = single_session_record(&state_dir);
         assert!(record.closed, "session must be closed on success");
-        assert_eq!(record.mode, MODE_PLAN);
         assert_eq!(daemon.fake.count("thread/archive"), 1);
 
         let world = daemon.fake.world();
+        let thread_start = world
+            .log
+            .iter()
+            .find(|(_, method, _)| method == "thread/start")
+            .expect("thread/start logged");
+        assert_eq!(thread_start.2["sandbox"], "read-only");
+        assert_eq!(thread_start.2["approvalPolicy"], "never");
         let turn_start = world
             .log
             .iter()
