@@ -177,6 +177,10 @@ fn fresh_plan_and_reasoning_replay() {
     if !child("fresh_plan_and_reasoning_replay") {
         return;
     }
+    plan_resume_close();
+}
+
+fn plan_resume_close() {
     let lab = Lab::new();
     fs::write(lab.work().join("note.txt"), "alpha\nbeta\n").expect("workspace fixture");
     let session = lab.start("plan");
@@ -1369,5 +1373,50 @@ fn a_post_turn_context_limit_does_not_make_completed_delivery_uncertain() {
             .close(&id, WAIT)
             .expect("close despite projection limit")
             .release_unconfirmed
+    );
+}
+
+// Run alone under the macOS allocator checker. Each cycle uses a fresh
+// store and loopback peer but shares the same process and allocator.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "release qualification on the trusted Mac"]
+fn retained_pi_resources() {
+    fn ps(args: &[&str]) -> String {
+        let output = Command::new("/bin/ps").args(args).output().expect("ps");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("ps output")
+    }
+
+    let pid = std::process::id().to_string();
+    let mut windows = Vec::new();
+    let mut baseline = None;
+    for _ in 0..4 {
+        let mut rss = Vec::new();
+        for _ in 0..3 {
+            plan_resume_close();
+            let fds = fs::read_dir("/dev/fd").expect("open descriptors").count();
+            let threads = ps(&["-M", "-p", &pid]).lines().skip(1).count();
+            let counts = (fds, threads);
+            assert_eq!(
+                *baseline.get_or_insert(counts),
+                counts,
+                "resources after close"
+            );
+            rss.push(
+                ps(&["-p", &pid, "-o", "rss="])
+                    .trim()
+                    .parse::<u64>()
+                    .expect("RSS in KiB"),
+            );
+        }
+        rss.sort_unstable();
+        windows.push(rss[1]);
+    }
+    println!("Pi post-close RSS medians (KiB): {windows:?}, descriptors and threads: {baseline:?}");
+    // Ignore warmup and small fluctuations from the allocator and test framework.
+    assert!(
+        !windows[1..].windows(2).all(|pair| pair[1] > pair[0] + 1024),
+        "retained RSS grew by over 1 MiB in successive three-cycle windows"
     );
 }

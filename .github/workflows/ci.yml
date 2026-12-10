@@ -1,7 +1,11 @@
 name: CI
 
 on:
-  # Both allowed events resolve the workflow from the default branch.
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
   repository_dispatch:
     types: [ci]
   schedule:
@@ -20,17 +24,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.candidate && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       # rustup installs the toolchain and components pinned in rust-toolchain.toml.
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Test
-        run: cargo test --workspace --locked
+      - name: Install just if needed
+        run: command -v just || cargo install --locked --version '=1.59.0' just
+      - name: Check workspace
+        run: just check
+      - name: Test changed vendored Pi workspace
+        if: inputs.candidate != ''
+        env:
+          BASE: ${{ github.sha }}
+        run: |
+          if ! git diff --quiet "$BASE" HEAD -- third_party/pi-rust; then
+            cargo test --workspace --locked --manifest-path third_party/pi-rust/Cargo.toml
+          fi
+      - name: Exercise optimized binary
+        if: inputs.candidate != ''
+        run: |
+          set -o pipefail
+          just dist-smoke | tee "$RUNNER_TEMP/dist-smoke.txt"
+          grep '^agent SHA-256 ' "$RUNNER_TEMP/dist-smoke.txt" >> "$GITHUB_STEP_SUMMARY"
