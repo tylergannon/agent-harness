@@ -1,5 +1,7 @@
 # Issue #6 · Designing the common agent CLI
 
+The [reviewed CLI design](issue-6-cli-design.md) supersedes the initial proposal below, including its turn-only web-search override. This report records the original discovery and the behavior of the current adapters.
+
 **Keep unattended coding as the default. Add one filesystem option and one tool request.** Use the prompt to say what the agent should produce, `--access` to say where it may write, and `--web-search` when the task requires live sources. Omit `--mode` from the public CLI. Use `--model`, `--effort` and `--workdir` for the three independent choices their names describe. These are proposed commands. [Issue #6](https://github.com/tylergannon/agent-harness/issues/6)
 
 ```sh
