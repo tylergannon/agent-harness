@@ -48,12 +48,15 @@ impl Hooks {
         self.env("PI_OAUTH_CALLBACK_HOST").unwrap_or_else(|| "127.0.0.1".into())
     }
 
-    pub fn request(&self, method: Method, url: &str) -> RequestBuilder {
+    fn client(&self) -> reqwest::Client {
         // The shared client's idle and keepalive timers would move a paused test clock.
         static PLAIN: std::sync::LazyLock<reqwest::Client> =
             std::sync::LazyLock::new(|| reqwest::Client::builder().no_proxy().build().expect("TLS backend"));
-        let client = if self.no_timeouts { PLAIN.clone() } else { crate::registry::http_client() };
-        client.request(method, self.url(url))
+        if self.no_timeouts { PLAIN.clone() } else { crate::registry::http_client() }
+    }
+
+    pub fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.client().request(method, self.url(url))
     }
 
     pub fn get(&self, url: &str) -> RequestBuilder {
@@ -62,6 +65,21 @@ impl Hooks {
 
     pub fn post(&self, url: &str) -> RequestBuilder {
         self.request(Method::POST, url)
+    }
+
+    pub fn post_https(&self, url: &str) -> Result<RequestBuilder, SendError> {
+        let target = Url::parse(url).map_err(|_| SendError::Http("Invalid OAuth request URL".into()))?;
+        if target.scheme() != "https" {
+            return Err(SendError::Http("OAuth request URL must use HTTPS".into()));
+        }
+        // Only the HTTP mock has a rewrite hook. Production uses an HTTPS-only client.
+        #[cfg(test)]
+        if self.rewrite.is_some() {
+            let mock_target = Url::parse(&self.url(target.as_str()))
+                .map_err(|_| SendError::Http("Invalid mock OAuth request URL".into()))?;
+            return Ok(self.client().post(mock_target));
+        }
+        Ok(crate::http::https_client_for_env(&Default::default()).post(target))
     }
 }
 

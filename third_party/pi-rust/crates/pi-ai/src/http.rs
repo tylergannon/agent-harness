@@ -73,7 +73,8 @@ static SHARED: LazyLock<RwLock<Option<reqwest::Client>>> = LazyLock::new(|| RwLo
 static NO_REDIRECTS: LazyLock<RwLock<Option<reqwest::Client>>> = LazyLock::new(|| RwLock::new(None));
 /// Proxy-related variables of a scoped environment, as a cache key.
 type ProxyEnvKey = Vec<(String, String)>;
-static SCOPED: LazyLock<Mutex<HashMap<ProxyEnvKey, reqwest::Client>>> = LazyLock::new(Default::default);
+type ScopedClientKey = (ProxyEnvKey, bool);
+static SCOPED: LazyLock<Mutex<HashMap<ScopedClientKey, reqwest::Client>>> = LazyLock::new(Default::default);
 
 /// Replace the transport settings. Clients built afterwards use them.
 pub fn configure_http(settings: HttpSettings) {
@@ -92,7 +93,7 @@ pub fn shared_client() -> reqwest::Client {
     if let Some(client) = SHARED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
         return client.clone();
     }
-    let client = build_client(Arc::new(BTreeMap::new()), Policy::default());
+    let client = build_client(Arc::new(BTreeMap::new()), Policy::default(), false);
     SHARED.write().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(client).clone()
 }
 
@@ -102,7 +103,7 @@ pub fn no_redirect_client() -> reqwest::Client {
     if let Some(client) = NO_REDIRECTS.read().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
         return client.clone();
     }
-    let client = build_client(Arc::new(BTreeMap::new()), Policy::none());
+    let client = build_client(Arc::new(BTreeMap::new()), Policy::none(), false);
     NO_REDIRECTS.write().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(client).clone()
 }
 
@@ -112,27 +113,37 @@ const PROXY_KEYS: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_pro
 /// A pooled client for a request with provider-scoped `env`. Clients are cached per
 /// distinct proxy configuration so connections are reused across requests.
 pub fn client_for_env(env: &BTreeMap<String, String>) -> reqwest::Client {
+    pooled_client_for_env(env, false)
+}
+
+/// A pooled client for credential exchanges that require HTTPS, including after redirects.
+pub(crate) fn https_client_for_env(env: &BTreeMap<String, String>) -> reqwest::Client {
+    pooled_client_for_env(env, true)
+}
+
+fn pooled_client_for_env(env: &BTreeMap<String, String>, https_only: bool) -> reqwest::Client {
     let key: ProxyEnvKey = env
         .iter()
         .filter(|(name, _)| PROXY_KEYS.contains(&name.to_ascii_lowercase().as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    if key.is_empty() {
+    if key.is_empty() && !https_only {
         return shared_client();
     }
     let mut cache = SCOPED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(client) = cache.get(&key) {
-        return client.clone();
-    }
-    let client = build_client(Arc::new(key.iter().cloned().collect()), Policy::default());
-    cache.insert(key, client.clone());
-    client
+    cache
+        .entry((key, https_only))
+        .or_insert_with_key(|(key, https_only)| {
+            build_client(Arc::new(key.iter().cloned().collect()), Policy::default(), *https_only)
+        })
+        .clone()
 }
 
-fn build_client(env: Arc<BTreeMap<String, String>>, redirects: Policy) -> reqwest::Client {
+fn build_client(env: Arc<BTreeMap<String, String>>, redirects: Policy, https_only: bool) -> reqwest::Client {
     let settings = http_settings();
     let proxy = reqwest::Proxy::custom(move |url| resolve_proxy_url(url.as_str(), &env).ok().flatten());
     let mut builder = reqwest::Client::builder()
+        .https_only(https_only)
         .user_agent(concat!("pi-rust/", env!("CARGO_PKG_VERSION")))
         .redirect(redirects)
         .proxy(proxy)
@@ -264,6 +275,16 @@ mod tests {
 
     fn proxy(target: &str, pairs: &[(&str, &str)]) -> Option<String> {
         resolve_proxy_url(target, &env(pairs)).unwrap().map(|url| url.to_string())
+    }
+
+    #[tokio::test]
+    async fn https_client_rejects_plaintext_before_connecting() {
+        use crate::providers::mock_http::{MockHttp, Reply};
+
+        let server = MockHttp::start(vec![Reply::text(200, "text/plain", "fixture")]).await;
+        let error = https_client_for_env(&env(&[])).get(&server.base_url).send().await.unwrap_err();
+        assert!(error.is_builder());
+        assert!(server.requests().is_empty());
     }
 
     #[test]

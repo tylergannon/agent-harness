@@ -147,6 +147,19 @@ async fn service_account_impersonation_follows_the_sts_exchange() {
 }
 
 #[tokio::test]
+async fn rejects_a_plaintext_impersonation_endpoint_before_resolving_source_credentials() {
+    let credentials = json!({
+        "type": "impersonated_service_account",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@p.iam.gserviceaccount.com:generateAccessToken",
+        "endpoint": "http://example.invalid",
+        "source_credentials": {"type": "unsupported_fixture"},
+    });
+
+    let error = token(&credentials, &env(&[])).await.unwrap_err();
+    assert_eq!(error, "Service account impersonation endpoint must be an HTTPS URL");
+}
+
+#[tokio::test]
 async fn impersonated_service_accounts_use_their_authorized_user_source() {
     let user_token = json!({"access_token": "user-token", "expires_in": 3599});
     let generated = json!({"accessToken": "target-token", "expireTime": rfc3339_in(3600)});

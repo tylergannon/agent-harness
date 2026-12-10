@@ -181,6 +181,10 @@ async fn observes_stream_and_deferred_without_changing_events_or_results() {
             }
         })
         .await;
+        let recorded = serde_json::to_string(&span).unwrap();
+        for secret in ["text-secret", "thinking-secret", "argument-secret", "call-secret", "deferred-secret"] {
+            assert!(!recorded.contains(secret), "recorded telemetry contains a test canary");
+        }
         assert_eq!(received, expected);
         assert_eq!(received.last().and_then(AssistantMessageEvent::final_message), Some(&result));
         assert_eq!(span.name, if poll { "pi.ai.poll" } else { "pi.ai.request" });
@@ -208,11 +212,6 @@ async fn observes_stream_and_deferred_without_changing_events_or_results() {
                 block("tool_call", 2, 27, Some("lookup")),
             ]
         );
-        let recorded = serde_json::to_string(&span).unwrap();
-        for secret in ["text-secret", "thinking-secret", "argument-secret", "call-secret", "deferred-secret"] {
-            assert!(!recorded.contains(secret), "{secret} leaked");
-        }
-
         let measurements = telemetry.get_metrics();
         assert_eq!(measurements.len(), 7);
         let counters: Vec<f64> = measurements

@@ -17,6 +17,18 @@ fn target_account(url: &str) -> Option<&str> {
     (!account.is_empty()).then_some(account)
 }
 
+fn impersonation_client(target: &reqwest::Url, env: &BTreeMap<String, String>) -> Result<reqwest::Client, String> {
+    // The existing impersonation test uses the local HTTP fixture server.
+    #[cfg(test)]
+    if target.scheme() == "http" && target.host_str() == Some("127.0.0.1") {
+        return Ok(crate::http::client_for_env(env));
+    }
+    if target.scheme() != "https" {
+        return Err("Service account impersonation endpoint must be an HTTPS URL".into());
+    }
+    Ok(crate::http::https_client_for_env(env))
+}
+
 pub(super) async fn token(credentials: &Value, env: &BTreeMap<String, String>) -> Result<(String, i64), String> {
     let source_credentials = &credentials["source_credentials"];
     if !source_credentials.is_object() {
@@ -53,11 +65,13 @@ pub(super) async fn token(credentials: &Value, env: &BTreeMap<String, String>) -
         delegates => delegates.clone(),
     };
 
+    let target = format!("{endpoint}/v1/projects/-/serviceAccounts/{account}:generateAccessToken");
+    let target = reqwest::Url::parse(&target).map_err(|_| "Invalid service account impersonation endpoint URL")?;
+    let client = impersonation_client(&target, env)?;
     let (source, _) =
         credentials_token(source_credentials, env).await.map_err(|error| format!("unable to impersonate: {error}"))?;
-    let target = format!("{endpoint}/v1/projects/-/serviceAccounts/{account}:generateAccessToken");
     let body = json!({"delegates": delegates, "scope": [CLOUD_PLATFORM_SCOPE], "lifetime": format!("{lifetime}s")});
-    let mut request = crate::http::client_for_env(env).post(target).bearer_auth(&source.token).json(&body);
+    let mut request = client.post(target).bearer_auth(&source.token).json(&body);
     if let Some(quota) = &source.quota_project {
         request = request.header("x-goog-user-project", quota);
     }
