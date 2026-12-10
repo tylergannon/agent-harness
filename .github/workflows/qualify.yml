@@ -1,0 +1,50 @@
+name: Qualify release candidate
+run-name: Qualify ${{ github.event.client_payload.candidate }} (${{ github.event.client_payload.request }})
+on:
+  repository_dispatch:
+    types: [qualify]
+
+permissions: {}
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - id: verify
+        name: Require the current dev head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ github.event.client_payload.candidate }}
+        run: |
+          set -eu
+          dev=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)
+          test "$dev" = "$CANDIDATE"
+          echo "sha=$dev" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: candidate
+    uses: $/.github/workflows/ci.yml
+    with:
+      candidate: ${{ needs.candidate.outputs.sha }}
+    permissions:
+      contents: read
+  security:
+    needs: candidate
+    uses: $/.github/workflows/security.yml
+    with:
+      candidate: ${{ needs.candidate.outputs.sha }}
+    permissions:
+      contents: read
+  codeql:
+    needs: candidate
+    uses: $/.github/workflows/codeql.yml
+    with:
+      candidate: ${{ needs.candidate.outputs.sha }}
+    permissions:
+      contents: read
+      security-events: write

@@ -1,0 +1,37 @@
+{
+  "sprint": "SPRINT-0010",
+  "commit": "c9143c098f1514afcd9cda240cefea53e790f9f8",
+  "source_tree": "docs/sprints/drafts/",
+  "intent": {
+    "file": "intent.md",
+    "source_path": "docs/sprints/drafts/SPRINT-0010-INTENT.md",
+    "bytes": 3674,
+    "sha256": "c432dc9d1f45e2411e310996994e5f0c89b50bdd78d89343732f3428a721716c"
+  },
+  "drafts": [
+    {
+      "author": "claude",
+      "file": "drafts/claude.md",
+      "source_path": "docs/sprints/drafts/SPRINT-0010-CLAUDE-DRAFT.md",
+      "bytes": 7958,
+      "sha256": "0fc6b0af5562c02ea456efa131e4387d26eb73cfea3eecae62bd4ddb153ced43",
+      "optional": false
+    },
+    {
+      "author": "codex",
+      "file": "drafts/codex.md",
+      "source_path": "docs/sprints/drafts/SPRINT-0010-CODEX-DRAFT.md",
+      "bytes": 5662,
+      "sha256": "6b8488584b4ea9fafb771d46e1f9577c4f54e2e823be8b3b7a6a6b6d7f0de1f5",
+      "optional": false
+    },
+    {
+      "author": "gemini",
+      "file": "drafts/gemini.md",
+      "source_path": "docs/sprints/drafts/SPRINT-0010-GEMINI-DRAFT.md",
+      "bytes": 9566,
+      "sha256": "cdcbaaa7f0e7483fb8d266d3eff162688ecff534db6b3f992458c9e03b20085",
+      "optional": true
+    }
+  ]
+}
