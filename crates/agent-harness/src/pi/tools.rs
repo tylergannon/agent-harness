@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Journal, transport::Credential};
+use crate::selection::Access;
 use crate::turn::CancelToken;
 
 pub(super) const RUN: &[&str] = &["read", "bash", "edit", "write"];
@@ -22,12 +23,14 @@ const ALL: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2000;
 
-pub(super) fn selection(mode: &str, legacy: &str) -> Result<Vec<&'static str>, String> {
-    match (mode, legacy) {
-        ("run", _) | ("", "default") => Ok(RUN.to_vec()),
-        ("plan", _) => Ok(PLAN.to_vec()),
-        ("", "none") => Ok(Vec::new()),
-        ("", list) => {
+/// The registry for `access`, or the legacy tool list without one.
+pub(super) fn selection(access: Option<Access>, legacy: &str) -> Result<Vec<&'static str>, String> {
+    match (access, legacy) {
+        (Some(Access::Full), _) | (None, "default") => Ok(RUN.to_vec()),
+        (Some(Access::ReadOnly), _) => Ok(PLAN.to_vec()),
+        (Some(Access::Workspace), _) => Err("pi cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into()),
+        (None, "none") => Ok(Vec::new()),
+        (None, list) => {
             let mut names = Vec::new();
             for name in list.split(',') {
                 let name = ALL
@@ -41,10 +44,6 @@ pub(super) fn selection(mode: &str, legacy: &str) -> Result<Vec<&'static str>, S
             }
             Ok(names)
         }
-        _ => Err(format!(
-            "pi: invalid execution mode {}",
-            crate::go_quote(mode)
-        )),
     }
 }
 

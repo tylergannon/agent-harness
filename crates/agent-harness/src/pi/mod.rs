@@ -27,7 +27,9 @@ pub(crate) use state::Steering;
 use state::{Journal, MAX_PROMPT_BYTES, Mutation, user_message};
 use transport::Authority;
 
+use crate::config::ToolFilter;
 use crate::router::Router;
+use crate::selection::Access;
 use crate::turn::{CancelToken, Event, OutputSchema, TurnError, TurnResult};
 
 const POLL: Duration = Duration::from_millis(10);
@@ -42,13 +44,30 @@ pub(crate) struct Pi {
 }
 
 impl Pi {
-    pub(crate) fn new(router: Router, mode: &str, legacy: &str) -> Result<Self, String> {
+    /// The registry for `access` narrowed by a role's filter, or the legacy
+    /// tool list without an access.
+    pub(crate) fn new(
+        router: Router,
+        access: Option<Access>,
+        legacy: &str,
+        filter: &ToolFilter,
+    ) -> Result<Self, String> {
         router.validate().map_err(|e| format!("pi: router {e}"))?;
+        if let Some((kind, names)) = filter.list()
+            && let Some(name) = names
+                .iter()
+                .find(|n| !crate::selection::PI_TOOLS.contains(&n.as_str()))
+        {
+            return Err(format!(
+                "pi: tools.{kind} names unknown tool {}",
+                crate::go_quote(name)
+            ));
+        }
         Ok(Self {
             router,
-            names: tools::selection(mode, legacy)?,
-            common_policy: !mode.is_empty(),
-            legacy: if mode.is_empty() {
+            names: filter.apply(&tools::selection(access, legacy)?),
+            common_policy: access.is_some(),
+            legacy: if access.is_none() {
                 legacy.to_owned()
             } else {
                 String::new()

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::selection::Access;
 use crate::turn::{CancelToken, TurnError};
 pub(crate) use daemon::ConnectError;
 use rpc::{Connection, Limits};
@@ -185,7 +186,6 @@ impl Default for Tuning {
 struct Owned {
     workdir: String,
     sandbox: Sandbox,
-    common: bool,
 }
 
 #[derive(Debug, Default)]
@@ -333,13 +333,14 @@ impl Lease {
     }
 }
 
-/// The app-server route for one session and mode.
+/// The app-server route for one session's access.
 #[derive(Debug)]
 pub(crate) struct AppServer {
     client: Arc<Client>,
     /// Keeps the shared connection while this open handle lives.
     _scope: Lease,
-    mode: String,
+    /// Whether the session selects access rather than a legacy sandbox.
+    common: bool,
     sandbox: Sandbox,
 }
 
@@ -348,16 +349,17 @@ pub(crate) const PERMISSIONS_DIFFER: &str =
     "codex: session permissions differ from saved checkpoint";
 
 impl AppServer {
-    /// Go's `NewForMode`, or the legacy sandbox when `mode` is empty.
+    /// The native sandbox for `access`, or the legacy sandbox without one.
     pub(crate) fn new(
         client: Arc<Client>,
-        mode: &str,
+        access: Option<Access>,
         legacy_sandbox: &str,
     ) -> Result<Self, String> {
-        let sandbox = match mode {
-            crate::session::MODE_RUN => Sandbox::FullAccess,
-            crate::session::MODE_PLAN => Sandbox::ReadOnly,
-            "" => match legacy_sandbox {
+        let sandbox = match access {
+            Some(Access::Full) => Sandbox::FullAccess,
+            Some(Access::Workspace) => Sandbox::WorkspaceWrite,
+            Some(Access::ReadOnly) => Sandbox::ReadOnly,
+            None => match legacy_sandbox {
                 "read-only" => Sandbox::ReadOnly,
                 "workspace-write" => Sandbox::WorkspaceWrite,
                 "danger-full-access" => Sandbox::FullAccess,
@@ -365,30 +367,23 @@ impl AppServer {
                     return Err(format!("unknown Codex sandbox {}", crate::go_quote(other)));
                 }
             },
-            other => {
-                return Err(format!(
-                    "codex: invalid execution mode {}",
-                    crate::go_quote(other)
-                ));
-            }
         };
         Ok(Self {
             _scope: client.lease(),
             client,
-            mode: mode.to_owned(),
+            common: access.is_some(),
             sandbox,
         })
     }
 
     fn common(&self) -> bool {
-        !self.mode.is_empty()
+        self.common
     }
 
     fn owned(&self, workdir: &str) -> Owned {
         Owned {
             workdir: workdir.to_owned(),
             sandbox: self.sandbox,
-            common: self.common(),
         }
     }
 
@@ -425,22 +420,6 @@ impl AppServer {
             codex_home: String::new(),
             turn: String::new(),
         }
-    }
-
-    /// Go's `setCodingConfig`: in common mode, disable everything but the
-    /// shell tool, naming configured MCP servers and plugins without
-    /// copying their commands or credentials.
-    fn coding_config(
-        &self,
-        live: &Live,
-        params: &mut Map<String, Value>,
-        deadline: Instant,
-        cancel: &CancelToken,
-    ) -> Result<(), String> {
-        if !self.common() {
-            return Ok(());
-        }
-        thread::coding_config(live, params, deadline, cancel)
     }
 
     /// Checks the daemon scope recorded with a checkpoint.
@@ -482,8 +461,6 @@ impl AppServer {
         params.insert("approvalPolicy".into(), "never".into());
         params.insert("sandbox".into(), self.sandbox.native().into());
         params.insert("experimentalRawEvents".into(), true.into());
-        self.coding_config(&live, &mut params, deadline, &cancel)
-            .map_err(ThreadError::Definite)?;
         let reply = thread::call_thread(&live, "thread/fork", params, deadline, &cancel)?;
         let id = thread::thread_id(&reply).map_err(ThreadError::Uncertain)?;
         if id == parent.id {

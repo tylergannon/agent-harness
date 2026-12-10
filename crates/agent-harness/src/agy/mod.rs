@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::config::ToolFilter;
+use crate::selection::{Access, check_harness_args};
+
 pub use run::Steering;
 pub(crate) use run::Turn;
 
@@ -89,53 +92,40 @@ pub(crate) struct Checkpoint {
 #[derive(Debug)]
 pub(crate) struct Agy {
     config: AgyConfig,
-    /// `run`, `plan`, or empty for legacy permissions.
-    mode: String,
+    /// The selected access, or `None` for legacy permissions.
+    access: Option<Access>,
     permissions: Permissions,
     extra_args: Vec<String>,
+    /// The role's `tools.allow` list, which becomes the main agent's tools.
+    allow: Option<Vec<String>>,
 }
 
-/// Selectors whose native meaning would replace the conversation the
-/// session owns. Go rejects these with this diagnostic.
-const IDENTITY_SELECTORS: [&str; 5] = ["conversation", "resume", "r", "continue", "c"];
-
-/// Selectors that would replace the print-mode route the adapter owns: the
-/// prompt, the stream it parses, its project, or where the agent runs.
-const ROUTE_SELECTORS: [&str; 12] = [
-    "p",
-    "print",
-    "prompt",
-    "prompt-interactive",
-    "i",
-    "output-format",
-    "input-format",
-    "new-project",
-    "project",
-    "remote-agent",
-    "remote-control",
-    "json-schema",
-];
-
 impl Agy {
-    /// Go's `NewForMode`, or `New` with legacy permissions. Native
+    /// The adapter for `access`, or legacy permissions without one. Native
     /// arguments that would replace owned state are rejected here, before
     /// any session state or process exists.
     pub(crate) fn new(
         config: AgyConfig,
-        mode: &str,
+        access: Option<Access>,
         permissions: Permissions,
         args: &[String],
+        tools: &ToolFilter,
     ) -> Result<Self, String> {
-        match mode {
-            "run" | "" => {}
-            "plan" if args.is_empty() => {}
-            "plan" => return Err("agy: plan mode cannot use native arguments".into()),
-            other => {
-                return Err(format!("agy: unsupported mode {}", crate::go_quote(other)));
+        match access {
+            Some(Access::Workspace) => {
+                return Err("agy cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into());
+            }
+            Some(Access::Full) => {}
+            Some(Access::ReadOnly) | None if args.is_empty() => {}
+            Some(Access::ReadOnly) => {
+                return Err("agy: --harness-args requires full access".into());
+            }
+            None => {
+                return Err("agy: legacy permissions cannot use native arguments".into());
             }
         }
-        if mode.is_empty() && !args.is_empty() {
-            return Err("agy: legacy permissions cannot use native arguments".into());
+        if tools.deny.is_some() {
+            return Err("agy cannot honor tools.deny: it has no native tool selector".into());
         }
         if !matches!(
             permissions.mode.as_str(),
@@ -146,32 +136,17 @@ impl Agy {
                 crate::go_quote(&permissions.mode)
             ));
         }
-        for arg in args {
-            let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-            let Some(rest) = name.strip_prefix('-') else {
-                continue;
-            };
-            let rest = rest.strip_prefix('-').unwrap_or(rest);
-            if IDENTITY_SELECTORS.contains(&rest) {
-                return Err(format!(
-                    "agy: native argument {name} overrides the retained conversation identity; use agent --resume"
-                ));
-            }
-            if ROUTE_SELECTORS.contains(&rest) {
-                return Err(format!(
-                    "agy: native argument {name} conflicts with Agent Harness session routing"
-                ));
-            }
-        }
+        check_harness_args("agy", args, !tools.is_empty())?;
         Ok(Self {
             config,
-            mode: mode.into(),
-            permissions: if mode.is_empty() {
+            access,
+            permissions: if access.is_none() {
                 permissions
             } else {
                 Permissions::default()
             },
             extra_args: args.to_vec(),
+            allow: tools.allow.clone(),
         })
     }
 
@@ -184,8 +159,8 @@ impl Agy {
         workdir: &Path,
     ) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint {
-            permissions: self.mode.is_empty().then(|| self.permissions.clone()),
-            common: !self.mode.is_empty(),
+            permissions: self.access.is_none().then(|| self.permissions.clone()),
+            common: self.access.is_some(),
             extra_args: self.extra_args.clone(),
             id: crate::process::new_native_id()?,
             model: model.into(),
@@ -206,7 +181,7 @@ impl Agy {
         if closing {
             return Ok(());
         }
-        if saved.common != !self.mode.is_empty() || saved.extra_args != self.extra_args {
+        if saved.common != self.access.is_some() || saved.extra_args != self.extra_args {
             return Err(
                 "agy: session policy or native arguments differ from saved checkpoint".into(),
             );
@@ -224,16 +199,14 @@ impl Agy {
     /// The common policy's session settings, as Go's `policyArgs` encodes
     /// them (sorted keys).
     fn settings(&self) -> Option<String> {
-        if self.mode.is_empty() {
-            return None;
-        }
+        let access = self.access?;
         let mut settings = json!({
             "agentMode": "",
             "enableTerminalSandbox": false,
             "allowNonWorkspaceAccess": true,
             "disableSlashCommands": true,
         });
-        if self.mode == "plan" {
+        if access == Access::ReadOnly {
             settings["toolPermission"] = "request-review".into();
             settings["permissions"] = json!({
                 "allow": ["read_file(*)"],
@@ -294,7 +267,7 @@ impl Agy {
         cmd.args(["--print-timeout", &print_timeout(inv.deadline)]);
         if let Some(settings) = self.settings() {
             cmd.args(["--settings", &settings]);
-            if self.mode == "run" {
+            if self.access == Some(Access::Full) {
                 cmd.arg("--dangerously-skip-permissions");
             }
         }
@@ -306,12 +279,16 @@ impl Agy {
     }
 
     /// Antigravity persists the main agent's tool inventory when a
-    /// conversation is created. Both common modes use the same coding
-    /// inventory, with plan's mutation paths denied by settings each time it
-    /// runs. `finish` is required for `--json-schema` results.
+    /// conversation is created. A role's `tools.allow` list becomes that
+    /// inventory; without one the configured inventory is left alone.
+    /// `finish` is required for `--json-schema` results.
     fn agent_definition(&self) -> std::io::Result<Option<tempfile::TempDir>> {
-        if self.mode.is_empty() || !self.extra_args.is_empty() {
+        let Some(allow) = &self.allow else {
             return Ok(None);
+        };
+        let mut tools = allow.clone();
+        if !tools.iter().any(|t| t == "finish") {
+            tools.push("finish".into());
         }
         let root = tempfile::Builder::new()
             .prefix("agent-harness-agy-")
@@ -320,7 +297,8 @@ impl Agy {
         let dir = root.path().join(".agents").join("agents");
         crate::durable::create_private_dir_all(&dir)?;
         let body = format!(
-            "---\nname: {name}\ndescription: Work on the project and report the outcome\nmainAgent: true\nsubagent: false\ntools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]\ninheritMcp: false\ninheritCustomizations: false\n---\nWork on the user's request and report your answer in the final response.\n"
+            "---\nname: {name}\ndescription: Work on the project and report the outcome\nmainAgent: true\nsubagent: false\ntools: [{}]\ninheritMcp: false\ninheritCustomizations: false\n---\nWork on the user's request and report your answer in the final response.\n",
+            tools.join(", ")
         );
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -394,9 +372,19 @@ fn go_duration(d: Duration) -> String {
 mod tests {
     use super::*;
 
-    fn agy(mode: &str, args: &[&str]) -> Result<Agy, String> {
+    fn agy(access: Access, args: &[&str]) -> Result<Agy, String> {
+        filtered(access, args, &ToolFilter::default())
+    }
+
+    fn filtered(access: Access, args: &[&str], tools: &ToolFilter) -> Result<Agy, String> {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        Agy::new(AgyConfig::default(), mode, Permissions::default(), &args)
+        Agy::new(
+            AgyConfig::default(),
+            Some(access),
+            Permissions::default(),
+            &args,
+            tools,
+        )
     }
 
     #[test]
@@ -415,11 +403,11 @@ mod tests {
     #[test]
     fn rejects_owned_selectors_before_spawn() {
         assert_eq!(
-            agy("run", &["-r=x"]).expect_err("identity"),
+            agy(Access::Full, &["-r=x"]).expect_err("identity"),
             "agy: native argument -r overrides the retained conversation identity; use agent --resume"
         );
         assert_eq!(
-            agy("run", &["--continue"]).expect_err("identity"),
+            agy(Access::Full, &["--continue"]).expect_err("identity"),
             "agy: native argument --continue overrides the retained conversation identity; use agent --resume"
         );
         for arg in [
@@ -431,22 +419,35 @@ mod tests {
             "--json-schema={}",
         ] {
             assert!(
-                agy("run", &[arg])
+                agy(Access::Full, &[arg])
                     .expect_err(arg)
-                    .contains("conflicts with Agent Harness session routing")
+                    .contains("overrides a setting the session owns")
             );
         }
         assert_eq!(
-            agy("plan", &["--x"]).expect_err("plan"),
-            "agy: plan mode cannot use native arguments"
+            agy(Access::ReadOnly, &["--x"]).expect_err("read-only"),
+            "agy: --harness-args requires full access"
         );
-        assert!(agy("run", &["--log-file", "/tmp/x", "--sandbox"]).is_ok());
-        assert!(agy("auto", &[]).is_err());
+        assert!(agy(Access::Full, &["--log-file", "/tmp/x"]).is_ok());
+        assert!(agy(Access::Workspace, &[]).is_err());
+        let allow = ToolFilter {
+            allow: Some(vec!["read_file".into()]),
+            deny: None,
+        };
+        assert_eq!(
+            filtered(Access::Full, &["--agent=x"], &allow).expect_err("filter"),
+            "agy: native argument --agent overrides the role's tool filter"
+        );
+        let deny = ToolFilter {
+            allow: None,
+            deny: Some(vec!["run_command".into()]),
+        };
+        assert!(filtered(Access::Full, &[], &deny).is_err());
     }
 
     #[test]
     fn encodes_go_settings_and_checkpoints() {
-        let plan = agy("plan", &[]).expect("plan");
+        let plan = agy(Access::ReadOnly, &[]).expect("plan");
         assert_eq!(
             plan.settings().as_deref(),
             Some(
@@ -457,24 +458,25 @@ mod tests {
         let saved: Checkpoint = serde_json::from_str(go).expect("Go checkpoint");
         assert_eq!(serde_json::to_string(&saved).expect("encodes"), go);
         plan.validate(&saved, false).expect("matches plan");
-        agy("run", &[])
+        agy(Access::Full, &[])
             .expect("run")
             .validate(&saved, false)
             .expect("matches run");
         assert!(
-            agy("run", &["--sandbox"])
+            agy(Access::Full, &["--log-file=x"])
                 .expect("args")
                 .validate(&saved, false)
                 .is_err()
         );
         let legacy = Agy::new(
             AgyConfig::default(),
-            "",
+            None,
             Permissions {
                 mode: "plan".into(),
                 ..Permissions::default()
             },
             &[],
+            &ToolFilter::default(),
         )
         .expect("legacy");
         assert!(legacy.validate(&saved, false).is_err());
@@ -485,8 +487,12 @@ mod tests {
 
     #[test]
     fn writes_a_private_agent_definition() {
-        let run = agy("run", &[]).expect("run");
-        let root = run.agent_definition().expect("defines").expect("common");
+        let allow = ToolFilter {
+            allow: Some(vec!["read_file".into(), "grep_search".into()]),
+            deny: None,
+        };
+        let run = filtered(Access::Full, &[], &allow).expect("run");
+        let root = run.agent_definition().expect("defines").expect("filtered");
         let name = agent_name(root.path());
         let file = root
             .path()
@@ -494,15 +500,15 @@ mod tests {
             .join(format!("{name}.md"));
         let text = std::fs::read_to_string(&file).expect("reads");
         assert!(text.starts_with(&format!("---\nname: {name}\n")));
-        assert!(text.contains("tools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]"));
+        assert!(text.contains("tools: [read_file, grep_search, finish]"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777,
             0o600
         );
         assert!(
-            agy("run", &["--x"])
-                .expect("args")
+            agy(Access::Full, &[])
+                .expect("unfiltered")
                 .agent_definition()
                 .expect("none")
                 .is_none()

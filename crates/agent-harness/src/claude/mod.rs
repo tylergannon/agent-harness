@@ -14,6 +14,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::ToolFilter;
+use crate::selection::{Access, check_harness_args};
 use crate::turn::{CacheTokens, Tokens, Usage};
 
 pub use wire::Steering;
@@ -90,6 +92,9 @@ pub(crate) struct Claude {
     common: bool,
     permission: String,
     text_only: bool,
+    workspace: bool,
+    tools: ToolFilter,
+    args: Vec<String>,
 }
 
 /// Go's native Claude checkpoint. No native transcript or credential is
@@ -112,40 +117,46 @@ pub(crate) struct Checkpoint {
 }
 
 impl Claude {
+    /// The native permission mode for `access`, or the legacy mode
+    /// without one.
     pub(crate) fn new(
         config: ClaudeConfig,
-        mode: &str,
+        access: Option<Access>,
         legacy: &str,
         text_only: bool,
+        tools: &ToolFilter,
+        args: &[String],
     ) -> Result<Self, String> {
-        let permission = match mode {
-            "run" => "bypassPermissions",
-            "plan" => "plan",
-            "" if matches!(
+        check_harness_args("claude", args, !tools.is_empty())?;
+        if !args.is_empty() && access != Some(Access::Full) {
+            return Err("claude: --harness-args requires full access".into());
+        }
+        let permission = match access {
+            Some(Access::Full) => "bypassPermissions",
+            Some(Access::Workspace) => "acceptEdits",
+            Some(Access::ReadOnly) => "plan",
+            None if matches!(
                 legacy,
                 "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
             ) =>
             {
                 legacy
             }
-            "" => {
+            None => {
                 return Err(format!(
                     "unknown Claude permission mode {}",
                     crate::go_quote(legacy)
                 ));
             }
-            _ => {
-                return Err(format!(
-                    "claude: invalid execution mode {}",
-                    crate::go_quote(mode)
-                ));
-            }
         };
         Ok(Self {
             config,
-            common: !mode.is_empty(),
+            common: access.is_some(),
             permission: permission.into(),
-            text_only: mode.is_empty() && text_only,
+            text_only: access.is_none() && text_only,
+            workspace: access == Some(Access::Workspace),
+            tools: tools.clone(),
+            args: args.to_vec(),
         })
     }
 
@@ -234,13 +245,8 @@ impl Claude {
         if self.permission == "bypassPermissions" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        let plan = self.common && self.permission == "plan";
-        if !self.config.user_configuration || self.text_only || plan {
-            let sources = if self.text_only || plan {
-                ""
-            } else {
-                "project,local"
-            };
+        if !self.config.user_configuration || self.text_only {
+            let sources = if self.text_only { "" } else { "project,local" };
             cmd.args([
                 "--strict-mcp-config",
                 &format!("--setting-sources={sources}"),
@@ -250,14 +256,32 @@ impl Claude {
             cmd.arg("--tools=");
         }
         if self.common {
-            let settings = if plan {
-                cmd.args(["--tools", "Read,Glob,Grep", "--disable-slash-commands"]);
-                r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
+            // Workspace access confines Bash to the workdir with Claude's
+            // own sandbox; acceptEdits limits file edits to the workdir.
+            let settings = if self.workspace {
+                r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
             } else {
                 r#"{"sandbox":{"enabled":false}}"#
             };
             cmd.args(["--settings", settings]);
         }
+        match self.tools.list() {
+            Some(("allow", names)) => {
+                let mut names = names.to_vec();
+                if schema.is_some() && !names.iter().any(|n| n == "StructuredOutput") {
+                    names.push("StructuredOutput".into());
+                }
+                cmd.args(["--tools", &names.join(",")]);
+                if self.config.user_configuration {
+                    cmd.arg("--strict-mcp-config");
+                }
+            }
+            Some((_, names)) => {
+                cmd.args(["--disallowedTools", &names.join(",")]);
+            }
+            None => {}
+        }
+        cmd.args(&self.args);
         if let Some(schema) = schema {
             cmd.args(["--json-schema", &schema.to_string()]);
         }

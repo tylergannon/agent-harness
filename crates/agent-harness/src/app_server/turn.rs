@@ -998,13 +998,10 @@ fn attach(
         AppServer::same_scope(saved, live).map_err(failed)?;
         // Route before notifications can be consumed.
         live.conn.register(&saved.id).map_err(failed)?;
-        let mut params = resume_params(&saved.id, &saved.workdir, app.sandbox);
+        let params = resume_params(&saved.id, &saved.workdir, app.sandbox);
         // No prompt has been submitted. Release the local route if
-        // configuring or resuming the retained thread failed.
-        let resume = app
-            .coding_config(live, &mut params, deadline, t.cancel)
-            .map_err(ThreadError::Definite)
-            .and_then(|()| thread::resume(live, &saved.id, params, deadline, t.cancel));
+        // resuming the retained thread failed.
+        let resume = thread::resume(live, &saved.id, params, deadline, t.cancel);
         if let Err(e) = resume {
             if matches!(e, ThreadError::Uncertain(_)) && live.conn.dead().is_none() {
                 let _ = thread::release(live, &saved.id, "thread/unsubscribe", tuning.detach);
@@ -1025,8 +1022,6 @@ fn attach(
     params.insert("sandbox".into(), app.sandbox.native().into());
     params.insert("serviceName".into(), "agent-harness".into());
     params.insert("experimentalRawEvents".into(), true.into());
-    app.coding_config(live, &mut params, deadline, t.cancel)
-        .map_err(failed)?;
     let uncertain = |reason| TurnError::DeliveryUncertain {
         request_id: String::new(),
         accepted: false,

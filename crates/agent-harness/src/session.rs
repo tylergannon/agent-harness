@@ -2,7 +2,7 @@
 //! checkpoint order.
 //!
 //! ```text
-//! ROOT/sessions/SESSION/session.json   selection, mode, pending run
+//! ROOT/sessions/SESSION/session.json   selection, access, pending run
 //! ROOT/sessions/SESSION/native.json    native thread identity
 //! ROOT/sessions/SESSION/owner.lock     exclusive owner (flock)
 //! ROOT/runs/RUN/run.json               prompt, outcome, uncertainty
@@ -38,19 +38,12 @@ use crate::app_server::{
 };
 use crate::claude::{Checkpoint as ClaudeCheckpoint, Claude, ClaudeConfig, Turn as ClaudeTurn};
 use crate::codex_exec::{CodexConfig, CodexExec, NativeSession, cancelled_before_dispatch};
+use crate::config::ToolFilter;
 use crate::durable;
 use crate::pi::{self, Pi};
 use crate::router::Router;
-use crate::selection::{Policy, Selection};
+use crate::selection::{Access, Selection};
 use crate::turn::{CancelToken, Event, OutputSchema, TurnError, TurnResult, Usage};
-
-/// The run mode that permits workspace changes.
-pub const MODE_RUN: &str = "run";
-/// The inspection mode that prevents writes.
-pub const MODE_PLAN: &str = "plan";
-
-/// The prefix Go adds to plan-mode prompts.
-pub const PLAN_PREFIX: &str = "Plan mode: inspect the project if needed and return a plan. Leave implementation for a later turn.\n\n";
 
 /// Legacy permission values as Go records them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,17 +71,47 @@ pub struct PolicyRecord {
     pub agy_skip: bool,
 }
 
-impl From<&Policy> for PolicyRecord {
-    fn from(p: &Policy) -> Self {
+/// Go's default legacy values, recorded for sessions that select access.
+impl Default for PolicyRecord {
+    fn default() -> Self {
         Self {
-            codex_sandbox: p.codex_sandbox.clone(),
-            claude_mode: p.claude_permission.clone(),
-            pi_tools: p.pi_tools.clone(),
-            agy_mode: p.agy_mode.clone(),
-            claude_text_only: p.claude_text_only,
-            agy_sandbox: p.agy_sandbox,
-            agy_skip: p.agy_skip_tool_approval,
+            codex_sandbox: "read-only".to_owned(),
+            claude_mode: "default".to_owned(),
+            pi_tools: "none".to_owned(),
+            agy_mode: String::new(),
+            claude_text_only: false,
+            agy_sandbox: false,
+            agy_skip: false,
         }
+    }
+}
+
+impl SessionRecord {
+    /// The session's access. A record made before access existed maps its
+    /// `run` or `plan` mode to full or read-only access, and otherwise has
+    /// none: its legacy policy applies.
+    pub fn access(&self) -> Result<Option<Access>, SessionError> {
+        if !self.access.is_empty() {
+            return Access::parse(&self.access).map(Some).ok_or_else(|| {
+                SessionError::new(
+                    SessionErrorKind::Invalid,
+                    format!("unknown retained access {}", crate::go_quote(&self.access)),
+                )
+            });
+        }
+        let mode = if self.mode.is_empty() {
+            &self.pending_mode
+        } else {
+            &self.mode
+        };
+        Ok(match mode.as_str() {
+            "run" => Some(Access::Full),
+            "plan" => Some(Access::ReadOnly),
+            // Native arguments were admitted only in run mode, which a
+            // pending first turn has not confirmed yet.
+            _ if !self.harness_args.is_empty() => Some(Access::Full),
+            _ => None,
+        })
     }
 }
 
@@ -118,9 +141,19 @@ pub struct SessionRecord {
     /// The working directory retained across turns.
     #[serde(rename = "Workdir")]
     pub workdir: String,
-    /// The retained native permission settings.
+    /// Legacy native permission settings, used when no access is recorded.
     #[serde(rename = "Policy")]
     pub policy: PolicyRecord,
+    /// Filesystem access; empty in records made before access existed.
+    #[serde(rename = "Access", default, skip_serializing_if = "String::is_empty")]
+    pub access: String,
+    /// The role's tool filter.
+    #[serde(
+        rename = "Tools",
+        default,
+        skip_serializing_if = "ToolFilter::is_empty"
+    )]
+    pub tools: ToolFilter,
     /// The selected native transport, empty in legacy records.
     #[serde(
         rename = "Transport",
@@ -128,8 +161,8 @@ pub struct SessionRecord {
         skip_serializing_if = "String::is_empty"
     )]
     pub transport: String,
-    /// The last confirmed common mode; empty for legacy permissions or
-    /// before the first confirmed turn.
+    /// The last confirmed `run` or `plan` mode of a session recorded before
+    /// access existed; empty otherwise.
     #[serde(rename = "Mode", default, skip_serializing_if = "String::is_empty")]
     pub mode: String,
     /// The requested mode for a turn whose outcome is pending.
@@ -270,7 +303,7 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 /// Overrides given when continuing a session. Each must agree with the
-/// retained selection, except `mode`, which selects the next turn's mode.
+/// retained selection.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeRequest {
     /// A provider that must match the saved one.
@@ -281,8 +314,6 @@ pub struct ResumeRequest {
     pub effort: Option<String>,
     /// A workspace that must resolve to the saved one.
     pub workdir: Option<PathBuf>,
-    /// `run` or `plan` for this turn and, once confirmed, later turns.
-    pub mode: Option<String>,
 }
 
 /// Progress reported during a turn.
@@ -387,7 +418,8 @@ impl Store {
         self.root.join("sessions").join(id)
     }
 
-    fn adapter(&self, record: &SessionRecord, mode: &str) -> Result<Adapter, SessionError> {
+    fn adapter(&self, record: &SessionRecord) -> Result<Adapter, SessionError> {
+        let access = record.access()?;
         let transport = if record.transport.is_empty() {
             record.provider.as_str()
         } else {
@@ -401,10 +433,10 @@ impl Store {
                 .transpose()
                 .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?
                 .unwrap_or_else(Router::diffusion);
-            return pi_adapter(record, mode, router).map(Adapter::Pi);
+            return pi_adapter(record, router).map(Adapter::Pi);
         }
         if transport == "claude" {
-            if record.provider != "claude" || !record.harness_args.is_empty() {
+            if record.provider != "claude" {
                 return Err(SessionError::new(
                     SessionErrorKind::Conflict,
                     "retained selection conflicts with the Claude transport",
@@ -412,9 +444,11 @@ impl Store {
             }
             return Claude::new(
                 self.claude.clone(),
-                mode,
+                access,
                 &record.policy.claude_mode,
                 record.policy.claude_text_only,
+                &record.tools,
+                &record.harness_args,
             )
             .map(Adapter::Claude)
             .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
@@ -431,9 +465,15 @@ impl Store {
                 sandbox: record.policy.agy_sandbox,
                 skip_tool_approval: record.policy.agy_skip,
             };
-            return Agy::new(self.agy.clone(), mode, permissions, &record.harness_args)
-                .map(Adapter::Agy)
-                .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
+            return Agy::new(
+                self.agy.clone(),
+                access,
+                permissions,
+                &record.harness_args,
+                &record.tools,
+            )
+            .map(Adapter::Agy)
+            .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
         }
         if matches!(transport, "codex-app-server" | "codex") {
             // Go Codex records with an empty or legacy transport use the
@@ -446,9 +486,15 @@ impl Store {
                     "retained selection conflicts with the Codex app-server transport",
                 ));
             }
+            if !record.tools.is_empty() {
+                return Err(SessionError::new(
+                    SessionErrorKind::Conflict,
+                    "codex-app-server cannot honor a tool filter",
+                ));
+            }
             return AppServer::new(
                 Arc::clone(&self.app_server),
-                mode,
+                access,
                 &record.policy.codex_sandbox,
             )
             .map(Adapter::AppServer)
@@ -469,8 +515,16 @@ impl Store {
                 "retained provider does not match the Codex exec transport",
             ));
         }
+        if !record.tools.is_empty() {
+            return Err(SessionError::new(
+                SessionErrorKind::Conflict,
+                "codex-exec cannot honor a tool filter",
+            ));
+        }
+        // Go's direct Codex sessions always ran with a mode; before its
+        // first confirmed turn a record holds none, which meant `run`.
         CodexExec::new(
-            mode == MODE_PLAN,
+            access.unwrap_or(Access::Full),
             record.harness_args.clone(),
             self.codex.clone(),
         )
@@ -518,15 +572,17 @@ impl Store {
             })?
             .to_owned();
         let id = durable::new_id("session_").map_err(SessionError::io)?;
-        let mut record = SessionRecord {
+        let record = SessionRecord {
             id: id.clone(),
             provider: selection.provider.clone(),
             model: selection.model.clone(),
             effort: selection.effort.clone(),
             workdir,
-            policy: PolicyRecord::from(&selection.policy),
+            policy: PolicyRecord::default(),
+            access: selection.access.as_str().to_owned(),
+            tools: selection.tools.clone(),
             transport: selection.transport.clone(),
-            mode: selection.mode.clone(),
+            mode: String::new(),
             pending_mode: String::new(),
             router: selection
                 .router
@@ -540,14 +596,12 @@ impl Store {
             closed: false,
             release_unconfirmed: false,
         };
-        let adapter = self.adapter(&record, &record.mode)?;
+        let adapter = self.adapter(&record)?;
         let dir = self.session_dir(&id);
         durable::create_private_dir_all(&self.root.join("sessions")).map_err(SessionError::io)?;
         durable::create_private_dir(&dir).map_err(SessionError::io)?;
         let lock = self.lock(&dir)?;
-        let initial = std::mem::take(&mut record.mode);
         durable::write(&dir.join("session.json"), &record).map_err(SessionError::io)?;
-        record.pending_mode = initial;
         Ok(OpenSession {
             store: self.clone(),
             dir,
@@ -645,7 +699,6 @@ impl Store {
         }
         let workspace = crate::selection::workspace(Path::new(&record.workdir))
             .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?;
-        let mode = mode_for_turn(&record, req.mode.as_deref())?;
         let (adapter, native) = if is_pi_record(&record) {
             if workspace != Path::new(&record.workdir) {
                 return Err(SessionError::new(
@@ -654,11 +707,11 @@ impl Store {
                 ));
             }
             let retained = pi::Retained::load(&dir, &record)?;
-            let adapter = pi_adapter(&record, &mode, retained.checkpoint.router())?;
+            let adapter = pi_adapter(&record, retained.checkpoint.router())?;
             retained.checkpoint.validate_policy(&adapter)?;
             (Adapter::Pi(adapter), Native::Pi(Box::new(retained)))
         } else {
-            let adapter = self.adapter(&record, &mode)?;
+            let adapter = self.adapter(&record)?;
             let native = adapter.load_native(&dir, &record, false)?.ok_or_else(|| {
                 SessionError::new(
                     SessionErrorKind::Invalid,
@@ -667,7 +720,8 @@ impl Store {
             })?;
             (adapter, native)
         };
-        record.pending_mode = mode;
+        // A session recorded before access existed keeps its last mode.
+        record.pending_mode.clone_from(&record.mode);
         Ok(OpenSession {
             store: self.clone(),
             dir,
@@ -849,16 +903,6 @@ impl Store {
                 release_unconfirmed: record.release_unconfirmed,
             });
         }
-        // A pending first Antigravity turn has no confirmed mode yet.
-        // Native arguments are only admitted in common run mode.
-        let mode = if record.provider == "agy"
-            && record.mode.is_empty()
-            && !record.harness_args.is_empty()
-        {
-            MODE_RUN
-        } else {
-            &record.mode
-        };
         let pi = is_pi_record(&record);
         let pi_checkpoint = if pi {
             pi::Checkpoint::read(&dir, &record)?
@@ -868,7 +912,7 @@ impl Store {
         let (adapter, native) = if pi {
             (None, None)
         } else {
-            let adapter = self.adapter(&record, mode)?;
+            let adapter = self.adapter(&record)?;
             let native = adapter.load_native(&dir, &record, true)?;
             (Some(adapter), native)
         };
@@ -1034,15 +1078,20 @@ impl Adapter {
     }
 }
 
-fn pi_adapter(record: &SessionRecord, mode: &str, router: Router) -> Result<Pi, SessionError> {
+fn pi_adapter(record: &SessionRecord, router: Router) -> Result<Pi, SessionError> {
     if !is_pi_record(record) || !record.harness_args.is_empty() || !record.effort.is_empty() {
         return Err(SessionError::new(
             SessionErrorKind::Conflict,
             "retained selection conflicts with the Pi transport",
         ));
     }
-    Pi::new(router, mode, &record.policy.pi_tools)
-        .map_err(|error| SessionError::new(SessionErrorKind::Invalid, error))
+    Pi::new(
+        router,
+        record.access()?,
+        &record.policy.pi_tools,
+        &record.tools,
+    )
+    .map_err(|error| SessionError::new(SessionErrorKind::Invalid, error))
 }
 
 fn load_codex(dir: &Path, record: &SessionRecord) -> Result<Option<NativeSession>, SessionError> {
@@ -1122,35 +1171,6 @@ impl Steering {
     }
 }
 
-/// The mode for a resumed turn, as Go's `modeForTurn` chooses it.
-fn mode_for_turn(record: &SessionRecord, mode: Option<&str>) -> Result<String, SessionError> {
-    let Some(mode) = mode else {
-        return Ok(record.mode.clone());
-    };
-    if mode != MODE_RUN && mode != MODE_PLAN {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            format!(
-                "invalid --mode {} (choose run or plan)",
-                crate::go_quote(mode)
-            ),
-        ));
-    }
-    if record.mode.is_empty() {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            "this session uses retained legacy permissions; start a new session to select a mode",
-        ));
-    }
-    if mode == MODE_PLAN && !record.harness_args.is_empty() {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            "this session has --harness-args; start a new session to use plan mode",
-        ));
-    }
-    Ok(mode.to_owned())
-}
-
 /// Removes insignificant whitespace from valid JSON text, as Go does when
 /// it encodes a raw message.
 fn compact_json(json: &str) -> String {
@@ -1208,11 +1228,6 @@ impl OpenSession {
     /// The retained metadata.
     pub fn record(&self) -> &SessionRecord {
         &self.record
-    }
-
-    /// The mode the next turn runs in.
-    pub fn turn_mode(&self) -> &str {
-        &self.record.pending_mode
     }
 
     /// A handle for steering this session while its next turn runs.
@@ -1442,11 +1457,7 @@ impl OpenSession {
             .mode_private()
             .open(run_dir.join("events.jsonl"))
             .map_err(|e| TurnError::Failed(e.to_string()))?;
-        let prompt = if record.mode == MODE_PLAN {
-            format!("{PLAN_PREFIX}{}", record.prompt)
-        } else {
-            record.prompt.clone()
-        };
+        let prompt = record.prompt.clone();
         let mut on_event = |e: &Event| {
             let mut line = e.to_go_json();
             line.push('\n');
@@ -1713,17 +1724,22 @@ mod tests {
     }
 
     #[test]
-    fn chooses_resumed_modes_like_go() {
+    fn maps_legacy_modes_to_access() {
         let mut record: SessionRecord = serde_json::from_str(
             r#"{"ID":"session_00000000000000000000000000000000","Provider":"codex","Model":"m","Effort":"","Workdir":"/w","Policy":{"CodexSandbox":"read-only","ClaudeMode":"default","PiTools":"none","AgyMode":"","ClaudeTextOnly":false,"AgySandbox":false,"AgySkip":false},"Transport":"codex-exec","Mode":"plan","PendingRun":"","Closing":false,"Closed":false}"#,
         )
         .expect("Go record");
-        assert_eq!(mode_for_turn(&record, None).expect("kept"), "plan");
-        assert_eq!(mode_for_turn(&record, Some("run")).expect("run"), "run");
-        assert!(mode_for_turn(&record, Some("x")).is_err());
-        record.harness_args = vec!["--x".into()];
-        assert!(mode_for_turn(&record, Some("plan")).is_err());
+        assert_eq!(record.access().expect("plan"), Some(Access::ReadOnly));
+        record.mode = "run".into();
+        assert_eq!(record.access().expect("run"), Some(Access::Full));
         record.mode.clear();
-        assert!(mode_for_turn(&record, Some("run")).is_err());
+        assert_eq!(record.access().expect("legacy"), None);
+        record.harness_args = vec!["--x".into()];
+        assert_eq!(record.access().expect("args"), Some(Access::Full));
+        record.access = "workspace".into();
+        assert_eq!(record.access().expect("new"), Some(Access::Workspace));
+        let text = serde_json::to_string(&record).expect("encode");
+        assert!(text.contains(r#""Access":"workspace""#), "{text}");
+        assert!(!text.contains(r#""Tools""#), "{text}");
     }
 }
