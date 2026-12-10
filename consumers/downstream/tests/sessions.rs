@@ -219,9 +219,18 @@ fn cancellation_reports_an_unresolved_delivery() {
     }
     assert!(!report.resumable);
     let pending = report.pending_run.expect("pending run");
-    let err = store
-        .resume(&id, &ResumeRequest::default())
-        .expect_err("pending");
+    // A concurrent fork can briefly hold a copy of the native lease.
+    // Every resume attempt must refuse to dispatch the pending turn.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let err = loop {
+        let err = store
+            .resume(&id, &ResumeRequest::default())
+            .expect_err("must not replay");
+        if err.kind != SessionErrorKind::Busy || Instant::now() >= deadline {
+            break err;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(err.kind, SessionErrorKind::Pending);
     assert!(err.to_string().contains(&pending));
     assert_eq!(read(&lab.codex().join("interrupts")), "interrupted\n");

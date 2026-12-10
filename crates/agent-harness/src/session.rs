@@ -608,6 +608,9 @@ impl Store {
             ));
         }
         if !record.pending_run.is_empty() {
+            // No native process uses this lock. Release it before returning
+            // so an immediate close can proceed even during a concurrent spawn.
+            let _ = lock.unlock();
             return Err(SessionError::new(
                 SessionErrorKind::Pending,
                 format!(
