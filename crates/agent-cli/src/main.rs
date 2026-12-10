@@ -18,10 +18,11 @@ mod worker;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_harness::config::{self, HomeError};
+use agent_harness::policy::Access;
 use agent_harness::selection::{self, Request};
 use agent_harness::turn::OutputSchema;
 use agent_harness::{Error, go_quote};
@@ -112,10 +113,9 @@ fn request(opt: &Options) -> Request {
         router: opt.router.clone(),
         api_key_env: opt.api_key_env.clone(),
         effort: given("effort", &opt.effort),
-        mode: given("mode", &opt.mode),
+        access: given("access", &opt.access),
+        workdir: Some(PathBuf::from(&opt.workdir)),
         harness_args: given("harness-args", &opt.harness_args),
-        policy: opt.policy.clone(),
-        policy_flags: opt.policy_flags(),
     }
 }
 
@@ -136,6 +136,7 @@ fn execute(opt: &Options, env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Re
         "role",
         "router",
         "api-key-env",
+        "access",
     ] {
         if opt.is_set(name) && opt.string(name).trim().is_empty() {
             return Err(format!("--{name} requires a value"));
@@ -241,8 +242,8 @@ fn execute(opt: &Options, env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Re
     }
 }
 
-/// The checks the Go command makes in `operate` before it creates session
-/// state.
+/// The checks made before creating session state, sharing the exact same
+/// fresh selection and route qualification as `--explain`.
 fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
     let id = [&opt.close, &opt.fork, &opt.resume]
         .into_iter()
@@ -251,21 +252,14 @@ fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
     let fresh = id.is_empty();
     if fresh {
         let home = env.home().map_err(|e| e.to_string())?;
-        let path = config::config_path(&home);
-        let cfg = config::load(&path).map_err(|e| e.to_string())?;
-        let selected = selection::resolve(&request(opt), &cfg, caller(env), &path)
+        let _ = agent_harness::fresh_selection(&home, &request(opt), caller(env))
             .map_err(|e| e.to_string())?;
-        selection::workspace(Path::new(&opt.workdir)).map_err(|e| e.to_string())?;
-        selected.check_native().map_err(|e| e.to_string())?;
     } else if !selection::valid_session_id(id) {
         return Err(format!("invalid session ID {}", go_quote(id)));
     }
     if !fresh {
-        if let Some(flag) = opt.policy_flags().first() {
-            return Err(format!(
-                "--{} applies to new sessions; resume retains the saved permissions",
-                flag.name()
-            ));
+        if opt.is_set("access") {
+            Access::parse(&opt.access).map_err(|e| format!("invalid --access: {e}"))?;
         }
         if opt.is_set("harness-args") {
             return Err(

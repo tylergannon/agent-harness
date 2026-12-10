@@ -14,38 +14,77 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Journal, transport::Credential};
+use crate::policy::{Access, ToolFilter};
 use crate::turn::CancelToken;
 
 pub(super) const RUN: &[&str] = &["read", "bash", "edit", "write"];
-pub(super) const PLAN: &[&str] = &["read", "grep", "find", "ls"];
-const ALL: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
+const GIT_TOOLS: &[&str] = &["git_status", "git_diff", "git_log"];
+pub(super) const READ_ONLY: &[&str] = &[
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "git_status",
+    "git_diff",
+    "git_log",
+];
+const ALL: &[&str] = &[
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "git_status",
+    "git_diff",
+    "git_log",
+];
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2000;
 
-pub(super) fn selection(mode: &str, legacy: &str) -> Result<Vec<&'static str>, String> {
-    match (mode, legacy) {
-        ("run", _) | ("", "default") => Ok(RUN.to_vec()),
-        ("plan", _) => Ok(PLAN.to_vec()),
-        ("", "none") => Ok(Vec::new()),
-        ("", list) => {
-            let mut names = Vec::new();
-            for name in list.split(',') {
-                let name = ALL
-                    .iter()
-                    .copied()
-                    .find(|known| *known == name)
-                    .ok_or_else(|| format!("unknown Pi tool {}", crate::go_quote(name)))?;
-                if !names.contains(&name) {
-                    names.push(name);
+/// Resolves the effective embedded Pi tool names for `access`, optional
+/// configured `defaultTools` from Pi settings, and the role's `filter`.
+pub(super) fn resolve(
+    access: Access,
+    filter: &ToolFilter,
+    configured: Option<Vec<&str>>,
+) -> Result<Vec<&'static str>, String> {
+    let base: Vec<&'static str> = match access {
+        Access::Full => match configured {
+            Some(list) => known_names(list),
+            None => RUN.to_vec(),
+        },
+        Access::ReadOnly => match configured {
+            Some(list) => {
+                let configured_known = known_names(list);
+                let had_bash = configured_known.contains(&"bash");
+                let mut out: Vec<&'static str> = configured_known
+                    .into_iter()
+                    .filter(|name| READ_ONLY.contains(name))
+                    .collect();
+                if had_bash {
+                    for tool in GIT_TOOLS {
+                        if !out.contains(tool) {
+                            out.push(tool);
+                        }
+                    }
                 }
+                out
             }
-            Ok(names)
+            None => READ_ONLY.to_vec(),
+        },
+        Access::Workspace => {
+            return Err(
+                "route pi does not support --access workspace: embedded Pi shell runs with host authority and cannot confine writes to --workdir"
+                    .into(),
+            );
         }
-        _ => Err(format!(
-            "pi: invalid execution mode {}",
-            crate::go_quote(mode)
-        )),
-    }
+    };
+    Ok(base
+        .into_iter()
+        .filter(|name| filter.matches(name))
+        .collect())
 }
 
 pub(super) fn known_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
@@ -153,6 +192,15 @@ impl AgentTool for Tool {
             "ls" => {
                 "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50KB (whichever is hit first)."
             }
+            "git_status" => {
+                "Read-only Git working tree status (`git status --short --branch`) scoped to the current workspace. Leaves the repository untouched."
+            }
+            "git_diff" => {
+                "Read-only Git diff (`git diff`, or staged diff when `staged: true`) scoped to the current workspace. Output is bounded and leaves the repository untouched."
+            }
+            "git_log" => {
+                "Read-only recent Git commit history (`git log --oneline --decorate`). Optionally set `count` (1 to 50, default 10)."
+            }
             _ => "",
         }
     }
@@ -217,6 +265,19 @@ impl AgentTool for Tool {
                     "limit": number("Maximum number of results (default: 1000)")
                 }),
                 vec!["pattern"],
+            ),
+            "git_status" => (json!({}), Vec::new()),
+            "git_diff" => (
+                json!({
+                    "staged": boolean("Inspect staged changes (`git diff --cached`) instead of unstaged working-tree changes (default: false)")
+                }),
+                Vec::new(),
+            ),
+            "git_log" => (
+                json!({
+                    "count": number("Number of recent commits to display (1 to 50, default 10)")
+                }),
+                Vec::new(),
             ),
             _ => (
                 json!({
@@ -294,6 +355,21 @@ impl AgentTool for Tool {
                 .transpose()?;
             let result = match name {
                 "bash" => shell::run(&state, &args, mutation.as_mut()),
+                "git_status" => Ok(AgentToolResult::text(crate::git_review::status(&state.cwd))),
+                "git_diff" => {
+                    let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
+                    Ok(AgentToolResult::text(crate::git_review::diff(
+                        &state.cwd, staged,
+                    )))
+                }
+                "git_log" => {
+                    let count = number(&args, "count")
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(crate::git_review::DEFAULT_LOG_COUNT);
+                    Ok(AgentToolResult::text(crate::git_review::log(
+                        &state.cwd, count,
+                    )))
+                }
                 _ => files::run(&state, name, &args, mutation.as_mut()),
             };
             let result = result.unwrap_or_else(AgentToolResult::error);
@@ -357,6 +433,9 @@ pub(super) fn system_prompt(names: &[&str], cwd: &Path) -> String {
             }
             "grep" => "Search file contents for patterns (respects .gitignore)",
             "find" => "Find files by glob pattern (respects .gitignore)",
+            "git_status" => "Read-only Git status for the workspace",
+            "git_diff" => "Read-only Git diff for the workspace",
+            "git_log" => "Read-only recent Git commit history",
             _ => "List directory contents",
         };
         visible.push(format!("- {name}: {snippet}"));
@@ -418,5 +497,80 @@ mod tests {
         assert!(unrelated.try_lock().is_ok());
         drop(held);
         assert!(alias.try_lock().is_ok());
+    }
+
+    #[test]
+    fn resolve_honors_settings_read_only_git_baseline_and_filters() {
+        assert_eq!(
+            resolve(Access::Full, &ToolFilter::Inherit, None).expect("default full"),
+            ["read", "bash", "edit", "write"]
+        );
+        assert_eq!(
+            resolve(Access::ReadOnly, &ToolFilter::Inherit, None).expect("default read-only"),
+            [
+                "read",
+                "grep",
+                "find",
+                "ls",
+                "git_status",
+                "git_diff",
+                "git_log"
+            ]
+        );
+        // Configured defaultTools is honored and never enables omitted tools.
+        assert_eq!(
+            resolve(
+                Access::Full,
+                &ToolFilter::Inherit,
+                Some(vec!["read", "grep"])
+            )
+            .expect("configured full"),
+            ["read", "grep"]
+        );
+        assert_eq!(
+            resolve(
+                Access::ReadOnly,
+                &ToolFilter::Inherit,
+                Some(vec!["read", "grep"]),
+            )
+            .expect("configured read-only keeps disabled tools off"),
+            ["read", "grep"]
+        );
+        assert_eq!(
+            resolve(
+                Access::ReadOnly,
+                &ToolFilter::Inherit,
+                Some(vec!["read", "bash", "edit", "write"]),
+            )
+            .expect("configured coding tools in read-only supply git baseline"),
+            ["read", "git_status", "git_diff", "git_log"]
+        );
+        // Explicit filters intersect / subtract without enabling disabled tools.
+        assert_eq!(
+            resolve(Access::ReadOnly, &ToolFilter::Allow(vec![]), None).expect("empty allow"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            resolve(
+                Access::ReadOnly,
+                &ToolFilter::Allow(vec!["read".into(), "write".into(), "missing".into()]),
+                None,
+            )
+            .expect("allow intersects"),
+            ["read"]
+        );
+        assert_eq!(
+            resolve(
+                Access::ReadOnly,
+                &ToolFilter::Deny(vec!["git_diff".into(), "missing".into()]),
+                None,
+            )
+            .expect("deny subtracts"),
+            ["read", "grep", "find", "ls", "git_status", "git_log"]
+        );
+        assert_eq!(
+            resolve(Access::Full, &ToolFilter::Deny(vec![]), None).expect("empty deny"),
+            ["read", "bash", "edit", "write"]
+        );
     }
 }

@@ -55,9 +55,9 @@ sprints:
     updated: "2026-12-10T05:58:51+00:00"
   - id: SPRINT-0010
     title: Config-first permissions for the agent CLI
-    status: planned
+    status: done
     created: "2026-12-10T17:40:53+00:00"
-    updated: "2026-12-10T17:40:53+00:00"
+    updated: "2026-12-10T20:27:33+00:00"
   - id: SPRINT-0011
     title: A compiled sprint planner with Scope
     status: done

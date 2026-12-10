@@ -29,9 +29,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::agy::{
-    Agy, AgyConfig, Checkpoint as AgyCheckpoint, Permissions as AgyPermissions, Turn as AgyTurn,
-};
+use crate::agy::{Agy, AgyConfig, Checkpoint as AgyCheckpoint, Turn as AgyTurn};
 use crate::app_server::{
     AppServer, AppServerConfig, Checkpoint as AppServerCheckpoint, Client as AppServerClient,
     SteerSlot, ThreadError as AppServerThreadError, Turn as AppServerTurn,
@@ -40,57 +38,10 @@ use crate::claude::{Checkpoint as ClaudeCheckpoint, Claude, ClaudeConfig, Turn a
 use crate::codex_exec::{CodexConfig, CodexExec, NativeSession, cancelled_before_dispatch};
 use crate::durable;
 use crate::pi::{self, Pi};
+use crate::policy::{Access, RouteInput, ToolFilter, TurnPolicy, qualify_route};
 use crate::router::Router;
-use crate::selection::{Policy, Selection};
+use crate::selection::Selection;
 use crate::turn::{CancelToken, Event, OutputSchema, TurnError, TurnResult, Usage};
-
-/// The run mode that permits workspace changes.
-pub const MODE_RUN: &str = "run";
-/// The inspection mode that prevents writes.
-pub const MODE_PLAN: &str = "plan";
-
-/// The prefix Go adds to plan-mode prompts.
-pub const PLAN_PREFIX: &str = "Plan mode: inspect the project if needed and return a plan. Leave implementation for a later turn.\n\n";
-
-/// Legacy permission values as Go records them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolicyRecord {
-    /// Codex's native sandbox mode.
-    #[serde(rename = "CodexSandbox")]
-    pub codex_sandbox: String,
-    /// Claude's native permission mode.
-    #[serde(rename = "ClaudeMode")]
-    pub claude_mode: String,
-    /// The Pi tool selection.
-    #[serde(rename = "PiTools")]
-    pub pi_tools: String,
-    /// Antigravity's native mode.
-    #[serde(rename = "AgyMode")]
-    pub agy_mode: String,
-    /// Whether Claude is restricted to text responses.
-    #[serde(rename = "ClaudeTextOnly")]
-    pub claude_text_only: bool,
-    /// Whether Antigravity sandboxing is enabled.
-    #[serde(rename = "AgySandbox")]
-    pub agy_sandbox: bool,
-    /// Whether Antigravity skips tool approval.
-    #[serde(rename = "AgySkip")]
-    pub agy_skip: bool,
-}
-
-impl From<&Policy> for PolicyRecord {
-    fn from(p: &Policy) -> Self {
-        Self {
-            codex_sandbox: p.codex_sandbox.clone(),
-            claude_mode: p.claude_permission.clone(),
-            pi_tools: p.pi_tools.clone(),
-            agy_mode: p.agy_mode.clone(),
-            claude_text_only: p.claude_text_only,
-            agy_sandbox: p.agy_sandbox,
-            agy_skip: p.agy_skip_tool_approval,
-        }
-    }
-}
 
 fn is_pi_record(record: &SessionRecord) -> bool {
     record.provider == "pi" && matches!(record.transport.as_str(), "" | "pi")
@@ -100,7 +51,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// A session's retained metadata, Go's `session.json`.
+/// A session's retained metadata, `session.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     /// The harness session ID.
@@ -118,27 +69,28 @@ pub struct SessionRecord {
     /// The working directory retained across turns.
     #[serde(rename = "Workdir")]
     pub workdir: String,
-    /// The retained native permission settings.
-    #[serde(rename = "Policy")]
-    pub policy: PolicyRecord,
-    /// The selected native transport, empty in legacy records.
+    /// The selected native transport, empty in older records.
     #[serde(
         rename = "Transport",
         default,
         skip_serializing_if = "String::is_empty"
     )]
     pub transport: String,
-    /// The last confirmed common mode; empty for legacy permissions or
-    /// before the first confirmed turn.
-    #[serde(rename = "Mode", default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
-    /// The requested mode for a turn whose outcome is pending.
+    /// The last confirmed turn policy (`access` and `tools`). Absent before
+    /// the first confirmed turn or in older pre-policy records.
     #[serde(
-        rename = "PendingMode",
+        rename = "TurnPolicy",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "Option::is_none"
     )]
-    pub pending_mode: String,
+    pub policy: Option<TurnPolicy>,
+    /// The requested turn policy for a turn whose outcome is pending.
+    #[serde(
+        rename = "PendingPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_policy: Option<TurnPolicy>,
     /// A Pi router, retained as written.
     #[serde(rename = "Router", default, skip_serializing_if = "Option::is_none")]
     pub router: Option<Box<RawValue>>,
@@ -174,7 +126,7 @@ pub struct ResultRecord {
     pub usage: Option<BTreeMap<String, Usage>>,
 }
 
-/// One run's durable record, Go's `run.json`.
+/// One run's durable record, `run.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     /// The harness session ID that owns this run.
@@ -183,9 +135,13 @@ pub struct RunRecord {
     /// The submitted prompt.
     #[serde(rename = "Prompt")]
     pub prompt: String,
-    /// The requested common mode, empty for legacy permissions.
-    #[serde(rename = "Mode", default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
+    /// The requested turn policy (`access` and `tools`).
+    #[serde(
+        rename = "TurnPolicy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub policy: Option<TurnPolicy>,
     /// The requested output schema, if supplied.
     #[serde(rename = "Schema", default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Box<RawValue>>,
@@ -270,7 +226,8 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 /// Overrides given when continuing a session. Each must agree with the
-/// retained selection, except `mode`, which selects the next turn's mode.
+/// retained selection, except `access`, which selects the next turn's
+/// filesystem access.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeRequest {
     /// A provider that must match the saved one.
@@ -281,8 +238,8 @@ pub struct ResumeRequest {
     pub effort: Option<String>,
     /// A workspace that must resolve to the saved one.
     pub workdir: Option<PathBuf>,
-    /// `run` or `plan` for this turn and, once confirmed, later turns.
-    pub mode: Option<String>,
+    /// Filesystem access for this turn and, once confirmed, later turns.
+    pub access: Option<Access>,
 }
 
 /// Progress reported during a turn.
@@ -387,7 +344,12 @@ impl Store {
         self.root.join("sessions").join(id)
     }
 
-    fn adapter(&self, record: &SessionRecord, mode: &str) -> Result<Adapter, SessionError> {
+    fn adapter(
+        &self,
+        record: &SessionRecord,
+        policy: &TurnPolicy,
+        closing: bool,
+    ) -> Result<Adapter, SessionError> {
         let transport = if record.transport.is_empty() {
             record.provider.as_str()
         } else {
@@ -401,23 +363,28 @@ impl Store {
                 .transpose()
                 .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?
                 .unwrap_or_else(Router::diffusion);
-            return pi_adapter(record, mode, router).map(Adapter::Pi);
+            return pi_adapter(record, policy, router).map(Adapter::Pi);
         }
         if transport == "claude" {
-            if record.provider != "claude" || !record.harness_args.is_empty() {
+            if record.provider != "claude" {
                 return Err(SessionError::new(
                     SessionErrorKind::Conflict,
                     "retained selection conflicts with the Claude transport",
                 ));
             }
-            return Claude::new(
-                self.claude.clone(),
-                mode,
-                &record.policy.claude_mode,
-                record.policy.claude_text_only,
-            )
-            .map(Adapter::Claude)
-            .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
+            let effective_args = if closing {
+                Vec::new()
+            } else {
+                record.harness_args.clone()
+            };
+            let effective_policy = if closing {
+                TurnPolicy::default()
+            } else {
+                policy.clone()
+            };
+            return Claude::new(self.claude.clone(), &effective_policy, effective_args)
+                .map(Adapter::Claude)
+                .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
         }
         if transport == "agy" {
             if record.provider != "agy" {
@@ -426,39 +393,35 @@ impl Store {
                     "retained selection conflicts with the Antigravity transport",
                 ));
             }
-            let permissions = AgyPermissions {
-                mode: record.policy.agy_mode.clone(),
-                sandbox: record.policy.agy_sandbox,
-                skip_tool_approval: record.policy.agy_skip,
+            let effective_policy = if closing {
+                TurnPolicy::default()
+            } else {
+                policy.clone()
             };
-            return Agy::new(self.agy.clone(), mode, permissions, &record.harness_args)
+            let effective_args: &[String] = if closing { &[] } else { &record.harness_args };
+            return Agy::new(self.agy.clone(), &effective_policy, effective_args)
                 .map(Adapter::Agy)
                 .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
         }
         if matches!(transport, "codex-app-server" | "codex") {
-            // Go Codex records with an empty or legacy transport use the
-            // shared daemon, as do explicit and legacy-flag selections.
             if !matches!(record.provider.as_str(), "codex" | "codex-app-server")
-                || !record.harness_args.is_empty()
+                || (!closing && !record.harness_args.is_empty())
             {
                 return Err(SessionError::new(
                     SessionErrorKind::Conflict,
                     "retained selection conflicts with the Codex app-server transport",
                 ));
             }
-            return AppServer::new(
+            return Ok(Adapter::AppServer(AppServer::new(
                 Arc::clone(&self.app_server),
-                mode,
-                &record.policy.codex_sandbox,
-            )
-            .map(Adapter::AppServer)
-            .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e));
+                policy.access,
+            )));
         }
         if transport != "codex-exec" {
             return Err(SessionError::new(
                 SessionErrorKind::Unsupported,
                 format!(
-                    "{} sessions cannot run in this build; only direct Codex execution (--provider codex), the Codex app-server (--provider codex-app-server), Claude Code (--provider claude) and Antigravity (--provider agy) are available",
+                    "{} sessions cannot run in this build; only direct Codex execution (--provider codex), the Codex app-server (--provider codex-app-server), Claude Code (--provider claude), Antigravity (--provider agy), and embedded Pi (--provider pi) are available",
                     crate::go_quote(transport)
                 ),
             ));
@@ -469,13 +432,15 @@ impl Store {
                 "retained provider does not match the Codex exec transport",
             ));
         }
-        CodexExec::new(
-            mode == MODE_PLAN,
-            record.harness_args.clone(),
-            self.codex.clone(),
-        )
-        .map(Adapter::Codex)
-        .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e))
+        let effective_args = if closing {
+            Vec::new()
+        } else {
+            record.harness_args.clone()
+        };
+        let effective_access = if closing { Access::Full } else { policy.access };
+        CodexExec::new(effective_access, effective_args, self.codex.clone())
+            .map(Adapter::Codex)
+            .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e))
     }
 
     fn lock(&self, dir: &Path) -> Result<File, SessionError> {
@@ -502,32 +467,34 @@ impl Store {
     }
 
     /// Creates a session for a fresh selection in `workdir`, owned by the
-    /// returned handle. Transports that cannot execute here are rejected
-    /// before any state is created.
+    /// returned handle. Rechecks route qualification at the public store
+    /// boundary before creating any session state.
     pub fn start(
         &self,
         selection: &Selection,
         workdir: &Path,
     ) -> Result<OpenSession, SessionError> {
-        let workdir = crate::selection::workspace(workdir)
-            .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?;
-        let workdir = workdir
+        let qualified = selection
+            .qualify_for(workdir)
+            .map_err(qualify_session_error)?;
+        let workdir = qualified
+            .workdir
             .to_str()
             .ok_or_else(|| {
                 SessionError::new(SessionErrorKind::Invalid, "workspace path is not UTF-8")
             })?
             .to_owned();
         let id = durable::new_id("session_").map_err(SessionError::io)?;
-        let mut record = SessionRecord {
+        let turn_policy = selection.policy.clone();
+        let record = SessionRecord {
             id: id.clone(),
             provider: selection.provider.clone(),
             model: selection.model.clone(),
             effort: selection.effort.clone(),
             workdir,
-            policy: PolicyRecord::from(&selection.policy),
             transport: selection.transport.clone(),
-            mode: selection.mode.clone(),
-            pending_mode: String::new(),
+            policy: None,
+            pending_policy: None,
             router: selection
                 .router
                 .as_ref()
@@ -540,18 +507,17 @@ impl Store {
             closed: false,
             release_unconfirmed: false,
         };
-        let adapter = self.adapter(&record, &record.mode)?;
+        let adapter = self.adapter(&record, &turn_policy, false)?;
         let dir = self.session_dir(&id);
         durable::create_private_dir_all(&self.root.join("sessions")).map_err(SessionError::io)?;
         durable::create_private_dir(&dir).map_err(SessionError::io)?;
         let lock = self.lock(&dir)?;
-        let initial = std::mem::take(&mut record.mode);
         durable::write(&dir.join("session.json"), &record).map_err(SessionError::io)?;
-        record.pending_mode = initial;
         Ok(OpenSession {
             store: self.clone(),
             dir,
             record,
+            turn_policy,
             lock,
             native: None,
             steering: Steering::for_adapter(&adapter),
@@ -645,7 +611,7 @@ impl Store {
         }
         let workspace = crate::selection::workspace(Path::new(&record.workdir))
             .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?;
-        let mode = mode_for_turn(&record, req.mode.as_deref())?;
+        let turn_policy = policy_for_turn(&record, req.access)?;
         let (adapter, native) = if is_pi_record(&record) {
             if workspace != Path::new(&record.workdir) {
                 return Err(SessionError::new(
@@ -654,11 +620,51 @@ impl Store {
                 ));
             }
             let retained = pi::Retained::load(&dir, &record)?;
-            let adapter = pi_adapter(&record, &mode, retained.checkpoint.router())?;
+            let router = retained.checkpoint.router();
+            qualify_route(&RouteInput {
+                provider: &record.provider,
+                transport: "pi",
+                model: &record.model,
+                effort: &record.effort,
+                router: Some(&router),
+                workdir: &workspace,
+                policy: &turn_policy,
+                harness_args: &record.harness_args,
+                role: "",
+                access_source: if req.access.is_some() { "--access" } else { "" },
+                tools_source: "",
+                effort_source: "",
+                config_path: None,
+            })
+            .map_err(qualify_session_error)?;
+            let adapter = pi_adapter(&record, &turn_policy, router)?;
             retained.checkpoint.validate_policy(&adapter)?;
             (Adapter::Pi(adapter), Native::Pi(Box::new(retained)))
         } else {
-            let adapter = self.adapter(&record, &mode)?;
+            let adapter = self.adapter(&record, &turn_policy, false)?;
+            let (norm_provider, norm_transport) = match adapter {
+                Adapter::Codex(_) => ("codex", "codex-exec"),
+                Adapter::AppServer(_) => ("codex-app-server", "codex-app-server"),
+                Adapter::Claude(_) => ("claude", "claude"),
+                Adapter::Agy(_) => ("agy", "agy"),
+                Adapter::Pi(_) => ("pi", "pi"),
+            };
+            qualify_route(&RouteInput {
+                provider: norm_provider,
+                transport: norm_transport,
+                model: &record.model,
+                effort: &record.effort,
+                router: None,
+                workdir: &workspace,
+                policy: &turn_policy,
+                harness_args: &record.harness_args,
+                role: "",
+                access_source: if req.access.is_some() { "--access" } else { "" },
+                tools_source: "",
+                effort_source: "",
+                config_path: None,
+            })
+            .map_err(qualify_session_error)?;
             let native = adapter.load_native(&dir, &record, false)?.ok_or_else(|| {
                 SessionError::new(
                     SessionErrorKind::Invalid,
@@ -667,11 +673,12 @@ impl Store {
             })?;
             (adapter, native)
         };
-        record.pending_mode = mode;
+        let _ = &mut record;
         Ok(OpenSession {
             store: self.clone(),
             dir,
             record,
+            turn_policy,
             lock,
             native: Some(native),
             steering: Steering::for_adapter(&adapter),
@@ -688,14 +695,13 @@ impl Store {
         if let (Adapter::Pi(adapter), Some(Native::Pi(saved))) = (&parent.adapter, &parent.native) {
             let mut record = parent.record.clone();
             record.id = durable::new_id("session_").map_err(SessionError::io)?;
+            record.pending_policy = None;
             let dir = self.session_dir(&record.id);
             durable::create_private_dir(&dir).map_err(SessionError::io)?;
             let publish = || -> Result<_, SessionError> {
                 let lock = self.lock(&dir)?;
                 let native = saved.fork(&dir, adapter)?;
-                let mut disk = record.clone();
-                disk.pending_mode.clear();
-                durable::write(&dir.join("session.json"), &disk).map_err(SessionError::io)?;
+                durable::write(&dir.join("session.json"), &record).map_err(SessionError::io)?;
                 Ok((lock, native))
             };
             let (lock, native) = match publish() {
@@ -713,6 +719,7 @@ impl Store {
                 store: self.clone(),
                 dir,
                 record,
+                turn_policy: parent.turn_policy,
                 lock,
                 native: Some(Native::Pi(Box::new(native))),
                 steering: Steering::for_adapter(&parent.adapter),
@@ -721,10 +728,6 @@ impl Store {
             });
         }
         if let Adapter::Agy(_) = parent.adapter {
-            // agy exposes no fork in print mode or another headless
-            // transport, and two sessions must not alias one conversation.
-            // Nothing inherited this lease for native work. Release it
-            // even if a concurrent spawn temporarily duplicated the fd.
             let _ = parent.lock.unlock();
             return Err(SessionError::new(
                 SessionErrorKind::Unsupported,
@@ -736,15 +739,13 @@ impl Store {
         {
             let mut record = parent.record.clone();
             record.id = durable::new_id("session_").map_err(SessionError::io)?;
+            record.pending_policy = None;
             let dir = self.session_dir(&record.id);
             durable::create_private_dir(&dir).map_err(SessionError::io)?;
             let lock = self.lock(&dir)?;
             let native_path = dir.join("native.json");
             let meta = dir.join("session.json");
             let mut disk = record.clone();
-            disk.pending_mode.clear();
-            // If allocation outlives this call, the branch remains
-            // addressable for close and cannot be resumed as a new thread.
             disk.closing = true;
             durable::write(&meta, &disk).map_err(SessionError::io)?;
             let mut allocated = None;
@@ -787,6 +788,7 @@ impl Store {
                 store: self.clone(),
                 dir,
                 record,
+                turn_policy: parent.turn_policy,
                 lock,
                 native: Some(Native::AppServer(native)),
                 steering: Steering::for_adapter(&parent.adapter),
@@ -810,6 +812,7 @@ impl Store {
         }
         let mut record = parent.record.clone();
         record.id = durable::new_id("session_").map_err(SessionError::io)?;
+        record.pending_policy = None;
         let native = adapter
             .create(
                 &record.model,
@@ -822,13 +825,12 @@ impl Store {
         durable::create_private_dir(&dir).map_err(SessionError::io)?;
         let lock = self.lock(&dir)?;
         durable::write(&dir.join("native.json"), &native).map_err(SessionError::io)?;
-        let mut disk = record.clone();
-        disk.pending_mode.clear();
-        durable::write(&dir.join("session.json"), &disk).map_err(SessionError::io)?;
+        durable::write(&dir.join("session.json"), &record).map_err(SessionError::io)?;
         Ok(OpenSession {
             store: self.clone(),
             dir,
             record,
+            turn_policy: parent.turn_policy,
             lock,
             native: Some(Native::Claude(native)),
             steering: Steering::for_adapter(&parent.adapter),
@@ -849,16 +851,14 @@ impl Store {
                 release_unconfirmed: record.release_unconfirmed,
             });
         }
-        // A pending first Antigravity turn has no confirmed mode yet.
-        // Native arguments are only admitted in common run mode.
-        let mode = if record.provider == "agy"
-            && record.mode.is_empty()
-            && !record.harness_args.is_empty()
-        {
-            MODE_RUN
-        } else {
-            &record.mode
-        };
+        let close_policy = record
+            .policy
+            .clone()
+            .or_else(|| record.pending_policy.clone())
+            .unwrap_or(TurnPolicy {
+                access: Access::ReadOnly,
+                tools: ToolFilter::Inherit,
+            });
         let pi = is_pi_record(&record);
         let pi_checkpoint = if pi {
             pi::Checkpoint::read(&dir, &record)?
@@ -868,7 +868,7 @@ impl Store {
         let (adapter, native) = if pi {
             (None, None)
         } else {
-            let adapter = self.adapter(&record, mode)?;
+            let adapter = self.adapter(&record, &close_policy, true)?;
             let native = adapter.load_native(&dir, &record, true)?;
             (Some(adapter), native)
         };
@@ -1034,14 +1034,18 @@ impl Adapter {
     }
 }
 
-fn pi_adapter(record: &SessionRecord, mode: &str, router: Router) -> Result<Pi, SessionError> {
-    if !is_pi_record(record) || !record.harness_args.is_empty() || !record.effort.is_empty() {
+fn pi_adapter(
+    record: &SessionRecord,
+    policy: &TurnPolicy,
+    router: Router,
+) -> Result<Pi, SessionError> {
+    if !is_pi_record(record) || !record.harness_args.is_empty() {
         return Err(SessionError::new(
             SessionErrorKind::Conflict,
             "retained selection conflicts with the Pi transport",
         ));
     }
-    Pi::new(router, mode, &record.policy.pi_tools)
+    Pi::new(router, policy, &record.effort)
         .map_err(|error| SessionError::new(SessionErrorKind::Invalid, error))
 }
 
@@ -1122,33 +1126,30 @@ impl Steering {
     }
 }
 
-/// The mode for a resumed turn, as Go's `modeForTurn` chooses it.
-fn mode_for_turn(record: &SessionRecord, mode: Option<&str>) -> Result<String, SessionError> {
-    let Some(mode) = mode else {
-        return Ok(record.mode.clone());
+/// Computes the policy for a resumed or forked turn from the last confirmed
+/// policy and an optional `--access` override. Refuses older or unconfirmed
+/// records whose authority cannot be established.
+fn policy_for_turn(
+    record: &SessionRecord,
+    access: Option<Access>,
+) -> Result<TurnPolicy, SessionError> {
+    let Some(confirmed) = record.policy.clone() else {
+        return Err(SessionError::new(
+            SessionErrorKind::Invalid,
+            "session record has no confirmed access policy; start a new session",
+        ));
     };
-    if mode != MODE_RUN && mode != MODE_PLAN {
+    let next_access = access.unwrap_or(confirmed.access);
+    if next_access != Access::Full && !record.harness_args.is_empty() {
         return Err(SessionError::new(
             SessionErrorKind::Invalid,
-            format!(
-                "invalid --mode {} (choose run or plan)",
-                crate::go_quote(mode)
-            ),
+            "this session has --harness-args; start a new session to change access from full",
         ));
     }
-    if record.mode.is_empty() {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            "this session uses retained legacy permissions; start a new session to select a mode",
-        ));
-    }
-    if mode == MODE_PLAN && !record.harness_args.is_empty() {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            "this session has --harness-args; start a new session to use plan mode",
-        ));
-    }
-    Ok(mode.to_owned())
+    Ok(TurnPolicy {
+        access: next_access,
+        tools: confirmed.tools,
+    })
 }
 
 /// Removes insignificant whitespace from valid JSON text, as Go does when
@@ -1187,6 +1188,7 @@ pub struct OpenSession {
     store: Store,
     dir: PathBuf,
     record: SessionRecord,
+    turn_policy: TurnPolicy,
     lock: File,
     native: Option<Native>,
     adapter: Adapter,
@@ -1210,9 +1212,9 @@ impl OpenSession {
         &self.record
     }
 
-    /// The mode the next turn runs in.
-    pub fn turn_mode(&self) -> &str {
-        &self.record.pending_mode
+    /// The policy the next turn runs under.
+    pub fn turn_policy(&self) -> &TurnPolicy {
+        &self.turn_policy
     }
 
     /// A handle for steering this session while its next turn runs.
@@ -1293,7 +1295,7 @@ impl OpenSession {
         let mut record = RunRecord {
             session: self.record.id.clone(),
             prompt: prompt.to_owned(),
-            mode: self.record.pending_mode.clone(),
+            policy: Some(self.turn_policy.clone()),
             schema: schema.and_then(|s| go_raw(s.source())),
             started: durable::now(),
             finished: None,
@@ -1319,6 +1321,7 @@ impl OpenSession {
                     return Err(cancelled_before_dispatch());
                 }
                 self.record.pending_run.clone_from(&run_id);
+                self.record.pending_policy = Some(self.turn_policy.clone());
                 durable::write(&meta, &self.record)
                     .map_err(|e| TurnError::Failed(e.to_string()))?;
                 entered_execution = true;
@@ -1376,16 +1379,21 @@ impl OpenSession {
         if let Err(e) = durable::write(&run_path, &record) {
             result = Err(join(result, e.to_string()));
         } else if usable {
+            let prev_policy = self.record.policy.clone();
+            let pending = std::mem::take(&mut self.record.pending_run);
+            let pending_policy = self.record.pending_policy.take();
             if completed || settled_prefix {
-                self.record.mode = self.record.pending_mode.clone();
+                self.record.policy = pending_policy
+                    .clone()
+                    .or_else(|| Some(self.turn_policy.clone()));
             }
             // Fresh, definite failures never allocated a native thread, except
             // a Pi history that already settled a confirmed effect.
             self.record.closed = fresh && !completed && !settled_prefix;
-            let pending = std::mem::take(&mut self.record.pending_run);
-            self.record.pending_mode.clear();
             if let Err(e) = durable::write(&meta, &self.record) {
+                self.record.policy = prev_policy;
                 self.record.pending_run = pending;
+                self.record.pending_policy = pending_policy;
                 result = Err(join(result, e.to_string()));
             }
         }
@@ -1411,7 +1419,7 @@ impl OpenSession {
         let resumable = self.native.is_some();
         if !resumable {
             self.record.closed = true;
-            self.record.pending_mode.clear();
+            self.record.pending_policy = None;
             if let Err(e) = durable::write(&self.dir.join("session.json"), &self.record) {
                 error = join(Err(error), e.to_string());
             }
@@ -1442,11 +1450,7 @@ impl OpenSession {
             .mode_private()
             .open(run_dir.join("events.jsonl"))
             .map_err(|e| TurnError::Failed(e.to_string()))?;
-        let prompt = if record.mode == MODE_PLAN {
-            format!("{PLAN_PREFIX}{}", record.prompt)
-        } else {
-            record.prompt.clone()
-        };
+        let prompt = record.prompt.clone();
         let mut on_event = |e: &Event| {
             let mut line = e.to_go_json();
             line.push('\n');
@@ -1624,6 +1628,7 @@ impl OpenSession {
                     AgyTurn {
                         prompt: &prompt,
                         schema,
+                        session_dir: &self.dir,
                         deadline: self.deadline,
                         checkpoint: &mut checkpoint,
                         observe: &mut on_event,
@@ -1649,6 +1654,24 @@ impl OpenSession {
         }
         result
     }
+}
+
+/// Maps route qualification errors onto [`SessionErrorKind::Unsupported`] when
+/// a route lacks the requested capability, or [`SessionErrorKind::Invalid`] for
+/// malformed inputs or workspaces.
+fn qualify_session_error(error: crate::selection::SelectionError) -> SessionError {
+    let message = error.to_string();
+    let kind = if message.contains("does not support")
+        || message.contains("is not supported")
+        || message.contains("is unsupported")
+        || message.contains("not yet qualified")
+        || message.contains("cannot selectively allow")
+    {
+        SessionErrorKind::Unsupported
+    } else {
+        SessionErrorKind::Invalid
+    };
+    SessionError::new(kind, message)
 }
 
 /// Final persistence happens after process cleanup. A failed checkpoint
@@ -1713,17 +1736,41 @@ mod tests {
     }
 
     #[test]
-    fn chooses_resumed_modes_like_go() {
-        let mut record: SessionRecord = serde_json::from_str(
+    fn chooses_resumed_policy_and_rejects_legacy_records() {
+        let old: SessionRecord = serde_json::from_str(
             r#"{"ID":"session_00000000000000000000000000000000","Provider":"codex","Model":"m","Effort":"","Workdir":"/w","Policy":{"CodexSandbox":"read-only","ClaudeMode":"default","PiTools":"none","AgyMode":"","ClaudeTextOnly":false,"AgySandbox":false,"AgySkip":false},"Transport":"codex-exec","Mode":"plan","PendingRun":"","Closing":false,"Closed":false}"#,
         )
-        .expect("Go record");
-        assert_eq!(mode_for_turn(&record, None).expect("kept"), "plan");
-        assert_eq!(mode_for_turn(&record, Some("run")).expect("run"), "run");
-        assert!(mode_for_turn(&record, Some("x")).is_err());
-        record.harness_args = vec!["--x".into()];
-        assert!(mode_for_turn(&record, Some("plan")).is_err());
-        record.mode.clear();
-        assert!(mode_for_turn(&record, Some("run")).is_err());
+        .expect("old record deserializes for close");
+        assert!(old.policy.is_none());
+        assert!(policy_for_turn(&old, None).is_err());
+        assert!(policy_for_turn(&old, Some(Access::ReadOnly)).is_err());
+
+        let mut record: SessionRecord = serde_json::from_str(
+            r#"{"ID":"session_00000000000000000000000000000000","Provider":"codex","Model":"m","Effort":"","Workdir":"/w","Transport":"codex-exec","TurnPolicy":{"access":"read-only","tools":{"mode":"inherit"}},"PendingRun":"","Closing":false,"Closed":false}"#,
+        )
+        .expect("new record");
+        assert_eq!(
+            policy_for_turn(&record, None).expect("kept"),
+            TurnPolicy {
+                access: Access::ReadOnly,
+                tools: ToolFilter::Inherit,
+            }
+        );
+        assert_eq!(
+            policy_for_turn(&record, Some(Access::Workspace))
+                .expect("override")
+                .access,
+            Access::Workspace
+        );
+        record.harness_args = vec!["--profile=review".into()];
+        record.policy = Some(TurnPolicy {
+            access: Access::Full,
+            tools: ToolFilter::Inherit,
+        });
+        assert!(policy_for_turn(&record, Some(Access::ReadOnly)).is_err());
+        assert_eq!(
+            policy_for_turn(&record, None).expect("kept full").access,
+            Access::Full
+        );
     }
 }

@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agent_harness::codex_exec::CodexConfig;
+use agent_harness::policy::Access;
 use agent_harness::selection::{Request, Selection};
-use agent_harness::session::{
-    MODE_PLAN, PLAN_PREFIX, ResumeRequest, RunRecord, SessionErrorKind, SessionRecord, Store,
-};
+use agent_harness::session::{ResumeRequest, RunRecord, SessionErrorKind, SessionRecord, Store};
 use agent_harness::turn::TurnError;
 use agent_harness::workflow::{Route, Scope, TurnCapture, WorkflowErrorKind};
 use schemars::JsonSchema;
@@ -128,7 +127,7 @@ impl Lab {
         let req = Request {
             provider: "codex".into(),
             model: "gpt-test".into(),
-            mode: Some(MODE_PLAN.into()),
+            access: Some(Access::ReadOnly.to_string()),
             ..Request::default()
         };
         agent_harness::fresh_selection(&self.root.join("home"), &req, "shell").expect("select")
@@ -190,7 +189,7 @@ struct Review {
 }
 
 #[test]
-fn plan_mode_run_prompt_closes_session_and_captures_turn() {
+fn read_only_run_prompt_closes_session_and_captures_turn() {
     let lab = Lab::new();
     lab.set_answer_text("ok");
     let captures: Arc<Mutex<Vec<TurnCapture>>> = Arc::new(Mutex::new(Vec::new()));
@@ -209,7 +208,7 @@ fn plan_mode_run_prompt_closes_session_and_captures_turn() {
     let calls = lab.calls();
     assert!(
         calls.contains("--sandbox read-only"),
-        "expected plan mode read-only sandbox in calls: {calls}"
+        "expected read-only sandbox in calls: {calls}"
     );
     assert!(
         !calls.contains("--output-schema"),
@@ -217,7 +216,7 @@ fn plan_mode_run_prompt_closes_session_and_captures_turn() {
     );
 
     let submitted = fs::read_to_string(lab.codex_home().join("prompt-1.txt")).expect("prompt");
-    assert_eq!(submitted, format!("{PLAN_PREFIX}Reply with exactly ok."));
+    assert_eq!(submitted, "Reply with exactly ok.");
 
     let captured = captures.lock().expect("lock");
     assert_eq!(captured.len(), 1);
@@ -227,7 +226,7 @@ fn plan_mode_run_prompt_closes_session_and_captures_turn() {
     assert_eq!(cap.provider, "codex");
     assert_eq!(cap.transport, "codex-exec");
     assert_eq!(cap.model, "gpt-test");
-    assert_eq!(cap.mode, MODE_PLAN);
+    assert_eq!(cap.access, Access::ReadOnly);
     assert_eq!(cap.prompt, "Reply with exactly ok.");
     assert!(cap.schema.is_none());
     assert!(cap.error.is_none());
@@ -245,7 +244,7 @@ fn plan_mode_run_prompt_closes_session_and_captures_turn() {
 
     let run = lab.read_run(cap.run_dir.as_deref().expect("run dir"));
     assert_eq!(run.prompt, "Reply with exactly ok.");
-    assert_eq!(run.mode, MODE_PLAN);
+    assert_eq!(run.policy.expect("run policy").access, Access::ReadOnly);
     assert!(run.schema.is_none());
 }
 
@@ -580,18 +579,9 @@ fn parallel_child_scopes_isolate_peer_drafts_and_run_fresh_sessions() {
 }
 
 #[test]
-fn invalid_mode_and_plan_harness_args_rejected_before_session_creation() {
+fn read_only_harness_args_rejected_before_session_creation() {
     let lab = Lab::new();
     let store = lab.store();
-
-    let bad_mode_scope = Scope::new(store.clone(), lab.work()).with_mode("bogus");
-    let err = bad_mode_scope
-        .run_prompt(&lab.route("bad"), "hello")
-        .expect_err("bogus mode rejected");
-    assert!(
-        matches!(err.kind(), WorkflowErrorKind::Selection { .. }),
-        "{err:?}"
-    );
 
     let mut sel_with_args = lab.selection();
     sel_with_args.harness_args = vec!["--extra".to_owned()];
@@ -599,7 +589,7 @@ fn invalid_mode_and_plan_harness_args_rejected_before_session_creation() {
     let plan_scope = Scope::new(store, lab.work());
     let err = plan_scope
         .run_prompt(&route_with_args, "hello")
-        .expect_err("harness_args rejected in plan mode");
+        .expect_err("harness_args rejected in read-only access");
     assert!(
         matches!(err.kind(), WorkflowErrorKind::Selection { .. }),
         "{err:?}"

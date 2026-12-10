@@ -235,7 +235,7 @@ fn fresh_resume_plan_schema_and_close() {
     assert!(!env.contains(&"PLANTED_SECRET") && !env.contains(&"GEMINI_API_KEY"));
 
     // A resume from another directory keeps the retained workspace and
-    // conversation; the plan prompt and schema reach the native turn.
+    // conversation; read-only access and schema reach the native turn.
     let schema =
         r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#;
     let plan = lab
@@ -244,8 +244,8 @@ fn fresh_resume_plan_schema_and_close() {
             &[
                 "--resume",
                 &id,
-                "--mode",
-                "plan",
+                "--access",
+                "read-only",
                 "--output-schema",
                 schema,
                 "recall",
@@ -262,7 +262,16 @@ fn fresh_resume_plan_schema_and_close() {
     let args = argv(call);
     assert!(!args.contains(&"--new-project".to_owned()));
     assert!(args.contains(&"--json-schema".to_owned()));
-    assert!(call["tools"].as_str().expect("tools").contains("finish"));
+    assert!(
+        call["tools"].is_null(),
+        "AGY preserves native configured inventory instead of hard-coding --agent"
+    );
+    assert!(
+        call["reviewSnapshot"]
+            .as_str()
+            .is_some_and(|s| s.contains("Local Git review snapshot")),
+        "{call}"
+    );
     let events = lab.events();
     let finish = events
         .iter()
@@ -304,8 +313,8 @@ fn owned_selectors_and_fork_are_rejected_before_any_state() {
         "agy",
         "--model",
         "gemini-test",
-        "--mode",
-        "plan",
+        "--access",
+        "read-only",
         "--harness-args",
         "--sandbox",
         "x",
@@ -402,8 +411,9 @@ fn close_is_idempotent_for_a_pending_first_turn_with_native_args() {
     let (out, id) = lab.start(&["--harness-args=--sandbox"], "NO_RESULT");
     assert!(!out.status.success());
     let before = lab.session(&id);
-    assert!(before["Mode"].is_null());
-    assert_eq!(before["PendingMode"], "run");
+    assert!(before["TurnPolicy"].is_null());
+    assert_eq!(before["PendingPolicy"]["access"], "full");
+    assert_eq!(before["PendingPolicy"]["tools"]["mode"], "inherit");
     assert!(
         before["PendingRun"]
             .as_str()

@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader};
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -70,6 +71,7 @@ impl Steering {
 pub(crate) struct Turn<'a> {
     pub(crate) prompt: &'a str,
     pub(crate) schema: Option<&'a OutputSchema>,
+    pub(crate) session_dir: &'a Path,
     pub(crate) deadline: Option<Instant>,
     pub(crate) checkpoint: &'a mut dyn FnMut(&Checkpoint) -> io::Result<()>,
     pub(crate) observe: &'a mut dyn FnMut(&Event) -> Result<(), String>,
@@ -175,13 +177,12 @@ impl Agy {
                 TurnError::Failed(reason)
             }))
         };
-        let agent = match self.agent_definition() {
-            Ok(agent) => agent,
+        let review_dir = match self.prepare_review_context(turn.session_dir, &s.workdir) {
+            Ok(dir) => dir,
             Err(e) => {
-                return before(format!("agy: configure {} mode: {e}", self.mode));
+                return before(format!("agy: configure {} access: {e}", self.access));
             }
         };
-        let name = agent.as_ref().map(|root| super::agent_name(root.path()));
         let mut cmd = self.command(
             &Invocation {
                 checkpoint: s,
@@ -189,10 +190,7 @@ impl Agy {
                 schema: turn.schema.map(OutputSchema::source),
                 deadline: turn.deadline,
             },
-            agent
-                .as_ref()
-                .zip(name.as_deref())
-                .map(|(root, name)| (root.path(), name)),
+            review_dir.as_deref(),
         );
         cmd.stdin(Stdio::null());
         let pipes = output_pipes(&mut cmd)
@@ -237,7 +235,6 @@ impl Agy {
                 signalled: process.signalled(),
             }
         });
-        drop(agent);
         settle(s, ended, turn, continued)
     }
 }

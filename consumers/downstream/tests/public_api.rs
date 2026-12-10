@@ -4,16 +4,15 @@ use std::path::Path;
 
 use agent_harness::catalog;
 use agent_harness::config::{self, Created, UserConfig};
+use agent_harness::policy::{Access, ToolFilter};
 use agent_harness::router::Router;
-use agent_harness::selection::{self, PolicyFlag, Request};
-
-/// `agent --explain --role df-sprint-plan/claude` with the starter file,
-/// as recorded from the Go command in the CLI conformance table.
-const ROLE_EXPLANATION: &str = "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n";
+use agent_harness::selection::{self, Request};
+use serde_json::Value;
 
 #[test]
 fn loads_the_starter_and_resolves_like_the_cli() {
     let home = tempfile::tempdir().expect("tempdir");
+    let work = std::fs::canonicalize(home.path()).expect("canonical");
     let path = config::config_path(home.path());
     assert_eq!(
         config::create(&path).expect("create"),
@@ -22,10 +21,26 @@ fn loads_the_starter_and_resolves_like_the_cli() {
     assert_eq!(config::load(&path).expect("load"), UserConfig::starter());
     let request = Request {
         role: "df-sprint-plan/claude".into(),
+        workdir: Some(work.clone()),
         ..Request::default()
     };
     let selected = agent_harness::fresh_selection(home.path(), &request, "shell").expect("select");
-    assert_eq!(selected.explanation_json(), ROLE_EXPLANATION);
+    let explained: Value = serde_json::from_str(&selected.explanation_json()).expect("explain");
+    assert_eq!(explained["provider"], "claude");
+    assert_eq!(explained["transport"], "claude");
+    assert_eq!(explained["model"], "claude-fable-5-2");
+    assert_eq!(explained["effort"], "");
+    assert_eq!(
+        explained["source"],
+        r#"roles["df-sprint-plan/claude"].model"#
+    );
+    assert_eq!(explained["role"], "df-sprint-plan/claude");
+    assert_eq!(explained["caller"], "shell");
+    assert_eq!(explained["workdir"], work.display().to_string());
+    assert_eq!(explained["access"], "full");
+    assert_eq!(explained["accessSource"], "default");
+    assert_eq!(explained["tools"]["mode"], "inherit");
+    assert_eq!(explained["toolsSource"], "default");
 }
 
 #[test]
@@ -48,29 +63,28 @@ fn typed_selection_carries_dispatch_inputs() {
         (
             codex.transport.as_str(),
             codex.effort.as_str(),
-            codex.mode.as_str()
+            codex.policy.access,
+            &codex.policy.tools,
         ),
-        ("codex-exec", "high", "run")
+        ("codex-exec", "high", Access::Full, &ToolFilter::Inherit)
     );
     assert_eq!(codex.harness_args, ["--profile", "deep work"]);
+    codex.check_native().expect("native preflight");
 
-    let legacy = selection::resolve(
+    let claude = selection::resolve(
         &Request {
             provider: "claude".into(),
-            policy_flags: [PolicyFlag::ClaudeTextOnly].into(),
-            policy: selection::Policy {
-                claude_text_only: true,
-                ..selection::Policy::default()
-            },
+            access: Some(Access::ReadOnly.as_str().into()),
             ..Request::default()
         },
         &cfg,
         "shell",
         path,
     )
-    .expect("legacy");
-    assert!(legacy.policy.claude_text_only && legacy.mode.is_empty());
-    legacy.check_native().expect("native preflight");
+    .expect("claude read-only");
+    assert_eq!(claude.policy.access, Access::ReadOnly);
+    assert_eq!(claude.access_source, "--access");
+    claude.check_native().expect("claude read-only preflight");
 
     let pi = selection::resolve(
         &Request {

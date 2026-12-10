@@ -47,66 +47,6 @@ pub(crate) fn turn_id(reply: &Value) -> Result<String, String> {
     }
 }
 
-/// Go's `setCodingConfig`.
-pub(crate) fn coding_config(
-    live: &Live,
-    params: &mut Map<String, Value>,
-    deadline: Instant,
-    cancel: &CancelToken,
-) -> Result<(), String> {
-    let cwd = params.get("cwd").cloned().unwrap_or(Value::Null);
-    let effective = live
-        .conn
-        .call(
-            "config/read",
-            json!({"cwd": cwd}),
-            Lane::Normal,
-            deadline,
-            Some(cancel),
-        )
-        .map_err(|e| format!("codex: read coding configuration: {e}"))?;
-    let names = |key: &str| -> Result<Vec<String>, String> {
-        match effective.pointer(&format!("/config/{key}")) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Object(m)) => Ok(m.keys().cloned().collect()),
-            Some(_) => Err(format!(
-                "codex: decode coding configuration: config.{key} is not an object"
-            )),
-        }
-    };
-    let servers: Map<String, Value> = names("mcp_servers")?
-        .into_iter()
-        // Configuration validation requires a transport even when
-        // disabled. The placeholder copies no command or credential.
-        .map(|n| (n, json!({"command": "false", "enabled": false})))
-        .collect();
-    let plugins: Map<String, Value> = names("plugins")?
-        .into_iter()
-        .map(|n| (n, json!({"enabled": false})))
-        .collect();
-    params.insert(
-        "config".into(),
-        json!({
-            "agents.enabled": false,
-            "features.hooks": false,
-            "features.apps": false,
-            "features.plugins": false,
-            "features.browser_use": false,
-            "features.browser_use_external": false,
-            "features.in_app_browser": false,
-            "features.image_generation": false,
-            "features.multi_agent": false,
-            "features.multi_agent_v2": false,
-            "features.shell_tool": true,
-            "features.skill_mcp_dependency_install": false,
-            "web_search": "disabled",
-            "mcp_servers": servers,
-            "plugins": plugins,
-        }),
-    );
-    Ok(())
-}
-
 /// Why a thread call failed: before the daemon could have acted on it, or
 /// possibly after.
 #[derive(Debug)]
@@ -191,9 +131,6 @@ pub(crate) fn resubscribe(
     live.conn.register(id)?;
     let mut params = resume_params(id, &owned.workdir, owned.sandbox);
     params.insert("excludeTurns".into(), true.into());
-    if owned.common {
-        coding_config(live, &mut params, deadline, cancel)?;
-    }
     resume(live, id, params, deadline, cancel).map_err(|e| e.to_string())
 }
 

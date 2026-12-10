@@ -14,7 +14,144 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::policy::{Access, ToolFilter, TurnPolicy, validate_harness_args};
 use crate::turn::{CacheTokens, Tokens, Usage};
+
+/// Built-in Claude Code tools that mutate local files, run commands, manage
+/// worktrees/schedules, or spawn subagents; removed from the model-visible
+/// tool menu in read-only mode so user files remain read-only while read and
+/// configured research tools stay available.
+pub(crate) const READ_ONLY_DISALLOWED: &[&str] = &[
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Bash",
+    "Agent",
+    "Task",
+    "ExitPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+    "CronCreate",
+    "CronDelete",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+];
+
+/// Claude's native wildcard used internally to drop all MCP tools when
+/// implementing a built-in-only `--tools` allowlist. Never accepted from
+/// user-configured tool names.
+const INTERNAL_MCP_WILDCARD: &str = "mcp__*";
+
+/// Reports whether `name` is a single literal native Claude tool name
+/// (built-in or `mcp__<server>__<tool>`). Strings containing commas,
+/// whitespace, wildcards (`*`, `?`, `[`, `]`), permission-matcher syntax
+/// (`(`, `)`, `:`), or a leading `-` cannot match a real Claude tool name and
+/// must never be forwarded to `--tools` or `--disallowedTools`.
+fn is_exact_native_tool_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphanumeric() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Reports whether `name` can be forwarded literally to Claude's `--tools`
+/// built-in allowlist without activating its `"default"` keyword, MCP
+/// namespace, or multi-name/matcher syntax.
+fn is_exact_builtin_allow_name(name: &str) -> bool {
+    is_exact_native_tool_name(name)
+        && !name.starts_with("mcp__")
+        && !name.eq_ignore_ascii_case("default")
+}
+
+/// One entry emitted to Claude's `--disallowedTools` flag, distinguishing
+/// exact literal tool names from the internal `mcp__*` wildcard used only to
+/// implement a built-in-only allowlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DisallowedEntry {
+    Exact(String),
+    InternalAllMcp,
+}
+
+impl DisallowedEntry {
+    fn as_native_token(&self) -> &str {
+        match self {
+            Self::Exact(name) => name.as_str(),
+            Self::InternalAllMcp => INTERNAL_MCP_WILDCARD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeToolFlags {
+    /// `None` omits `--tools` (inherit); `Some(vec![])` emits `--tools=` (none);
+    /// `Some(names)` emits `--tools` with validated exact literal names.
+    tools: Option<Vec<String>>,
+    disallowed: Vec<DisallowedEntry>,
+}
+
+fn build_tool_flags(read_only: bool, filter: &ToolFilter) -> ClaudeToolFlags {
+    let mut disallowed: Vec<DisallowedEntry> = Vec::new();
+    let mut add_disallowed = |entry: DisallowedEntry| {
+        if !disallowed.contains(&entry) {
+            disallowed.push(entry);
+        }
+    };
+    if read_only {
+        for tool in READ_ONLY_DISALLOWED {
+            add_disallowed(DisallowedEntry::Exact((*tool).to_owned()));
+        }
+    }
+    let tools = match filter {
+        ToolFilter::Inherit => None,
+        ToolFilter::Deny(names) => {
+            for name in names {
+                if is_exact_native_tool_name(name) {
+                    add_disallowed(DisallowedEntry::Exact(name.clone()));
+                }
+            }
+            None
+        }
+        ToolFilter::Allow(names) => {
+            let mut allowed = Vec::new();
+            for name in names {
+                if is_exact_builtin_allow_name(name) && !allowed.iter().any(|e| e == name) {
+                    allowed.push(name.clone());
+                }
+            }
+            // `--tools` restricts only built-in tools; add the internal MCP
+            // wildcard so unlisted MCP integrations never leak past an
+            // explicit allowlist.
+            add_disallowed(DisallowedEntry::InternalAllMcp);
+            Some(allowed)
+        }
+    };
+    ClaudeToolFlags { tools, disallowed }
+}
+
+/// Validates a [`ToolFilter`] for Claude Code.
+///
+/// Claude's `--disallowedTools` supports both built-in and exact `mcp__*`
+/// names; `--tools` restricts only built-in tools (paired with the internal
+/// `--disallowedTools mcp__*` wildcard so unlisted MCP tools never leak).
+/// Allowlists naming individual exact `mcp__*` tools cannot be selectively
+/// honored without enumerating unknown MCP inventories, so they fail closed
+/// before dispatch. Non-exact literals (such as wildcards or comma-containing
+/// strings) are treated as absent unknown names rather than native syntax.
+pub(crate) fn check_tool_filter(filter: &ToolFilter) -> Result<(), String> {
+    if let ToolFilter::Allow(names) = filter
+        && names
+            .iter()
+            .any(|name| is_exact_native_tool_name(name) && name.starts_with("mcp__"))
+    {
+        return Err(
+            "Claude Code's native --tools allowlist selector covers only built-in tools and cannot selectively allow individual mcp__* tools (use deny to exclude specific mcp__* tools, or allow only built-in names)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
 
 pub use wire::Steering;
 pub(crate) use wire::Turn;
@@ -40,7 +177,7 @@ impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             program: "claude".into(),
-            user_configuration: false,
+            user_configuration: true,
             interrupt_grace: Duration::from_secs(5),
             auth: ClaudeAuth::default(),
         }
@@ -87,21 +224,25 @@ impl std::fmt::Debug for ClaudeAuth {
 #[derive(Debug)]
 pub(crate) struct Claude {
     pub(super) config: ClaudeConfig,
-    common: bool,
+    policy: TurnPolicy,
     permission: String,
-    text_only: bool,
+    extra_args: Vec<String>,
 }
 
-/// Go's native Claude checkpoint. No native transcript or credential is
+/// Native Claude checkpoint. No native transcript or credential is
 /// read by the harness when loading it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Checkpoint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     common_policy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text_only: bool,
+    #[serde(default)]
     user_configuration: bool,
     mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_args: Vec<String>,
     #[serde(rename = "ID")]
     pub(crate) id: String,
     pub(crate) model: String,
@@ -114,38 +255,22 @@ pub(crate) struct Checkpoint {
 impl Claude {
     pub(crate) fn new(
         config: ClaudeConfig,
-        mode: &str,
-        legacy: &str,
-        text_only: bool,
+        policy: &TurnPolicy,
+        extra_args: Vec<String>,
     ) -> Result<Self, String> {
-        let permission = match mode {
-            "run" => "bypassPermissions",
-            "plan" => "plan",
-            "" if matches!(
-                legacy,
-                "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
-            ) =>
-            {
-                legacy
-            }
-            "" => {
-                return Err(format!(
-                    "unknown Claude permission mode {}",
-                    crate::go_quote(legacy)
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "claude: invalid execution mode {}",
-                    crate::go_quote(mode)
-                ));
-            }
-        };
+        if policy.access == Access::Workspace {
+            return Err(
+                "route claude does not support --access workspace: Claude Code workspace confinement is not qualified across both commands and file tools"
+                    .into(),
+            );
+        }
+        check_tool_filter(&policy.tools)?;
+        validate_harness_args("claude", policy, &extra_args)?;
         Ok(Self {
             config,
-            common: !mode.is_empty(),
-            permission: permission.into(),
-            text_only: mode.is_empty() && text_only,
+            policy: policy.clone(),
+            permission: "bypassPermissions".into(),
+            extra_args,
         })
     }
 
@@ -158,10 +283,11 @@ impl Claude {
     ) -> io::Result<Checkpoint> {
         let id = crate::process::new_native_id()?;
         Ok(Checkpoint {
-            common_policy: self.common,
-            text_only: self.text_only,
+            common_policy: true,
+            text_only: false,
             user_configuration: self.config.user_configuration,
             mode: Some(self.permission.clone()),
+            extra_args: self.extra_args.clone(),
             id,
             model: model.into(),
             effort: effort.into(),
@@ -180,12 +306,10 @@ impl Claude {
             return Err("invalid Claude checkpoint identity".into());
         }
         if !closing
-            && (saved.common_policy != self.common
+            && (!saved.common_policy
+                || saved.text_only
                 || saved.user_configuration != self.config.user_configuration
-                || (!saved.common_policy
-                    && saved.mode.as_deref().is_some_and(|mode| {
-                        mode != self.permission || saved.text_only != self.text_only
-                    })))
+                || saved.extra_args != self.extra_args)
         {
             return Err("claude: session permissions differ from saved checkpoint".into());
         }
@@ -234,29 +358,43 @@ impl Claude {
         if self.permission == "bypassPermissions" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        let plan = self.common && self.permission == "plan";
-        if !self.config.user_configuration || self.text_only || plan {
-            let sources = if self.text_only || plan {
-                ""
+        let read_only = self.policy.access == Access::ReadOnly;
+        if !self.config.user_configuration {
+            cmd.args(["--strict-mcp-config", "--setting-sources=project,local"]);
+        }
+        let tool_flags = build_tool_flags(read_only, &self.policy.tools);
+        if let Some(allowed) = &tool_flags.tools {
+            if allowed.is_empty() {
+                cmd.arg("--tools=");
             } else {
-                "project,local"
-            };
+                cmd.args(["--tools", &allowed.join(",")]);
+            }
+        }
+        if !tool_flags.disallowed.is_empty() {
+            let joined = tool_flags
+                .disallowed
+                .iter()
+                .map(DisallowedEntry::as_native_token)
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.args(["--disallowedTools", &joined]);
+        }
+        let settings = if read_only {
+            r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
+        } else {
+            r#"{"sandbox":{"enabled":false}}"#
+        };
+        cmd.args(["--settings", settings]);
+        let empty_allow =
+            matches!(&self.policy.tools, ToolFilter::Allow(names) if names.is_empty());
+        if read_only && !empty_allow {
+            let snapshot = crate::git_review::snapshot(&s.workdir);
             cmd.args([
-                "--strict-mcp-config",
-                &format!("--setting-sources={sources}"),
+                "--system-prompt-snapshot",
+                "off",
+                "--append-system-prompt",
+                &snapshot,
             ]);
-        }
-        if self.text_only {
-            cmd.arg("--tools=");
-        }
-        if self.common {
-            let settings = if plan {
-                cmd.args(["--tools", "Read,Glob,Grep", "--disable-slash-commands"]);
-                r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
-            } else {
-                r#"{"sandbox":{"enabled":false}}"#
-            };
-            cmd.args(["--settings", settings]);
         }
         if let Some(schema) = schema {
             cmd.args(["--json-schema", &schema.to_string()]);
@@ -277,6 +415,7 @@ impl Claude {
         } else {
             cmd.args(["--resume", &s.id]);
         }
+        cmd.args(&self.extra_args);
         cmd
     }
 }
@@ -323,4 +462,122 @@ fn usage(frame: &Value, model: &str) -> Option<BTreeMap<String, Usage>> {
         );
     }
     (!models.is_empty()).then_some(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn allow_never_splits_comma_literals_or_activates_wildcards_or_default_keyword() {
+        // One literal "Read,Write" must never split into two selected names.
+        let comma_only = build_tool_flags(false, &ToolFilter::Allow(s(&["Read,Write"])));
+        assert_eq!(comma_only.tools, Some(Vec::new()));
+        assert_eq!(comma_only.disallowed, vec![DisallowedEntry::InternalAllMcp]);
+
+        // Mixed exact name + non-exact literals (comma, space, wildcard, matcher, keyword).
+        let mixed = build_tool_flags(
+            false,
+            &ToolFilter::Allow(s(&[
+                "Read",
+                "Read,Write",
+                "Read Write",
+                "*",
+                "Bash*",
+                "mcp__*",
+                "Bash(git *)",
+                "default",
+                "DEFAULT",
+                "NoSuchTool",
+            ])),
+        );
+        assert_eq!(mixed.tools, Some(s(&["Read", "NoSuchTool"])));
+        assert_eq!(mixed.disallowed, vec![DisallowedEntry::InternalAllMcp]);
+
+        // Exact MCP names in allow fail closed, whereas wildcard literals do not.
+        assert!(check_tool_filter(&ToolFilter::Allow(s(&["mcp__srv__tool"]))).is_err());
+        assert!(check_tool_filter(&ToolFilter::Allow(s(&["mcp__*"]))).is_ok());
+        assert!(check_tool_filter(&ToolFilter::Allow(s(&["Read,Write"]))).is_ok());
+    }
+
+    #[test]
+    fn deny_never_splits_literals_or_turns_user_wildcards_into_native_wildcards() {
+        // Wildcards, comma lists, space lists, and matcher syntax are unmatched literals -> no-op.
+        let noop = build_tool_flags(
+            false,
+            &ToolFilter::Deny(s(&[
+                "Read,Write",
+                "Read Write",
+                "*",
+                "mcp__*",
+                "Bash*",
+                "Bash(git *)",
+                "-Bash",
+            ])),
+        );
+        assert_eq!(noop.tools, None);
+        assert!(noop.disallowed.is_empty(), "{noop:?}");
+
+        // Exact native names (built-in, unknown exact, exact MCP) pass through as Exact entries,
+        // never as InternalAllMcp.
+        let exact = build_tool_flags(
+            false,
+            &ToolFilter::Deny(s(&[
+                "Bash",
+                "NoSuchTool",
+                "mcp__canary__canary_echo",
+                "Read,Write",
+                "mcp__*",
+            ])),
+        );
+        assert_eq!(exact.tools, None);
+        assert_eq!(
+            exact.disallowed,
+            vec![
+                DisallowedEntry::Exact("Bash".into()),
+                DisallowedEntry::Exact("NoSuchTool".into()),
+                DisallowedEntry::Exact("mcp__canary__canary_echo".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn internal_mcp_wildcard_is_only_emitted_for_allowlists() {
+        let ro_inherit = build_tool_flags(true, &ToolFilter::Inherit);
+        assert!(
+            !ro_inherit
+                .disallowed
+                .contains(&DisallowedEntry::InternalAllMcp)
+        );
+
+        let ro_deny_star = build_tool_flags(true, &ToolFilter::Deny(s(&["mcp__*"])));
+        assert!(
+            !ro_deny_star
+                .disallowed
+                .contains(&DisallowedEntry::InternalAllMcp)
+        );
+        assert!(
+            !ro_deny_star
+                .disallowed
+                .iter()
+                .any(|e| e.as_native_token() == INTERNAL_MCP_WILDCARD)
+        );
+
+        let ro_allow = build_tool_flags(true, &ToolFilter::Allow(s(&["Read"])));
+        assert_eq!(ro_allow.tools, Some(s(&["Read"])));
+        assert!(
+            ro_allow
+                .disallowed
+                .contains(&DisallowedEntry::InternalAllMcp)
+        );
+        assert!(
+            ro_allow
+                .disallowed
+                .contains(&DisallowedEntry::Exact("Write".into()))
+        );
+    }
 }

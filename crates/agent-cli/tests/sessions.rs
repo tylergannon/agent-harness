@@ -52,7 +52,16 @@ impl Lab {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        self.prepare(Command::new(env!("CARGO_BIN_EXE_agent")), args)
+        // Close any outer session lease inherited on fd 16 so tests running
+        // inside an outer `agent` session observe only this test's own lease.
+        let mut shell = Command::new("/bin/sh");
+        shell.args([
+            "-c",
+            "exec 16>&-; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_agent"),
+        ]);
+        self.prepare(shell, args)
     }
 
     fn prepare(&self, mut cmd: Command, args: &[&str]) -> Command {
@@ -203,7 +212,8 @@ fn fresh_resume_plan_and_close() {
     );
 
     let session = lab.session(&id);
-    assert_eq!(session["Mode"], "run");
+    assert_eq!(session["TurnPolicy"]["access"], "full");
+    assert_eq!(session["TurnPolicy"]["tools"]["mode"], "inherit");
     assert_eq!(session["PendingRun"], "");
     let native = read_json(&lab.state().join("sessions").join(&id).join("native.json"));
     let native_id = native["NativeID"].as_str().expect("native id").to_owned();
@@ -214,15 +224,15 @@ fn fresh_resume_plan_and_close() {
         serde_json::json!({"input": 6, "output": 5, "reasoning": 2, "cache": {"read": 4, "write": 0}})
     );
 
-    // Resume in plan mode from another directory.
+    // Resume in read-only access from another directory (no Plan mode prefix).
     let out = lab
-        .command(&["--resume", &id, "--mode", "plan", "second"])
+        .command(&["--resume", &id, "--access", "read-only", "second"])
         .current_dir(lab.path("home"))
         .output()
         .expect("resume");
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "answer 2\n");
-    assert_eq!(lab.session(&id)["Mode"], "plan");
+    assert_eq!(lab.session(&id)["TurnPolicy"]["access"], "read-only");
     let calls = lab.calls();
     assert!(
         calls[0].contains("--sandbox danger-full-access"),
@@ -235,18 +245,16 @@ fn fresh_resume_plan_and_close() {
         "{}",
         calls[1]
     );
-    assert!(
-        lab.control("prompts")
-            .contains("Plan mode: inspect the project")
-    );
+    assert!(!lab.control("prompts").contains("Plan mode:"));
 
-    // The saved mode carries over until changed.
+    // The saved access carries over until changed, and supports workspace access.
     let out = lab.run(&["--resume", &id, "third"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(lab.calls()[2].contains("--sandbox read-only"));
-    let out = lab.run(&["--resume", &id, "--mode", "run", "fourth"]);
+    let out = lab.run(&["--resume", &id, "--access", "workspace", "fourth"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(lab.session(&id)["Mode"], "run");
+    assert!(lab.calls()[3].contains("--sandbox workspace-write"));
+    assert_eq!(lab.session(&id)["TurnPolicy"]["access"], "workspace");
 
     // Selection conflicts are rejected without a native call.
     let out = lab.run(&["--resume", &id, "--model", "other", "x"]);
@@ -453,7 +461,7 @@ fn retained_checkpoint_must_match_route_and_selection_before_resume_or_close() {
 }
 
 #[test]
-fn resumes_and_closes_a_go_shaped_direct_codex_checkpoint() {
+fn refuses_pre_policy_direct_codex_resume_while_keeping_close_working() {
     let lab = Lab::new();
     let id = "session_1234567890abcdef1234567890abcdef";
     let native_id = "00000000-0000-4000-8000-000000000077";
@@ -472,8 +480,52 @@ fn resumes_and_closes_a_go_shaped_direct_codex_checkpoint() {
         "NativeID": native_id, "Model": "gpt-test", "Effort": "",
         "Workdir": lab.path("work"), "Home": lab.path("codex")
     });
-    fs::write(dir.join("session.json"), meta.to_string()).expect("Go session");
-    fs::write(dir.join("native.json"), native.to_string()).expect("Go native checkpoint");
+    fs::write(dir.join("session.json"), meta.to_string()).expect("legacy session");
+    fs::write(dir.join("native.json"), native.to_string()).expect("native checkpoint");
+    let rollout_dir = lab.path("codex/sessions/2026/12/09");
+    fs::create_dir_all(&rollout_dir).expect("rollout directory");
+    let rollout = format!("rollout-2026-12-09T00-00-00-{native_id}.jsonl");
+    fs::write(rollout_dir.join(&rollout), "{\"turn\":1}\n").expect("retained rollout");
+
+    let out = lab
+        .command(&["--resume", id, "again"])
+        .current_dir(lab.path("home"))
+        .output()
+        .expect("resume");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no confirmed access policy"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(lab.calls().is_empty(), "refused without dispatching Codex");
+
+    // Closing older pre-policy records still releases native state cleanly.
+    let out = lab.run(&["--close", id]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(lab.calls()[0], format!("archive {native_id}"));
+    assert!(lab.path("codex/archived_sessions").join(rollout).is_file());
+}
+
+#[test]
+fn resumes_policy_bearing_direct_codex_checkpoint_without_blanket_disables() {
+    let lab = Lab::new();
+    let id = "session_fedcba0987654321fedcba0987654321";
+    let native_id = "00000000-0000-4000-8000-000000000088";
+    let dir = lab.state().join("sessions").join(id);
+    fs::create_dir_all(&dir).expect("session directory");
+    let meta = serde_json::json!({
+        "ID": id, "Provider": "codex", "Transport": "codex-exec",
+        "Model": "gpt-test", "Effort": "", "Workdir": lab.path("work"),
+        "TurnPolicy": {"access": "read-only", "tools": {"mode": "inherit"}},
+        "PendingRun": "", "Closing": false, "Closed": false
+    });
+    let native = serde_json::json!({
+        "NativeID": native_id, "Model": "gpt-test", "Effort": "",
+        "Workdir": lab.path("work"), "Home": lab.path("codex")
+    });
+    fs::write(dir.join("session.json"), meta.to_string()).expect("policy session");
+    fs::write(dir.join("native.json"), native.to_string()).expect("native checkpoint");
     let rollout_dir = lab.path("codex/sessions/2026/12/09");
     fs::create_dir_all(&rollout_dir).expect("rollout directory");
     let rollout = format!("rollout-2026-12-09T00-00-00-{native_id}.jsonl");
@@ -487,6 +539,8 @@ fn resumes_and_closes_a_go_shaped_direct_codex_checkpoint() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "answer 1\n");
     assert!(lab.calls()[0].contains("--sandbox read-only"));
+    assert!(!lab.calls()[0].contains("mcp_servers"));
+    assert!(!lab.calls()[0].contains("web_search"));
     assert!(lab.calls()[0].ends_with(&format!("resume -- {native_id} -")));
     let out = lab.run(&["--close", id]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -860,7 +914,7 @@ fn claude_pid(lab: &Lab, name: &str) -> u32 {
 }
 
 #[test]
-fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
+fn claude_keeps_native_login_without_ambient_credentials() {
     let lab = Lab::new();
     install_claude(&lab);
     let run = lab
@@ -869,9 +923,8 @@ fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
             "claude",
             "--model",
             "sonnet",
-            "--claude-text-only",
-            "--claude-permission",
-            "bypassPermissions",
+            "--access",
+            "read-only",
             "fenced",
         ])
         .env("OPENAI_API_KEY", "planted-other-provider")
@@ -880,13 +933,25 @@ fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
         .env("CLAUDE_CODE_SESSION_ID", "planted-nesting")
         .env("CLAUDE_CODE_OAUTH_TOKEN", "planted-ambient-oauth")
         .output()
-        .expect("run legacy Claude");
+        .expect("run read-only Claude");
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(stdout(&run), "fenced\n");
     let call = read_json(&lab.path("work/native-call.json"));
-    assert_eq!(call["noTools"], true);
-    assert_eq!(call["bypass"], true);
-    assert_eq!(call["settings"], "--setting-sources=");
+    assert!(
+        call["tools"].is_null(),
+        "unfiltered read-only preserves configured research tools"
+    );
+    let disallowed = call["disallowedTools"].as_str().expect("disallowedTools");
+    for tool in ["Edit", "Write", "Bash"] {
+        assert!(disallowed.contains(tool), "{disallowed}");
+    }
+    assert_eq!(call["snapshotMode"], "off");
+    assert!(
+        call["appendSystemPrompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("Local Git review snapshot")),
+        "{call}"
+    );
     // The CLI has no Claude credential override: an exported key, token
     // or endpoint never changes the native login or billing route.
     for key in [
@@ -903,9 +968,13 @@ fn claude_legacy_text_only_keeps_native_login_without_ambient_credentials() {
         .find_map(|line| line.strip_prefix("Session: "))
         .expect("session id")
         .to_owned();
-    let resume = lab.run(&["--resume", &id, "--mode", "plan", "x"]);
+    let resume = lab.run(&["--resume", &id, "--access", "workspace", "x"]);
     assert!(!resume.status.success());
-    assert!(stderr(&resume).contains("retained legacy permissions"));
+    assert!(
+        stderr(&resume).contains("does not support --access workspace"),
+        "{}",
+        stderr(&resume)
+    );
 }
 
 #[test]
