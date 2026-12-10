@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -187,7 +187,6 @@ fn write_list(out: &mut String, heading: &str, items: &[String]) {
 
 pub(crate) struct Candidate {
     pub(crate) path: PathBuf,
-    dir: PathBuf,
     offered_bytes: Vec<u8>,
 }
 
@@ -208,7 +207,6 @@ pub(crate) fn stage_candidate(destination: &Path, markdown: &str) -> Result<Cand
         .with_context(|| format!("write candidate {}", path.display()))?;
     Ok(Candidate {
         path,
-        dir,
         offered_bytes,
     })
 }
@@ -222,36 +220,36 @@ pub(crate) fn publish_candidate(candidate: &Candidate, destination: &Path) -> Re
         current == candidate.offered_bytes,
         "candidate {cand} changed after review; preserving both {cand} and {dest}"
     );
-    if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "create parent {} (candidate preserved at {cand})",
-                parent.display()
-            )
+    let parent = match destination.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p).with_context(|| {
+                format!(
+                    "create parent {} (candidate preserved at {cand})",
+                    p.display()
+                )
+            })?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+        format!(
+            "create staging file in {} (candidate preserved at {cand})",
+            parent.display()
+        )
+    })?;
+    tmp.write_all(&candidate.offered_bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| {
+            format!("write staging file for {dest} (candidate preserved at {cand})")
         })?;
-    }
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-    {
-        Ok(file) => file,
+    match fs::hard_link(tmp.path(), destination) {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             bail!("destination {dest} already exists; preserving both {dest} and {cand}")
         }
         Err(err) => {
-            return Err(err)
-                .with_context(|| format!("create {dest} (candidate preserved at {cand})"));
+            Err(err).with_context(|| format!("publish {dest} (candidate preserved at {cand})"))
         }
-    };
-    if let Err(err) = file
-        .write_all(&candidate.offered_bytes)
-        .and_then(|()| file.sync_all())
-    {
-        let _ = fs::remove_file(destination);
-        return Err(err).with_context(|| format!("write {dest} (candidate preserved at {cand})"));
     }
-    let _ = fs::remove_file(&candidate.path);
-    let _ = fs::remove_dir(&candidate.dir);
-    Ok(())
 }

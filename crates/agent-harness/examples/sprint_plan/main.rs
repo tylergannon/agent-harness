@@ -338,6 +338,17 @@ Options:
             }
             let selected = selection::resolve(&req, &cfg, caller, &config_path)
                 .with_context(|| format!("resolve route for {author}"))?;
+            let provider_ok = match author.as_str() {
+                "claude" => selected.provider == "claude",
+                "codex" => matches!(selected.provider.as_str(), "codex" | "codex-app-server"),
+                "gemini" => selected.provider == "agy",
+                _ => false,
+            };
+            ensure!(
+                provider_ok,
+                "resolved route for {author:?} uses unexpected provider {:?}",
+                selected.provider
+            );
             selected.check_native()?;
             critics.insert(author.clone(), selected);
         }

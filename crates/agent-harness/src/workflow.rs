@@ -98,12 +98,13 @@ impl Scope {
                 self.name
             )));
         }
-        let encoded = serde_json::to_value(value).map_err(|e| {
+        let mut encoded = serde_json::to_value(value).map_err(|e| {
             Error::msg(format!(
                 "workflow {}: encode binding {:?}: {e}",
                 self.name, name
             ))
         })?;
+        encoded.sort_all_objects();
         if self.debug {
             eprintln!(
                 "[workflow:{}] set {} = {}",
@@ -143,6 +144,12 @@ impl Scope {
             ))
         })?;
 
+        if !route.harness_args.is_empty() {
+            return Err(Error::msg(format!(
+                "workflow {}: plan mode does not allow harness arguments",
+                self.name
+            )));
+        }
         let mut plan_route = route.clone();
         plan_route.mode = MODE_PLAN.to_owned();
         plan_route.check_native().map_err(|e| {
@@ -324,7 +331,12 @@ mod tests {
 
         let mut child = root.child("codex");
         child.set("alpha", &"overridden").expect("override alpha");
-        child.set("beta", &42_u32).expect("set beta");
+        let mut nested = serde_json::Map::new();
+        nested.insert("b".to_owned(), serde_json::json!(2));
+        nested.insert("a".to_owned(), serde_json::json!(1));
+        child
+            .set("beta", &serde_json::Value::Object(nested))
+            .expect("set beta");
 
         let root_rendered = root.render_prompt("Review.");
         assert_eq!(
@@ -335,7 +347,7 @@ mod tests {
         let child_rendered = child.render_prompt("Review.");
         assert_eq!(
             child_rendered,
-            "# Inputs\n\n## alpha\n\noverridden\n\n## beta\n\n```json\n42\n```\n\n## zeta\n\nsecond\n\n# Task\n\nReview."
+            "# Inputs\n\n## alpha\n\noverridden\n\n## beta\n\n```json\n{\n  \"a\": 1,\n  \"b\": 2\n}\n```\n\n## zeta\n\nsecond\n\n# Task\n\nReview."
         );
         // Repeated rendering is byte-for-byte identical.
         assert_eq!(child.render_prompt("Review."), child_rendered);
@@ -347,6 +359,21 @@ mod tests {
         let mut scope = Scope::new(Store::new(dir.path()), dir.path(), false);
         let err = scope.set("   ", &"x").expect_err("blank name");
         assert!(err.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn run_structured_rejects_harness_args_in_plan_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let scope = Scope::new(Store::new(&state_dir), dir.path(), false);
+        let mut route = app_server_route();
+        route.harness_args = vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()];
+
+        let err = scope
+            .run_structured::<Verdict>(&route, "Return your verdict.")
+            .expect_err("harness args must be rejected in plan mode");
+        assert!(err.to_string().contains("harness arguments"), "{err}");
+        assert!(!state_dir.join("sessions").exists());
     }
 
     #[test]
