@@ -1,3 +1,4 @@
 discovery: Codex app-server disables hosted search even in run. AGY retains a coding inventory with no search tool. Embedded Pi rejects CLI effort despite resolving thinking levels internally. Check each route before promising a capability across providers.
 discovery: On Codex CLI 0.175.0 for macOS, the named read-only sandbox denied a checkout and a sibling write. The workspace sandbox allowed just the checkout write. An adapter argv fixture alone cannot establish that filesystem behavior.
 correction: The project owner confirmed that the agent binary has no existing callers. Design the public interface around common workflows. Compatibility with prior flags and checkpoints is outside the design requirements.
+design: Proposed top-level access and webSearch defaults with independent role and CLI overrides. Save the resolved session defaults so later config edits apply to fresh sessions.

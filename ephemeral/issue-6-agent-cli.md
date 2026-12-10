@@ -31,14 +31,30 @@ The gateway currently accepts low, medium, high, xhigh and max on the four exter
 | `--access full` (default) | Normal coding tools may edit files and run commands with the current account's authority. The gateway adds no filesystem confinement. OS and managed provider rules still apply. Help should say plainly that writes can extend beyond `--workdir`. |
 | `--access workspace` | Allow project edits and command execution while confining writes to the selected checkout and documented runtime scratch space. A sibling checkout must be protected. Both Codex routes have a native mapping. Treat Claude and AGY as partial until command **and** file paths meet the contract. Embedded Pi needs confinement for both. |
 | `--access read-only` | Allow local inspection while preventing agent tools from changing user files. Each route can use a read-only sandbox or expose only read tools. Reads can extend outside the checkout. The gateway may still save its own session records. This is the common review setting and adds no planning instruction. |
-| `--web-search` | Require a live search capability that returns source URLs for this turn. With read-only access, use a dedicated research tool and keep local writes blocked. Omitting the flag makes no live-search demand. Read-only defaults to local inspection. An unrestricted coding shell may still use the network. |
+| `--web-search` | Require a live search capability that returns source URLs for this turn. With read-only access, use a dedicated research tool and keep local writes blocked. With no configured search default, omitting the flag makes no live-search demand and read-only uses local inspection. An unrestricted coding shell may still use the network. |
 | `--effort LEVEL` | Keep this a relative request to the selected model. Offer low, medium and high as the common choices. Leave finer levels to the native harness. Validate explicit requests against model capability where known. Wire Pi through its existing thinking setting for models that honor it. |
+
+### Permission defaults in config
+
+Put the same choices in `~/.agent/config.json`. Use a top-level `access` for everyday work and optional overrides in the existing `roles` objects. A role can also set `webSearch` when its usual task needs live sources. For example, this configuration asks Codex to work inside the checkout by default and makes `agent --role reviewer 'Review this diff'` request a read-only review with live search.
+
+```json
+{
+  "default": "sol",
+  "access": "workspace",
+  "roles": {
+    "reviewer": { "model": "sol", "access": "read-only", "webSearch": true }
+  }
+}
+```
+
+Resolve each field independently for a fresh session. An explicit CLI flag wins, followed by the selected role, the top-level config value, and the built-in default (`access: full`, `webSearch: false`). Use `--web-search=false` to drop a configured live-search requirement for one turn. It does not impose a network restriction. Have `--explain` show the value and its source. If the chosen route cannot honor a configured requirement, report the relevant config key before dispatch.
 
 **Approval is a property of this headless command.** Allowed actions run unattended. An action that needs additional authority is denied and the agent receives the reason. This applies equally from a terminal and a pipe. Interactive approval, individual tool names, permission rules and browser control belong to the native harness. I would also defer a universal tool-free switch until there is a concrete caller and every participating route can disable model-invoked tools, including extensions.
 
 **Expose capability gaps before starting work.** Build on the existing JSON `--explain`. Report the resolved model, effort, directory, access, approval behavior and web-search availability, with a specific error when a requested combination is unsupported. Codex hosted live search and Claude WebSearch are candidates for a read-only reviewer. AGY needs an inventory change and retained-session qualification. Pi lacks a search tool. Never silently use cached search, enable an unrestricted shell, or switch providers to satisfy the request. Runtime loss of a previously available service should surface as such.
 
-**Resumed and forked sessions inherit the last confirmed access level.** A caller can explicitly change access for the next turn. Web search is per turn. Reapply capabilities before dispatch, especially on retained AGY and app-server sessions. If the native conversation cannot make the transition, fail before sending the prompt.
+**Resumed and forked sessions inherit the last confirmed access level.** A caller can explicitly change access for the next turn. Save the role or global web-search default with the session. A turn-level web-search override expires after that turn. Resumes and forks use the saved defaults even if the config file has since changed. Reapply capabilities before dispatch, especially on retained AGY and app-server sessions. If the native conversation cannot make the transition, fail before sending the prompt.
 
 **Keep one native escape hatch.** Accept one quoted `--harness-args '…'` string, split it into literal argv once and invoke the child without shell expansion. Today it is fresh-run-only for Codex exec and AGY. Extend it to Claude's child process. Keep it fresh-session-only and persist the argv for consistent continuation. Reserve session identity, prompt transport, working directory and output framing. Keep opaque arguments incompatible with explicit confinement or required web search where their interaction cannot be established. App-server settings belong to RPC and embedded Pi has no child argv. Return an actionable error on those routes. For extensive native policy, custom agents or plugins, use the native CLI, protocol or Pi API directly. [Current routing](../crates/agent-harness/src/selection.rs#L409) · [Current tokenizer](../crates/agent-harness/src/selection.rs#L612)
 
