@@ -594,7 +594,7 @@ fn route_limits(input: &RouteInput<'_>) -> Vec<String> {
         }
         ("codex-exec", Access::ReadOnly) => {
             limits.push(
-                "user files remain read-only; configured tools and integrations follow native Codex configuration"
+                "local command/file tools run in Codex's read-only sandbox; configured MCP or external tools keep their own authority"
                     .into(),
             );
         }
@@ -612,7 +612,7 @@ fn route_limits(input: &RouteInput<'_>) -> Vec<String> {
         }
         ("codex-app-server", Access::ReadOnly) => {
             limits.push(
-                "user files remain read-only; configured tools follow daemon configuration and interactive escalations are declined"
+                "local command/file tools run in Codex's read-only sandbox and interactive escalations are declined; configured MCP or external tools keep their own authority"
                     .into(),
             );
         }
@@ -621,7 +621,7 @@ fn route_limits(input: &RouteInput<'_>) -> Vec<String> {
         }
         ("claude", Access::ReadOnly) => {
             limits.push(
-                "user files remain read-only; configured research tools follow native Claude configuration"
+                "mutating built-in tools and hooks are disabled; configured MCP or third-party tools keep their own authority under bypassPermissions unless filtered with tools"
                     .into(),
             );
         }
@@ -632,7 +632,10 @@ fn route_limits(input: &RouteInput<'_>) -> Vec<String> {
             );
         }
         ("agy", Access::ReadOnly) => {
-            limits.push("user files remain read-only; headless fork is unavailable".into());
+            limits.push(
+                "built-in writes, edits, and commands are denied while read_file, read_url, and mcp(*) remain allowed; configured MCP tools keep their own authority; headless fork is unavailable"
+                    .into(),
+            );
         }
         ("pi", Access::Full) => {
             limits.push(
@@ -647,6 +650,9 @@ fn route_limits(input: &RouteInput<'_>) -> Vec<String> {
             );
         }
         _ => {}
+    }
+    if input.transport == "claude" && matches!(input.policy.tools, ToolFilter::Allow(_)) {
+        limits.push("allowlist selects built-in tools only and excludes MCP tools".into());
     }
     if input.transport == "pi" && !input.effort.is_empty() {
         limits.push(

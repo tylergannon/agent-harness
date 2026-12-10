@@ -417,4 +417,35 @@ mod tests {
         assert_eq!((unknown.context_window, unknown.max_tokens), (0, 0));
         assert!(catalog_model(br#"{"data":[]}"#, "https://router.example/v1", "unlisted").is_err());
     }
+
+    #[test]
+    fn effort_support_follows_diffusion_model_capabilities() {
+        let catalog = br#"{"data":[
+            {"id":"reasoner","context_window":64000,"max_output_tokens":4096,
+             "capabilities":["openai_chat","tools","reasoning"]},
+            {"id":"plain","context_window":64000,"max_output_tokens":4096,
+             "capabilities":["openai_chat","tools"]}
+        ]}"#;
+        let reasoner =
+            catalog_model(catalog, "https://router.example/v1", "reasoner").expect("reasoner");
+        assert!(reasoning(&reasoner).is_some());
+        let supported = pi_ai::simple_options::supported_thinking_levels(&reasoner);
+        for level in [
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+        ] {
+            assert!(supported.contains(&level), "missing {level:?}");
+        }
+        let plain = catalog_model(catalog, "https://router.example/v1", "plain").expect("plain");
+        assert!(reasoning(&plain).is_none());
+        let custom = custom_model(
+            &Router {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                ..Router::diffusion()
+            },
+            "vendor/model",
+        );
+        assert!(reasoning(&custom).is_none());
+    }
 }

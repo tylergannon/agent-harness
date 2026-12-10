@@ -15,6 +15,12 @@ beyond --workdir with the current account's authority) and inherit the selected
 harness's configured tools. Set top-level "access" or named "roles" profiles in
 ~/.agent/config.json to configure workspace or read-only defaults and optional
 tool allow/deny filters.
+All routes support full and read-only access. Workspace access is supported on
+codex and codex-app-server; profile tool filters are supported on claude
+(built-in allow, built-in/MCP deny) and pi. Read-only limits built-in file and
+command tools; configured MCP or external tools keep their own authority unless
+filtered or disabled natively. Run --explain to see exact route support and
+limits.
 Select codex for direct execution or codex-app-server for the shared daemon.
 Resume with --resume SESSION and a new prompt. The recorded provider, model,
 working directory, effort, tool filter, native arguments, and last confirmed
