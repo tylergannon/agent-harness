@@ -5,7 +5,7 @@
 [![CodeQL on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
 
-Agent Harness is a headless Rust library and command-line tool for running coding agents from a terminal, script, or application. Start an agent in a project directory, collect its answer, and continue the same session in a later invocation. Use plan mode for read-only work and JSON Schema when a script needs a structured answer.
+Agent Harness is a headless Rust library and command-line tool for running coding agents from a terminal, script, or application. Start an agent in a project directory, collect its answer, and continue the same session in a later invocation. Choose how much of the filesystem the agent may change, and use JSON Schema when a script needs a structured answer.
 
 `agent` supports Codex CLI, Codex app-server, Claude Code, Google Antigravity, and embedded Pi. The native routes use their installed, authenticated CLIs. Pi runs inside the harness and uses a configured router profile or an endpoint supplied with `--router` and `--api-key-env`.
 
@@ -17,10 +17,24 @@ Build from source on macOS or Linux. Rustup selects the toolchain pinned in [rus
 cargo build --release --locked -p agent-cli
 target/release/agent --create-config
 target/release/agent --explain --provider codex
-target/release/agent --provider codex --mode plan 'Find the entry point for this project.'
+target/release/agent --provider codex --access read-only 'Find the entry point for this project.'
 ```
 
-`--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, and execution settings before starting a session.
+`--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, access, and any role tool filter before starting a session.
+
+New sessions run with `full` access and the harness's configured tools. `--access workspace` confines writes to the working directory, and `--access read-only` prevents edits. Access comes from `--access`, then the role, then `access` in the config file. A role may omit its model and may narrow tools with one `allow` or `deny` list of native tool names:
+
+```json
+{
+  "access": "workspace",
+  "roles": {
+    "reviewer": { "access": "read-only" },
+    "reader": { "model": "sonnet", "access": "full", "tools": { "allow": ["Read", "Grep"] } }
+  }
+}
+```
+
+`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. Resume and fork keep the session's access and filter.
 
 Answers go to stdout. Session details and the continuation command go to stderr. Use the same state directory when continuing or closing a session.
 

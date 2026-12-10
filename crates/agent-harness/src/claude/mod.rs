@@ -348,3 +348,91 @@ fn usage(frame: &Value, model: &str) -> Option<BTreeMap<String, Usage>> {
     }
     (!models.is_empty()).then_some(models)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(
+        access: Access,
+        tools: ToolFilter,
+        args: &[&str],
+        schema: Option<&Value>,
+    ) -> Vec<String> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let claude = Claude::new(
+            ClaudeConfig::default(),
+            Some(access),
+            "",
+            false,
+            &tools,
+            &args,
+        )
+        .expect("claude");
+        let s = claude
+            .create("sonnet", "", Path::new("/w"), String::new())
+            .expect("checkpoint");
+        claude
+            .command(&s, schema)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn after<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        let i = args.iter().position(|a| a == name)?;
+        args.get(i + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn maps_access_and_role_filters_to_native_options() {
+        let full = argv(
+            Access::Full,
+            ToolFilter::default(),
+            &["--add-dir", "/x"],
+            None,
+        );
+        assert_eq!(after(&full, "--permission-mode"), Some("bypassPermissions"));
+        assert!(full.contains(&"--dangerously-skip-permissions".into()));
+        assert!(!full.contains(&"--tools".into()));
+        assert!(full.ends_with(&[
+            "--add-dir".into(),
+            "/x".into(),
+            "--session-id".into(),
+            full.last().expect("id").clone()
+        ]));
+
+        let deny = ToolFilter {
+            allow: None,
+            deny: Some(vec!["Bash".into(), "WebFetch".into()]),
+        };
+        let read_only = argv(Access::ReadOnly, deny, &[], None);
+        assert_eq!(after(&read_only, "--permission-mode"), Some("plan"));
+        assert_eq!(
+            after(&read_only, "--disallowedTools"),
+            Some("Bash,WebFetch")
+        );
+        assert!(!read_only.contains(&"--dangerously-skip-permissions".into()));
+
+        let allow = ToolFilter {
+            allow: Some(vec!["Read".into()]),
+            deny: None,
+        };
+        let schema = serde_json::json!({"type": "object"});
+        let workspace = argv(Access::Workspace, allow, &[], Some(&schema));
+        assert_eq!(after(&workspace, "--permission-mode"), Some("acceptEdits"));
+        assert_eq!(after(&workspace, "--tools"), Some("Read,StructuredOutput"));
+        assert!(after(&workspace, "--settings").is_some_and(|s| s.contains(r#""enabled":true"#)));
+
+        let err = Claude::new(
+            ClaudeConfig::default(),
+            Some(Access::ReadOnly),
+            "",
+            false,
+            &ToolFilter::default(),
+            &["--x".into()],
+        )
+        .expect_err("read-only args");
+        assert_eq!(err, "claude: --harness-args requires full access");
+    }
+}

@@ -401,6 +401,32 @@ fn number(args: &Value, name: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ToolFilter;
+
+    #[test]
+    fn access_selects_the_registry_and_a_role_narrows_it() {
+        let full = selection(Some(Access::Full), "").expect("full");
+        assert_eq!(full, RUN);
+        assert_eq!(
+            selection(Some(Access::ReadOnly), "").expect("read-only"),
+            PLAN
+        );
+        assert!(selection(Some(Access::Workspace), "").is_err());
+        assert_eq!(
+            selection(None, "read,grep").expect("legacy"),
+            ["read", "grep"]
+        );
+        let deny = ToolFilter {
+            allow: None,
+            deny: Some(vec!["bash".into()]),
+        };
+        assert_eq!(deny.apply(&full), ["read", "edit", "write"]);
+        let allow = ToolFilter {
+            allow: Some(vec!["grep".into(), "bash".into()]),
+            deny: None,
+        };
+        assert_eq!(allow.apply(PLAN), ["grep"]);
+    }
 
     #[tokio::test]
     async fn a_mutation_lock_covers_symlink_aliases_only_for_the_same_file() {

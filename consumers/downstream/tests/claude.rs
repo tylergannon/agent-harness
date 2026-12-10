@@ -41,13 +41,13 @@ impl Lab {
         }
     }
 
-    fn selection(&self, model: &str, mode: &str) -> Selection {
+    fn selection(&self, model: &str, access: &str) -> Selection {
         agent_harness::fresh_selection(
             &self.work,
             &Request {
                 provider: "claude".into(),
                 model: model.into(),
-                mode: Some(mode.into()),
+                access: Some(access.into()),
                 ..Request::default()
             },
             "shell",
@@ -57,7 +57,7 @@ impl Lab {
 
     fn start(&self, model: &str) -> OpenSession {
         self.store
-            .start(&self.selection(model, "run"), &self.work)
+            .start(&self.selection(model, "full"), &self.work)
             .expect("start")
     }
 
@@ -128,21 +128,25 @@ fn projects_usage_and_streams_only_the_admitted_assignment() {
 #[test]
 fn native_resume_fork_policy_and_owned_idempotent_close() {
     let lab = Lab::new();
-    let session = lab.start("sonnet");
+    let session = lab
+        .store
+        .start(&lab.selection("sonnet", "read-only"), &lab.work)
+        .expect("start");
     let id = session.id().to_owned();
     assert!(run(session, "witness", None).resumable);
     let parent = lab.call()["id"].clone();
-    let req = ResumeRequest {
-        mode: Some("plan".into()),
-        ..ResumeRequest::default()
-    };
-    let session = lab.store.resume(&id, &req).expect("resume");
+    let session = lab
+        .store
+        .resume(&id, &ResumeRequest::default())
+        .expect("resume");
     assert_eq!(
         run(session, "recall", None).result.expect("answer").output,
         r#""witness""#
     );
     assert_eq!(lab.call()["id"], parent);
-    assert_eq!(lab.call()["tools"], "Read,Glob,Grep");
+    // Read-only access is Claude's plan mode over the configured tools.
+    assert_eq!(lab.call()["permission"], "plan");
+    assert!(lab.call()["tools"].is_null());
     let wrong = ResumeRequest {
         workdir: Some(lab.work.join("private-state")),
         ..ResumeRequest::default()
@@ -168,7 +172,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     assert_ne!(call["id"], parent);
     assert_eq!(call["parent"], parent);
     assert_eq!(call["fork"], true);
-    assert_eq!(call["tools"], "Read,Glob,Grep");
+    assert_eq!(call["permission"], "plan");
     for id in [&child, &id] {
         for _ in 0..2 {
             assert!(
@@ -336,13 +340,13 @@ fn user_settings_are_explicit_and_plan_still_isolates() {
         user_configuration: true,
         ..ClaudeConfig::default()
     });
-    for (mode, loads_user) in [("run", true), ("plan", false)] {
+    for access in ["full", "read-only"] {
         let session = opted
-            .start(&lab.selection("sonnet", mode), &lab.work)
+            .start(&lab.selection("sonnet", access), &lab.work)
             .expect("start");
         let id = session.id().to_owned();
         assert!(run(session, "opt in", None).resumable);
-        assert_eq!(lab.call()["userMarker"], loads_user);
+        assert_eq!(lab.call()["userMarker"], true);
         assert_eq!(
             lab.store
                 .resume(&id, &ResumeRequest::default())
@@ -391,7 +395,7 @@ fn explicit_claude_auth_reaches_only_the_claude_child_and_stays_redacted() {
     assert!(!format!("{config:?}").contains("explicit.invalid"));
     let store = lab.store.clone().with_claude(config);
     let session = store
-        .start(&lab.selection("sonnet", "run"), &lab.work)
+        .start(&lab.selection("sonnet", "full"), &lab.work)
         .expect("start");
     assert!(run(session, "witness", None).result.is_ok());
     let call = lab.call();

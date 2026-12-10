@@ -5,11 +5,11 @@ use std::path::Path;
 use agent_harness::catalog;
 use agent_harness::config::{self, Created, UserConfig};
 use agent_harness::router::Router;
-use agent_harness::selection::{self, PolicyFlag, Request};
+use agent_harness::selection::{self, Access, Request};
 
 /// `agent --explain --role df-sprint-plan/claude` with the starter file,
 /// as recorded from the Go command in the CLI conformance table.
-const ROLE_EXPLANATION: &str = "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n";
+const ROLE_EXPLANATION: &str = "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n";
 
 #[test]
 fn loads_the_starter_and_resolves_like_the_cli() {
@@ -48,29 +48,28 @@ fn typed_selection_carries_dispatch_inputs() {
         (
             codex.transport.as_str(),
             codex.effort.as_str(),
-            codex.mode.as_str()
+            codex.access
         ),
-        ("codex-exec", "high", "run")
+        ("codex-exec", "high", Access::Full)
     );
     assert_eq!(codex.harness_args, ["--profile", "deep work"]);
 
-    let legacy = selection::resolve(
+    let read_only = selection::resolve(
         &Request {
             provider: "claude".into(),
-            policy_flags: [PolicyFlag::ClaudeTextOnly].into(),
-            policy: selection::Policy {
-                claude_text_only: true,
-                ..selection::Policy::default()
-            },
+            access: Some("read-only".into()),
             ..Request::default()
         },
         &cfg,
         "shell",
         path,
     )
-    .expect("legacy");
-    assert!(legacy.policy.claude_text_only && legacy.mode.is_empty());
-    legacy.check_native().expect("native preflight");
+    .expect("read-only");
+    assert_eq!(
+        (read_only.access, read_only.access_source.as_str()),
+        (Access::ReadOnly, "--access")
+    );
+    read_only.check_native().expect("native preflight");
 
     let pi = selection::resolve(
         &Request {
