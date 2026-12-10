@@ -178,7 +178,12 @@ impl Agy {
         let agent = match self.agent_definition() {
             Ok(agent) => agent,
             Err(e) => {
-                return before(format!("agy: configure tool filter: {e}"));
+                let mode = if self.access == Some(crate::selection::Access::ReadOnly) {
+                    "plan"
+                } else {
+                    "run"
+                };
+                return before(format!("agy: configure {mode} mode: {e}"));
             }
         };
         let name = agent.as_ref().map(|root| super::agent_name(root.path()));

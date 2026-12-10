@@ -30,7 +30,9 @@ pub(crate) use wire::Turn;
 pub struct ClaudeConfig {
     /// Executable name or path.
     pub program: OsString,
-    /// Load the user's configured tools and settings for run/legacy turns.
+    /// Load the user's configured tools, MCP servers and settings for new
+    /// sessions (the default). A retained session keeps the choice it was
+    /// created with.
     pub user_configuration: bool,
     /// Time to wait after requesting native interruption.
     pub interrupt_grace: Duration,
@@ -42,7 +44,7 @@ impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             program: "claude".into(),
-            user_configuration: false,
+            user_configuration: true,
             interrupt_grace: Duration::from_secs(5),
             auth: ClaudeAuth::default(),
         }
@@ -92,7 +94,6 @@ pub(crate) struct Claude {
     common: bool,
     permission: String,
     text_only: bool,
-    workspace: bool,
     tools: ToolFilter,
     args: Vec<String>,
 }
@@ -133,7 +134,9 @@ impl Claude {
         }
         let permission = match access {
             Some(Access::Full) => "bypassPermissions",
-            Some(Access::Workspace) => "acceptEdits",
+            Some(Access::Workspace) => {
+                return Err("claude cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into());
+            }
             Some(Access::ReadOnly) => "plan",
             None if matches!(
                 legacy,
@@ -154,7 +157,6 @@ impl Claude {
             common: access.is_some(),
             permission: permission.into(),
             text_only: access.is_none() && text_only,
-            workspace: access == Some(Access::Workspace),
             tools: tools.clone(),
             args: args.to_vec(),
         })
@@ -192,7 +194,6 @@ impl Claude {
         }
         if !closing
             && (saved.common_policy != self.common
-                || saved.user_configuration != self.config.user_configuration
                 || (!saved.common_policy
                     && saved.mode.as_deref().is_some_and(|mode| {
                         mode != self.permission || saved.text_only != self.text_only
@@ -245,7 +246,7 @@ impl Claude {
         if self.permission == "bypassPermissions" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        if !self.config.user_configuration || self.text_only {
+        if !s.user_configuration || self.text_only {
             let sources = if self.text_only { "" } else { "project,local" };
             cmd.args([
                 "--strict-mcp-config",
@@ -256,14 +257,7 @@ impl Claude {
             cmd.arg("--tools=");
         }
         if self.common {
-            // Workspace access confines Bash to the workdir with Claude's
-            // own sandbox; acceptEdits limits file edits to the workdir.
-            let settings = if self.workspace {
-                r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
-            } else {
-                r#"{"sandbox":{"enabled":false}}"#
-            };
-            cmd.args(["--settings", settings]);
+            cmd.args(["--settings", r#"{"sandbox":{"enabled":false}}"#]);
         }
         match self.tools.list() {
             Some(("allow", names)) => {
@@ -272,14 +266,14 @@ impl Claude {
                     names.push("StructuredOutput".into());
                 }
                 cmd.args(["--tools", &names.join(",")]);
-                if self.config.user_configuration {
+                if s.user_configuration {
                     cmd.arg("--strict-mcp-config");
                 }
             }
-            Some((_, names)) => {
+            Some((_, names)) if !names.is_empty() => {
                 cmd.args(["--disallowedTools", &names.join(",")]);
             }
-            None => {}
+            _ => {}
         }
         cmd.args(&self.args);
         if let Some(schema) = schema {
@@ -419,10 +413,28 @@ mod tests {
             deny: None,
         };
         let schema = serde_json::json!({"type": "object"});
-        let workspace = argv(Access::Workspace, allow, &[], Some(&schema));
-        assert_eq!(after(&workspace, "--permission-mode"), Some("acceptEdits"));
-        assert_eq!(after(&workspace, "--tools"), Some("Read,StructuredOutput"));
-        assert!(after(&workspace, "--settings").is_some_and(|s| s.contains(r#""enabled":true"#)));
+        let listed = argv(Access::Full, allow, &[], Some(&schema));
+        assert_eq!(after(&listed, "--tools"), Some("Read,StructuredOutput"));
+        assert!(listed.contains(&"--strict-mcp-config".into()));
+        let none = ToolFilter {
+            allow: Some(Vec::new()),
+            deny: None,
+        };
+        assert_eq!(
+            after(&argv(Access::Full, none, &[], None), "--tools"),
+            Some("")
+        );
+        assert!(
+            Claude::new(
+                ClaudeConfig::default(),
+                Some(Access::Workspace),
+                "",
+                false,
+                &ToolFilter::default(),
+                &[],
+            )
+            .is_err()
+        );
 
         let err = Claude::new(
             ClaudeConfig::default(),

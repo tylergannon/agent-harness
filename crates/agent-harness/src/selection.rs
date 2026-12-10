@@ -395,30 +395,29 @@ fn validate_effort(s: &Selection) -> Result<(), String> {
     }
 }
 
-/// Pi's tool registry.
-pub const PI_TOOLS: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-
 impl Selection {
     /// Rejects access or a tool filter the selected route cannot honor,
     /// naming the route and the setting.
     pub fn check_support(&self) -> Result<(), SelectionError> {
         let route = self.transport.as_str();
-        if self.access == Access::Workspace && matches!(route, "pi" | "agy") {
+        let source = &self.access_source;
+        if self.access == Access::Workspace && matches!(route, "pi" | "agy" | "claude") {
             return err(format!(
-                "{route} cannot honor access \"workspace\" from {}: it has no native setting that confines writes to the workdir; choose full or read-only",
-                self.access_source
+                "{route} cannot honor access \"workspace\" from {source}: it has no native setting that confines writes to the workdir; choose full or read-only"
+            ));
+        }
+        if self.access == Access::ReadOnly && route == "agy" {
+            return err(format!(
+                "agy cannot honor access \"read-only\" from {source}: its native modes do not enforce read-only; choose full"
             ));
         }
         let Some((kind, names)) = self.tools.list() else {
             return Ok(());
         };
         let setting = format!("roles[{}].tools.{kind}", quote(&self.role));
-        match (route, kind) {
-            ("claude", _) | ("agy", "allow") => Ok(()),
-            ("pi", _) => match names.iter().find(|n| !PI_TOOLS.contains(&n.as_str())) {
-                Some(name) => err(format!("pi: {setting} names unknown tool {}", quote(name))),
-                None => Ok(()),
-            },
+        match route {
+            "pi" => Ok(()),
+            "claude" => check_claude_tools(&setting, kind, names).map_err(SelectionError),
             _ => err(format!(
                 "{route} cannot honor {setting}: it has no native tool selector"
             )),
@@ -586,6 +585,30 @@ impl fmt::Display for HarnessArgsError {
 
 impl std::error::Error for HarnessArgsError {}
 
+/// Rejects Claude tool names its native lists would not treat as exact
+/// names: rule or list syntax, and MCP tools in an allow list, which
+/// `--strict-mcp-config` would drop rather than keep.
+pub fn check_claude_tools(setting: &str, kind: &str, names: &[String]) -> Result<(), String> {
+    for name in names {
+        let literal = name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !literal {
+            return Err(format!(
+                "claude cannot honor {setting}: {} is not an exact tool name",
+                quote(name)
+            ));
+        }
+        if kind == "allow" && name.starts_with("mcp__") {
+            return Err(format!(
+                "claude cannot honor {setting}: it cannot keep MCP tool {} while selecting built-in tools",
+                quote(name)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Native options each route owns for the session, by transport. An
 /// argument naming one, as `--name`, `--name=value` or `-c key=...` for
 /// Codex configuration keys, is rejected.
@@ -657,20 +680,18 @@ const OWNED_OPTIONS: [(&str, &[&str]); 3] = [
 ];
 
 /// Native options that select tools, rejected when a role filter is set.
-const TOOL_OPTIONS: [(&str, &[&str]); 2] = [
-    (
-        "claude",
-        &[
-            "--tools",
-            "--allowedTools",
-            "--allowed-tools",
-            "--disallowedTools",
-            "--disallowed-tools",
-            "--strict-mcp-config",
-        ],
-    ),
-    ("agy", &["agent"]),
-];
+const TOOL_OPTIONS: [(&str, &[&str]); 1] = [(
+    "claude",
+    &[
+        "--tools",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ],
+)];
 
 /// Codex configuration keys the session owns.
 const CODEX_OWNED_KEYS: [&str; 4] = [
@@ -693,8 +714,13 @@ pub fn check_harness_args(transport: &str, args: &[String], filtered: bool) -> R
         if transport == "codex-exec" {
             let value = if config_value {
                 Some(arg.as_str())
+            } else if let Some(value) = arg.strip_prefix("--config=") {
+                Some(value)
             } else {
-                arg.strip_prefix("--config=")
+                // An attached short value: -ckey=value or -c=key=value.
+                arg.strip_prefix("-c")
+                    .filter(|v| !v.is_empty() && !arg.starts_with("--"))
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
             };
             if let Some(value) = value {
                 config_value = false;
@@ -714,11 +740,20 @@ pub fn check_harness_args(transport: &str, args: &[String], filtered: bool) -> R
             }
             config_value = matches!(arg.as_str(), "-c" | "--config");
         }
+        if arg == "--" {
+            return Err(format!(
+                "{transport}: native argument -- would turn the options the session owns into operands"
+            ));
+        }
         let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-        // Antigravity parses Go flags: one or two dashes name the same flag.
         let key = match (transport, name.strip_prefix('-')) {
+            // Antigravity parses Go flags: one or two dashes name the same flag.
             ("agy", Some(rest)) => rest.strip_prefix('-').unwrap_or(rest),
             ("agy", None) => continue,
+            // A short option may carry its value attached, as -mVALUE.
+            (_, Some(rest)) if !rest.starts_with('-') && rest.len() > 1 => {
+                name.get(..2).unwrap_or(name)
+            }
             _ => name,
         };
         if transport == "agy" && matches!(key, "conversation" | "resume" | "r" | "continue" | "c") {
@@ -1108,12 +1143,9 @@ mod tests {
                     ..Request::default()
                 },
             )
-            .map(|s| s.tools.apply(&PI_TOOLS))
+            .map(|s| s.tools.apply(&["read", "bash", "edit", "write"]))
         };
-        assert_eq!(
-            quiet("pi").expect("pi deny"),
-            ["read", "edit", "write", "grep", "find", "ls"]
-        );
+        assert_eq!(quiet("pi").expect("pi deny"), ["read", "edit", "write"]);
         assert_eq!(
             quiet("codex").expect_err("codex"),
             r#"codex-exec cannot honor roles["quiet"].tools.deny: it has no native tool selector"#
@@ -1131,9 +1163,58 @@ mod tests {
                     ..Request::default()
                 },
             )
-            .map(drop),
-            Err(r#"pi: roles["lister"].tools.allow names unknown tool "Read""#.into())
+            .map(|s| s.tools.apply(&["read", "grep"])),
+            Ok(vec![])
         );
+        let claude = |kind: &str, name: &str| {
+            check_claude_tools(kind, kind, &[name.to_string()]).map_err(|e| e.replace(kind, "S"))
+        };
+        assert_eq!(claude("allow", "Read"), Ok(()));
+        assert_eq!(claude("deny", "mcp__docs__search"), Ok(()));
+        assert_eq!(
+            claude("deny", "Bash(git:*)"),
+            Err(r#"claude cannot honor S: "Bash(git:*)" is not an exact tool name"#.into())
+        );
+        assert_eq!(
+            claude("allow", "mcp__docs__search"),
+            Err(r#"claude cannot honor S: it cannot keep MCP tool "mcp__docs__search" while selecting built-in tools"#.into())
+        );
+    }
+
+    #[test]
+    fn rejects_owned_native_options_in_every_spelling() {
+        let check = |route: &str, args: &[&str], filtered: bool| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            check_harness_args(route, &args, filtered)
+        };
+        assert_eq!(
+            check("codex-exec", &["--profile=x", "-c", "a=1"], false),
+            Ok(())
+        );
+        for args in [
+            &["-mgpt"][..],
+            &["-csandbox_mode=x"],
+            &["-c=model=x"],
+            &["--"],
+        ] {
+            assert!(check("codex-exec", args, false).is_err(), "{args:?}");
+        }
+        for args in [&["-rabc"][..], &["-p"], &["--"], &["--settings={}"]] {
+            assert!(check("claude", args, false).is_err(), "{args:?}");
+        }
+        assert_eq!(check("claude", &["--mcp-config=m.json"], false), Ok(()));
+        assert_eq!(
+            check("claude", &["--mcp-config=m.json"], true),
+            Err("claude: native argument --mcp-config overrides the role's tool filter".into())
+        );
+        assert_eq!(
+            check("agy", &["--"], false),
+            Err(
+                "agy: native argument -- would turn the options the session owns into operands"
+                    .into()
+            )
+        );
+        assert!(check("agy", &["-mode=plan"], false).is_err());
     }
 
     #[test]

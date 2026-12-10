@@ -183,6 +183,13 @@ fn fresh_plan_and_reasoning_replay() {
 fn plan_resume_close() {
     let lab = Lab::new();
     fs::write(lab.work().join("note.txt"), "alpha\nbeta\n").expect("workspace fixture");
+    // Read-only keeps the configured registry's tools that cannot write.
+    fs::create_dir_all(lab.work().join(".pi")).expect("settings dir");
+    fs::write(
+        lab.work().join(".pi/settings.json"),
+        r#"{"defaultTools":["read","bash","edit","write","grep","find","ls"]}"#,
+    )
+    .expect("configured registry");
     let session = lab.start("read-only");
     let id = session.id().to_owned();
     let mut events = Vec::new();
@@ -378,7 +385,8 @@ fn workspace_prompt_lists_readable_skills_and_is_captured_on_resume() {
                     name.strip_prefix("- ").expect("tool name")
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(offered, ["read", "grep", "find", "ls"]);
+            // Read-only narrows Pi's default registry without enabling tools.
+            assert_eq!(offered, ["read"]);
             assert_eq!(prompt_tools, offered);
 
             start_stream(&mut wire);

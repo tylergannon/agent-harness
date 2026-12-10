@@ -96,19 +96,37 @@ fn event_data(report: &TurnReport, kind: &str) -> Vec<Value> {
 }
 
 #[test]
-fn read_only_schema_resume_fork_and_idempotent_close() {
+fn full_schema_resume_fork_and_idempotent_close() {
     let lab = Lab::new();
-    let session = lab.start("read-only");
+    let unsupported = agent_harness::fresh_selection(
+        &lab.work,
+        &Request {
+            provider: "agy".into(),
+            model: "gemini-test".into(),
+            access: Some("read-only".into()),
+            ..Request::default()
+        },
+        "shell",
+    )
+    .expect_err("read-only is not native");
+    assert!(
+        unsupported.to_string().contains("choose full"),
+        "{unsupported}"
+    );
+    let session = lab.start("full");
     let id = session.id().to_owned();
     let first = run(session, "first witness", None);
     assert!(first.resumable);
     assert_eq!(first.result.expect("answer").output, r#""first witness""#);
     assert!(first.pending_run.is_none());
 
-    let plan = ResumeRequest::default();
-    let fork = lab.store.fork(&id, &plan).expect_err("no print-mode fork");
+    let resume = ResumeRequest::default();
+    let fork = lab
+        .store
+        .fork(&id, &resume)
+        .expect_err("no print-mode fork");
     assert!(fork.to_string().contains("fork is unavailable"), "{fork}");
-    let session = lab.store.resume(&id, &plan).expect("resume");
+    let session = lab.store.resume(&id, &resume).expect("resume");
     let schema =
         r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#;
     let report = run(session, "recall", Some(schema));
@@ -119,7 +137,11 @@ fn read_only_schema_resume_fork_and_idempotent_close() {
     let finish = event_data(&report, "session.tool.success");
     assert_eq!(finish.len(), 1, "the result settles the finish tool");
     let calls = lab.calls();
-    assert!(calls.iter().all(|c| c["plan"] == true), "read-only is kept");
+    assert!(
+        calls
+            .iter()
+            .all(|c| c["plan"] == false && c["tools"].is_null())
+    );
     assert!(calls[0]["conversation"].is_null());
     assert!(calls[1]["conversation"].is_string());
 

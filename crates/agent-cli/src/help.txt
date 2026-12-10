@@ -12,7 +12,8 @@ Use --explain to print the selection as JSON without starting a session.
 Fresh selections read ~/.agent/config.json independently of the state root.
 New sessions default to full access for unattended coding with the
 harness's configured tools. Use --access workspace to confine writes to the
-working directory, or --access read-only for inspection. Access comes from
+working directory (Codex routes), or --access read-only for inspection
+(Antigravity supports full access only). Access comes from
 --access, then the role, then "access" in the config file, then full.
 A route that cannot honor the access or a role's tool filter says so before
 any session starts.

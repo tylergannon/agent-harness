@@ -272,35 +272,37 @@ fn fresh_resume_schema_and_close() {
 }
 
 #[test]
-fn read_only_role_filter_reaches_native_settings_and_survives_resume() {
+fn read_only_and_role_filters_are_rejected_before_any_state() {
     let lab = Lab::new();
     fs::create_dir(lab.path("home/.agent")).expect("config dir");
     fs::write(
         lab.path("home/.agent/config.json"),
-        r#"{"roles":{"reader":{"access":"read-only","tools":{"allow":["read_file","grep_search"]}}}}"#,
+        r#"{"roles":{"reader":{"access":"read-only"},"lister":{"access":"full","tools":{"allow":["read_file"]}}}}"#,
     )
     .expect("config");
-    let (fresh, id) = lab.start(&["--role", "reader"], "remember the witness");
-    assert!(fresh.status.success(), "{}", stderr(&fresh));
-    let record = lab.session(&id);
-    assert_eq!(record["Access"], "read-only");
-    assert_eq!(
-        record["Tools"],
-        serde_json::json!({"Allow": ["read_file", "grep_search"]})
-    );
-    let resumed = lab.run(&["--resume", &id, "recall"]);
-    assert!(resumed.status.success(), "{}", stderr(&resumed));
-    for call in lab.calls() {
-        assert_eq!(call["plan"], true);
-        assert_eq!(call["tools"], "tools: [read_file, grep_search, finish]");
+    for (role, message) in [
+        (
+            "reader",
+            "agent: agy cannot honor access \"read-only\" from roles[\"reader\"].access: its native modes do not enforce read-only; choose full\n",
+        ),
+        (
+            "lister",
+            "agent: agy cannot honor roles[\"lister\"].tools.allow: it has no native tool selector\n",
+        ),
+    ] {
+        let out = lab.run(&[
+            "--role",
+            role,
+            "--provider",
+            "agy",
+            "--model",
+            "gemini-test",
+            "x",
+        ]);
+        assert_eq!(stderr(&out), message);
     }
-    assert_eq!(lab.calls().len(), 2);
-    let changed = lab.run(&["--resume", &id, "--access", "full", "x"]);
-    assert_eq!(
-        stderr(&changed),
-        "agent: --access applies to new sessions; resume retains the saved access\n"
-    );
-    assert_eq!(lab.calls().len(), 2);
+    assert!(!lab.state().join("sessions").exists() || lab.runs().is_empty());
+    assert!(lab.calls().is_empty());
 }
 
 #[test]

@@ -324,9 +324,6 @@ impl UserConfig {
             }
             if let Some((key, names)) = role.tools.list() {
                 let field = field(&format!("tools.{key}"));
-                if names.is_empty() {
-                    return Err(ValidationError(format!("{field} must name a tool")));
-                }
                 for tool in names {
                     validate_name(&field, tool)?;
                 }
@@ -573,10 +570,6 @@ mod tests {
         assert_eq!(
             invalid(r#"{"roles":{"r":{"tools":{"allow":["Read"],"deny":["Bash"]}}}}"#),
             r#"roles["r"].tools may set allow or deny, not both"#
-        );
-        assert_eq!(
-            invalid(r#"{"roles":{"r":{"tools":{"allow":[]}}}}"#),
-            r#"roles["r"].tools.allow must name a tool"#
         );
         let sprint = UserConfig::parse(
             br#"{"access":"workspace","roles":{"reviewer":{"access":"read-only"},"reader":{"model":"sonnet","access":"full","tools":{"allow":["Read","Grep"]}}}}"#,

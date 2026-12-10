@@ -303,6 +303,14 @@ impl Checkpoint {
         self.router.clone().unwrap_or_else(Router::diffusion)
     }
 
+    /// The tools a common-policy session retained.
+    pub(super) fn loadout(&self) -> Vec<&'static str> {
+        match &self.tools {
+            ToolList::Names(names) => super::tools::known_names(names.iter().map(String::as_str)),
+            ToolList::Absent | ToolList::Null => Vec::new(),
+        }
+    }
+
     pub(super) fn save_loadout(&mut self, dir: &Path, names: &[&str]) -> io::Result<()> {
         if self.common_policy {
             self.tools = ToolList::Names(names.iter().map(|name| (*name).to_owned()).collect());

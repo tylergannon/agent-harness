@@ -94,19 +94,23 @@ pub(crate) struct Agy {
     config: AgyConfig,
     /// The selected access, or `None` for legacy permissions.
     access: Option<Access>,
+    /// A record from the earlier run and plan modes, which keeps their
+    /// settings and agent definition.
+    legacy_mode: bool,
     permissions: Permissions,
     extra_args: Vec<String>,
-    /// The role's `tools.allow` list, which becomes the main agent's tools.
-    allow: Option<Vec<String>>,
 }
 
 impl Agy {
-    /// The adapter for `access`, or legacy permissions without one. Native
-    /// arguments that would replace owned state are rejected here, before
-    /// any session state or process exists.
+    /// The adapter for `access`, or legacy permissions without one.
+    /// `legacy_mode` marks a record from the earlier run and plan modes.
+    /// Unsupported access, tool filters and native arguments that would
+    /// replace owned state are rejected here, before any session state or
+    /// process exists.
     pub(crate) fn new(
         config: AgyConfig,
         access: Option<Access>,
+        legacy_mode: bool,
         permissions: Permissions,
         args: &[String],
         tools: &ToolFilter,
@@ -114,6 +118,9 @@ impl Agy {
         match access {
             Some(Access::Workspace) => {
                 return Err("agy cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into());
+            }
+            Some(Access::ReadOnly) if !legacy_mode => {
+                return Err("agy cannot honor access \"read-only\": its native modes do not enforce read-only; choose full".into());
             }
             Some(Access::Full) => {}
             Some(Access::ReadOnly) | None if args.is_empty() => {}
@@ -124,8 +131,10 @@ impl Agy {
                 return Err("agy: legacy permissions cannot use native arguments".into());
             }
         }
-        if tools.deny.is_some() {
-            return Err("agy cannot honor tools.deny: it has no native tool selector".into());
+        if let Some((kind, _)) = tools.list() {
+            return Err(format!(
+                "agy cannot honor tools.{kind}: it has no native tool selector"
+            ));
         }
         if !matches!(
             permissions.mode.as_str(),
@@ -136,17 +145,17 @@ impl Agy {
                 crate::go_quote(&permissions.mode)
             ));
         }
-        check_harness_args("agy", args, !tools.is_empty())?;
+        check_harness_args("agy", args, false)?;
         Ok(Self {
             config,
             access,
+            legacy_mode: legacy_mode && access.is_some(),
             permissions: if access.is_none() {
                 permissions
             } else {
                 Permissions::default()
             },
             extra_args: args.to_vec(),
-            allow: tools.allow.clone(),
         })
     }
 
@@ -196,17 +205,20 @@ impl Agy {
         Ok(())
     }
 
-    /// The common policy's session settings, as Go's `policyArgs` encodes
-    /// them (sorted keys).
+    /// The access session's settings, as Go's `policyArgs` encodes them
+    /// (sorted keys). Only records from the earlier run and plan modes keep
+    /// their slash-command suppression and plan permission lists.
     fn settings(&self) -> Option<String> {
         let access = self.access?;
         let mut settings = json!({
             "agentMode": "",
             "enableTerminalSandbox": false,
             "allowNonWorkspaceAccess": true,
-            "disableSlashCommands": true,
         });
-        if access == Access::ReadOnly {
+        if self.legacy_mode {
+            settings["disableSlashCommands"] = true.into();
+        }
+        if self.legacy_mode && access == Access::ReadOnly {
             settings["toolPermission"] = "request-review".into();
             settings["permissions"] = json!({
                 "allow": ["read_file(*)"],
@@ -278,17 +290,11 @@ impl Agy {
         cmd
     }
 
-    /// Antigravity persists the main agent's tool inventory when a
-    /// conversation is created. A role's `tools.allow` list becomes that
-    /// inventory; without one the configured inventory is left alone.
-    /// `finish` is required for `--json-schema` results.
+    /// The private main agent that records from the earlier run and plan
+    /// modes were launched with. Access sessions keep the configured agent.
     fn agent_definition(&self) -> std::io::Result<Option<tempfile::TempDir>> {
-        let Some(allow) = &self.allow else {
+        if !self.legacy_mode || !self.extra_args.is_empty() {
             return Ok(None);
-        };
-        let mut tools = allow.clone();
-        if !tools.iter().any(|t| t == "finish") {
-            tools.push("finish".into());
         }
         let root = tempfile::Builder::new()
             .prefix("agent-harness-agy-")
@@ -297,8 +303,7 @@ impl Agy {
         let dir = root.path().join(".agents").join("agents");
         crate::durable::create_private_dir_all(&dir)?;
         let body = format!(
-            "---\nname: {name}\ndescription: Work on the project and report the outcome\nmainAgent: true\nsubagent: false\ntools: [{}]\ninheritMcp: false\ninheritCustomizations: false\n---\nWork on the user's request and report your answer in the final response.\n",
-            tools.join(", ")
+            "---\nname: {name}\ndescription: Work on the project and report the outcome\nmainAgent: true\nsubagent: false\ntools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]\ninheritMcp: false\ninheritCustomizations: false\n---\nWork on the user's request and report your answer in the final response.\n"
         );
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -373,18 +378,28 @@ mod tests {
     use super::*;
 
     fn agy(access: Access, args: &[&str]) -> Result<Agy, String> {
-        filtered(access, args, &ToolFilter::default())
+        filtered(access, false, args, &ToolFilter::default())
     }
 
-    fn filtered(access: Access, args: &[&str], tools: &ToolFilter) -> Result<Agy, String> {
+    fn filtered(
+        access: Access,
+        legacy_mode: bool,
+        args: &[&str],
+        tools: &ToolFilter,
+    ) -> Result<Agy, String> {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         Agy::new(
             AgyConfig::default(),
             Some(access),
+            legacy_mode,
             Permissions::default(),
             &args,
             tools,
         )
+    }
+
+    fn legacy(access: Access) -> Agy {
+        filtered(access, true, &[], &ToolFilter::default()).expect("legacy mode")
     }
 
     #[test]
@@ -425,29 +440,36 @@ mod tests {
             );
         }
         assert_eq!(
-            agy(Access::ReadOnly, &["--x"]).expect_err("read-only"),
+            agy(Access::ReadOnly, &[]).expect_err("read-only"),
+            "agy cannot honor access \"read-only\": its native modes do not enforce read-only; choose full"
+        );
+        assert_eq!(
+            filtered(Access::ReadOnly, true, &["--x"], &ToolFilter::default())
+                .expect_err("legacy plan"),
             "agy: --harness-args requires full access"
         );
         assert!(agy(Access::Full, &["--log-file", "/tmp/x"]).is_ok());
+        assert!(agy(Access::Full, &["--agent=x"]).is_ok());
         assert!(agy(Access::Workspace, &[]).is_err());
         let allow = ToolFilter {
             allow: Some(vec!["read_file".into()]),
             deny: None,
         };
         assert_eq!(
-            filtered(Access::Full, &["--agent=x"], &allow).expect_err("filter"),
-            "agy: native argument --agent overrides the role's tool filter"
+            filtered(Access::Full, false, &[], &allow).expect_err("filter"),
+            "agy cannot honor tools.allow: it has no native tool selector"
         );
-        let deny = ToolFilter {
-            allow: None,
-            deny: Some(vec!["run_command".into()]),
-        };
-        assert!(filtered(Access::Full, &[], &deny).is_err());
     }
 
     #[test]
     fn encodes_go_settings_and_checkpoints() {
-        let plan = agy(Access::ReadOnly, &[]).expect("plan");
+        assert_eq!(
+            agy(Access::Full, &[]).expect("full").settings().as_deref(),
+            Some(
+                r#"{"agentMode":"","allowNonWorkspaceAccess":true,"enableTerminalSandbox":false}"#
+            )
+        );
+        let plan = legacy(Access::ReadOnly);
         assert_eq!(
             plan.settings().as_deref(),
             Some(
@@ -471,6 +493,7 @@ mod tests {
         let legacy = Agy::new(
             AgyConfig::default(),
             None,
+            false,
             Permissions {
                 mode: "plan".into(),
                 ..Permissions::default()
@@ -487,12 +510,11 @@ mod tests {
 
     #[test]
     fn writes_a_private_agent_definition() {
-        let allow = ToolFilter {
-            allow: Some(vec!["read_file".into(), "grep_search".into()]),
-            deny: None,
-        };
-        let run = filtered(Access::Full, &[], &allow).expect("run");
-        let root = run.agent_definition().expect("defines").expect("filtered");
+        let run = legacy(Access::Full);
+        let root = run
+            .agent_definition()
+            .expect("defines")
+            .expect("legacy run");
         let name = agent_name(root.path());
         let file = root
             .path()
@@ -500,7 +522,7 @@ mod tests {
             .join(format!("{name}.md"));
         let text = std::fs::read_to_string(&file).expect("reads");
         assert!(text.starts_with(&format!("---\nname: {name}\n")));
-        assert!(text.contains("tools: [read_file, grep_search, finish]"));
+        assert!(text.contains("tools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777,

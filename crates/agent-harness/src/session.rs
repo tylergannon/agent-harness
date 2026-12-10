@@ -468,6 +468,7 @@ impl Store {
             return Agy::new(
                 self.agy.clone(),
                 access,
+                record.access.is_empty(),
                 permissions,
                 &record.harness_args,
                 &record.tools,

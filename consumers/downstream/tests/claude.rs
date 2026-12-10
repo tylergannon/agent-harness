@@ -31,6 +31,7 @@ impl Lab {
         let work = fs::canonicalize(dir.path()).expect("canonical");
         let store = Store::new(work.join("private-state")).with_claude(ClaudeConfig {
             program: FIXTURE.into(),
+            user_configuration: false,
             interrupt_grace: Duration::from_secs(1),
             ..ClaudeConfig::default()
         });
@@ -347,14 +348,15 @@ fn user_settings_are_explicit_and_plan_still_isolates() {
         let id = session.id().to_owned();
         assert!(run(session, "opt in", None).resumable);
         assert_eq!(lab.call()["userMarker"], true);
-        assert_eq!(
-            lab.store
-                .resume(&id, &ResumeRequest::default())
-                .expect_err("policy mismatch")
-                .kind,
-            SessionErrorKind::Invalid
-        );
+        // A resume keeps the choice the session was created with.
+        let resumed = lab
+            .store
+            .resume(&id, &ResumeRequest::default())
+            .expect("resume keeps the saved choice");
+        assert!(run(resumed, "again", None).resumable);
+        assert_eq!(lab.call()["userMarker"], true);
     }
+    assert!(ClaudeConfig::default().user_configuration);
 }
 
 fn events(report: &TurnReport) -> Vec<Value> {

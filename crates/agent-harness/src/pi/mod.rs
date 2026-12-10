@@ -40,12 +40,15 @@ pub(crate) struct Pi {
     router: Router,
     names: Vec<&'static str>,
     common_policy: bool,
+    access: Option<Access>,
+    filter: ToolFilter,
     legacy: String,
 }
 
 impl Pi {
-    /// The registry for `access` narrowed by a role's filter, or the legacy
-    /// tool list without an access.
+    /// The default registry for `access` narrowed by a role's filter, or
+    /// the legacy tool list without an access. A fresh turn replaces the
+    /// default with Pi's configured `defaultTools`.
     pub(crate) fn new(
         router: Router,
         access: Option<Access>,
@@ -53,20 +56,12 @@ impl Pi {
         filter: &ToolFilter,
     ) -> Result<Self, String> {
         router.validate().map_err(|e| format!("pi: router {e}"))?;
-        if let Some((kind, names)) = filter.list()
-            && let Some(name) = names
-                .iter()
-                .find(|n| !crate::selection::PI_TOOLS.contains(&n.as_str()))
-        {
-            return Err(format!(
-                "pi: tools.{kind} names unknown tool {}",
-                crate::go_quote(name)
-            ));
-        }
         Ok(Self {
             router,
             names: filter.apply(&tools::selection(access, legacy)?),
             common_policy: access.is_some(),
+            access,
+            filter: filter.clone(),
             legacy: if access.is_none() {
                 legacy.to_owned()
             } else {
@@ -93,7 +88,7 @@ impl Pi {
             ));
         }
         let fresh = retained.is_none();
-        let retained = match retained {
+        let mut retained = match retained {
             Some(saved) => saved,
             None => Checkpoint::create(turn.dir, turn.model, turn.cwd, self)
                 .map_err(|e| TurnError::Failed(format!("pi: create native history: {e}")))?,
@@ -112,7 +107,13 @@ impl Pi {
                 "pi: history has no capacity for the next prompt".into(),
             ));
         }
-        let names = self.effective_tools(fresh, &settings, &context);
+        let names = self.effective_tools(&retained.checkpoint, fresh, &settings, &context);
+        if fresh && self.common_policy {
+            retained
+                .checkpoint
+                .save_loadout(turn.dir, &names)
+                .map_err(|e| TurnError::Failed(format!("pi: save native Pi checkpoint: {e}")))?;
+        }
         let lease = turn
             .lease
             .try_clone()
@@ -166,14 +167,24 @@ impl Pi {
         })
     }
 
+    /// A fresh session's tools: the configured registry, or Pi's default,
+    /// narrowed to the access and then the role's filter. A resumed session
+    /// keeps its retained loadout.
     fn effective_tools(
         &self,
+        checkpoint: &Checkpoint,
         fresh: bool,
         settings: &compaction::Settings,
         context: &history::Projection,
     ) -> Vec<&'static str> {
-        if self.common_policy {
-            return self.names.clone();
+        if let Some(access) = self.access {
+            if !fresh {
+                return checkpoint.loadout();
+            }
+            let registry = settings
+                .default_tools()
+                .map_or_else(|| tools::RUN.to_vec(), tools::known_names);
+            return self.filter.apply(&tools::for_access(registry, access));
         }
         if fresh {
             return if self.legacy == "default" {

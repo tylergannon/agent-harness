@@ -901,12 +901,12 @@ fn claude_access_and_role_filter_keep_native_login_without_ambient_credentials()
         let call = read_json(&lab.path("work/native-call.json"));
         assert_eq!(call["permission"], "plan");
         assert_eq!(call["bypass"], false);
-        // The role's list replaces the built-in tools; project and local
-        // settings stay loaded as before.
+        // The role's list keeps only those built-in tools, so MCP servers
+        // are dropped; the user's settings stay loaded.
         assert_eq!(call["tools"], "Read,Grep");
         assert_eq!(call["strict"], true);
         assert_eq!(call["noTools"], false);
-        assert_eq!(call["settings"], "--setting-sources=project,local");
+        assert_eq!(call["settings"], serde_json::Value::Null);
         assert_eq!(call["flagSettings"], r#"{"sandbox":{"enabled":false}}"#);
         call
     };
@@ -927,7 +927,18 @@ fn claude_access_and_role_filter_keep_native_login_without_ambient_credentials()
     assert!(resume.status.success(), "{}", stderr(&resume));
     check();
 
-    // Workspace access uses Claude's own edit mode and Bash sandbox.
+    // An ordinary full-access session keeps the user's configured tools.
+    let run = lab.run(&["--provider", "claude", "--model", "sonnet", "fenced"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let call = read_json(&lab.path("work/native-call.json"));
+    assert_eq!(call["permission"], "bypassPermissions");
+    assert_eq!(call["strict"], false);
+    assert_eq!(call["settings"], serde_json::Value::Null);
+
+    // Claude has no native setting that confines writes to the workdir.
+    let sessions = fs::read_dir(lab.path("state/sessions"))
+        .expect("sessions")
+        .count();
     let run = lab.run(&[
         "--provider",
         "claude",
@@ -937,14 +948,15 @@ fn claude_access_and_role_filter_keep_native_login_without_ambient_credentials()
         "workspace",
         "fenced",
     ]);
-    assert!(run.status.success(), "{}", stderr(&run));
-    let call = read_json(&lab.path("work/native-call.json"));
-    assert_eq!(call["permission"], "acceptEdits");
-    assert_eq!(call["bypass"], false);
-    assert_eq!(call["tools"], serde_json::Value::Null);
     assert_eq!(
-        call["flagSettings"],
-        r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#
+        stderr(&run),
+        "agent: claude cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n"
+    );
+    assert_eq!(
+        fs::read_dir(lab.path("state/sessions"))
+            .expect("sessions")
+            .count(),
+        sessions
     );
 }
 
