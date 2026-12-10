@@ -12,4 +12,4 @@ The workspace and Agent Harness lockfiles use `ruzstd` 0.9.1 for [RUSTSEC-2026-0
 
 Three test fixtures use local wording to avoid generic secret-pattern false positives. The Anthropic test checks the same two beta identifiers in order, the Bedrock STS fixture and its signature assertion use the same shorter dummy access key, and three JSON parser vector labels use “member” wording with their encoded inputs intact.
 
-Kimi Code OAuth and Google Vertex service-account impersonation require HTTPS for provider requests, including endpoint overrides and redirects. The telemetry test reports a failed canary assertion without printing the canary value.
+Kimi Code OAuth and Google Vertex `impersonated_service_account` credential exchanges require HTTPS, including endpoint overrides and redirects. The telemetry test reports a failed canary assertion without printing the canary value.

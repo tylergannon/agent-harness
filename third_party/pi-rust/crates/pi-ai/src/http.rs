@@ -279,8 +279,12 @@ mod tests {
 
     #[tokio::test]
     async fn https_client_rejects_plaintext_before_connecting() {
-        let error = https_client_for_env(&env(&[])).get("http://example.invalid").send().await.unwrap_err();
+        use crate::providers::mock_http::{MockHttp, Reply};
+
+        let server = MockHttp::start(vec![Reply::text(200, "text/plain", "fixture")]).await;
+        let error = https_client_for_env(&env(&[])).get(&server.base_url).send().await.unwrap_err();
         assert!(error.is_builder());
+        assert!(server.requests().is_empty());
     }
 
     #[test]

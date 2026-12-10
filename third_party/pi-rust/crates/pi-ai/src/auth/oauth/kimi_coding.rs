@@ -68,7 +68,7 @@ impl KimiCodingOAuth {
         form: &[(&str, &str)],
         cancel: &CancellationToken,
     ) -> Result<Reply, SendError> {
-        let request = self.hooks.post_https(url).header("Accept", "application/json").form(form);
+        let request = self.hooks.post_https(url)?.header("Accept", "application/json").form(form);
         send(request, cancel, self.hooks.timeout(REQUEST_TIMEOUT)).await
     }
 
