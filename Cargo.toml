@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+exclude = ["third_party/pi-rust"]
+members = [
+    "crates/agent-harness",
+    "crates/agent-cli",
+    "crates/fake-app-server",
+    "consumers/downstream",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+repository = "https://github.com/tylergannon/agent-harness"
+
+[workspace.dependencies]
+agent-harness = { path = "crates/agent-harness" }
+fake-app-server = { path = "crates/fake-app-server" }
+clap = { version = "4.6.10", default-features = false, features = ["std"] }
+serde = "1.0.228"
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+tempfile = "3.23.0"
+command-fds = "0.3.4"
+getrandom = "0.4.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+jsonschema = { version = "0.65.0", default-features = false }
+nix = { version = "0.32.0", default-features = false, features = ["fs", "poll", "signal"] }
+num-traits = "0.2.19"
+signal-hook = "0.4.6"
+tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

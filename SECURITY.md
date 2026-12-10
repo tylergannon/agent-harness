@@ -1,0 +1,17 @@
+# Security
+
+## Report a vulnerability
+
+Use [GitHub private vulnerability reporting](https://github.com/tylergannon/agent-harness/security/advisories/new) when available, or email the maintainer using the public contact on [Tyler Gannon’s GitHub profile](https://github.com/tylergannon). Keep credentials and vulnerability details out of public issues and pull requests.
+
+## Automated checks
+
+| Check | When it runs | What the result means |
+| --- | --- | --- |
+| [Security checks](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml) | Daily at 09:17 UTC and on owner dispatch | RustSec `cargo-audit` checks both `Cargo.lock` and `third_party/pi-rust/Cargo.lock` against the current advisory database. Vulnerabilities and audit warnings fail the job. Gitleaks scans `main`’s reachable Git history without repository-specific exceptions or raw matches in logs. zizmor audits the GitHub Actions workflows and fails on findings. |
+| [CodeQL analysis](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml) | Daily at 09:37 UTC and on owner dispatch | CodeQL analyzes Rust source without a project build and analyzes GitHub Actions. Green means analysis and upload completed. Maintainers triage alerts in [Code scanning](https://github.com/tylergannon/agent-harness/security/code-scanning). |
+| [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness) | Daily at 09:57 UTC | A public report on repository and supply-chain practices. The report appears after Scorecard accepts its first default-branch result. |
+
+All workflows run from `main`. After a merge, the repository owner can run Security checks and CodeQL against the new `main` revision with `gh api repos/tylergannon/agent-harness/dispatches -f event_type=security`.
+
+The scanners work from the public repository and its dependency metadata. They require no provider credentials or private project data. These checks cover repository security. Provider data handling, runtime network traffic, and published binaries are outside their scope.

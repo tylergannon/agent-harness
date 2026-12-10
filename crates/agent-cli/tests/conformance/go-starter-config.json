@@ -1,0 +1,30 @@
+{
+  "default": "sol",
+  "providers": {
+    "agy": "gemini-4-neon-low",
+    "claude": "sonnet",
+    "codex": "sol",
+    "codex-app-server": "sol",
+    "pi": "deepseek-flash"
+  },
+  "callers": {
+    "claude": "sol",
+    "codex": "opus"
+  },
+  "roles": {
+    "df-sprint-plan/claude": {
+      "model": "fable"
+    },
+    "df-sprint-plan/codex": {
+      "model": "sol"
+    }
+  },
+  "aliases": {},
+  "router": "diffusion",
+  "routers": {
+    "diffusion": {
+      "baseURL": "https://router.diffusion.io/v1",
+      "apiKeyEnv": "DIFFUSION_API_KEY"
+    }
+  }
+}
