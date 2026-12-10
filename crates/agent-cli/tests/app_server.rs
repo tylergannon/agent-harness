@@ -166,9 +166,10 @@ fn full_access_structured_fork_and_close_across_processes() {
     let forked_call = &lab.calls("thread/fork")[0];
     assert_eq!(forked_call["threadId"], "thread-1");
     assert!(forked_call.get("sandbox").is_none() && forked_call.get("approvalPolicy").is_none());
-    assert_eq!(
-        read_json(&lab.session_dir(&fork).join("session.json"))["Access"],
-        "full"
+    assert!(
+        read_json(&lab.session_dir(&fork).join("session.json"))
+            .get("Access")
+            .is_none()
     );
 
     for session in [&fork, &id] {
@@ -212,9 +213,10 @@ fn workspace_access_opens_the_native_sandbox_and_resume_leaves_it_to_codex() {
     for turn in lab.calls("turn/start") {
         assert!(turn.get("sandboxPolicy").is_none(), "{turn}");
     }
-    assert_eq!(
-        read_json(&lab.session_dir(&id).join("session.json"))["Access"],
-        "workspace"
+    assert!(
+        read_json(&lab.session_dir(&id).join("session.json"))
+            .get("Access")
+            .is_none()
     );
 }
 

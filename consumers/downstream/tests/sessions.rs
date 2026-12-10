@@ -156,10 +156,9 @@ fn resume_from_another_handle_and_close() {
         ..ResumeRequest::default()
     };
     let session = other.resume(&id, &req).expect("resume");
-    assert_eq!(
-        session.record().access().expect("access"),
-        Some(Access::Full)
-    );
+    // The opening access is not saved for continuation.
+    let saved = serde_json::to_value(session.record()).expect("record");
+    assert!(saved.get("Access").is_none(), "{saved}");
     // The owner excludes every other handle until its turn ends.
     let busy = store
         .resume(&id, &ResumeRequest::default())
@@ -322,10 +321,9 @@ fn cancelled_resume_keeps_the_access_and_identity() {
     let session = store
         .resume(&id, &ResumeRequest::default())
         .expect("resume again");
-    assert_eq!(
-        session.record().access().expect("access"),
-        Some(Access::Full)
-    );
+    // The opening access is not saved for continuation.
+    let saved = serde_json::to_value(session.record()).expect("record");
+    assert!(saved.get("Access").is_none(), "{saved}");
     assert_eq!(read(&lab.codex().join("calls")).lines().count(), 1);
 }
 

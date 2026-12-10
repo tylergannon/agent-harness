@@ -259,7 +259,7 @@ fn fresh_resume_schema_and_close() {
     assert!(args.contains(&"--json-schema".to_owned()));
     // Without a role filter the configured inventory is left alone.
     assert!(call["tools"].is_null() && !args.contains(&"--agent".to_owned()));
-    assert_eq!(lab.session(&id)["Access"], "full");
+    assert!(lab.session(&id).get("Access").is_none());
     let events = lab.events();
     let finish = events
         .iter()
@@ -454,7 +454,7 @@ fn close_is_idempotent_for_a_pending_first_turn_with_native_args() {
     assert!(!out.status.success());
     let before = lab.session(&id);
     assert!(before["Mode"].is_null() && before["PendingMode"].is_null());
-    assert_eq!(before["Access"], "full");
+    assert!(before.get("Access").is_none() && before.get("HarnessArgs").is_none());
     assert!(
         before["PendingRun"]
             .as_str()

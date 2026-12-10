@@ -207,7 +207,7 @@ fn fresh_resume_access_and_close() {
     );
 
     let session = lab.session(&id);
-    assert_eq!(session["Access"], "full");
+    assert!(session.get("Access").is_none(), "{session}");
     assert_eq!(session["PendingRun"], "");
     let native = read_json(&lab.state().join("sessions").join(&id).join("native.json"));
     let native_id = native["NativeID"].as_str().expect("native id").to_owned();
@@ -258,7 +258,7 @@ fn fresh_resume_access_and_close() {
     let read_only = session_id(&out);
     let out = lab.run(&["--resume", &read_only, "fourth"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(lab.session(&read_only)["Access"], "read-only");
+    assert!(lab.session(&read_only).get("Access").is_none());
     assert!(
         lab.calls()[2].contains("--sandbox read-only"),
         "{}",
