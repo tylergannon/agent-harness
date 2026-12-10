@@ -60,9 +60,9 @@ sprints:
     updated: "2026-12-10T21:04:01+00:00"
   - id: SPRINT-0011
     title: A compiled sprint planner with Scope
-    status: planned
+    status: done
     created: "2026-12-10T18:23:58+00:00"
-    updated: "2026-12-10T18:23:58+00:00"
+    updated: "2026-12-10T21:55:46+00:00"
   - id: SPRINT-0012
     title: Native permissions for the agent CLI
     status: done
