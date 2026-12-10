@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Scripted Antigravity print mode. All JSON, effects and credentials are synthetic.
+
+The prompt selects a script. Each invocation appends its argv, cwd and
+environment facts to agy-calls.jsonl in the workspace, and each native
+conversation keeps its history in conversation-ID.txt there.
+"""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+
+
+def args(name):
+    return [sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == name]
+
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+
+def step(index, kind, state="DONE", **fields):
+    emit({"event": "step_update", "step_update": {
+        "conversation_id": conversation, "step_index": index, "state": state,
+        "step_type": kind, **fields}})
+
+
+def interrupted(*_):
+    Path("agy.interrupted").write_text(prompt)
+    sys.exit(130)
+
+
+def wait_interrupt(ready=None):
+    signal.signal(signal.SIGINT, interrupted)
+    if ready:
+        Path(ready).touch()
+    while True:
+        signal.pause()
+
+
+def wait_until(predicate):
+    deadline = time.monotonic() + 10
+    while not predicate():
+        assert time.monotonic() < deadline, "fixture barrier timed out"
+        time.sleep(0.01)
+
+
+if sys.argv[1] == "hold-result":
+    # Deliver the result only once the supervisor has reaped the leader.
+    leader, held_pipe, result = sys.argv[2:]
+
+    def reaped():
+        try:
+            os.kill(int(leader), 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait_until(reaped)
+    if held_pipe == "none":
+        os.close(1)
+        os.close(2)
+        Path("leader.reaped").touch()
+        sys.exit(0)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if held_pipe == "stdout":
+        os.close(2)
+    emit({"event": "result", "result": json.loads(result)})
+    if held_pipe == "stderr":
+        os.close(1)
+    wait_until(Path("descendant.release").exists)
+    Path("descendant.done").write_text(held_pipe)
+    sys.exit(0)
+
+
+prompt = arg("-p")
+assert prompt is not None and arg("--output-format") == "stream-json"
+workdir = os.getcwd()
+assert args("--add-dir")[0] == workdir, (args("--add-dir"), workdir)
+assert os.environ.get("AGENT_CALLER") == "agy"
+# Unrelated credentials planted by the tests never arrive.
+assert "PLANTED_SECRET" not in os.environ, "planted credential"
+assert not any(v.startswith("planted-ambient") for v in os.environ.values()), "ambient auth"
+
+resume = arg("--conversation")
+assert ("--new-project" in sys.argv) != (resume is not None)
+settings = json.loads(arg("--settings")) if arg("--settings") else None
+agent = arg("--agent")
+tools = None
+if agent:
+    root = args("--add-dir")[1]
+    definition = Path(root, ".agents", "agents", agent + ".md").read_text()
+    assert definition.startswith(f"---\nname: {agent}\n")
+    tools = next(l for l in definition.splitlines() if l.startswith("tools: "))
+plan = prompt.startswith("Plan mode:")
+if plan:
+    assert settings["permissions"]["deny"][0] == "write_file(*)"
+    assert settings["toolPermission"] == "request-review"
+    assert "--dangerously-skip-permissions" not in sys.argv
+    prompt = prompt.split("\n\n", 1)[1]
+elif settings is not None:
+    assert "permissions" not in settings
+    assert "--dangerously-skip-permissions" in sys.argv
+
+with open("agy-calls.jsonl", "a") as calls:
+    calls.write(json.dumps({
+        "argv": sys.argv[1:], "cwd": workdir, "pid": os.getpid(), "prompt": prompt,
+        "plan": plan, "tools": tools, "conversation": resume,
+        "printTimeout": arg("--print-timeout"), "env": sorted(os.environ),
+    }) + "\n")
+
+if prompt == "DROP_BEFORE_INIT":
+    print("agy: synthetic startup failure", file=sys.stderr)
+    sys.exit(2)
+if prompt == "WAIT_BEFORE_INIT":
+    wait_interrupt("agy.ready")
+
+if resume is not None:
+    history = Path(f"conversation-{resume}.txt")
+    if not history.exists():
+        print(f"conversation {resume} not found", file=sys.stderr)
+        sys.exit(1)
+    conversation = resume
+else:
+    conversation = str(uuid.uuid4())
+    history = Path(f"conversation-{conversation}.txt")
+    history.write_text("")
+
+if prompt == "BAD_INIT":
+    emit({"event": "init", "conversation_id": "not-a-uuid"})
+    sys.exit(0)
+if prompt == "FOREIGN_INIT" and resume is not None:
+    emit({"event": "init", "conversation_id": str(uuid.uuid4())})
+    sys.exit(0)
+if prompt == "FOREIGN_RESULT_NO_INIT":
+    assert resume is not None
+    Path("foreign-result.ready").touch()
+    wait_until(Path("foreign-result.go").exists)
+    emit({"event": "result", "result": {"conversation_id": str(uuid.uuid4()),
+                                        "status": "SUCCESS", "response": "foreign"}})
+    sys.exit(0)
+emit({"event": "init", "conversation_id": conversation})
+with history.open("a") as h:
+    h.write(prompt + "\n")
+base = sum(1 for _ in history.open()) * 3
+step(base, "user_input")
+
+if prompt == "MALFORMED":
+    print("{not json", flush=True)
+    wait_interrupt()
+if prompt == "FOREIGN_STEP":
+    conversation = str(uuid.uuid4())
+    step(base + 1, "agent_response", "ACTIVE", text_delta="x")
+    wait_interrupt()
+if prompt == "CRASH":
+    print("agy: synthetic crash", file=sys.stderr)
+    sys.exit(3)
+if prompt == "NO_RESULT":
+    sys.exit(0)
+if prompt == "FAIL_STATUS":
+    emit({"event": "result", "result": {"conversation_id": conversation, "status": "ERROR",
+                                        "error": "synthetic native failure"}})
+    sys.exit(1)
+if prompt == "WAIT":
+    tool = subprocess.Popen(["/bin/sleep", "30"])
+    Path("tool.pid").write_text(str(tool.pid))
+    step(base + 1, "agent_response", "ACTIVE")
+    wait_interrupt("agy.ready")
+if prompt == "HOLD_OWNER":
+    # A killed harness owner cannot release the lock while this process
+    # retains its inherited lease. The test stops us externally.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    Path("agy.ready").touch()
+    while True:
+        signal.pause()
+
+response = prompt
+if prompt == "recall":
+    response = history.read_text().splitlines()[0]
+if prompt == "apply steering witness":
+    Path("steer.effect").write_text(prompt)
+    response = "steered: " + prompt
+if prompt == "UNSETTLED_TOOL":
+    step(base + 2, "tool", "ACTIVE",
+         tool_info={"name": "run_command", "parameters": {"CommandLine": "sleep 75"}})
+if prompt == "TOOLS":
+    step(base + 2, "tool", tool_info={"name": "write_file",
+         "parameters": {"TargetFile": "x"}, "error": "denied by policy"})
+
+structured = None
+schema = arg("--json-schema")
+if schema is not None:
+    json.loads(schema)
+    assert tools is None or "finish" in tools
+    step(base + 2, "tool", "ACTIVE", tool_info={"name": "finish", "parameters": {"value": response}})
+    if prompt != "NO_STRUCTURED":
+        structured = {"value": response}
+        response = json.dumps(structured)
+
+step(base + 1, "agent_response", "ACTIVE", text_delta=response[:1])
+step(base + 1, "agent_response", text_delta=response[1:],
+     usage={"input_tokens": 11, "output_tokens": 9, "thinking_tokens": 4, "cache_read_tokens": 3})
+
+result = {"conversation_id": conversation, "status": "SUCCESS", "response": response}
+if prompt == "MISSING_ID":
+    result.pop("conversation_id")
+if structured is not None:
+    result["structured_output"] = structured
+if prompt.startswith("RESULT_AFTER_REAP_") or prompt == "NO_RESULT_AFTER_REAP":
+    pipe = "none" if prompt == "NO_RESULT_AFTER_REAP" else prompt.removeprefix("RESULT_AFTER_REAP_").lower()
+    subprocess.Popen([sys.executable, __file__, "hold-result", str(os.getpid()),
+                      pipe, json.dumps(result)])
+    sys.exit(0)
+if prompt in ("RESULT_THEN_WAIT", "LATE_STEER"):
+    signal.signal(signal.SIGINT, interrupted)
+emit({"event": "result", "result": result})
+if prompt in ("RESULT_THEN_WAIT", "LATE_STEER"):
+    wait_interrupt("result.emitted")
+sys.exit(0)

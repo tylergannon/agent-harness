@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pi-ai",
+    "crates/pi-agent",
+    "crates/pi-schema",
+    "crates/pi-telemetry",
+]
+
+[workspace.package]
+version = "0.12.43"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/yannelli/pi-rust"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+pi-ai = { path = "crates/pi-ai" }
+pi-agent = { path = "crates/pi-agent" }
+pi-schema = { path = "crates/pi-schema" }
+pi-telemetry = { path = "crates/pi-telemetry" }
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+ring = "0.17"
+base64 = "0.22"
+tempfile = "3"
+crc32fast = "1"
+ruzstd = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
+tokio-rustls = { version = "0.26", default-features = false }
+webpki-roots = "1"
+icu_segmenter = { version = "2.1", default-features = false, features = ["compiled_data"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Line tables keep backtraces readable while cutting debug-build disk use.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

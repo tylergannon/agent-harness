@@ -1,0 +1,12 @@
+friction: A scripted Codex process emitted a complete turn and exited, but a background sleep held stdout and stderr open. The pre-fix release returned success after 8.27 seconds with a 700 ms timeout. Killing or reaping the direct child alone does not bound a scoped join on inherited pipes.
+
+decision: Keep the pinned Go adapter's five-second post-exit drain limit. On cancellation, stop sending the prompt and allow 100 ms to drain output after the direct child has exited. Pipes still held open make the turn uncertain even when the terminal event and rollout arrived. Keep bytes already read and retain the pending run to prevent replay. Leave surviving descendants alone once the direct child has exited.
+
+decision: Output-pipe cleanup and session exclusion have independent lifetimes. The exact sleep reproduction now returns while a descendant that inherited fd 16 still holds the lease. The regression fixture explicitly closes fd 16 in the sleep so it can also verify that pending state alone prevents replay.
+
+decision: A frame, observer, or checkpoint failure must request interruption before draining. The supervisor combines caller cancellation with a turn-local abort. The native error stays distinguishable from caller cancellation, and only the supervisor signals a group whose direct child has yet to exit. Callbacks run synchronously and must return in bounded time.
+
+decision: The Go pin writes direct sessions as Provider=codex and Transport=codex-exec. A Codex record without Transport routes to the app server in Go. Match the native checkpoint's exact model, effort and workspace to the retained selection while the session lock is held. The pinned Go binary and the Rust release continued and archived fixture sessions started by either binary.
+
+friction: AGENT_CONFORMANCE_RECORD is enabled by presence, even with an empty value. The oracle run rewrote one expected diagnostic. Restored the original line and verified all rows with the option explicitly unset.
+friction: A Claude fixture stress loop used shell job specifiers to stop three CPU-load children per iteration. One child per iteration survived. Matched the 100 orphaned yes processes to the exact start window of the 100-iteration loop, terminated only those processes, and verified none remained. Use subprocess handles with finally cleanup for any future load driver and verify it releases all children before running timing-sensitive checks.

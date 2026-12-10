@@ -1,0 +1,3271 @@
+[
+  {
+    "name": "help-no-arguments",
+    "args": [],
+    "compare": "exact",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "help-long",
+    "args": [
+      "--help"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "help-before-version",
+    "args": [
+      "-v",
+      "-h"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "help-combined-shorthands",
+    "args": [
+      "-hv"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "help-shorthand-value",
+    "args": [
+      "-h=1"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "help-false-still-counts-as-flag",
+    "args": [
+      "--help=false"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "version",
+    "args": [
+      "-v"
+    ],
+    "config": "@starter",
+    "compare": "rust-only",
+    "note": "Go prints its module version, \"agent (devel)\"; Rust prints the crate version.",
+    "stdout": "agent 0.1.0\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "version-false-is-ignored",
+    "args": [
+      "--version=false",
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "unknown-flag",
+    "args": [
+      "--bogus"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown flag: --bogus\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-flag-with-value",
+    "args": [
+      "--bogus=1"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown flag: --bogus\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-flag-before-help",
+    "args": [
+      "--bogus",
+      "--help"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown flag: --bogus\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-shorthand",
+    "args": [
+      "-x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown shorthand flag: 'x' in -x\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-shorthand-after-help",
+    "args": [
+      "-hx"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown shorthand flag: 'x' in -x\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-shorthand-remainder",
+    "args": [
+      "-xh"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown shorthand flag: 'x' in -xh\n",
+    "exit": 1
+  },
+  {
+    "name": "unknown-shorthand-space",
+    "args": [
+      "-h -v"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown shorthand flag: ' ' in - -v\n",
+    "exit": 1
+  },
+  {
+    "name": "bad-flag-syntax-equals",
+    "args": [
+      "--=x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: bad flag syntax: --=x\n",
+    "exit": 1
+  },
+  {
+    "name": "bad-flag-syntax-dashes",
+    "args": [
+      "---x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: bad flag syntax: ---x\n",
+    "exit": 1
+  },
+  {
+    "name": "flag-needs-argument",
+    "args": [
+      "--explain",
+      "--model"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: flag needs an argument: --model\n",
+    "exit": 1
+  },
+  {
+    "name": "bool-invalid",
+    "args": [
+      "--explain=yes"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"yes\" for \"--explain\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax\n",
+    "exit": 1
+  },
+  {
+    "name": "bool-invalid-shorthand-flag-name",
+    "args": [
+      "--help=yes"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"yes\" for \"-h, --help\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax\n",
+    "exit": 1
+  },
+  {
+    "name": "duration-invalid",
+    "args": [
+      "--timeout",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"x\" for \"--timeout\" flag: time: invalid duration \"x\"\n",
+    "exit": 1
+  },
+  {
+    "name": "duration-missing-unit",
+    "args": [
+      "--timeout",
+      "1"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"1\" for \"--timeout\" flag: time: missing unit in duration \"1\"\n",
+    "exit": 1
+  },
+  {
+    "name": "duration-unknown-unit",
+    "args": [
+      "--timeout=1q"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"1q\" for \"--timeout\" flag: time: unknown unit \"q\" in duration \"1q\"\n",
+    "exit": 1
+  },
+  {
+    "name": "duration-non-ascii-unit",
+    "args": [
+      "--timeout=1é"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid argument \"1é\" for \"--timeout\" flag: time: unknown unit \"\\xc3\\xa9\" in duration \"1\\xc3\\xa9\"\n",
+    "exit": 1
+  },
+  {
+    "name": "string-flag-takes-dash-value",
+    "args": [
+      "--model",
+      "--explain"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "flags-stop-at-first-argument",
+    "args": [
+      "--explain",
+      "x",
+      "--model",
+      "y"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "dash-is-an-argument",
+    "args": [
+      "--explain",
+      "-"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "terminator-then-argument",
+    "args": [
+      "--explain",
+      "--",
+      "-x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "bool-does-not-take-next-argument",
+    "args": [
+      "--explain",
+      "false"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "repeated-flag-last-wins",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--model",
+      "opus"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "turn-prefix",
+    "args": [
+      "_turn",
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "blank-state-dir",
+    "args": [
+      "--explain",
+      "--state-dir= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --state-dir requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-resume",
+    "args": [
+      "--explain",
+      "--resume= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --resume requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-close",
+    "args": [
+      "--explain",
+      "--close= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --close requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-provider",
+    "args": [
+      "--explain",
+      "--provider= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --provider requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-model",
+    "args": [
+      "--explain",
+      "--model= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --model requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-workdir",
+    "args": [
+      "--explain",
+      "--workdir= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --workdir requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-role",
+    "args": [
+      "--explain",
+      "--role= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --role requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-router",
+    "args": [
+      "--explain",
+      "--router= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --router requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "blank-api-key-env",
+    "args": [
+      "--explain",
+      "--api-key-env= \t"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --api-key-env requires a value\n",
+    "exit": 1
+  },
+  {
+    "name": "create",
+    "args": [
+      "--create-config"
+    ],
+    "compare": "exact",
+    "stdout": "Created $HOME/.agent/config.json\nShell default: sol. Configured defaults for Codex, Claude, Antigravity, and Pi. Planner roles: fable and sol. Pi router: diffusion.\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "create-existing",
+    "args": [
+      "--create-config"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "Config already exists at $HOME/.agent/config.json\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "create-existing-invalid-is-kept",
+    "args": [
+      "--create-config"
+    ],
+    "config": "not json",
+    "compare": "exact",
+    "stdout": "Config already exists at $HOME/.agent/config.json\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "create-with-another-flag",
+    "args": [
+      "--create-config",
+      "--explain"
+    ],
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --create-config takes no other options or prompt\n",
+    "exit": 1
+  },
+  {
+    "name": "create-with-prompt",
+    "args": [
+      "--create-config",
+      "x"
+    ],
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --create-config takes no other options or prompt\n",
+    "exit": 1
+  },
+  {
+    "name": "create-false",
+    "args": [
+      "--create-config=false"
+    ],
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "create-without-home",
+    "args": [
+      "--create-config"
+    ],
+    "env": {
+      "HOME": null
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME is not defined\n",
+    "exit": 1
+  },
+  {
+    "name": "create-home-not-directory",
+    "args": [
+      "--create-config"
+    ],
+    "env": {
+      "HOME": "/dev/null"
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: lstat /dev/null/.agent/config.json: not a directory\n",
+    "exit": 1
+  },
+  {
+    "name": "default",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-claude",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "CLAUDECODE": "1"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-claude-session",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "CLAUDE_CODE_SESSION_ID": "x"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-codex",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "CODEX_THREAD_ID": "x"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-agent-caller-wins",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "AGENT_CALLER": "codex",
+      "CLAUDECODE": "1"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-unknown-agent-caller",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "AGENT_CALLER": "robot",
+      "CODEX_THREAD_ID": "x"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-conflicting-markers",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "CLAUDECODE": "1",
+      "CODEX_THREAD_ID": "x"
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"conflicting-markers\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "caller-empty-marker",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "CLAUDECODE": ""
+    },
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "provider-codex",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "provider-codex-app-server",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex-app-server"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex-app-server\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "provider-claude",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "provider-agy",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "provider-pi",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-claude",
+    "args": [
+      "--explain",
+      "--role",
+      "df-sprint-plan/claude"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-codex",
+    "args": [
+      "--explain",
+      "--role",
+      "df-sprint-plan/codex"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/codex\\\"].model\",\"role\":\"df-sprint-plan/codex\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "role-missing",
+    "args": [
+      "--explain",
+      "--role",
+      "nope"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: missing roles[\"nope\"]; run agent --create-config if the file is missing, or set the entry\n",
+    "exit": 1
+  },
+  {
+    "name": "model-over-role",
+    "args": [
+      "--explain",
+      "--role",
+      "df-sprint-plan/claude",
+      "--model",
+      "opus"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "model-over-provider-default",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex-app-server",
+      "--model",
+      "luna"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6-luna\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "no-config-no-default",
+    "args": [
+      "--explain"
+    ],
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: no configured default model; run agent --create-config and set default, or pass --model\n",
+    "exit": 1
+  },
+  {
+    "name": "no-config-model",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "empty-config-object",
+    "args": [
+      "--explain"
+    ],
+    "config": "{}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: no configured default model; run agent --create-config and set default, or pass --model\n",
+    "exit": 1
+  },
+  {
+    "name": "missing-provider-entry",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude"
+    ],
+    "config": "{\"default\": \"sol\"}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: missing providers[\"claude\"]; run agent --create-config if the file is missing, or set the entry\n",
+    "exit": 1
+  },
+  {
+    "name": "unsupported-provider",
+    "args": [
+      "--explain",
+      "--provider",
+      "openai"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: choose --provider codex, codex-app-server, claude, pi or agy (got \"openai\")\n",
+    "exit": 1
+  },
+  {
+    "name": "provider-quoting",
+    "args": [
+      "--explain",
+      "--provider",
+      "a\tbé\u0001"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: choose --provider codex, codex-app-server, claude, pi or agy (got \"a\\tbé\\x01\")\n",
+    "exit": 1
+  },
+  {
+    "name": "router-conflicts-with-provider",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--router",
+      "diffusion"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --router selects pi, conflicting with --provider claude\n",
+    "exit": 1
+  },
+  {
+    "name": "ambiguous-model",
+    "args": [
+      "--explain",
+      "--model",
+      "mystery"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
+    "exit": 1
+  },
+  {
+    "name": "ambiguous-default-is-attributed",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\": \"mystery\"}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: default: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
+    "exit": 1
+  },
+  {
+    "name": "ambiguous-caller-is-attributed",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"callers\": {\"codex\": \"mystery\"}}",
+    "env": {
+      "CODEX_THREAD_ID": "x"
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: callers[\"codex\"]: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
+    "exit": 1
+  },
+  {
+    "name": "historical-family",
+    "args": [
+      "--explain",
+      "--model",
+      "flash"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Antigravity alias \"flash\" has no verified current target; choose an exact ID from agy models or pin the family in aliases\n",
+    "exit": 1
+  },
+  {
+    "name": "versioned-family",
+    "args": [
+      "--explain",
+      "--model",
+      "flash-3.8"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-3.8-flash-medium\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "claude-prefixed-shorthand",
+    "args": [
+      "--explain",
+      "--model",
+      "claude-sonnet"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "claude-prefixed-native",
+    "args": [
+      "--explain",
+      "--model",
+      "claude-neon"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-neon\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "native-codex-id",
+    "args": [
+      "--explain",
+      "--model",
+      "o3-mini"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"o3-mini\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "native-id-with-provider",
+    "args": [
+      "--explain",
+      "--model",
+      "custom-model",
+      "--provider",
+      "codex"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"custom-model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "alias-pin",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet"
+    ],
+    "config": "{\"aliases\": {\"sonnet\": \"claude-sonnet-4-5\"}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "alias-pin-historical-family",
+    "args": [
+      "--explain",
+      "--model",
+      "flash"
+    ],
+    "config": "{\"aliases\": {\"flash\": \"gemini-3.8-flash-medium\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Antigravity alias \"flash\" has no verified current target; choose an exact ID from agy models or pin the family in aliases\n",
+    "exit": 1
+  },
+  {
+    "name": "shorthand-conflicts-with-provider",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--provider",
+      "agy"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: model alias \"sonnet\" selects claude, conflicting with --provider agy\n",
+    "exit": 1
+  },
+  {
+    "name": "shorthand-on-app-server",
+    "args": [
+      "--explain",
+      "--model",
+      "sol",
+      "--provider",
+      "codex-app-server"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "model-with-space",
+    "args": [
+      "--explain",
+      "--model",
+      "a b"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected a model name without whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "role-effort",
+    "args": [
+      "--explain",
+      "--role",
+      "r"
+    ],
+    "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"roles[\\\"r\\\"].effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "effort-flag-over-role",
+    "args": [
+      "--explain",
+      "--role",
+      "r",
+      "--effort",
+      "low"
+    ],
+    "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"low\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"--effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "effort-flag-empty",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--effort="
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "effort-codex-none",
+    "args": [
+      "--explain",
+      "--model",
+      "sol",
+      "--effort",
+      "none"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"none\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "effort-codex-invalid",
+    "args": [
+      "--explain",
+      "--model",
+      "sol",
+      "--effort",
+      "turbo"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unsupported Codex effort \"turbo\"\n",
+    "exit": 1
+  },
+  {
+    "name": "effort-claude-none",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--effort",
+      "none"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unsupported Claude effort \"none\"\n",
+    "exit": 1
+  },
+  {
+    "name": "effort-agy",
+    "args": [
+      "--explain",
+      "--model",
+      "neon",
+      "--effort",
+      "low"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"low\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "effort-agy-invalid",
+    "args": [
+      "--explain",
+      "--model",
+      "neon",
+      "--effort",
+      "minimal"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unsupported Antigravity effort \"minimal\"\n",
+    "exit": 1
+  },
+  {
+    "name": "effort-agy-suffix-conflict",
+    "args": [
+      "--explain",
+      "--model",
+      "gemini-4-neon-high",
+      "--effort",
+      "low"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --effort low conflicts with model gemini-4-neon-high\n",
+    "exit": 1
+  },
+  {
+    "name": "effort-pi",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--effort",
+      "low"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Pi does not support --effort\n",
+    "exit": 1
+  },
+  {
+    "name": "effort-role-attributed",
+    "args": [
+      "--explain",
+      "--role",
+      "r"
+    ],
+    "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"turbo\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].effort: unsupported Claude effort \"turbo\"\n",
+    "exit": 1
+  },
+  {
+    "name": "api-key-env-needs-pi",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--api-key-env",
+      "K"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --api-key-env requires a Pi router\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-needs-key",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --router URL requires --api-key-env\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1/",
+      "--api-key-env",
+      "GW_KEY",
+      "--model",
+      "vendor/model"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"vendor/model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example/v1\",\"apiKeyEnv\":\"GW_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-url-key-name-invalid",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1",
+      "--api-key-env",
+      "1KEY",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: apiKeyEnv must name an environment variable\n",
+    "exit": 1
+  },
+  {
+    "name": "router-diffusion-flag",
+    "args": [
+      "--explain",
+      "--router",
+      "diffusion",
+      "--model",
+      "deepseek-flash"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-diffusion-key-override",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--api-key-env",
+      "OTHER_KEY"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"OTHER_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-configured",
+    "args": [
+      "--explain",
+      "--router",
+      "local",
+      "--model",
+      "any-id"
+    ],
+    "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"any-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-configured-limits",
+    "args": [
+      "--explain",
+      "--router",
+      "local",
+      "--model",
+      "m"
+    ],
+    "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\", \"contextWindow\": 128000, \"maxTokens\": 4096}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\",\"contextWindow\":128000,\"maxTokens\":4096}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-missing",
+    "args": [
+      "--explain",
+      "--router",
+      "nope",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: missing routers[\"nope\"]; run agent --create-config if the file is missing, or set the entry\n",
+    "exit": 1
+  },
+  {
+    "name": "router-default-from-config",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--model",
+      "exact-id"
+    ],
+    "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"exact-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-custom-keeps-shorthand-id",
+    "args": [
+      "--explain",
+      "--model",
+      "deepseek-flash"
+    ],
+    "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"deepseek-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-diffusion-resolves-shorthand",
+    "args": [
+      "--explain",
+      "--model",
+      "deepseek-flash"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-custom-model-with-space",
+    "args": [
+      "--explain",
+      "--router",
+      "local",
+      "--model",
+      "a b"
+    ],
+    "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --model must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-localhost",
+    "args": [
+      "--explain",
+      "--router",
+      "http://localhost:8080/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-url-ipv4",
+    "args": [
+      "--explain",
+      "--router",
+      "http://127.0.0.1:8080/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://127.0.0.1:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-url-ipv6",
+    "args": [
+      "--explain",
+      "--router",
+      "http://[::1]:8080/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://[::1]:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-url-uppercase",
+    "args": [
+      "--explain",
+      "--router",
+      "http://LOCALHOST:8080/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-short-ipv4",
+    "args": [
+      "--explain",
+      "--router",
+      "http://127.1/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-hex-ipv4",
+    "args": [
+      "--explain",
+      "--router",
+      "http://0x7f000001/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-trailing-dot",
+    "args": [
+      "--explain",
+      "--router",
+      "http://localhost./v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-ipv6-zone",
+    "args": [
+      "--explain",
+      "--router",
+      "http://[::1%25lo0]/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-remote",
+    "args": [
+      "--explain",
+      "--router",
+      "http://example.com/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-credentials",
+    "args": [
+      "--explain",
+      "--router",
+      "https://u:p@gw.example/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-query",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1?x=1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-empty-query",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1?",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-fragment",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/v1#x",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-no-host",
+    "args": [
+      "--explain",
+      "--router",
+      "https:///v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-large-port",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example:99999/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example:99999/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "router-url-bad-port",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example:x/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-relative",
+    "args": [
+      "--explain",
+      "--router",
+      "gw.example/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: missing routers[\"gw.example/v1\"]; run agent --create-config if the file is missing, or set the entry\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-bad-escape",
+    "args": [
+      "--explain",
+      "--router",
+      "https://gw.example/%zz",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-other-scheme",
+    "args": [
+      "--explain",
+      "--router",
+      "ftp://gw.example/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "router-url-uppercase-scheme",
+    "args": [
+      "--explain",
+      "--router",
+      "HTTPS://gw.example/v1",
+      "--api-key-env",
+      "K",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"HTTPS://gw.example/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "explain-html-escaping",
+    "args": [
+      "--explain",
+      "--role",
+      "a<b>&c"
+    ],
+    "config": "{\"roles\": {\"a<b>&c\": {\"model\": \"sonnet\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"a\\u003cb\\u003e\\u0026c\\\"].model\",\"role\":\"a\\u003cb\\u003e\\u0026c\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "explain-line-separator",
+    "args": [
+      "--explain",
+      "--role",
+      "r s"
+    ],
+    "config": "{\"roles\": {\"r\\u2028s\": {\"model\": \"sonnet\"}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"r\\\\u2028s\\\"].model\",\"role\":\"r\\u2028s\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "mode-plan",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--mode",
+      "plan"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"plan\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "mode-invalid",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--mode",
+      "fast"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid --mode \"fast\" (choose run or plan)\n",
+    "exit": 1
+  },
+  {
+    "name": "mode-empty",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--mode="
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid --mode \"\" (choose run or plan)\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "-c 'model_reasoning_summary=\"none\"'"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "harness-args-agy",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "--sandbox"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "harness-args-app-server",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex-app-server",
+      "--harness-args",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args requires Codex exec; use --provider codex\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-claude",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--harness-args",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args is not supported for claude\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-plan",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--mode",
+      "plan",
+      "--harness-args",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args is available only in run mode\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-unclosed",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "'x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args: unclosed quote\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-trailing-escape",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "x\\"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args: trailing escape\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-empty",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      " "
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args: expected at least one argument\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex-reserved",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "-c x=1 review"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Codex exec argument \"review\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex-terminator",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "--"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Codex exec argument \"--\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-codex-option-value",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--harness-args",
+      "--profile=review"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "harness-args-agy-reserved-short",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "-c"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: agy: native argument -c overrides the retained conversation identity; use agent --resume\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-agy-reserved-long",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "--conversation=abc"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: agy: native argument --conversation overrides the retained conversation identity; use agent --resume\n",
+    "exit": 1
+  },
+  {
+    "name": "harness-args-agy-reserved-single-dash",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--harness-args",
+      "-resume"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: agy: native argument -resume overrides the retained conversation identity; use agent --resume\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-codex",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--codex-sandbox",
+      "workspace-write"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "legacy-codex-invalid",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--codex-sandbox",
+      "open"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Codex sandbox \"open\"\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-codex-on-app-server",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex-app-server",
+      "--codex-sandbox",
+      "read-only"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --codex-sandbox requires --provider codex\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-claude",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--claude-permission",
+      "acceptEdits",
+      "--claude-text-only"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "legacy-claude-invalid",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--claude-permission",
+      "yolo"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-pi-tools",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--pi-tools",
+      "read,grep"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "legacy-pi-tools-invalid",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--pi-tools",
+      "read,teleport"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Pi tool \"teleport\"\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-pi-tools-empty",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi",
+      "--pi-tools="
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Pi tool \"\"\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-agy",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--agy-mode",
+      "auto",
+      "--agy-sandbox"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "legacy-agy-invalid",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--agy-mode",
+      "yolo"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Antigravity mode \"yolo\"\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-wrong-provider",
+    "args": [
+      "--explain",
+      "--model",
+      "sonnet",
+      "--codex-sandbox",
+      "read-only"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --codex-sandbox requires --provider codex\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-with-mode",
+    "args": [
+      "--explain",
+      "--provider",
+      "codex",
+      "--codex-sandbox",
+      "read-only",
+      "--mode",
+      "run"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --codex-sandbox cannot be combined with --mode or --harness-args\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-with-harness-args",
+    "args": [
+      "--explain",
+      "--provider",
+      "agy",
+      "--agy-sandbox",
+      "--harness-args",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --agy-sandbox cannot be combined with --mode or --harness-args\n",
+    "exit": 1
+  },
+  {
+    "name": "legacy-false-bool-counts",
+    "args": [
+      "--explain",
+      "--provider",
+      "claude",
+      "--claude-text-only=false"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "decode-duplicate-member",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":\"sol\",\"default\":\"opus\"}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: duplicate object member name \"default\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-duplicate-map-member",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"providers\":{\"codex\":\"sol\",\"codex\":\"opus\"}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: duplicate object member name \"codex\" within \"/providers\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-unknown-member",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"Default\":\"sol\"}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"Default\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-unknown-nested-member",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"roles\":{\"a/b\":{\"model\":\"sonnet\",\"Model\":\"x\"}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.roleConfig: unknown object member name \"Model\" within \"/roles/a~1b\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-unknown-router-member",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"baseUrl\":\"https://a/v1\"}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go pi.Router: unknown object member name \"baseUrl\" within \"/routers/x\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-wrong-kind-string",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":true}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON boolean into Go string within \"/default\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-wrong-kind-map",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"providers\":[]}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON array into Go map[string]string within \"/providers\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-wrong-kind-role",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"roles\":{\"x\":\"sonnet\"}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.roleConfig within \"/roles/x\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-wrong-kind-top-level",
+    "args": [
+      "--explain"
+    ],
+    "config": "[]",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON array into Go main.userConfig\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-fraction",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"contextWindow\":1.0}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 1.0 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-exponent",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"contextWindow\":1e3}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 1e3 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-negative-zero-fraction",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"contextWindow\":-0.0}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number -0.0 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-range",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"contextWindow\":99999999999999999999}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 99999999999999999999 into Go int within \"/routers/x/contextWindow\": value out of range\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-string",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\":{\"x\":{\"maxTokens\":\"1\"}}}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go int within \"/routers/x/maxTokens\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-semantic-before-syntax",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"Default\":1,\"x\":}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"Default\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-kind-before-eof",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":1",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number into Go string within \"/default\"\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-null",
+    "args": [
+      "--explain"
+    ],
+    "config": "null",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: expected a configuration object\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-null-with-space",
+    "args": [
+      "--explain"
+    ],
+    "config": " null\n",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: expected a configuration object\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-nested-null",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"providers\":null,\"roles\":{\"x\":null},\"default\":null,\"routers\":null}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"x\"].model must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-int-negative-zero",
+    "args": [
+      "--explain",
+      "--router",
+      "x",
+      "--model",
+      "m"
+    ],
+    "config": "{\"routers\":{\"x\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\",\"contextWindow\":-0}}}",
+    "compare": "exact",
+    "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\"}}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "decode-empty-file",
+    "args": [
+      "--explain"
+    ],
+    "config": "",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected EOF\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-truncated",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":\"sol\"",
+    "compare": "json-syntax",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected EOF after offset 16\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-trailing-data",
+    "args": [
+      "--explain"
+    ],
+    "config": "{} x",
+    "compare": "json-syntax",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character 'x' after top-level value after offset 3\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-byte-order-mark",
+    "args": [
+      "--explain"
+    ],
+    "config": "﻿{}",
+    "compare": "json-syntax",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character '\\ufeff' at start of value\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-lone-surrogate",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":\"\\ud800\"}",
+    "compare": "json-syntax",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid surrogate pair `\\ud800\"}` in string within \"/default\" after offset 12\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-trailing-comma",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\":\"sol\",}",
+    "compare": "json-syntax",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character ',' at start of value after offset 16\n",
+    "exit": 1
+  },
+  {
+    "name": "decode-config-directory",
+    "args": [
+      "--explain"
+    ],
+    "config": "@directory",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: read $HOME/.agent/config.json: is a directory\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-alias-not-family",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"aliases\": {\"nope\": \"gpt-5\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: aliases[\"nope\"] must name an unversioned built-in family\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-alias-versioned-family",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"aliases\": {\"sonnet-4.6\": \"claude-x\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet-4.6\"] must name an unversioned built-in family\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-alias-wrong-provider",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"aliases\": {\"sonnet\": \"gpt-5\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-alias-target-is-alias",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"aliases\": {\"sonnet\": \"claude-opus\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-alias-target-blank",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"aliases\": {\"sonnet\": \"\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-provider-unsupported",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"providers\": {\"openai\": \"gpt-5\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: providers[\"openai\"] is not a supported provider\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-provider-blank",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"providers\": {\"claude\": \"\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: providers[\"claude\"] must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-caller-unsupported",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"callers\": {\"agy\": \"neon\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: callers[\"agy\"] is not a supported caller\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-caller-whitespace",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"callers\": {\"codex\": \"a\\tb\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: callers[\"codex\"] must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-role-name",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"roles\": {\"a b\": {\"model\": \"sonnet\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: role name must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-role-model-blank",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"roles\": {\"r\": {}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].model must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-role-effort",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"very high\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].effort must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-default",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\": \"a\\nb\"}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: default must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-name",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\": {\"\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: router name must be nonblank and contain no whitespace\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-url",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\": {\"x\": {\"baseURL\": \"http://example.com\", \"apiKeyEnv\": \"K\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].baseURL requires HTTPS or loopback HTTP\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-key",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"\"}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].apiKeyEnv must name an environment variable\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-limits",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"K\", \"contextWindow\": 10, \"maxTokens\": 11}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].contextWindow and maxTokens must describe positive limits when supplied, with maxTokens at most contextWindow\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-negative",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"K\", \"maxTokens\": -1}}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].contextWindow and maxTokens must describe positive limits when supplied, with maxTokens at most contextWindow\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-entry-missing",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"router\": \"local\"}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: router \"local\" has no entry in routers\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-router-diffusion-needs-no-entry",
+    "args": [
+      "--explain",
+      "--provider",
+      "pi"
+    ],
+    "config": "{\"router\": \"diffusion\"}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: missing providers[\"pi\"]; run agent --create-config if the file is missing, or set the entry\n",
+    "exit": 1
+  },
+  {
+    "name": "validate-section-order",
+    "args": [
+      "--explain"
+    ],
+    "config": "{\"default\": \" \", \"providers\": {\"openai\": \"x\"}}",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: providers[\"openai\"] is not a supported provider\n",
+    "exit": 1
+  },
+  {
+    "name": "home-unset",
+    "args": [
+      "--explain"
+    ],
+    "config": "@starter",
+    "env": {
+      "HOME": null
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME is not defined\n",
+    "exit": 1
+  },
+  {
+    "name": "explain-with-resume",
+    "args": [
+      "--explain",
+      "--resume",
+      "session_00000000000000000000000000000000"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "explain-with-close",
+    "args": [
+      "--explain",
+      "--close",
+      "session_00000000000000000000000000000000"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "explain-with-output-schema",
+    "args": [
+      "--explain",
+      "--output-schema",
+      "{}"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
+    "exit": 1
+  },
+  {
+    "name": "explain-false-with-output-schema",
+    "args": [
+      "--explain=false",
+      "--output-schema",
+      "{}"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "prompt-missing",
+    "args": [
+      "--model",
+      "sonnet"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "prompt-blank",
+    "args": [
+      "--model",
+      "sonnet",
+      " \n"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "prompt-two",
+    "args": [
+      "--model",
+      "sonnet",
+      "a",
+      "b"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: expected one nonblank PROMPT argument\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-role",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--role",
+      "r",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --role applies to new sessions; resume retains the saved selection\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-router",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--router",
+      "diffusion",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --router applies to new sessions; resume retains the saved selection\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-api-key-env",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--api-key-env",
+      "K",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --api-key-env applies to new sessions; resume retains the saved selection\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-invalid-id",
+    "args": [
+      "--resume",
+      "abc",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid session ID \"abc\"\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-uppercase-id",
+    "args": [
+      "--resume",
+      "session_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid session ID \"session_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-legacy",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--claude-text-only",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --claude-text-only applies to new sessions; resume retains the saved permissions\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-harness-args",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "--harness-args",
+      "x",
+      "y"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --harness-args applies to new sessions; resume retains the saved arguments\n",
+    "exit": 1
+  },
+  {
+    "name": "close-with-model",
+    "args": [
+      "--close",
+      "session_00000000000000000000000000000000",
+      "--model",
+      "m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --close cannot be combined with --model\n",
+    "exit": 1
+  },
+  {
+    "name": "close-with-prompt",
+    "args": [
+      "--close",
+      "session_00000000000000000000000000000000",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --close takes no prompt\n",
+    "exit": 1
+  },
+  {
+    "name": "close-invalid-id",
+    "args": [
+      "--close",
+      "abc"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid session ID \"abc\"\n",
+    "exit": 1
+  },
+  {
+    "name": "close-invalid-id-with-allowed-flags",
+    "args": [
+      "--close",
+      "abc",
+      "--timeout",
+      "1m",
+      "--state-dir",
+      "/nonexistent"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: invalid session ID \"abc\"\n",
+    "exit": 1
+  },
+  {
+    "name": "timeout-zero",
+    "args": [
+      "--timeout",
+      "0",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --timeout must be positive\n",
+    "exit": 1
+  },
+  {
+    "name": "timeout-negative-close",
+    "args": [
+      "--timeout=-1s",
+      "--close",
+      "session_00000000000000000000000000000000"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: --timeout must be positive\n",
+    "exit": 1
+  },
+  {
+    "name": "run-selection-error",
+    "args": [
+      "--model",
+      "mystery",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
+    "exit": 1
+  },
+  {
+    "name": "run-config-error",
+    "args": [
+      "--model",
+      "sonnet",
+      "x"
+    ],
+    "config": "{\"x\":1}",
+    "compare": "json-wording",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"x\"\n",
+    "exit": 1
+  },
+  {
+    "name": "run-workdir-missing",
+    "args": [
+      "--model",
+      "sonnet",
+      "--workdir",
+      "/nonexistent/dir",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: stat /nonexistent/dir: no such file or directory\n",
+    "exit": 1
+  },
+  {
+    "name": "run-workdir-file",
+    "args": [
+      "--model",
+      "sonnet",
+      "--workdir",
+      "/dev/null",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: workspace /dev/null is not a directory\n",
+    "exit": 1
+  },
+  {
+    "name": "run-workdir-before-native-check",
+    "args": [
+      "--provider",
+      "codex",
+      "--harness-args",
+      "review",
+      "--workdir",
+      "/nonexistent",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: stat /nonexistent: no such file or directory\n",
+    "exit": 1
+  },
+  {
+    "name": "run-native-check",
+    "args": [
+      "--provider",
+      "codex",
+      "--harness-args",
+      "review",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: Codex exec argument \"review\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
+    "exit": 1
+  },
+  {
+    "name": "run-legacy-native-check",
+    "args": [
+      "--provider",
+      "claude",
+      "--claude-permission",
+      "yolo",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
+    "exit": 1
+  },
+  {
+    "name": "run-home-unset-with-state-root",
+    "args": [
+      "--model",
+      "sonnet",
+      "x"
+    ],
+    "config": "@starter",
+    "env": {
+      "HOME": null
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME is not defined\n",
+    "exit": 1
+  },
+  {
+    "name": "run-home-unset",
+    "args": [
+      "--model",
+      "sonnet",
+      "x"
+    ],
+    "config": "@starter",
+    "env": {
+      "AGENT_STATE_DIR": null,
+      "HOME": null
+    },
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: $HOME is not defined\n",
+    "exit": 1
+  },
+  {
+    "name": "resume-dispatch",
+    "args": [
+      "--resume",
+      "session_00000000000000000000000000000000",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: open session lock $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: open $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: no such file or directory\n",
+    "exit": 1
+  },
+  {
+    "name": "close-dispatch",
+    "args": [
+      "--close",
+      "session_00000000000000000000000000000000",
+      "--timeout",
+      "1m"
+    ],
+    "config": "@starter",
+    "compare": "exact",
+    "stdout": "",
+    "stderr": "agent: open session lock $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: open $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: no such file or directory\n",
+    "exit": 1
+  },
+  {
+    "name": "run-output-schema-invalid",
+    "args": [
+      "--model",
+      "sonnet",
+      "--output-schema",
+      "{",
+      "x"
+    ],
+    "config": "@starter",
+    "compare": "rust-only",
+    "note": "Both reject the schema before session state; the JSON parser descriptions differ.",
+    "stdout": "",
+    "stderr": "agent: --output-schema: EOF while parsing an object at line 1 column 1\n",
+    "exit": 1
+  }
+]

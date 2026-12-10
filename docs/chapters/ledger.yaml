@@ -1,0 +1,19 @@
+chapters:
+  - id: CHAPTER-0001
+    title: The headless Rust harness
+    status: done
+    doc: docs/chapters/CHAPTER-0001-headless-rust-harness.md
+    created: "2026-12-09T23:02:55Z"
+    updated: "2026-12-10T05:58:51Z"
+    summary: >-
+      Working headless Rust sessions on five routes, usable configuration, public Pi events and steering, safe recovery, and measured memory use.
+    sprint_ids:
+      - SPRINT-0001
+      - SPRINT-0002
+      - SPRINT-0003
+      - SPRINT-0004
+      - SPRINT-0005
+      - SPRINT-0006
+      - SPRINT-0007
+      - SPRINT-0008
+      - SPRINT-0009

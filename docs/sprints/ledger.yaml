@@ -1,0 +1,55 @@
+sprints:
+  - id: SPRINT-0001
+    title: Configuration and model routing parity
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-09T23:27:30+00:00"
+    updated: "2026-12-10T00:00:56+00:00"
+  - id: SPRINT-0002
+    title: Direct Codex CLI and local dogfooding
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-09T23:56:43+00:00"
+    updated: "2026-12-10T00:44:35+00:00"
+  - id: SPRINT-0003
+    title: Claude Code and local model lanes
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T00:32:41+00:00"
+    updated: "2026-12-10T01:19:08+00:00"
+  - id: SPRINT-0004
+    title: Antigravity native sessions
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T01:19:08+00:00"
+    updated: "2026-12-10T02:55:19+00:00"
+  - id: SPRINT-0005
+    title: Sprint 0005
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T03:02:28+00:00"
+    updated: "2026-12-10T04:10:37+00:00"
+  - id: SPRINT-0006
+    title: Sprint 0006
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T04:11:02+00:00"
+    updated: "2026-12-10T05:05:36+00:00"
+  - id: SPRINT-0007
+    title: Sprint 0007
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T05:06:00+00:00"
+    updated: "2026-12-10T05:37:24+00:00"
+  - id: SPRINT-0008
+    title: Sprint 0008
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T05:37:46+00:00"
+    updated: "2026-12-10T05:50:52+00:00"
+  - id: SPRINT-0009
+    title: Sprint 0009
+    status: done
+    chapter: CHAPTER-0001
+    created: "2026-12-10T05:51:06+00:00"
+    updated: "2026-12-10T05:58:51+00:00"

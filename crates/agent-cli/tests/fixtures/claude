@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Scripted Claude Code. All JSON, child effects and credentials are synthetic."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+def read():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+
+def emit(kind, **fields):
+    print(json.dumps({"type": kind, **fields}), flush=True)
+
+
+def response(request_id, subtype="success", **fields):
+    emit("control_response", response={"request_id": request_id, "subtype": subtype, **fields})
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
+
+
+def prompt(frame):
+    assert frame["type"] == "user"
+    return frame["message"]["content"][0]["text"]
+
+
+def result(subtype="success", **fields):
+    emit("result", subtype=subtype, session_id=identity, **fields)
+
+
+resume = arg("--resume")
+identity = arg("--session-id") or resume
+model = arg("--model")
+assert identity and model
+assert arg("--output-format") == arg("--input-format") == "stream-json"
+assert "--verbose" in sys.argv and "--include-partial-messages" in sys.argv
+settings = next((a for a in sys.argv if a.startswith("--setting-sources=")), None)
+if settings is not None:
+    assert "--strict-mcp-config" in sys.argv
+assert "CLAUDECODE" not in os.environ and "CLAUDE_CODE_SESSION_ID" not in os.environ
+assert "DIFFUSION_API_KEY" not in os.environ and "OPENAI_API_KEY" not in os.environ
+# Ambient Claude credentials and endpoints planted by the tests never arrive.
+assert not any(v.startswith("planted-ambient") for k, v in os.environ.items()), "ambient auth"
+Path("native-call.json").write_text(json.dumps({
+    "pid": os.getpid(), "cwd": os.getcwd(), "id": identity, "parent": resume,
+    "settings": settings, "tools": arg("--tools"), "flagSettings": arg("--settings"),
+    "noTools": "--tools=" in sys.argv, "permission": arg("--permission-mode"),
+    "bypass": "--dangerously-skip-permissions" in sys.argv, "fork": "--fork-session" in sys.argv,
+    "auth": {k: os.environ.get(k) for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+                                           "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")},
+    "caller": os.environ.get("AGENT_CALLER"),
+    "userMarker": settings is None and Path("fixture-user/settings.json").exists(),
+}))
+request = read()
+assert request["request"]["subtype"] == "initialize"
+response("wrong-id", "error", error="unrelated response")
+if model == "claude-init-error":
+    response(request["request_id"], "error", error="synthetic initialize denial")
+    assert read() is None
+    sys.exit(0)
+response(request["request_id"])
+request = read()
+if request is None:
+    sys.exit(0)
+text = prompt(request)
+if text.startswith("Plan mode:"):
+    assert settings == "--setting-sources="
+    assert arg("--tools") == "Read,Glob,Grep"
+    assert "--disable-slash-commands" in sys.argv
+    assert json.loads(arg("--settings"))["disableAllHooks"]
+    assert "--dangerously-skip-permissions" not in sys.argv
+    text = text.split("\n\n", 1)[1]
+if text == "foreign":
+    emit("system", subtype="init", session_id="aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
+    sys.exit(0)
+if text == "stale error":
+    result("error_during_execution", errors=["stale native rejection"])
+    sys.exit(0)
+
+
+def queued_after_error():
+    """Like Claude, run input still queued once stdin closes; stop on interrupt."""
+    queued = read()
+    if queued is None:
+        Path("queued.effect").touch()
+        sys.exit(0)
+    assert queued["request"]["subtype"] == "interrupt"
+    response(queued["request_id"])
+    sys.exit(0)
+
+
+if text == "stale replay":
+    # A resumed process replays an earlier error while this prompt waits.
+    result("error_during_execution", errors=["stale native rejection"])
+    queued_after_error()
+result(result="stale before native init")
+emit("system", subtype="init", session_id=identity, model=model)
+result(result="stale after native init")
+emit("system", subtype="status", status="requesting", session_id=identity)
+if text in ("steer", "interrupt"):
+    # Fixture-only witness, read after admission: once the harness projects
+    # it, it has seen the requesting frame above.
+    emit("tool_progress", tool_use_id="fixture-admitted", tool_name="fixture")
+if text == "drop":
+    sys.exit(0)
+if text == "assistant error":
+    emit("assistant", session_id=identity, error="rate_limit",
+         message={"id": "msg-error", "content": [{"type": "text", "text": "synthetic limit"}]})
+    queued_after_error()
+if text == "unsupported":
+    emit("control_request", request_id="native-only", request={"subtype": "can_use_tool"})
+    reply = read()["response"]
+    assert reply["request_id"] == "native-only" and reply["subtype"] == "error"
+if text in ("interrupt", "hold owner"):
+    Path("worker.pid").write_text(str(os.getppid()))
+    tool = subprocess.Popen(["/bin/sleep", "8"])
+    Path("tool.pid").write_text(str(tool.pid))
+    if text == "hold owner":
+        # A killed harness owner cannot release the lock while the native
+        # process retains its inherited lease. The test externally stops us.
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+        read()
+        tool.terminate()
+        tool.wait()
+        signal.pause()
+    interrupt = read()
+    assert interrupt["request"]["subtype"] == "interrupt"
+    tool.terminate()
+    tool.wait()
+    Path("interrupted").touch()
+    response(interrupt["request_id"])
+    sys.exit(0)
+if text == "steer":
+    Path("tool.started").touch()
+    steer = read()
+    assert prompt(steer) == "apply steering witness"
+    Path("steer.effect").write_text(prompt(steer))
+    text = prompt(steer)
+
+history = Path(f"history-{identity}.txt")
+if text == "recall":
+    text = Path(f"history-{resume}.txt").read_text()
+history.write_text(text)
+
+
+def say(message, text):
+    emit("stream_event", session_id=identity, event={"type": "message_start",
+         "message": {"id": message, "model": model, "usage": {"input_tokens": 14}}})
+    for kind, fields in [
+        ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ("content_block_stop", {"index": 0}),
+        ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        ("message_stop", {}),
+    ]:
+        emit("stream_event", session_id=identity, event={"type": kind, **fields})
+
+
+say("msg-scripted", text)
+report = dict(inputTokens=14, outputTokens=7, thinkingTokens=2, cacheReadInputTokens=3,
+              cacheCreationInputTokens=5, costUSD=0.125)
+if arg("--json-schema"):
+    assert json.loads(arg("--json-schema"))["properties"]["value"]["$ref"].startswith("#/$defs/")
+    result(structured_output={"state": "waiting", "message": "pending", "value": "provisional"})
+    if text == "malformed":
+        result(structured_output={"state": "completed"})
+    else:
+        result(structured_output={"state": "completed", "value": None if text == "null" else text},
+               modelUsage={model: report})
+elif text == "early usage":
+    # Only an earlier, non-final result reports usage.
+    result(result="", terminal_reason="background_requested", modelUsage={model: report})
+    result(result=text)
+else:
+    result(result=text, modelUsage={model: report})
+if text == "late steer":
+    # The result is written. The harness observer holds its reader at this
+    # barrier and steers before the result is read.
+    Path("result.emitted").touch()
+    late = read()
+    if late is not None:
+        late_text = prompt(late)
+        Path("late.effect").write_text(late_text)
+        emit("system", subtype="init", session_id=identity, model=model)
+        emit("system", subtype="status", status="requesting", session_id=identity)
+        say("msg-late", late_text)
+        result(result=late_text)
+assert read() is None
+if text == "slow exit":
+    # A slow native shutdown, such as a SessionEnd hook.
+    time.sleep(30)

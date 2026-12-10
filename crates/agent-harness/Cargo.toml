@@ -1,0 +1,45 @@
+[package]
+name = "agent-harness"
+description = "Configuration, model routing, selection, and retained Codex sessions for the Agent Harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+license = "MIT"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+getrandom.workspace = true
+humantime.workspace = true
+jsonschema.workspace = true
+num-traits.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+pi-agent = { path = "../../third_party/pi-rust/crates/pi-agent" }
+pi-ai = { path = "../../third_party/pi-rust/crates/pi-ai" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tokio = { version = "1", features = ["fs", "rt", "sync", "time", "macros"] }
+tokio-util = "0.7"
+futures = "0.3"
+async-trait = "0.1"
+anyhow = "1"
+similar = "2"
+base64 = "0.22"
+regex = "1"
+globset = "0.4"
+ignore = "0.4"
+
+command-fds.workspace = true
+nix = { workspace = true, features = ["dir"] }
+socket2 = "0.6.5"
+tungstenite.workspace = true
+yaml_serde = "=0.10.7"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+fake-app-server.workspace = true

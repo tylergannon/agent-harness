@@ -1,0 +1,90 @@
+#!/bin/sh
+# A scripted stand-in for the Codex CLI's `exec --json` and `archive`
+# commands. It is controlled through files in CODEX_HOME, because the
+# harness passes the native process only allowlisted environment:
+#
+#   mode        ok (default), uncertain, hang, norollout, stream, retained-output
+#               or retained-input
+#   answer      the agent_message text as a JSON string literal
+#   calls       appended: one argv line per invocation
+#   prompts     appended: each prompt
+#   leaks       appended when PLANTED_SECRET or a planted Claude credential
+#               or endpoint reached this process
+#   lease       appended: whether fd 16 (the session lease) is open
+#   pids        hang mode: this process, its tool, and its parent
+#   retained    retained-input or retained-output mode: PID holding the pipes
+set -u
+H=$CODEX_HOME
+echo "$*" >> "$H/calls"
+if [ -n "${PLANTED_SECRET+x}${ANTHROPIC_API_KEY+x}${ANTHROPIC_BASE_URL+x}${ANTHROPIC_AUTH_TOKEN+x}${CLAUDE_CODE_OAUTH_TOKEN+x}" ]; then echo "$*" >> "$H/leaks"; fi
+if { true >&16; } 2>/dev/null; then echo held >> "$H/lease"; else echo absent >> "$H/lease"; fi
+if [ "$1" = archive ]; then
+	f=$(find "$H/sessions" -name "rollout-*-$2.jsonl" 2>/dev/null | head -n 1)
+	if [ -z "$f" ]; then
+		echo "no rollout for $2" >&2
+		exit 1
+	fi
+	mkdir -p "$H/archived_sessions"
+	mv "$f" "$H/archived_sessions/"
+	exit 0
+fi
+mode=$(cat "$H/mode" 2>/dev/null || echo ok)
+n=$(wc -l < "$H/calls" | tr -d ' ')
+id=
+prev=
+for a in "$@"; do
+	if [ "$prev" = "--" ] && [ "$a" != "-" ]; then id=$a; fi
+	prev=$a
+done
+[ -n "$id" ] || id=$(printf '00000000-0000-4000-8000-%012d' "$n")
+if [ "$mode" = retained-input ]; then
+	# Preserve stdin explicitly because the shell redirects stdin for
+	# background commands. This child never reads from the pipe.
+	exec 3<&0
+	sleep 15 16>&- <&3 3<&- >/dev/null 2>&1 &
+	echo "$!" > "$H/retained"
+	exec 3<&-
+else
+	cat >> "$H/prompts"
+	echo >> "$H/prompts"
+fi
+echo "{\"type\":\"thread.started\",\"thread_id\":\"$id\"}"
+if [ "$mode" != norollout ]; then
+	# Codex appends each turn to the thread's rollout.
+	d=$H/sessions/2026/12/09
+	mkdir -p "$d"
+	echo "{\"turn\":$n}" >> "$d/rollout-2026-12-09T00-00-00-$id.jsonl"
+fi
+echo '{"type":"turn.started"}'
+case $mode in
+uncertain)
+	echo "simulated transport loss" >&2
+	exit 1
+	;;
+hang)
+	trap 'kill "$tool" 2>/dev/null; wait "$tool" 2>/dev/null; echo interrupted >> "$H/interrupts"; exit 130' INT TERM
+	sleep 120 &
+	tool=$!
+	echo "$$ $tool $PPID" > "$H/pids"
+	wait "$tool"
+	exit 1
+	;;
+stream)
+	# Report whether the harness delivered the first events while this
+	# process was still running.
+	i=0
+	while [ ! -e "$H/observed" ] && [ "$i" -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ -e "$H/observed" ]; then echo yes > "$H/streamed"; else echo no > "$H/streamed"; fi
+	;;
+esac
+answer=$(cat "$H/answer" 2>/dev/null || echo "\"answer $n\"")
+echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":$answer}}"
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":7,"reasoning_output_tokens":2}}'
+if [ "$mode" = retained-output ]; then
+	echo 'diagnostic before exit' >&2
+	sleep 15 16>&- &
+	echo "$!" > "$H/retained"
+fi
