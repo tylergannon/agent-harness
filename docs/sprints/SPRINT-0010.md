@@ -1,5 +1,7 @@
 # Sprint 0010: Config-first permissions for the agent CLI
 
+> **Abandoned after implementation and revert.** Step 5 turned “let the agent use its available tools” into a promise that every agent could review Git history, even without a shell. The planner added that requirement. The resulting change touched 48 files and introduced a 1,333-line Git module. The owner rejected the extra scope and the entire implementation was reverted. When a provider lacks a tool, leave it unavailable. [Reverted change](https://github.com/tylergannon/agent-harness/commit/2522b1c) · [Revert PR](https://github.com/tylergannon/agent-harness/pull/15) · [Replacement plan](SPRINT-0012.md)
+
 ## Pyramid index
 
 - **L0.** Set permissions once, use a reviewer role across providers, and continue the same session with its last confirmed settings.

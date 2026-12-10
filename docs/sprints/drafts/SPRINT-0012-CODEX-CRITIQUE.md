@@ -1,0 +1,5 @@
+- Keep `--access full|workspace|read-only`, flag → role → global → default precedence, and `--explain` provenance. A model-less role follows existing provider, caller, and global defaults.
+- Replace exec’s `plan` boolean with a sandbox choice and reuse app-server’s existing policies. Keep access independent of plan prompts and tool presets. Claude and AGY plan presets suppress configured tools. Reject restricted access where native enforcement is unverified. `acceptEdits` as workspace confinement is invented.
+- Filter Pi’s active inventory. Using `ALL` could enable tools, and rejecting unmatched names is invented. Require Claude filters to cover configured integrations or reject them before dispatch.
+- Retain the filter alongside access and preserve legacy session policies. Specify where quoted `--harness-args` reaches native argv and reject conflicts with resolved settings.
+- Test all Codex sandbox mappings, empty Pi allow and deny lists, pre-dispatch rejection, and continuation after config changes.
