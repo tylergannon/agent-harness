@@ -2,8 +2,7 @@
   {
     "name": "help-no-arguments",
     "args": [],
-    "compare": "exact",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -13,8 +12,7 @@
       "--help"
     ],
     "config": "@starter",
-    "compare": "exact",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -25,8 +23,7 @@
       "-h"
     ],
     "config": "@starter",
-    "compare": "exact",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -36,8 +33,7 @@
       "-hv"
     ],
     "config": "@starter",
-    "compare": "exact",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -47,8 +43,7 @@
       "-h=1"
     ],
     "config": "@starter",
-    "compare": "exact",
-    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
+    "stdout": "Run a prompt in a project directory and keep the native conversation for\nthe next invocation. Pass one quoted prompt when starting or resuming.\n\n  agent --create-config\n  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]\n  agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT\n  agent --resume SESSION [flags] PROMPT\n  agent --close SESSION [--state-dir DIR] [--timeout DURATION]\n\nSet up defaults once with --create-config, or start with --model sonnet.\nUse --explain to print the selection as JSON without starting a session.\nFresh selections read ~/.agent/config.json independently of the state root.\nNew sessions default to run mode for\nunattended coding. Use --mode plan for inspection with writes prevented.\nSelect codex for direct execution or codex-app-server for the shared daemon.\nResume with --resume SESSION and a new prompt. The recorded provider, model,\nworking directory, and effort carry over. Common-mode sessions also keep the\nlast confirmed mode unless you pass --mode again. Legacy sessions keep their\nsaved permissions.\nClose with --close SESSION and no prompt. Run records remain on disk.\n\nPut flags before the prompt. Use -- before a prompt that begins with a dash.\nSet --output-schema to return schema-validated JSON instead of text.\nAnswers go to stdout. Session details and diagnostics go to stderr.\nThe state root is --state-dir, then AGENT_STATE_DIR, then ~/.agent.\nPaste the continuation command from stderr to start the next turn.\n\nCodex, Claude Code, and Antigravity need their installed, authenticated CLIs.\nPi runs in this process. Use --router and --api-key-env for other gateways.\n\nUsage:\n  agent [flags] PROMPT\n\nExamples:\n  agent --model sonnet 'Review this diff.'\n  agent --explain --role df-sprint-plan/claude\n  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'\n  agent --resume SESSION_ID --mode run 'Apply the plan.'\n  agent --resume SESSION_ID --output-schema '{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"}},\"required\":[\"summary\"],\"additionalProperties\":false}' 'Summarize the result.'\n  agent --close SESSION_ID\n\nFlags:\n      --api-key-env string     Environment variable for a Pi router credential\n      --close string           Release an idle session by ID and retain its history\n      --create-config          Create ~/.agent/config.json with editable defaults\n      --effort string          Native reasoning effort where supported\n      --explain                Print the fresh model selection as JSON without dispatch\n      --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt\n      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run\n  -h, --help                   help for agent\n      --mode string            Execution mode (run or plan, kept on resume)\n      --model string           Model alias or native ID for a new session\n      --output-schema string   Inline JSON Schema for the answer\n      --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)\n      --resume string          Continue an existing session by ID\n      --role string            Role in ~/.agent/config.json\n      --router string          Pi router profile or one-off base URL\n      --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)\n      --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file\n      --timeout duration       Time limit for the operation (default 20m0s)\n  -v, --version                version for agent\n      --workdir string         Working directory for a new session (default \".\")\n",
     "stderr": "",
     "exit": 0
   },
@@ -58,7 +53,6 @@
       "--help=false"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -69,9 +63,7 @@
       "-v"
     ],
     "config": "@starter",
-    "compare": "rust-only",
-    "note": "Go prints its module version, \"agent (devel)\"; Rust prints the crate version.",
-    "stdout": "agent 0.1.0\n",
+    "stdout": "agent $VERSION\n",
     "stderr": "",
     "exit": 0
   },
@@ -84,7 +76,6 @@
       "sonnet"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -95,7 +86,6 @@
       "--bogus"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown flag: --bogus\n",
     "exit": 1
@@ -106,7 +96,6 @@
       "--bogus=1"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown flag: --bogus\n",
     "exit": 1
@@ -118,7 +107,6 @@
       "--help"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown flag: --bogus\n",
     "exit": 1
@@ -129,7 +117,6 @@
       "-x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown shorthand flag: 'x' in -x\n",
     "exit": 1
@@ -140,7 +127,6 @@
       "-hx"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown shorthand flag: 'x' in -x\n",
     "exit": 1
@@ -151,7 +137,6 @@
       "-xh"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown shorthand flag: 'x' in -xh\n",
     "exit": 1
@@ -162,7 +147,6 @@
       "-h -v"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown shorthand flag: ' ' in - -v\n",
     "exit": 1
@@ -173,7 +157,6 @@
       "--=x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: bad flag syntax: --=x\n",
     "exit": 1
@@ -184,7 +167,6 @@
       "---x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: bad flag syntax: ---x\n",
     "exit": 1
@@ -196,7 +178,6 @@
       "--model"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: flag needs an argument: --model\n",
     "exit": 1
@@ -207,7 +188,6 @@
       "--explain=yes"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"yes\" for \"--explain\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax\n",
     "exit": 1
@@ -218,7 +198,6 @@
       "--help=yes"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"yes\" for \"-h, --help\" flag: strconv.ParseBool: parsing \"yes\": invalid syntax\n",
     "exit": 1
@@ -230,7 +209,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"x\" for \"--timeout\" flag: time: invalid duration \"x\"\n",
     "exit": 1
@@ -242,7 +220,6 @@
       "1"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"1\" for \"--timeout\" flag: time: missing unit in duration \"1\"\n",
     "exit": 1
@@ -253,7 +230,6 @@
       "--timeout=1q"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"1q\" for \"--timeout\" flag: time: unknown unit \"q\" in duration \"1q\"\n",
     "exit": 1
@@ -264,7 +240,6 @@
       "--timeout=1é"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid argument \"1é\" for \"--timeout\" flag: time: unknown unit \"\\xc3\\xa9\" in duration \"1\\xc3\\xa9\"\n",
     "exit": 1
@@ -276,7 +251,6 @@
       "--explain"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -290,7 +264,6 @@
       "y"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -302,7 +275,6 @@
       "-"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -315,7 +287,6 @@
       "-x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -327,7 +298,6 @@
       "false"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -342,7 +312,6 @@
       "opus"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -356,7 +325,6 @@
       "sonnet"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -368,7 +336,6 @@
       "--state-dir= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --state-dir requires a value\n",
     "exit": 1
@@ -380,7 +347,6 @@
       "--resume= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --resume requires a value\n",
     "exit": 1
@@ -392,7 +358,6 @@
       "--close= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --close requires a value\n",
     "exit": 1
@@ -404,7 +369,6 @@
       "--provider= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --provider requires a value\n",
     "exit": 1
@@ -416,7 +380,6 @@
       "--model= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --model requires a value\n",
     "exit": 1
@@ -428,7 +391,6 @@
       "--workdir= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --workdir requires a value\n",
     "exit": 1
@@ -440,7 +402,6 @@
       "--role= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --role requires a value\n",
     "exit": 1
@@ -452,7 +413,6 @@
       "--router= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --router requires a value\n",
     "exit": 1
@@ -464,7 +424,6 @@
       "--api-key-env= \t"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --api-key-env requires a value\n",
     "exit": 1
@@ -474,7 +433,6 @@
     "args": [
       "--create-config"
     ],
-    "compare": "exact",
     "stdout": "Created $HOME/.agent/config.json\nShell default: sol. Configured defaults for Codex, Claude, Antigravity, and Pi. Planner roles: fable and sol. Pi router: diffusion.\n",
     "stderr": "",
     "exit": 0
@@ -485,7 +443,6 @@
       "--create-config"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "Config already exists at $HOME/.agent/config.json\n",
     "stderr": "",
     "exit": 0
@@ -496,7 +453,6 @@
       "--create-config"
     ],
     "config": "not json",
-    "compare": "exact",
     "stdout": "Config already exists at $HOME/.agent/config.json\n",
     "stderr": "",
     "exit": 0
@@ -507,7 +463,6 @@
       "--create-config",
       "--explain"
     ],
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --create-config takes no other options or prompt\n",
     "exit": 1
@@ -518,7 +473,6 @@
       "--create-config",
       "x"
     ],
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --create-config takes no other options or prompt\n",
     "exit": 1
@@ -528,7 +482,6 @@
     "args": [
       "--create-config=false"
     ],
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -541,7 +494,6 @@
     "env": {
       "HOME": null
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME is not defined\n",
     "exit": 1
@@ -554,7 +506,6 @@
     "env": {
       "HOME": "/dev/null"
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: lstat /dev/null/.agent/config.json: not a directory\n",
     "exit": 1
@@ -565,7 +516,6 @@
       "--explain"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -579,7 +529,6 @@
     "env": {
       "CLAUDECODE": "1"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -593,7 +542,6 @@
     "env": {
       "CLAUDE_CODE_SESSION_ID": "x"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"callers[\\\"claude\\\"]\",\"caller\":\"claude\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -607,7 +555,6 @@
     "env": {
       "CODEX_THREAD_ID": "x"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -622,7 +569,6 @@
       "AGENT_CALLER": "codex",
       "CLAUDECODE": "1"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -637,7 +583,6 @@
       "AGENT_CALLER": "robot",
       "CODEX_THREAD_ID": "x"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"callers[\\\"codex\\\"]\",\"caller\":\"codex\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -652,7 +597,6 @@
       "CLAUDECODE": "1",
       "CODEX_THREAD_ID": "x"
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"conflicting-markers\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -666,7 +610,6 @@
     "env": {
       "CLAUDECODE": ""
     },
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"default\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -679,7 +622,6 @@
       "codex"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -692,7 +634,6 @@
       "codex-app-server"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex-app-server\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -705,7 +646,6 @@
       "claude"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -718,7 +658,6 @@
       "agy"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -731,7 +670,6 @@
       "pi"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -744,7 +682,6 @@
       "df-sprint-plan/claude"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -757,7 +694,6 @@
       "df-sprint-plan/codex"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/codex\\\"].model\",\"role\":\"df-sprint-plan/codex\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -770,7 +706,6 @@
       "nope"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: missing roles[\"nope\"]; run agent --create-config if the file is missing, or set the entry\n",
     "exit": 1
@@ -785,7 +720,6 @@
       "opus"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-opus-5-5\",\"effort\":\"\",\"source\":\"--model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -800,7 +734,6 @@
       "luna"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6-luna\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -810,7 +743,6 @@
     "args": [
       "--explain"
     ],
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: no configured default model; run agent --create-config and set default, or pass --model\n",
     "exit": 1
@@ -822,7 +754,6 @@
       "--model",
       "sonnet"
     ],
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -833,7 +764,6 @@
       "--explain"
     ],
     "config": "{}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: no configured default model; run agent --create-config and set default, or pass --model\n",
     "exit": 1
@@ -846,7 +776,6 @@
       "claude"
     ],
     "config": "{\"default\": \"sol\"}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: missing providers[\"claude\"]; run agent --create-config if the file is missing, or set the entry\n",
     "exit": 1
@@ -859,7 +788,6 @@
       "openai"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: choose --provider codex, codex-app-server, claude, pi or agy (got \"openai\")\n",
     "exit": 1
@@ -872,7 +800,6 @@
       "a\tbé\u0001"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: choose --provider codex, codex-app-server, claude, pi or agy (got \"a\\tbé\\x01\")\n",
     "exit": 1
@@ -887,7 +814,6 @@
       "diffusion"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --router selects pi, conflicting with --provider claude\n",
     "exit": 1
@@ -900,7 +826,6 @@
       "mystery"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
     "exit": 1
@@ -911,7 +836,6 @@
       "--explain"
     ],
     "config": "{\"default\": \"mystery\"}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: default: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
     "exit": 1
@@ -925,7 +849,6 @@
     "env": {
       "CODEX_THREAD_ID": "x"
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: callers[\"codex\"]: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
     "exit": 1
@@ -938,7 +861,6 @@
       "flash"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Antigravity alias \"flash\" has no verified current target; choose an exact ID from agy models or pin the family in aliases\n",
     "exit": 1
@@ -951,7 +873,6 @@
       "flash-3.8"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-3.8-flash-medium\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -964,7 +885,6 @@
       "claude-sonnet"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -977,7 +897,6 @@
       "claude-neon"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-neon\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -990,7 +909,6 @@
       "o3-mini"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"o3-mini\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1005,7 +923,6 @@
       "codex"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"custom-model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1018,7 +935,6 @@
       "sonnet"
     ],
     "config": "{\"aliases\": {\"sonnet\": \"claude-sonnet-4-5\"}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-4-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1031,7 +947,6 @@
       "flash"
     ],
     "config": "{\"aliases\": {\"flash\": \"gemini-3.8-flash-medium\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Antigravity alias \"flash\" has no verified current target; choose an exact ID from agy models or pin the family in aliases\n",
     "exit": 1
@@ -1046,7 +961,6 @@
       "agy"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: model alias \"sonnet\" selects claude, conflicting with --provider agy\n",
     "exit": 1
@@ -1061,7 +975,6 @@
       "codex-app-server"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex-app-server\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1074,7 +987,6 @@
       "a b"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected a model name without whitespace\n",
     "exit": 1
@@ -1087,7 +999,6 @@
       "r"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"high\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"roles[\\\"r\\\"].effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1102,7 +1013,6 @@
       "low"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"high\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"low\",\"source\":\"roles[\\\"r\\\"].model\",\"effortSource\":\"--effort\",\"role\":\"r\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1116,7 +1026,6 @@
       "--effort="
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1131,7 +1040,6 @@
       "none"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"none\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1146,7 +1054,6 @@
       "turbo"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unsupported Codex effort \"turbo\"\n",
     "exit": 1
@@ -1161,7 +1068,6 @@
       "none"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unsupported Claude effort \"none\"\n",
     "exit": 1
@@ -1176,7 +1082,6 @@
       "low"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"low\",\"source\":\"--model\",\"effortSource\":\"--effort\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1191,7 +1096,6 @@
       "minimal"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unsupported Antigravity effort \"minimal\"\n",
     "exit": 1
@@ -1206,7 +1110,6 @@
       "low"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --effort low conflicts with model gemini-4-neon-high\n",
     "exit": 1
@@ -1221,7 +1124,6 @@
       "low"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Pi does not support --effort\n",
     "exit": 1
@@ -1234,7 +1136,6 @@
       "r"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"turbo\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].effort: unsupported Claude effort \"turbo\"\n",
     "exit": 1
@@ -1249,7 +1150,6 @@
       "K"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --api-key-env requires a Pi router\n",
     "exit": 1
@@ -1264,7 +1164,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --router URL requires --api-key-env\n",
     "exit": 1
@@ -1281,7 +1180,6 @@
       "vendor/model"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"vendor/model\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example/v1\",\"apiKeyEnv\":\"GW_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1298,7 +1196,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: apiKeyEnv must name an environment variable\n",
     "exit": 1
@@ -1313,7 +1210,6 @@
       "deepseek-flash"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1328,7 +1224,6 @@
       "OTHER_KEY"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"OTHER_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1343,7 +1238,6 @@
       "any-id"
     ],
     "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"any-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1358,7 +1252,6 @@
       "m"
     ],
     "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\", \"contextWindow\": 128000, \"maxTokens\": 4096}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\",\"contextWindow\":128000,\"maxTokens\":4096}}\n",
     "stderr": "",
     "exit": 0
@@ -1373,7 +1266,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: missing routers[\"nope\"]; run agent --create-config if the file is missing, or set the entry\n",
     "exit": 1
@@ -1388,7 +1280,6 @@
       "exact-id"
     ],
     "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"exact-id\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1401,7 +1292,6 @@
       "deepseek-flash"
     ],
     "config": "{\"router\": \"local\", \"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"deepseek-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"LOCAL_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1414,7 +1304,6 @@
       "deepseek-flash"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1429,7 +1318,6 @@
       "a b"
     ],
     "config": "{\"routers\": {\"local\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --model must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -1446,7 +1334,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://localhost:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1463,7 +1350,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://127.0.0.1:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1480,7 +1366,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"http://[::1]:8080/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1497,7 +1382,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1514,7 +1398,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1531,7 +1414,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1548,7 +1430,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1565,7 +1446,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1582,7 +1462,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1599,7 +1478,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1616,7 +1494,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1633,7 +1510,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1650,7 +1526,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1667,7 +1542,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1684,7 +1558,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://gw.example:99999/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1701,7 +1574,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1718,7 +1590,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: missing routers[\"gw.example/v1\"]; run agent --create-config if the file is missing, or set the entry\n",
     "exit": 1
@@ -1735,7 +1606,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL must be an absolute URL without credentials, query, or fragment\n",
     "exit": 1
@@ -1752,7 +1622,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: router selection: baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -1769,7 +1638,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"HTTPS://gw.example/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -1782,7 +1650,6 @@
       "a<b>&c"
     ],
     "config": "{\"roles\": {\"a<b>&c\": {\"model\": \"sonnet\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"a\\u003cb\\u003e\\u0026c\\\"].model\",\"role\":\"a\\u003cb\\u003e\\u0026c\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1795,7 +1662,6 @@
       "r s"
     ],
     "config": "{\"roles\": {\"r\\u2028s\": {\"model\": \"sonnet\"}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"r\\\\u2028s\\\"].model\",\"role\":\"r\\u2028s\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1810,7 +1676,6 @@
       "plan"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"plan\"}\n",
     "stderr": "",
     "exit": 0
@@ -1825,7 +1690,6 @@
       "fast"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid --mode \"fast\" (choose run or plan)\n",
     "exit": 1
@@ -1839,7 +1703,6 @@
       "--mode="
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid --mode \"\" (choose run or plan)\n",
     "exit": 1
@@ -1854,7 +1717,6 @@
       "-c 'model_reasoning_summary=\"none\"'"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1869,7 +1731,6 @@
       "--sandbox"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -1884,7 +1745,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args requires Codex exec; use --provider codex\n",
     "exit": 1
@@ -1899,7 +1759,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args is not supported for claude\n",
     "exit": 1
@@ -1916,7 +1775,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args is available only in run mode\n",
     "exit": 1
@@ -1931,7 +1789,6 @@
       "'x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args: unclosed quote\n",
     "exit": 1
@@ -1946,7 +1803,6 @@
       "x\\"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args: trailing escape\n",
     "exit": 1
@@ -1961,7 +1817,6 @@
       " "
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args: expected at least one argument\n",
     "exit": 1
@@ -1976,7 +1831,6 @@
       "-c x=1 review"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Codex exec argument \"review\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
     "exit": 1
@@ -1991,7 +1845,6 @@
       "--"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Codex exec argument \"--\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
     "exit": 1
@@ -2006,7 +1859,6 @@
       "--profile=review"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\",\"mode\":\"run\"}\n",
     "stderr": "",
     "exit": 0
@@ -2021,7 +1873,6 @@
       "-c"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: agy: native argument -c overrides the retained conversation identity; use agent --resume\n",
     "exit": 1
@@ -2036,7 +1887,6 @@
       "--conversation=abc"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: agy: native argument --conversation overrides the retained conversation identity; use agent --resume\n",
     "exit": 1
@@ -2051,7 +1901,6 @@
       "-resume"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: agy: native argument -resume overrides the retained conversation identity; use agent --resume\n",
     "exit": 1
@@ -2066,7 +1915,6 @@
       "workspace-write"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"codex\",\"transport\":\"codex-app-server\",\"model\":\"gpt-6.2-sol\",\"effort\":\"\",\"source\":\"providers[\\\"codex\\\"]\",\"caller\":\"shell\"}\n",
     "stderr": "",
     "exit": 0
@@ -2081,7 +1929,6 @@
       "open"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Codex sandbox \"open\"\n",
     "exit": 1
@@ -2096,7 +1943,6 @@
       "read-only"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --codex-sandbox requires --provider codex\n",
     "exit": 1
@@ -2112,7 +1958,6 @@
       "--claude-text-only"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
     "stderr": "",
     "exit": 0
@@ -2127,7 +1972,6 @@
       "yolo"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
     "exit": 1
@@ -2142,7 +1986,6 @@
       "read,grep"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"diffusion/deepseek-4.1-flash\",\"effort\":\"\",\"source\":\"providers[\\\"pi\\\"]\",\"caller\":\"shell\",\"router\":{\"baseURL\":\"https://router.diffusion.io/v1\",\"apiKeyEnv\":\"DIFFUSION_API_KEY\"}}\n",
     "stderr": "",
     "exit": 0
@@ -2157,7 +2000,6 @@
       "read,teleport"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Pi tool \"teleport\"\n",
     "exit": 1
@@ -2171,7 +2013,6 @@
       "--pi-tools="
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Pi tool \"\"\n",
     "exit": 1
@@ -2187,7 +2028,6 @@
       "--agy-sandbox"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"agy\",\"transport\":\"agy\",\"model\":\"gemini-4-neon-low\",\"effort\":\"\",\"source\":\"providers[\\\"agy\\\"]\",\"caller\":\"shell\"}\n",
     "stderr": "",
     "exit": 0
@@ -2202,7 +2042,6 @@
       "yolo"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Antigravity mode \"yolo\"\n",
     "exit": 1
@@ -2217,7 +2056,6 @@
       "read-only"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --codex-sandbox requires --provider codex\n",
     "exit": 1
@@ -2234,7 +2072,6 @@
       "run"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --codex-sandbox cannot be combined with --mode or --harness-args\n",
     "exit": 1
@@ -2250,7 +2087,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --agy-sandbox cannot be combined with --mode or --harness-args\n",
     "exit": 1
@@ -2264,7 +2100,6 @@
       "--claude-text-only=false"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"providers[\\\"claude\\\"]\",\"caller\":\"shell\"}\n",
     "stderr": "",
     "exit": 0
@@ -2275,7 +2110,6 @@
       "--explain"
     ],
     "config": "{\"default\":\"sol\",\"default\":\"opus\"}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: jsontext: duplicate object member name \"default\"\n",
     "exit": 1
@@ -2286,7 +2120,6 @@
       "--explain"
     ],
     "config": "{\"providers\":{\"codex\":\"sol\",\"codex\":\"opus\"}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: jsontext: duplicate object member name \"codex\" within \"/providers\"\n",
     "exit": 1
@@ -2297,7 +2130,6 @@
       "--explain"
     ],
     "config": "{\"Default\":\"sol\"}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"Default\"\n",
     "exit": 1
@@ -2308,7 +2140,6 @@
       "--explain"
     ],
     "config": "{\"roles\":{\"a/b\":{\"model\":\"sonnet\",\"Model\":\"x\"}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.roleConfig: unknown object member name \"Model\" within \"/roles/a~1b\"\n",
     "exit": 1
@@ -2319,7 +2150,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"baseUrl\":\"https://a/v1\"}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go pi.Router: unknown object member name \"baseUrl\" within \"/routers/x\"\n",
     "exit": 1
@@ -2330,7 +2160,6 @@
       "--explain"
     ],
     "config": "{\"default\":true}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON boolean into Go string within \"/default\"\n",
     "exit": 1
@@ -2341,7 +2170,6 @@
       "--explain"
     ],
     "config": "{\"providers\":[]}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON array into Go map[string]string within \"/providers\"\n",
     "exit": 1
@@ -2352,7 +2180,6 @@
       "--explain"
     ],
     "config": "{\"roles\":{\"x\":\"sonnet\"}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.roleConfig within \"/roles/x\"\n",
     "exit": 1
@@ -2363,7 +2190,6 @@
       "--explain"
     ],
     "config": "[]",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON array into Go main.userConfig\n",
     "exit": 1
@@ -2374,7 +2200,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"contextWindow\":1.0}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 1.0 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
     "exit": 1
@@ -2385,7 +2210,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"contextWindow\":1e3}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 1e3 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
     "exit": 1
@@ -2396,7 +2220,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"contextWindow\":-0.0}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number -0.0 into Go int within \"/routers/x/contextWindow\": invalid syntax\n",
     "exit": 1
@@ -2407,7 +2230,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"contextWindow\":99999999999999999999}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number 99999999999999999999 into Go int within \"/routers/x/contextWindow\": value out of range\n",
     "exit": 1
@@ -2418,7 +2240,6 @@
       "--explain"
     ],
     "config": "{\"routers\":{\"x\":{\"maxTokens\":\"1\"}}}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go int within \"/routers/x/maxTokens\"\n",
     "exit": 1
@@ -2429,7 +2250,6 @@
       "--explain"
     ],
     "config": "{\"Default\":1,\"x\":}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"Default\"\n",
     "exit": 1
@@ -2440,7 +2260,6 @@
       "--explain"
     ],
     "config": "{\"default\":1",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON number into Go string within \"/default\"\n",
     "exit": 1
@@ -2451,7 +2270,6 @@
       "--explain"
     ],
     "config": "null",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: expected a configuration object\n",
     "exit": 1
@@ -2462,7 +2280,6 @@
       "--explain"
     ],
     "config": " null\n",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: expected a configuration object\n",
     "exit": 1
@@ -2473,7 +2290,6 @@
       "--explain"
     ],
     "config": "{\"providers\":null,\"roles\":{\"x\":null},\"default\":null,\"routers\":null}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: roles[\"x\"].model must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2488,7 +2304,6 @@
       "m"
     ],
     "config": "{\"routers\":{\"x\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\",\"contextWindow\":-0}}}",
-    "compare": "exact",
     "stdout": "{\"provider\":\"pi\",\"transport\":\"pi\",\"model\":\"m\",\"effort\":\"\",\"source\":\"--model\",\"caller\":\"shell\",\"mode\":\"run\",\"router\":{\"baseURL\":\"https://a/v1\",\"apiKeyEnv\":\"K\"}}\n",
     "stderr": "",
     "exit": 0
@@ -2499,7 +2314,6 @@
       "--explain"
     ],
     "config": "",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected EOF\n",
     "exit": 1
@@ -2510,9 +2324,8 @@
       "--explain"
     ],
     "config": "{\"default\":\"sol\"",
-    "compare": "json-syntax",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected EOF after offset 16\n",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected EOF\n",
     "exit": 1
   },
   {
@@ -2521,9 +2334,8 @@
       "--explain"
     ],
     "config": "{} x",
-    "compare": "json-syntax",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character 'x' after top-level value after offset 3\n",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: trailing characters at line 1 column 4\n",
     "exit": 1
   },
   {
@@ -2532,9 +2344,8 @@
       "--explain"
     ],
     "config": "﻿{}",
-    "compare": "json-syntax",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character '\\ufeff' at start of value\n",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: expected value at line 1 column 1\n",
     "exit": 1
   },
   {
@@ -2543,9 +2354,8 @@
       "--explain"
     ],
     "config": "{\"default\":\"\\ud800\"}",
-    "compare": "json-syntax",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid surrogate pair `\\ud800\"}` in string within \"/default\" after offset 12\n",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: unexpected end of hex escape at line 1 column 19\n",
     "exit": 1
   },
   {
@@ -2554,9 +2364,8 @@
       "--explain"
     ],
     "config": "{\"default\":\"sol\",}",
-    "compare": "json-syntax",
     "stdout": "",
-    "stderr": "agent: $HOME/.agent/config.json: jsontext: invalid character ',' at start of value after offset 16\n",
+    "stderr": "agent: $HOME/.agent/config.json: jsontext: trailing comma at line 1 column 18\n",
     "exit": 1
   },
   {
@@ -2565,7 +2374,6 @@
       "--explain"
     ],
     "config": "@directory",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: read $HOME/.agent/config.json: is a directory\n",
     "exit": 1
@@ -2576,7 +2384,6 @@
       "--explain"
     ],
     "config": "{\"aliases\": {\"nope\": \"gpt-5\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: aliases[\"nope\"] must name an unversioned built-in family\n",
     "exit": 1
@@ -2587,7 +2394,6 @@
       "--explain"
     ],
     "config": "{\"aliases\": {\"sonnet-4.6\": \"claude-x\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet-4.6\"] must name an unversioned built-in family\n",
     "exit": 1
@@ -2598,7 +2404,6 @@
       "--explain"
     ],
     "config": "{\"aliases\": {\"sonnet\": \"gpt-5\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
     "exit": 1
@@ -2609,7 +2414,6 @@
       "--explain"
     ],
     "config": "{\"aliases\": {\"sonnet\": \"claude-opus\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
     "exit": 1
@@ -2620,7 +2424,6 @@
       "--explain"
     ],
     "config": "{\"aliases\": {\"sonnet\": \"\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: aliases[\"sonnet\"] must pin a native claude model ID\n",
     "exit": 1
@@ -2631,7 +2434,6 @@
       "--explain"
     ],
     "config": "{\"providers\": {\"openai\": \"gpt-5\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: providers[\"openai\"] is not a supported provider\n",
     "exit": 1
@@ -2642,7 +2444,6 @@
       "--explain"
     ],
     "config": "{\"providers\": {\"claude\": \"\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: providers[\"claude\"] must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2653,7 +2454,6 @@
       "--explain"
     ],
     "config": "{\"callers\": {\"agy\": \"neon\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: callers[\"agy\"] is not a supported caller\n",
     "exit": 1
@@ -2664,7 +2464,6 @@
       "--explain"
     ],
     "config": "{\"callers\": {\"codex\": \"a\\tb\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: callers[\"codex\"] must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2675,7 +2474,6 @@
       "--explain"
     ],
     "config": "{\"roles\": {\"a b\": {\"model\": \"sonnet\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: role name must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2686,7 +2484,6 @@
       "--explain"
     ],
     "config": "{\"roles\": {\"r\": {}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].model must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2697,7 +2494,6 @@
       "--explain"
     ],
     "config": "{\"roles\": {\"r\": {\"model\": \"sonnet\", \"effort\": \"very high\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: roles[\"r\"].effort must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2708,7 +2504,6 @@
       "--explain"
     ],
     "config": "{\"default\": \"a\\nb\"}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: default must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2719,7 +2514,6 @@
       "--explain"
     ],
     "config": "{\"routers\": {\"\": {\"baseURL\": \"http://localhost:8080/v1/\", \"apiKeyEnv\": \"LOCAL_KEY\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: router name must be nonblank and contain no whitespace\n",
     "exit": 1
@@ -2730,7 +2524,6 @@
       "--explain"
     ],
     "config": "{\"routers\": {\"x\": {\"baseURL\": \"http://example.com\", \"apiKeyEnv\": \"K\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].baseURL requires HTTPS or loopback HTTP\n",
     "exit": 1
@@ -2741,7 +2534,6 @@
       "--explain"
     ],
     "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"\"}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].apiKeyEnv must name an environment variable\n",
     "exit": 1
@@ -2752,7 +2544,6 @@
       "--explain"
     ],
     "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"K\", \"contextWindow\": 10, \"maxTokens\": 11}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].contextWindow and maxTokens must describe positive limits when supplied, with maxTokens at most contextWindow\n",
     "exit": 1
@@ -2763,7 +2554,6 @@
       "--explain"
     ],
     "config": "{\"routers\": {\"x\": {\"baseURL\": \"https://a/v1\", \"apiKeyEnv\": \"K\", \"maxTokens\": -1}}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: routers[\"x\"].contextWindow and maxTokens must describe positive limits when supplied, with maxTokens at most contextWindow\n",
     "exit": 1
@@ -2774,7 +2564,6 @@
       "--explain"
     ],
     "config": "{\"router\": \"local\"}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: router \"local\" has no entry in routers\n",
     "exit": 1
@@ -2787,7 +2576,6 @@
       "pi"
     ],
     "config": "{\"router\": \"diffusion\"}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: missing providers[\"pi\"]; run agent --create-config if the file is missing, or set the entry\n",
     "exit": 1
@@ -2798,7 +2586,6 @@
       "--explain"
     ],
     "config": "{\"default\": \" \", \"providers\": {\"openai\": \"x\"}}",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: providers[\"openai\"] is not a supported provider\n",
     "exit": 1
@@ -2812,7 +2599,6 @@
     "env": {
       "HOME": null
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME is not defined\n",
     "exit": 1
@@ -2825,7 +2611,6 @@
       "session_00000000000000000000000000000000"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -2838,7 +2623,6 @@
       "session_00000000000000000000000000000000"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -2851,7 +2635,6 @@
       "{}"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --explain applies to fresh selections and takes no prompt or --output-schema\n",
     "exit": 1
@@ -2864,7 +2647,6 @@
       "{}"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -2876,7 +2658,6 @@
       "sonnet"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -2889,7 +2670,6 @@
       " \n"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -2903,7 +2683,6 @@
       "b"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: expected one nonblank PROMPT argument\n",
     "exit": 1
@@ -2918,7 +2697,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --role applies to new sessions; resume retains the saved selection\n",
     "exit": 1
@@ -2933,7 +2711,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --router applies to new sessions; resume retains the saved selection\n",
     "exit": 1
@@ -2948,7 +2725,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --api-key-env applies to new sessions; resume retains the saved selection\n",
     "exit": 1
@@ -2961,7 +2737,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid session ID \"abc\"\n",
     "exit": 1
@@ -2974,7 +2749,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid session ID \"session_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n",
     "exit": 1
@@ -2988,7 +2762,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --claude-text-only applies to new sessions; resume retains the saved permissions\n",
     "exit": 1
@@ -3003,7 +2776,6 @@
       "y"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --harness-args applies to new sessions; resume retains the saved arguments\n",
     "exit": 1
@@ -3017,7 +2789,6 @@
       "m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --close cannot be combined with --model\n",
     "exit": 1
@@ -3030,7 +2801,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --close takes no prompt\n",
     "exit": 1
@@ -3042,7 +2812,6 @@
       "abc"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid session ID \"abc\"\n",
     "exit": 1
@@ -3058,7 +2827,6 @@
       "/nonexistent"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: invalid session ID \"abc\"\n",
     "exit": 1
@@ -3071,7 +2839,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --timeout must be positive\n",
     "exit": 1
@@ -3084,7 +2851,6 @@
       "session_00000000000000000000000000000000"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: --timeout must be positive\n",
     "exit": 1
@@ -3097,7 +2863,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: ambiguous model \"mystery\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router\n",
     "exit": 1
@@ -3110,7 +2875,6 @@
       "x"
     ],
     "config": "{\"x\":1}",
-    "compare": "json-wording",
     "stdout": "",
     "stderr": "agent: $HOME/.agent/config.json: json: cannot unmarshal JSON string into Go main.userConfig: unknown object member name \"x\"\n",
     "exit": 1
@@ -3125,7 +2889,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: stat /nonexistent/dir: no such file or directory\n",
     "exit": 1
@@ -3140,7 +2903,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: workspace /dev/null is not a directory\n",
     "exit": 1
@@ -3157,7 +2919,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: stat /nonexistent: no such file or directory\n",
     "exit": 1
@@ -3172,7 +2933,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: Codex exec argument \"review\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value\n",
     "exit": 1
@@ -3187,7 +2947,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: unknown Claude permission mode \"yolo\"\n",
     "exit": 1
@@ -3203,7 +2962,6 @@
     "env": {
       "HOME": null
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME is not defined\n",
     "exit": 1
@@ -3220,7 +2978,6 @@
       "AGENT_STATE_DIR": null,
       "HOME": null
     },
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: $HOME is not defined\n",
     "exit": 1
@@ -3233,7 +2990,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: open session lock $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: open $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: no such file or directory\n",
     "exit": 1
@@ -3247,7 +3003,6 @@
       "1m"
     ],
     "config": "@starter",
-    "compare": "exact",
     "stdout": "",
     "stderr": "agent: open session lock $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: open $SANDBOX/state/sessions/session_00000000000000000000000000000000/owner.lock: no such file or directory\n",
     "exit": 1
@@ -3262,8 +3017,6 @@
       "x"
     ],
     "config": "@starter",
-    "compare": "rust-only",
-    "note": "Both reject the schema before session state; the JSON parser descriptions differ.",
     "stdout": "",
     "stderr": "agent: --output-schema: EOF while parsing an object at line 1 column 1\n",
     "exit": 1

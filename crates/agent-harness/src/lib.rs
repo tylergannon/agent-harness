@@ -1,11 +1,6 @@
-//! Headless Agent Harness: home configuration, the model catalog, Pi
-//! routers, fresh model selection, and retained sessions over direct
-//! Codex execution, Claude Code and Antigravity ([`session::Store`],
-//! [`codex_exec`], [`claude`], [`agy`], [`turn`]).
-//!
-//! This crate is a port of the Go harness at the commit recorded by
-//! [`catalog::provenance`]. Diagnostics reproduce the Go text so that the
-//! two command-line programs can be compared directly.
+//! Run headless coding agents with model selection, retained sessions,
+//! and turn events. The harness supports Codex CLI, Codex app-server,
+//! Claude Code, Antigravity, and embedded Pi.
 //!
 //! ```
 //! use agent_harness::{config, selection};
