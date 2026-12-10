@@ -667,8 +667,6 @@ impl Run<'_> {
             "input": input(prompt),
             "model": self.model,
             "cwd": self.checkpoint.workdir,
-            "approvalPolicy": "never",
-            "sandboxPolicy": self.app.sandbox.policy(&self.checkpoint.workdir),
         });
         if !effort.is_empty() {
             params["effort"] = effort.into();
@@ -984,8 +982,8 @@ pub(crate) fn run(
     (result, detach)
 }
 
-/// Starts a fresh thread and checkpoints it, or subscribes to a retained
-/// one with the current policy.
+/// Starts a fresh thread with the opening access and checkpoints it, or
+/// subscribes to a retained one as Codex holds it.
 fn attach(
     app: &AppServer,
     live: &Live,
@@ -998,7 +996,7 @@ fn attach(
         AppServer::same_scope(saved, live).map_err(failed)?;
         // Route before notifications can be consumed.
         live.conn.register(&saved.id).map_err(failed)?;
-        let params = resume_params(&saved.id, &saved.workdir, app.sandbox);
+        let params = resume_params(&saved.id, &saved.workdir);
         // No prompt has been submitted. Release the local route if
         // resuming the retained thread failed.
         let resume = thread::resume(live, &saved.id, params, deadline, t.cancel);
@@ -1018,8 +1016,10 @@ fn attach(
     let mut params = Map::new();
     params.insert("model".into(), t.model.into());
     params.insert("cwd".into(), t.workdir.into());
-    params.insert("approvalPolicy".into(), "never".into());
-    params.insert("sandbox".into(), app.sandbox.native().into());
+    if let Some(access) = app.access {
+        params.insert("approvalPolicy".into(), "never".into());
+        params.insert("sandbox".into(), super::sandbox(access).into());
+    }
     params.insert("serviceName".into(), "agent-harness".into());
     params.insert("experimentalRawEvents".into(), true.into());
     let uncertain = |reason| TurnError::DeliveryUncertain {

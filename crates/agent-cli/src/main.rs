@@ -262,12 +262,13 @@ fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
     if !fresh {
         if opt.is_set("access") {
             return Err(
-                "--access applies to new sessions; resume retains the saved access".to_owned(),
+                "--access applies to new sessions; resume leaves permissions to the provider"
+                    .to_owned(),
             );
         }
         if opt.is_set("harness-args") {
             return Err(
-                "--harness-args applies to new sessions; resume retains the saved arguments"
+                "--harness-args applies to new sessions; resume leaves native options to the provider"
                     .to_owned(),
             );
         }

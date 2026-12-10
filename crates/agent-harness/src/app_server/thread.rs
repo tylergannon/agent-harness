@@ -129,21 +129,16 @@ pub(crate) fn resubscribe(
     cancel: &CancelToken,
 ) -> Result<(), String> {
     live.conn.register(id)?;
-    let mut params = resume_params(id, &owned.workdir, owned.sandbox);
+    let mut params = resume_params(id, &owned.workdir);
     params.insert("excludeTurns".into(), true.into());
     resume(live, id, params, deadline, cancel).map_err(|e| e.to_string())
 }
 
-pub(crate) fn resume_params(
-    id: &str,
-    workdir: &str,
-    sandbox: super::Sandbox,
-) -> Map<String, Value> {
+/// `thread/resume` leaves the thread's permissions to Codex.
+pub(crate) fn resume_params(id: &str, workdir: &str) -> Map<String, Value> {
     let mut params = Map::new();
     params.insert("threadId".into(), id.into());
     params.insert("cwd".into(), workdir.into());
-    params.insert("approvalPolicy".into(), "never".into());
-    params.insert("sandbox".into(), sandbox.native().into());
     params.insert("experimentalRawEvents".into(), true.into());
     params
 }

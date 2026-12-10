@@ -19,8 +19,9 @@ A route that cannot honor the access or a role's tool filter says so before
 any session starts.
 Select codex for direct execution or codex-app-server for the shared daemon.
 Resume with --resume SESSION and a new prompt. The recorded provider, model,
-working directory, effort, access, and tool filter carry over. Legacy
-sessions keep their saved permissions.
+working directory, and effort carry over. Access and a role's tool filter
+apply when a session starts; on resume the provider keeps its own
+permissions and tools.
 Close with --close SESSION and no prompt. Run records remain on disk.
 
 Put flags before the prompt. Use -- before a prompt that begins with a dash.

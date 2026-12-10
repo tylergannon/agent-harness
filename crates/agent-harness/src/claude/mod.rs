@@ -91,23 +91,19 @@ impl std::fmt::Debug for ClaudeAuth {
 #[derive(Debug)]
 pub(crate) struct Claude {
     pub(super) config: ClaudeConfig,
-    common: bool,
-    permission: String,
-    text_only: bool,
+    /// The permission mode that opens the native session, if access was
+    /// selected.
+    permission: Option<&'static str>,
     tools: ToolFilter,
     args: Vec<String>,
 }
 
 /// Go's native Claude checkpoint. No native transcript or credential is
-/// read by the harness when loading it.
+/// read by the harness when loading it. Policy fields written by earlier
+/// versions are ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Checkpoint {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    common_policy: bool,
-    text_only: bool,
-    user_configuration: bool,
-    mode: Option<String>,
     #[serde(rename = "ID")]
     pub(crate) id: String,
     pub(crate) model: String,
@@ -118,45 +114,31 @@ pub(crate) struct Checkpoint {
 }
 
 impl Claude {
-    /// The native permission mode for `access`, or the legacy mode
-    /// without one.
+    /// The adapter for a session opened with `access`, the role's filter
+    /// and native arguments. They apply only to the invocation that opens
+    /// the native session; resume and fork leave permissions and tools to
+    /// Claude.
     pub(crate) fn new(
         config: ClaudeConfig,
         access: Option<Access>,
-        legacy: &str,
-        text_only: bool,
         tools: &ToolFilter,
         args: &[String],
     ) -> Result<Self, String> {
         check_harness_args("claude", args, !tools.is_empty())?;
-        if !args.is_empty() && access != Some(Access::Full) {
+        if !args.is_empty() && access.is_some_and(|a| a != Access::Full) {
             return Err("claude: --harness-args requires full access".into());
         }
         let permission = match access {
-            Some(Access::Full) => "bypassPermissions",
+            Some(Access::Full) => Some("bypassPermissions"),
             Some(Access::Workspace) => {
                 return Err("claude cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into());
             }
-            Some(Access::ReadOnly) => "plan",
-            None if matches!(
-                legacy,
-                "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
-            ) =>
-            {
-                legacy
-            }
-            None => {
-                return Err(format!(
-                    "unknown Claude permission mode {}",
-                    crate::go_quote(legacy)
-                ));
-            }
+            Some(Access::ReadOnly) => Some("plan"),
+            None => None,
         };
         Ok(Self {
             config,
-            common: access.is_some(),
-            permission: permission.into(),
-            text_only: access.is_none() && text_only,
+            permission,
             tools: tools.clone(),
             args: args.to_vec(),
         })
@@ -171,10 +153,6 @@ impl Claude {
     ) -> io::Result<Checkpoint> {
         let id = crate::process::new_native_id()?;
         Ok(Checkpoint {
-            common_policy: self.common,
-            text_only: self.text_only,
-            user_configuration: self.config.user_configuration,
-            mode: Some(self.permission.clone()),
             id,
             model: model.into(),
             effort: effort.into(),
@@ -184,7 +162,7 @@ impl Claude {
         })
     }
 
-    pub(crate) fn validate(&self, saved: &Checkpoint, closing: bool) -> Result<(), String> {
+    pub(crate) fn validate(&self, saved: &Checkpoint) -> Result<(), String> {
         if !crate::process::is_native_id(&saved.id)
             || (!saved.parent.is_empty() && !crate::process::is_native_id(&saved.parent))
             || (saved.fresh && !saved.parent.is_empty())
@@ -192,20 +170,7 @@ impl Claude {
         {
             return Err("invalid Claude checkpoint identity".into());
         }
-        if !closing
-            && (saved.common_policy != self.common
-                || (!saved.common_policy
-                    && saved.mode.as_deref().is_some_and(|mode| {
-                        mode != self.permission || saved.text_only != self.text_only
-                    })))
-        {
-            return Err("claude: session permissions differ from saved checkpoint".into());
-        }
         Ok(())
-    }
-
-    pub(crate) fn checkpoint_policy(&self, s: &mut Checkpoint) {
-        s.mode = Some(self.permission.clone());
     }
 
     fn command(&self, s: &Checkpoint, schema: Option<&Value>) -> Command {
@@ -223,8 +188,6 @@ impl Claude {
                 "--include-partial-messages",
                 "--model",
                 &s.model,
-                "--permission-mode",
-                &self.permission,
             ]);
         // CLAUDE_CONFIG_DIR selects which native login is used; it carries
         // no credential and keeps a lane's private state where it was.
@@ -243,30 +206,27 @@ impl Claude {
             .env("CLAUDE_CODE_ENTRYPOINT", "sdk-go")
             .env("CLAUDE_AGENT_SDK_VERSION", "0.1.0")
             .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "256000");
-        if self.permission == "bypassPermissions" {
-            cmd.arg("--dangerously-skip-permissions");
+        if !self.config.user_configuration {
+            cmd.args(["--strict-mcp-config", "--setting-sources=project,local"]);
         }
-        if !s.user_configuration || self.text_only {
-            let sources = if self.text_only { "" } else { "project,local" };
-            cmd.args([
-                "--strict-mcp-config",
-                &format!("--setting-sources={sources}"),
-            ]);
-        }
-        if self.text_only {
-            cmd.arg("--tools=");
-        }
-        if self.common {
+        // The opening invocation alone carries the selected access, filter
+        // and native arguments.
+        let opening = s.fresh && s.parent.is_empty();
+        if let Some(permission) = self.permission.filter(|_| opening) {
+            cmd.args(["--permission-mode", permission]);
+            if permission == "bypassPermissions" {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             cmd.args(["--settings", r#"{"sandbox":{"enabled":false}}"#]);
         }
-        match self.tools.list() {
+        match self.tools.list().filter(|_| opening) {
             Some(("allow", names)) => {
                 let mut names = names.to_vec();
                 if schema.is_some() && !names.iter().any(|n| n == "StructuredOutput") {
                     names.push("StructuredOutput".into());
                 }
                 cmd.args(["--tools", &names.join(",")]);
-                if s.user_configuration {
+                if self.config.user_configuration {
                     cmd.arg("--strict-mcp-config");
                 }
             }
@@ -275,7 +235,9 @@ impl Claude {
             }
             _ => {}
         }
-        cmd.args(&self.args);
+        if opening {
+            cmd.args(&self.args);
+        }
         if let Some(schema) = schema {
             cmd.args(["--json-schema", &schema.to_string()]);
         }
@@ -354,21 +316,16 @@ mod tests {
         schema: Option<&Value>,
     ) -> Vec<String> {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-        let claude = Claude::new(
-            ClaudeConfig::default(),
-            Some(access),
-            "",
-            false,
-            &tools,
-            &args,
-        )
-        .expect("claude");
+        let claude =
+            Claude::new(ClaudeConfig::default(), Some(access), &tools, &args).expect("claude");
         let s = claude
             .create("sonnet", "", Path::new("/w"), String::new())
             .expect("checkpoint");
-        claude
-            .command(&s, schema)
-            .get_args()
+        strings(&claude.command(&s, schema))
+    }
+
+    fn strings(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
     }
@@ -428,8 +385,6 @@ mod tests {
             Claude::new(
                 ClaudeConfig::default(),
                 Some(Access::Workspace),
-                "",
-                false,
                 &ToolFilter::default(),
                 &[],
             )
@@ -439,12 +394,41 @@ mod tests {
         let err = Claude::new(
             ClaudeConfig::default(),
             Some(Access::ReadOnly),
-            "",
-            false,
             &ToolFilter::default(),
             &["--x".into()],
         )
         .expect_err("read-only args");
         assert_eq!(err, "claude: --harness-args requires full access");
+    }
+
+    #[test]
+    fn continuation_leaves_permissions_and_tools_to_claude() {
+        let allow = ToolFilter {
+            allow: Some(vec!["Read".into()]),
+            deny: None,
+        };
+        let claude = Claude::new(ClaudeConfig::default(), Some(Access::ReadOnly), &allow, &[])
+            .expect("claude");
+        let mut s = claude
+            .create("sonnet", "", Path::new("/w"), String::new())
+            .expect("checkpoint");
+        s.fresh = false;
+        let resumed = strings(&claude.command(&s, None));
+        let forked = claude
+            .create("sonnet", "", Path::new("/w"), s.id.clone())
+            .expect("fork");
+        let forked = strings(&claude.command(&forked, None));
+        for args in [&resumed, &forked] {
+            for owned in [
+                "--permission-mode",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "--tools",
+                "--strict-mcp-config",
+            ] {
+                assert!(!args.contains(&owned.to_owned()), "{owned}: {args:?}");
+            }
+        }
+        assert!(resumed.ends_with(&["--resume".into(), s.id.clone()]));
     }
 }

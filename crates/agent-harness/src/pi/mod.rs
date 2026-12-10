@@ -38,35 +38,26 @@ const MAX_TURN_TIME: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 pub(crate) struct Pi {
     router: Router,
-    names: Vec<&'static str>,
-    common_policy: bool,
+    /// The access that selects a new session's tools. A resumed session
+    /// keeps the tools its transcript declares.
     access: Option<Access>,
     filter: ToolFilter,
-    legacy: String,
 }
 
 impl Pi {
-    /// The default registry for `access` narrowed by a role's filter, or
-    /// the legacy tool list without an access. A fresh turn replaces the
-    /// default with Pi's configured `defaultTools`.
     pub(crate) fn new(
         router: Router,
         access: Option<Access>,
-        legacy: &str,
         filter: &ToolFilter,
     ) -> Result<Self, String> {
+        if access == Some(Access::Workspace) {
+            return Err("pi cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into());
+        }
         router.validate().map_err(|e| format!("pi: router {e}"))?;
         Ok(Self {
             router,
-            names: filter.apply(&tools::selection(access, legacy)?),
-            common_policy: access.is_some(),
             access,
             filter: filter.clone(),
-            legacy: if access.is_none() {
-                legacy.to_owned()
-            } else {
-                String::new()
-            },
         })
     }
 
@@ -88,9 +79,9 @@ impl Pi {
             ));
         }
         let fresh = retained.is_none();
-        let mut retained = match retained {
+        let retained = match retained {
             Some(saved) => saved,
-            None => Checkpoint::create(turn.dir, turn.model, turn.cwd, self)
+            None => Checkpoint::create(turn.dir, turn.model, turn.cwd, &self.router)
                 .map_err(|e| TurnError::Failed(format!("pi: create native history: {e}")))?,
         };
         let settings = compaction::Settings::load(turn.cwd, &retained.checkpoint.root)
@@ -107,13 +98,7 @@ impl Pi {
                 "pi: history has no capacity for the next prompt".into(),
             ));
         }
-        let names = self.effective_tools(&retained.checkpoint, fresh, &settings, &context);
-        if fresh && self.common_policy {
-            retained
-                .checkpoint
-                .save_loadout(turn.dir, &names)
-                .map_err(|e| TurnError::Failed(format!("pi: save native Pi checkpoint: {e}")))?;
-        }
+        let names = self.tools(&settings, &context);
         let lease = turn
             .lease
             .try_clone()
@@ -167,47 +152,26 @@ impl Pi {
         })
     }
 
-    /// A fresh session's tools: the configured registry, or Pi's default,
-    /// narrowed to the access and then the role's filter. A resumed session
-    /// keeps its retained loadout.
-    fn effective_tools(
+    /// A new session's tools: the configured registry, or Pi's default,
+    /// narrowed to the access and then the role's filter. Once the
+    /// transcript holds a conversation, Pi keeps the tools it declares.
+    fn tools(
         &self,
-        checkpoint: &Checkpoint,
-        fresh: bool,
         settings: &compaction::Settings,
         context: &history::Projection,
     ) -> Vec<&'static str> {
-        if let Some(access) = self.access {
-            if !fresh {
-                return checkpoint.loadout();
-            }
-            let registry = settings
-                .default_tools()
-                .map_or_else(|| tools::RUN.to_vec(), tools::known_names);
-            return self.filter.apply(&tools::for_access(registry, access));
+        if context.messages().next().is_some() {
+            let declared = pi_agent::transcript::declared_tools(context.messages());
+            return tools::known_names(declared.iter().map(|tool| tool.name.as_str()));
         }
-        if fresh {
-            return if self.legacy == "default" {
-                settings
-                    .default_tools()
-                    .map_or_else(|| self.names.clone(), tools::known_names)
-            } else {
-                self.names.clone()
-            };
-        }
-        let declared = self.legacy_declarations(context);
-        tools::known_names(declared.iter().map(|tool| tool.name.as_str()))
-    }
-
-    fn legacy_declarations(&self, context: &history::Projection) -> Vec<pi_ai::Tool> {
-        let mut declared = pi_agent::transcript::declared_tools(context.messages());
-        let allowed = if self.legacy == "default" {
-            tools::known_names(declared.iter().map(|tool| tool.name.as_str()))
-        } else {
-            self.names.clone()
+        let registry = settings
+            .default_tools()
+            .map_or_else(|| tools::RUN.to_vec(), tools::known_names);
+        let registry = match self.access {
+            Some(access) => tools::for_access(registry, access),
+            None => registry,
         };
-        declared.retain(|tool| allowed.contains(&tool.name.as_str()));
-        declared
+        self.filter.apply(&registry)
     }
 
     fn drive(
@@ -226,7 +190,7 @@ impl Pi {
             lease,
         } = admission;
         let Retained {
-            mut checkpoint,
+            checkpoint,
             history,
         } = retained;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -283,21 +247,6 @@ impl Pi {
                     settings: &settings,
                 };
                 let result = running.execute(context, prompt, fresh).await;
-                let result = if matches!(result, Ok(_) | Err(TurnError::InvalidOutput { .. }))
-                    || (matches!(result, Err(TurnError::Failed(_)))
-                        && turn.continuation.settled_prefix.load(Ordering::Acquire))
-                {
-                    let names = running.tools.names.clone();
-                    drop(running);
-                    checkpoint
-                        .save_loadout(turn.dir, &names)
-                        .map_err(|error| {
-                            uncertain(turn.id, format!("save native Pi checkpoint: {error}"))
-                        })
-                        .and(result)
-                } else {
-                    result
-                };
                 Ok::<_, TurnError>((journal, result))
             };
             tokio::pin!(drive);

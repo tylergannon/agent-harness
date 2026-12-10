@@ -136,6 +136,9 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     let id = session.id().to_owned();
     assert!(run(session, "witness", None).resumable);
     let parent = lab.call()["id"].clone();
+    // Read-only access opens Claude's plan mode over the configured tools.
+    assert_eq!(lab.call()["permission"], "plan");
+    assert!(lab.call()["tools"].is_null());
     let session = lab
         .store
         .resume(&id, &ResumeRequest::default())
@@ -145,9 +148,9 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
         r#""witness""#
     );
     assert_eq!(lab.call()["id"], parent);
-    // Read-only access is Claude's plan mode over the configured tools.
-    assert_eq!(lab.call()["permission"], "plan");
-    assert!(lab.call()["tools"].is_null());
+    // Resume leaves permissions to Claude's own session.
+    assert!(lab.call()["permission"].is_null());
+    assert_eq!(lab.call()["bypass"], false);
     let wrong = ResumeRequest {
         workdir: Some(lab.work.join("private-state")),
         ..ResumeRequest::default()
@@ -173,7 +176,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     assert_ne!(call["id"], parent);
     assert_eq!(call["parent"], parent);
     assert_eq!(call["fork"], true);
-    assert_eq!(call["permission"], "plan");
+    assert!(call["permission"].is_null());
     for id in [&child, &id] {
         for _ in 0..2 {
             assert!(
@@ -348,13 +351,13 @@ fn user_settings_are_explicit_and_plan_still_isolates() {
         let id = session.id().to_owned();
         assert!(run(session, "opt in", None).resumable);
         assert_eq!(lab.call()["userMarker"], true);
-        // A resume keeps the choice the session was created with.
+        // Settings loading follows the store, not the opening store.
         let resumed = lab
             .store
             .resume(&id, &ResumeRequest::default())
-            .expect("resume keeps the saved choice");
+            .expect("resume");
         assert!(run(resumed, "again", None).resumable);
-        assert_eq!(lab.call()["userMarker"], true);
+        assert_eq!(lab.call()["userMarker"], false);
     }
     assert!(ClaudeConfig::default().user_configuration);
 }

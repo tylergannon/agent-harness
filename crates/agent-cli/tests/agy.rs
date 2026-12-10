@@ -206,7 +206,7 @@ fn fresh_resume_schema_and_close() {
     let native = lab.native(&id);
     let conversation = native["ConversationID"].as_str().expect("conversation");
     assert_eq!(native["Model"], "gemini-test");
-    assert_eq!(native["Common"], true);
+    assert!(native.get("Common").is_none(), "{native}");
     assert_eq!(native["Workdir"], lab.path("work").display().to_string());
 
     let call = &lab.calls()[0];
@@ -234,8 +234,9 @@ fn fresh_resume_schema_and_close() {
         .collect();
     assert!(!env.contains(&"PLANTED_SECRET") && !env.contains(&"GEMINI_API_KEY"));
 
-    // A resume from another directory keeps the retained workspace,
-    // conversation and full access; the schema reaches the native turn.
+    // A resume from another directory keeps the retained workspace and
+    // conversation and leaves permissions to Antigravity; the schema
+    // reaches the native turn.
     let schema =
         r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#;
     let plan = lab
@@ -253,6 +254,8 @@ fn fresh_resume_schema_and_close() {
     assert_eq!(call["cwd"], work);
     let args = argv(call);
     assert!(!args.contains(&"--new-project".to_owned()));
+    assert!(!args.contains(&"--settings".to_owned()));
+    assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
     assert!(args.contains(&"--json-schema".to_owned()));
     // Without a role filter the configured inventory is left alone.
     assert!(call["tools"].is_null() && !args.contains(&"--agent".to_owned()));

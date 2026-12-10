@@ -131,21 +131,25 @@ fn full_access_structured_fork_and_close_across_processes() {
     assert_eq!(stdout(&out), "hello <world>\n");
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
-    assert_eq!(
-        (&native["CommonPolicy"], &native["Sandbox"], &native["ID"]),
-        (&json!(true), &json!(2), &json!("thread-1"))
-    );
+    assert_eq!(native["ID"], "thread-1");
+    assert!(native.get("CommonPolicy").is_none() && native.get("Sandbox").is_none());
+    let opened = &lab.calls("thread/start")[0];
+    assert_eq!(opened["sandbox"], "danger-full-access");
+    assert_eq!(opened["approvalPolicy"], "never");
 
-    // The resumed thread keeps full access and the prompt as given, with
-    // the configured tools and servers left alone.
+    // The resumed thread gets the prompt as given and keeps the
+    // permissions Codex holds for it: no request overrides them, and the
+    // configured tools and servers are left alone.
     let out = lab.run(&["--resume", &id, "think"]);
     ok(&out);
     let start = &lab.calls("turn/start")[1];
-    assert_eq!(start["sandboxPolicy"]["type"], "dangerFullAccess");
     assert_eq!(start["input"][0]["text"], "think");
     let resume = &lab.calls("thread/resume")[0];
-    assert_eq!(resume["sandbox"], "danger-full-access");
-    assert!(resume.get("config").is_none(), "{resume}");
+    for call in [start, resume] {
+        for key in ["sandbox", "sandboxPolicy", "approvalPolicy", "config"] {
+            assert!(call.get(key).is_none(), "{key}: {call}");
+        }
+    }
 
     lab.daemon.fake.world().answer = r#"{"n":1}"#.into();
     let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
@@ -159,7 +163,9 @@ fn full_access_structured_fork_and_close_across_processes() {
     assert_ne!(fork, id);
     let forked = read_json(&lab.session_dir(&fork).join("native.json"));
     assert_ne!(forked["ID"], native["ID"]);
-    assert_eq!(lab.calls("thread/fork")[0]["threadId"], "thread-1");
+    let forked_call = &lab.calls("thread/fork")[0];
+    assert_eq!(forked_call["threadId"], "thread-1");
+    assert!(forked_call.get("sandbox").is_none() && forked_call.get("approvalPolicy").is_none());
     assert_eq!(
         read_json(&lab.session_dir(&fork).join("session.json"))["Access"],
         "full"
@@ -182,7 +188,7 @@ fn full_access_structured_fork_and_close_across_processes() {
 }
 
 #[test]
-fn workspace_access_uses_the_native_sandbox_through_resume() {
+fn workspace_access_opens_the_native_sandbox_and_resume_leaves_it_to_codex() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
@@ -199,12 +205,13 @@ fn workspace_access_uses_the_native_sandbox_through_resume() {
     assert!(start.get("config").is_none());
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
-    assert_eq!(
-        (&native["CommonPolicy"], &native["Sandbox"]),
-        (&json!(true), &json!(1))
-    );
+    assert!(native.get("CommonPolicy").is_none() && native.get("Sandbox").is_none());
     ok(&lab.run(&["--resume", &id, "y"]));
-    assert_eq!(lab.calls("thread/resume")[0]["sandbox"], "workspace-write");
+    let resume = &lab.calls("thread/resume")[0];
+    assert!(resume.get("sandbox").is_none(), "{resume}");
+    for turn in lab.calls("turn/start") {
+        assert!(turn.get("sandboxPolicy").is_none(), "{turn}");
+    }
     assert_eq!(
         read_json(&lab.session_dir(&id).join("session.json"))["Access"],
         "workspace"

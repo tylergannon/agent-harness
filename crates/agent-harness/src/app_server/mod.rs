@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use crate::selection::Access;
 use crate::turn::{CancelToken, TurnError};
@@ -79,57 +79,19 @@ impl Default for AppServerConfig {
     }
 }
 
-/// Codex's sandbox, with Go's numeric checkpoint ordinals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sandbox {
-    ReadOnly = 0,
-    WorkspaceWrite = 1,
-    FullAccess = 2,
-}
-
-impl Sandbox {
-    fn from_ordinal(n: u8) -> Option<Self> {
-        match n {
-            0 => Some(Self::ReadOnly),
-            1 => Some(Self::WorkspaceWrite),
-            2 => Some(Self::FullAccess),
-            _ => None,
-        }
+/// The sandbox that opens a thread for an access.
+fn sandbox(access: Access) -> &'static str {
+    match access {
+        Access::ReadOnly => "read-only",
+        Access::Workspace => "workspace-write",
+        Access::Full => "danger-full-access",
     }
-
-    fn native(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::FullAccess => "danger-full-access",
-        }
-    }
-
-    /// The turn-level policy, which also applies to an already-loaded
-    /// thread.
-    fn policy(self, workdir: &str) -> Value {
-        match self {
-            Self::ReadOnly => json!({"type": "readOnly"}),
-            Self::WorkspaceWrite => {
-                json!({"type": "workspaceWrite", "writableRoots": [workdir], "networkAccess": false})
-            }
-            Self::FullAccess => json!({"type": "dangerFullAccess"}),
-        }
-    }
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// The native checkpoint, Go's `savedSession`, with two optional fields Go
 /// ignores: the daemon scope and the last admitted turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Checkpoint {
-    #[serde(rename = "CommonPolicy", default, skip_serializing_if = "is_false")]
-    pub(crate) common_policy: bool,
-    #[serde(rename = "Sandbox", default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox: Option<u8>,
     #[serde(rename = "ID")]
     pub(crate) id: String,
     #[serde(rename = "Model")]
@@ -185,7 +147,6 @@ impl Default for Tuning {
 #[derive(Debug, Clone)]
 struct Owned {
     workdir: String,
-    sandbox: Sandbox,
 }
 
 #[derive(Debug, Default)]
@@ -333,86 +294,45 @@ impl Lease {
     }
 }
 
-/// The app-server route for one session's access.
+/// The app-server route for one session.
 #[derive(Debug)]
 pub(crate) struct AppServer {
     client: Arc<Client>,
     /// Keeps the shared connection while this open handle lives.
     _scope: Lease,
-    /// Whether the session selects access rather than a legacy sandbox.
-    common: bool,
-    sandbox: Sandbox,
+    /// The access that opens a new thread. Resumed and forked threads keep
+    /// whatever Codex holds for them.
+    access: Option<Access>,
 }
 
-/// Why a checkpoint cannot be used.
-pub(crate) const PERMISSIONS_DIFFER: &str =
-    "codex: session permissions differ from saved checkpoint";
-
 impl AppServer {
-    /// The native sandbox for `access`, or the legacy sandbox without one.
-    pub(crate) fn new(
-        client: Arc<Client>,
-        access: Option<Access>,
-        legacy_sandbox: &str,
-    ) -> Result<Self, String> {
-        let sandbox = match access {
-            Some(Access::Full) => Sandbox::FullAccess,
-            Some(Access::Workspace) => Sandbox::WorkspaceWrite,
-            Some(Access::ReadOnly) => Sandbox::ReadOnly,
-            None => match legacy_sandbox {
-                "read-only" => Sandbox::ReadOnly,
-                "workspace-write" => Sandbox::WorkspaceWrite,
-                "danger-full-access" => Sandbox::FullAccess,
-                other => {
-                    return Err(format!("unknown Codex sandbox {}", crate::go_quote(other)));
-                }
-            },
-        };
-        Ok(Self {
+    pub(crate) fn new(client: Arc<Client>, access: Option<Access>) -> Self {
+        Self {
             _scope: client.lease(),
             client,
-            common: access.is_some(),
-            sandbox,
-        })
-    }
-
-    fn common(&self) -> bool {
-        self.common
+            access,
+        }
     }
 
     fn owned(&self, workdir: &str) -> Owned {
         Owned {
             workdir: workdir.to_owned(),
-            sandbox: self.sandbox,
         }
     }
 
-    /// Go's `LoadSession` permission check, plus the native identity.
-    pub(crate) fn validate(&self, saved: &Checkpoint, closing: bool) -> Result<(), String> {
+    /// Go's `LoadSession` identity checks.
+    pub(crate) fn validate(saved: &Checkpoint) -> Result<(), String> {
         if saved.id.trim().is_empty() {
             return Err("codex: resume session id is blank".to_owned());
         }
         if !Path::new(&saved.workdir).is_absolute() {
             return Err("codex: checkpoint workspace is not absolute".to_owned());
         }
-        if let Some(n) = saved.sandbox
-            && Sandbox::from_ordinal(n).is_none()
-        {
-            return Err(format!("codex: unknown checkpoint sandbox {n}"));
-        }
-        if !closing
-            && (saved.common_policy != self.common()
-                || (!saved.common_policy && saved.sandbox.is_some_and(|s| s != self.sandbox as u8)))
-        {
-            return Err(PERMISSIONS_DIFFER.to_owned());
-        }
         Ok(())
     }
 
     fn checkpoint(&self, id: String, model: &str, effort: &str, workdir: &str) -> Checkpoint {
         Checkpoint {
-            common_policy: self.common(),
-            sandbox: Some(self.sandbox as u8),
             id,
             model: model.to_owned(),
             effort: effort.to_owned(),
@@ -458,8 +378,6 @@ impl AppServer {
         let mut params = Map::new();
         params.insert("threadId".into(), parent.id.clone().into());
         params.insert("cwd".into(), parent.workdir.clone().into());
-        params.insert("approvalPolicy".into(), "never".into());
-        params.insert("sandbox".into(), self.sandbox.native().into());
         params.insert("experimentalRawEvents".into(), true.into());
         let reply = thread::call_thread(&live, "thread/fork", params, deadline, &cancel)?;
         let id = thread::thread_id(&reply).map_err(ThreadError::Uncertain)?;

@@ -586,7 +586,8 @@ impl fmt::Display for HarnessArgsError {
 impl std::error::Error for HarnessArgsError {}
 
 /// Rejects Claude tool names its native lists would not treat as exact
-/// names: rule or list syntax, and MCP tools in an allow list, which
+/// names: rule or list syntax, `default` in an allow list, which `--tools`
+/// reads as every built-in tool, and MCP tools in an allow list, which
 /// `--strict-mcp-config` would drop rather than keep.
 pub fn check_claude_tools(setting: &str, kind: &str, names: &[String]) -> Result<(), String> {
     for name in names {
@@ -597,6 +598,11 @@ pub fn check_claude_tools(setting: &str, kind: &str, names: &[String]) -> Result
             return Err(format!(
                 "claude cannot honor {setting}: {} is not an exact tool name",
                 quote(name)
+            ));
+        }
+        if kind == "allow" && name == "default" {
+            return Err(format!(
+                "claude cannot honor {setting}: --tools reads \"default\" as every built-in tool, not one tool"
             ));
         }
         if kind == "allow" && name.starts_with("mcp__") {
@@ -1170,6 +1176,10 @@ mod tests {
             check_claude_tools(kind, kind, &[name.to_string()]).map_err(|e| e.replace(kind, "S"))
         };
         assert_eq!(claude("allow", "Read"), Ok(()));
+        assert_eq!(
+            claude("allow", "default"),
+            Err(r#"claude cannot honor S: --tools reads "default" as every built-in tool, not one tool"#.into())
+        );
         assert_eq!(claude("deny", "mcp__docs__search"), Ok(()));
         assert_eq!(
             claude("deny", "Bash(git:*)"),

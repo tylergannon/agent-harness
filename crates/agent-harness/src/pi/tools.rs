@@ -23,30 +23,6 @@ const ALL: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2000;
 
-/// The default registry for `access`, or the legacy tool list without one.
-pub(super) fn selection(access: Option<Access>, legacy: &str) -> Result<Vec<&'static str>, String> {
-    match (access, legacy) {
-        (Some(Access::Workspace), _) => Err("pi cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only".into()),
-        (Some(access), _) => Ok(for_access(RUN.to_vec(), access)),
-        (None, "default") => Ok(RUN.to_vec()),
-        (None, "none") => Ok(Vec::new()),
-        (None, list) => {
-            let mut names = Vec::new();
-            for name in list.split(',') {
-                let name = ALL
-                    .iter()
-                    .copied()
-                    .find(|known| *known == name)
-                    .ok_or_else(|| format!("unknown Pi tool {}", crate::go_quote(name)))?;
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            Ok(names)
-        }
-    }
-}
-
 /// The tools in `registry` that `access` permits; read-only keeps only
 /// tools that cannot write.
 pub(super) fn for_access(registry: Vec<&'static str>, access: Access) -> Vec<&'static str> {
@@ -414,18 +390,10 @@ mod tests {
 
     #[test]
     fn access_selects_the_registry_and_a_role_narrows_it() {
-        let full = selection(Some(Access::Full), "").expect("full");
+        let full = for_access(RUN.to_vec(), Access::Full);
         assert_eq!(full, RUN);
-        assert_eq!(
-            selection(Some(Access::ReadOnly), "").expect("read-only"),
-            ["read"]
-        );
+        assert_eq!(for_access(RUN.to_vec(), Access::ReadOnly), ["read"]);
         assert_eq!(for_access(ALL.to_vec(), Access::ReadOnly), PLAN);
-        assert!(selection(Some(Access::Workspace), "").is_err());
-        assert_eq!(
-            selection(None, "read,grep").expect("legacy"),
-            ["read", "grep"]
-        );
         let deny = ToolFilter {
             allow: None,
             deny: Some(vec!["bash".into()]),

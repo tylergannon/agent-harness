@@ -34,7 +34,7 @@ New sessions run with `full` access and the harness's configured tools. `--acces
 }
 ```
 
-`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. Resume and fork keep the session's access and filter.
+`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. Access, the filter and `--harness-args` apply when the native session starts. Resume and fork send no permission or tool overrides, so the provider keeps whatever its own session holds.
 
 | Route | Access | Role tool filter |
 | --- | --- | --- |

@@ -333,8 +333,12 @@ fn cancelled_resume_keeps_the_access_and_identity() {
 fn both_public_turn_entry_points_reject_invalid_schema_before_dispatch() {
     let lab = Lab::new();
     let store = lab.store();
-    let adapter =
-        CodexExec::new(Access::Full, Vec::new(), lab.config(Path::new(FIXTURE))).expect("adapter");
+    let adapter = CodexExec::new(
+        Some(Access::Full),
+        Vec::new(),
+        lab.config(Path::new(FIXTURE)),
+    )
+    .expect("adapter");
     let mut native = adapter
         .create_session("m", "", &lab.work())
         .expect("native");

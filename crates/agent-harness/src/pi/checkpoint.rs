@@ -1,7 +1,7 @@
 //! The Go adapter checkpoint owns the router and the v3 transcript location.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -13,35 +13,6 @@ use crate::router::Router;
 use crate::session::{SessionError, SessionErrorKind, SessionRecord};
 
 const MAX_CHECKPOINT: u64 = 64 * 1024;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum ToolList {
-    #[default]
-    Absent,
-    Null,
-    Names(Vec<String>),
-}
-
-impl ToolList {
-    fn absent(&self) -> bool {
-        matches!(self, Self::Absent)
-    }
-}
-
-impl Serialize for ToolList {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Absent | Self::Null => s.serialize_none(),
-            Self::Names(names) => names.serialize(s),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolList {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(Option::<Vec<String>>::deserialize(d)?.map_or(Self::Null, Self::Names))
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -57,10 +28,6 @@ pub(crate) struct Checkpoint {
     has_history: bool,
     #[serde(default)]
     retain_history: bool,
-    #[serde(default)]
-    common_policy: bool,
-    #[serde(default, skip_serializing_if = "ToolList::absent")]
-    tools: ToolList,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     router: Option<Router>,
 }
@@ -96,14 +63,12 @@ impl Retained {
         })
     }
 
-    pub(crate) fn fork(&self, dir: &Path, adapter: &super::Pi) -> Result<Self, SessionError> {
+    pub(crate) fn fork(&self, dir: &Path) -> Result<Self, SessionError> {
         let projection = self.history.project().map_err(history_error)?;
         let checkpoint = Checkpoint::allocate(
             dir,
             &self.checkpoint.model,
             &self.checkpoint.workdir,
-            self.checkpoint.common_policy,
-            self.checkpoint.tools.clone(),
             self.checkpoint.router.clone(),
         )
         .map_err(SessionError::io)?;
@@ -115,72 +80,21 @@ impl Retained {
             .map_err(history_error)?;
         super::compaction::copy_agent_settings(&self.checkpoint.root, &checkpoint.root)
             .map_err(SessionError::io)?;
-        let mut history = History::read(
+        let history = History::read(
             file.try_clone().map_err(SessionError::io)?,
             &checkpoint.native_id,
             &checkpoint.workdir,
         )
         .map_err(history_error)?;
-        if !checkpoint.common_policy {
-            let parent = adapter.legacy_declarations(&projection);
-            let prefix = history.project().map_err(history_error)?;
-            let child = pi_agent::transcript::declared_tools(prefix.messages());
-            if append_legacy_snapshot(&history, &mut file, &child, &parent)? {
-                history = History::read(
-                    file.try_clone().map_err(SessionError::io)?,
-                    &checkpoint.native_id,
-                    &checkpoint.workdir,
-                )
-                .map_err(history_error)?;
-            }
-        }
         history.project().map_err(history_error)?;
         checkpoint
             .finish_create(dir, &file)
             .map_err(SessionError::io)?;
-        let child = Self {
+        Ok(Self {
             checkpoint,
             history,
-        };
-        child.checkpoint.validate_policy(adapter)?;
-        Ok(child)
+        })
     }
-}
-
-fn append_legacy_snapshot(
-    history: &History,
-    file: &mut File,
-    prefix: &[pi_ai::Tool],
-    parent: &[pi_ai::Tool],
-) -> Result<bool, SessionError> {
-    let (added, removed) = pi_ai::transcript::tool_state_changes(prefix, parent);
-    if added.is_empty() && removed.is_empty() {
-        return Ok(false);
-    }
-    let snapshot = pi_ai::Message::System(pi_ai::SystemMessage {
-        content: pi_ai::UserContent::Text(String::new()),
-        sections: None,
-        tools_added: (!added.is_empty()).then_some(added),
-        tools_removed: (!removed.is_empty()).then_some(removed),
-        timestamp: pi_ai::types::now_ms(),
-    });
-    let mut fields = serde_json::json!({"type":"message","message":snapshot});
-    fields = super::history::entry_value(
-        fields,
-        &history.new_entry_id().map_err(SessionError::io)?,
-        history.leaf().as_deref(),
-    );
-    let raw = serde_json::to_vec(&fields).map_err(SessionError::io)?;
-    if raw.len() >= super::history::MAX_LINE || !history.can_append(raw.len() + 1) {
-        return Err(SessionError::new(
-            SessionErrorKind::Invalid,
-            "Pi fork tool snapshot exceeds history capacity",
-        ));
-    }
-    file.write_all(&raw)
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(SessionError::io)?;
-    Ok(true)
 }
 
 fn history_error(error: ReadError) -> SessionError {
@@ -303,54 +217,13 @@ impl Checkpoint {
         self.router.clone().unwrap_or_else(Router::diffusion)
     }
 
-    /// The tools a common-policy session retained.
-    pub(super) fn loadout(&self) -> Vec<&'static str> {
-        match &self.tools {
-            ToolList::Names(names) => super::tools::known_names(names.iter().map(String::as_str)),
-            ToolList::Absent | ToolList::Null => Vec::new(),
-        }
-    }
-
-    pub(super) fn save_loadout(&mut self, dir: &Path, names: &[&str]) -> io::Result<()> {
-        if self.common_policy {
-            self.tools = ToolList::Names(names.iter().map(|name| (*name).to_owned()).collect());
-            durable::write(&dir.join("native.json"), self)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_policy(&self, adapter: &super::Pi) -> Result<(), SessionError> {
-        if self.common_policy != adapter.common_policy {
-            return Err(conflict(
-                "Pi checkpoint conflicts with the saved permission policy",
-            ));
-        }
-        if !self.common_policy && !self.tools.absent() {
-            let expected = ToolList::from_adapter(adapter);
-            if self.tools != expected {
-                return Err(conflict(
-                    "Pi checkpoint conflicts with the saved legacy tools",
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn create(
         dir: &Path,
         model: &str,
         workdir: &Path,
-        adapter: &super::Pi,
+        router: &Router,
     ) -> io::Result<Retained> {
-        let tools = ToolList::from_adapter(adapter);
-        let checkpoint = Self::allocate(
-            dir,
-            model,
-            workdir,
-            adapter.common_policy,
-            tools,
-            Some(adapter.router.clone()),
-        )?;
+        let checkpoint = Self::allocate(dir, model, workdir, Some(router.clone()))?;
         let file = checkpoint.create_file(None)?;
         checkpoint.finish_create(dir, &file)?;
         let history = History::empty(file)?;
@@ -364,8 +237,6 @@ impl Checkpoint {
         dir: &Path,
         model: &str,
         workdir: &Path,
-        common_policy: bool,
-        tools: ToolList,
         router: Option<Router>,
     ) -> io::Result<Self> {
         let dir = dir.canonicalize()?;
@@ -385,8 +256,6 @@ impl Checkpoint {
             history,
             has_history: true,
             retain_history: true,
-            common_policy,
-            tools,
             router,
         })
     }
@@ -422,23 +291,6 @@ impl Checkpoint {
             }
         }
         Ok(())
-    }
-}
-
-impl ToolList {
-    fn from_adapter(adapter: &super::Pi) -> Self {
-        match adapter.legacy.as_str() {
-            "default" => Self::Null,
-            "none" => Self::Names(Vec::new()),
-            "" => Self::Names(
-                adapter
-                    .names
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect(),
-            ),
-            legacy => Self::Names(legacy.split(',').map(str::to_owned).collect()),
-        }
     }
 }
 
