@@ -54,11 +54,11 @@ impl Lab {
     fn command(&self, args: &[&str]) -> Command {
         // Close any outer session lease inherited on fd 16 so tests running
         // inside an outer `agent` session observe only this test's own lease.
-        let mut shell = Command::new("/bin/sh");
+        let mut shell = Command::new("/bin/bash");
         shell.args([
             "-c",
             "exec 16>&-; exec \"$@\"",
-            "sh",
+            "bash",
             env!("CARGO_BIN_EXE_agent"),
         ]);
         self.prepare(shell, args)

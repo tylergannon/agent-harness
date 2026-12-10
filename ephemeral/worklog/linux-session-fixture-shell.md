@@ -1,0 +1,1 @@
+Ubuntu uses dash for /bin/sh. The session test launcher closes the inherited lease on descriptor 16, which dash interprets as an executable name. Both Linux architectures failed before starting the CLI. Use the same Bash interpreter as the fixture for multi-digit descriptor redirection.
