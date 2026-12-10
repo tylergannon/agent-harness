@@ -47,6 +47,6 @@ Model output can meet a schema while overlooking the stakeholder's decision. The
 
 Live draft generation, orientation and research automation, chapter selection, ledger updates, UI, and workflow recovery remain future work. The existing harness continues to own its native session records. This planning sprint authorizes a document for review. Implementation is a separate decision.
 
-## Open questions for approval
+## Approved scope
 
-The proposed entry point is a Cargo example. The proposed live qualification uses Claude and Codex as peer critics, with either route as editor. A Gemini critic can be included with a third saved draft. The planning interview offered the standalone binary and product subcommand as other entry points, and all three live critics as the wider qualification target. These two choices are awaiting stakeholder confirmation.
+Deliver the first planner as a Cargo example. Qualify it live with Claude and Codex as peer critics, with either route serving as editor. Gemini is optional when a third saved draft participates.

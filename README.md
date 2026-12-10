@@ -33,7 +33,7 @@ Run `agent --help` for working-directory selection, session forking, live steeri
 
 ## Development
 
-Use `dev` for day-to-day work and local installs. Squash-merge a reviewed promotion from `dev` into `main` when it is ready for qualification.
+Target `dev` for normal PRs and local installs. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
 
 ```sh
 git switch dev
@@ -51,9 +51,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-After `main` moves, run [`tools/sync-dev.sh`](tools/sync-dev.sh) from a clean `dev` worktree. It advances local and remote `dev` when the change is a fast-forward or both tips have identical trees.
-
-If development continued during a squash promotion, record the current remote `dev` SHA, then rebase just the pending commits with `git rebase --onto origin/main PROMOTED_DEV_SHA dev`, using the reviewed PR head as `PROMOTED_DEV_SHA`. Push the result with `git push --force-with-lease=refs/heads/dev:PRE_REBASE_DEV_SHA origin dev` using the recorded remote SHA. For a separate PR to `main`, merge its changes into active development work.
+After each squash promotion, reset local and remote `dev` to the new `main` SHA with [`tools/sync-dev.sh`](tools/sync-dev.sh) from a clean `dev` worktree. The script uses a force-with-lease push and stops if it detects pending changes. If `dev` moved during the promotion, preserve the pending commits on a topic branch and restore them through a PR after the reset. Verify the local and remote branch SHAs before resuming development.
 
 An owner can dispatch CI and security checks on the new `main` revision. A release requires passing checks and triaged security findings for its exact commit, plus verification of the binaries that will be published.
 
