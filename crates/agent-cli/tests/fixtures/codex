@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # A scripted stand-in for the Codex CLI's `exec --json` and `archive`
 # commands. It is controlled through files in CODEX_HOME, because the
 # harness passes the native process only allowlisted environment:
