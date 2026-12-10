@@ -53,6 +53,11 @@ sprints:
     chapter: CHAPTER-0001
     created: "2026-12-10T05:51:06+00:00"
     updated: "2026-12-10T05:58:51+00:00"
+  - id: SPRINT-0010
+    title: Config-first permissions for the agent CLI
+    status: planned
+    created: "2026-12-10T17:40:53+00:00"
+    updated: "2026-12-10T17:40:53+00:00"
   - id: SPRINT-0011
     title: A compiled sprint planner with Scope
     status: planned

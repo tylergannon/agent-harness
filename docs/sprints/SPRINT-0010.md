@@ -1,0 +1,89 @@
+# Sprint 0010: Config-first permissions for the agent CLI
+
+## Pyramid index
+
+- **L0.** Set permissions once, use a reviewer role across providers, and continue the same session with its last confirmed settings.
+- **L1.** One resolver serves the CLI and library. Codex supplies the first end-to-end slice. Each adapter must demonstrate the capabilities it advertises. Session state owns policy after the first turn.
+- **L2.** [Use cases](#use-cases) define observable results. [Implementation plan](#implementation-plan) gives the build order. [Route qualification](#route-qualification) and [definition of done](#definition-of-done) define completion.
+
+## Overview
+
+Implement the [reviewed issue #6 design](../../ephemeral/issue-6-cli-design.md) in the Rust binary and library. Keep unattended coding as the built-in default. Let prompts describe the deliverable, `--access` select filesystem authority, and the native harness supply the configured tools. A role can optionally filter those tools. Remove public `--mode`, its injected planning instruction, and all seven provider-specific permission flags. The project owner confirmed there are no existing callers. Use one quoted native argument string as the advanced escape hatch.
+
+## Use cases
+
+A user who chooses Codex for everyday coding and Claude for tool-filtered work can put this in `~/.agent/config.json`:
+
+```json
+{
+  "default": "sol",
+  "access": "workspace",
+  "roles": {
+    "reviewer": { "access": "read-only" },
+    "reader": { "model": "sonnet", "access": "full", "tools": { "allow": ["Read", "Glob", "Grep"] } },
+    "no-bash": { "model": "sonnet", "access": "full", "tools": { "deny": ["Bash"] } }
+  }
+}
+```
+
+| Invocation | Result |
+|---|---|
+| `agent 'Write the sprint plan to plans/next.md'` | Create the draft inside the configured workspace using the harness’s configured tools. |
+| `agent --role reviewer 'Review the diff against upstream docs'` | Inspect Git with read-only filesystem access. Search and integrations follow the selected harness configuration. |
+| `agent --role reader 'Find the error handler'` | Offer the intersection of Claude’s configured tools and the three named tools. |
+| `agent --role no-bash 'Summarize the project'` | Keep the configured tools except Bash. |
+
+## Architecture
+
+Resolve `access` from explicit flag, role, top-level config and built-in `full`. A role can omit its model. Preserve existing model/provider precedence and report incompatible pins. Keep the starter config neutral.
+
+Represent a role’s tool selection as inherit, allow names, or deny names. Inherit passes through the configured native inventory for the selected route and access. Accept exactly one list in a role’s `tools` object. Names use exact native spelling. Allow intersects the inventory, deny subtracts from it, and absent names have no effect. An empty allowlist selects zero optional model tools; an empty denylist inherits. Keep transport bookkeeping such as structured completion separate from optional model tools, and report unsupported when the adapter cannot deliver the selected menu. Use the existing role switch and keep filtering in the config layer.
+
+Use the same library decision for fresh explain, CLI execution and the public store. Keep name matching and native settings translation close to each adapter. Report the requested access, sources, filter and known route limits in explain, including effective tool names where available. The default path can delegate tool discovery entirely to the harness. A tool list selects what the model can call directly. It carries no promise about equivalent actions through another tool. Preserve native and managed permissions. Ordinary stdout carries the answer; stderr carries diagnostics.
+
+## Implementation plan
+
+1. **Establish the first working workflow.** Define the first acceptance scenario for direct Codex on the installed platform: a configured workspace build/test followed by a model-free read-only reviewer. Use a harmless, recognizably configured tool in the fixture to show the gateway preserves the native inventory by default. Implement this slice across steps 2–4 and demonstrate it through the built binary before moving to the other adapters. Record the native version, platform and evidence as the adapter earns support.
+2. **Wire the public contract.** Extend the existing config decoder for root and role access, plus a role-only tools object. Validate list types, nonempty name strings and mutually exclusive allow/deny keys. Extend the current flag parser and request types, reuse its explicit-presence tracking, update help, and remove the old switches and plan prefix. Preserve workdir and model selection. Accept the common effort levels low, medium and high, validate against the selected model, and map supported Pi requests to its existing thinking-level path through resume. Exercise precedence, a model-free role, an incompatible pin, omitted and empty lists, invalid types and the neutral starter through the normal CLI. Update affected historical fixtures to the new contract.
+3. **Unify admission and retention.** Use the same route qualification for explain and dispatch, passing the workdir, access, profile filter and retained native arguments. Recheck at the public store boundary. Replace mode/legacy authority in new session records with confirmed policy and pending policy beside the existing pending-run ID. Journal the requested access and filter before native dispatch. A definite rejection preserves the previous settings. A confirmed turn, including an existing settled invalid-output or Pi settled-prefix case, promotes the confirmed settings according to the existing settlement rules. An uncertain dispatch retains its pending settings and prevents automatic replay. Apply fork overrides only to the child and keep owned close available. Refuse an older record whose authority cannot be established; never infer full access from a missing field. No migration project.
+4. **Qualify the Codex adapters.** Direct exec maps access to the native sandbox, requests unattended approvals, and leaves the configured tool inventory in place unless the role requests a filter. Remove gateway-imposed blanket disabling of search, plugins and MCP for ordinary unfiltered sessions; retain the native restrictions required for the requested filesystem access. App-server must install the matching thread configuration and turn policy at start, resume, fork and recovery. Preserve its refusal of interactive escalation. Run the workspace build/test in ordinary directories, outside Git, and in a linked worktree. Verify the actual allowed write roots and report scratch and Git limitations. Do not extend the workdir just to enable a commit.
+5. **Make local review useful on all routes.** Use native read-only command execution on Codex. For Claude and AGY, preserve the requested filesystem access while allowing configured research tools. Supply bounded Git status, working-tree diff and recent log as fresh, clearly labelled data on each review turn. Pi can expose the same fixed operations through its tool registry. Use one reader with fixed operations, bounded output/time, explicit truncation and ordinary non-repository behavior. Keep it within the selected repo and independent of repository-defined helpers. Feed snapshots through the turn’s private context; preserve the user prompt and leave the checkout untouched. Replace AGY’s fixed coding inventory and Pi’s hard-coded common tool defaults where they mask harness configuration. Preserve AGY schema completion and apply Pi’s selected filter when restoring tool declarations. The unfiltered reviewer supplies the Git baseline; an explicit filter may intentionally remove tools.
+6. **Apply profile filters and preserve native argv.** First qualify real allow and deny behavior on embedded Pi’s registry and on Claude’s native tool selection. Include configured extension tools when the native selector covers them. A permission prompt rule is insufficient if the excluded tool is still offered. For exec, app-server and AGY, reuse their native tool-selection mechanisms where they can honor exact names. Otherwise return a source-attributed error only for an effective filter. Reuse the literal argv tokenizer on fresh full-access exec, Claude and AGY sessions. Keep accepted argv and filter stable on continuation and reject options that replace the filter or gateway-owned routing, workdir and output framing. App-server and embedded Pi have no native session argv.
+7. **Finish from the user's entry points.** Update README and help with the role example, actual route support, limits, and when to use a native harness directly. Exercise the shipped binary and a consumer of the public Rust API. Record the tested revision and native versions. Keep run artifacts out of the repo; put the concise result matrix in this sprint on execution.
+
+## Route qualification
+
+These are implementation targets. Existing native sandbox probes establish feasibility on macOS. Each advertised combination needs evidence from the resulting Rust build.
+
+| Route | Unfiltered coding and read-only Git review | Workspace edits, build and test | Explicit profile filter | Fork / raw args |
+|---|---|---|---|---|
+| Codex exec | Required | Required | Qualify native selectors or report unsupported | No fork / yes |
+| Codex app-server | Required; preserve configured tools on reattach | Required | Qualify per-thread selection or report unsupported | Yes / no |
+| Claude | Required; preserve configured tools including research where available | Qualify both commands and file tools before advertising | Qualify allow and deny; check built-in and extension handling | Yes / yes |
+| AGY | Required; verify retained native inventory | Qualify both enforcement paths before advertising | Qualify agent inventory selection and retained behavior or report unsupported | No fork / yes |
+| Embedded Pi | Required; honor registry and configured defaults | Unsupported with current host-authority shell | Qualify allow and deny against actual tool declarations | Yes / no |
+
+## Files summary
+
+| Owner | Main files |
+|---|---|
+| Config, selection and policy | `crates/agent-harness/src/{config,decode,selection,lib}.rs`; shared policy type/check beside selection |
+| CLI and help | `crates/agent-cli/src/{flags,main,worker}.rs`, `help.txt`, `README.md` |
+| Durable sessions and route settings | `crates/agent-harness/src/session.rs`, `codex_exec.rs`, `app_server/{mod,thread,turn}.rs`, `claude/mod.rs`, `agy/mod.rs`, `pi/{mod,tools,checkpoint,compaction}.rs` |
+| Verification | `crates/agent-cli/tests` and its fixtures, `crates/fake-app-server`, `consumers/downstream/tests` |
+
+## Definition of done
+
+- [ ] All five routes run ordinary unattended coding and local read-only Git review. Seed distinguishable status, diff and history facts, alter the checkout between turns, and verify the new facts on resume. Exercise actual denied writes with unchanged disposable files and verify that selecting read-only does not independently switch off a configured research tool compatible with that access.
+- [ ] Both Codex routes edit and pass an offline build/test with caches inside allowed roots. A sibling file and an outside target reached through a symlink remain unchanged. Show what happens to staging, network and scratch on the tested platform.
+- [ ] Demonstrate that an unfiltered run retains a configured optional tool and does not enable a tool disabled in native settings. On Claude and Pi compare the actual model-visible menus for inherit, allow and deny. Cover empty lists, unmatched names, malformed lists, explicit unsupported routes and a changed profile on resume. If a selector covers only part of the inventory, report that limitation before applying an explicit filter. Search is an ordinary configured tool.
+- [ ] Cover flag/role/config precedence and typed errors through the binary. Demonstrate that explain and dispatch agree on unsupported combinations and configured workdir. No substitute model, weaker policy or prompt dispatch on rejection. The public Rust API cannot skip the admission check.
+- [ ] Prove fork isolation where supported, config edits between invocations, retained access and role filter, retained native argv, definite failure, uncertain delivery without replay, and clean close. Verify ordinary stdout remains usable for text and schema output.
+- [ ] Check supported raw argv on all three child-process adapters, rejection on RPC/embedded routes, explicit effort on a model that honors it, and a clear error on a model that cannot. Record live checks separately from fixture results.
+- [ ] Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, and `cargo test --workspace --locked`. Use the repository’s existing platform checks; qualify live guarantees only where exercised.
+
+## Risks, dependencies and open questions
+
+The main dependencies are authenticated native CLIs, the existing Pi router or loopback fixture, Git, and the pinned Rust toolchain. A flag or matching fixture argv alone cannot establish native tool behavior. Qualify the highest-risk workflows early. If an advertised required workflow fails, record the failed route and effect and keep that acceptance item open. Optional combinations stay unsupported until demonstrated.
+
+The implementation can choose snapshot size bounds and the precise internal policy type names. Neither changes the CLI contract. Sprint execution, installation and release are separate from this plan.
