@@ -1,5 +1,9 @@
 # Sprint 0010 merge notes
 
+## Owner revision after cross-review
+
+Use the selected harness’s configured tools by default, including search. A named role can optionally specify an allowlist or denylist of native tool names. The [current sprint](../SPRINT-0010.md) replaces the search setting and its live-search milestone with this profile behavior. The drafts and decisions below record the earlier proposal.
+
 ## Planning lanes
 
 All model calls, including authentication preflights, used the installed `agent` CLI v0.5.0 from the designated project worktree. The implementation target is the Rust checkout. Claude Fable 5.2 and GPT-6.2 Sol came from the skill model resolver. Gemini participated by explicit request. The user’s gateway lacks a default AGY model, so the planning run used the design circle’s Gemini 4 Neon XHigh explicitly. Each author drafted independently, then reviewed the other two drafts. Logs were kept in temporary state; the Markdown contributions are retained here.
@@ -25,4 +29,4 @@ Do not carry every old checkpoint into the new policy model or infer full from m
 
 ## Interview and approval
 
-The product owner already settled config-first defaults, the raw-string escape hatch, and the absence of existing callers. The planning interview requested preferences on the number of local Git and read-only live-search routes that should gate completion. The [sprint](../SPRINT-0010.md) currently uses the cross-review recommendations pending owner confirmation. Execution and release require separate direction.
+The product owner already settled config-first defaults, the raw-string escape hatch, and the absence of existing callers. The planning interview requested preferences on the number of local Git and read-only live-search routes that should gate completion. The subsequent owner revision above supersedes the recommendation about search. Execution and release require separate direction.
