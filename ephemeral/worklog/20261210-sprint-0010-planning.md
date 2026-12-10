@@ -1,0 +1,2 @@
+planning: The installed agent CLI authenticated all three planning lanes. Its AGY provider had no configured default, so the Gemini calls explicitly selected the prior design-circle model, gemini-4-neon-xhigh.
+discovery: All three cross-critiques independently recommended a five-route local Git review target and a real read-only search qualification. The session plan reuses confirmed and pending turn state, including fork isolation and Pi settled-prefix behavior.
