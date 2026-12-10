@@ -31,9 +31,9 @@ target/release/agent --close SESSION_ID
 
 ## Permissions and roles
 
-A plain `agent 'PROMPT'` defaults to unattended coding with `--access full` (writes may extend beyond `--workdir` with the current account's authority) and inherits the selected harness's configured tools, MCP servers, and integrations.
+A plain `agent 'PROMPT'` defaults to unattended coding with full filesystem access and the selected harness's configured tools.
 
-Set top-level `access` or named `roles` profiles in `~/.agent/config.json` once. A role may omit `model` to travel across providers while inheriting normal model selection, and may optionally narrow model-facing tools with `tools: {"allow": [...]}` or `tools: {"deny": [...]}` (mutually exclusive, using exact native tool spelling):
+Set a default `access` or define named roles in `~/.agent/config.json`. A role can inherit the model selection and filter the configured tools by their exact native names.
 
 ```json
 {
@@ -47,23 +47,27 @@ Set top-level `access` or named `roles` profiles in `~/.agent/config.json` once.
 }
 ```
 
-Precedence for filesystem access is `--access` > `roles[ROLE].access` > top-level `access` > built-in `full`. Retained sessions keep their last confirmed access, role tool filter, and `--harness-args` across `--resume` unless you override `--access`; `--fork` overrides apply only to the child session.
+`--access` takes precedence over the role, the top-level setting, and the built-in `full` default, in that order. A retained session keeps its confirmed access, tool filter, and native arguments. Pass `--access` on resume to change access for that session. Fork overrides apply to the child.
 
 ### Route support and limits
 
-| Route (`--provider`) | `--access full` & `read-only` | `--access workspace` | Profile `tools` filter | Fork / `--harness-args` |
+| Route | Read-only behavior | Workspace access | Profile filters | Fork and native arguments |
 |---|---|---|---|---|
-| `codex` (`codex-exec`) | Supported; native read-only sandbox constrains local file/command tools while configured MCP/external tools keep their own authority | Supported (macOS); writes stay in `--workdir` and `/tmp`/`$TMPDIR`; Git staging/commit denied at `.git/index.lock` and worktree `index.lock`; network disabled by default | Unsupported for effective filters (empty `deny: []` inherits) | No fork / fresh full-access `--harness-args` |
-| `codex-app-server` | Supported; native read-only sandbox, interactive escalations declined, and configured MCP/external tools keep their own authority | Supported (macOS); same write roots, scratch, Git lock, and network limits; interactive escalations declined | Unsupported for effective filters (empty `deny: []` inherits) | Fork supported / no `--harness-args` |
-| `claude` | Supported; read-only disables mutating built-ins and hooks and injects fresh isolated Git snapshots, while configured MCP/third-party tools keep their own authority under `bypassPermissions` unless filtered with `tools` | Unsupported until both commands and file tools are confined | `deny` covers exact built-ins & `mcp__*`; `allow` covers exact built-ins & empty `[]` while excluding all MCP tools (rejects exact `mcp__*` in `allow`) | Fork supported / fresh full-access `--harness-args` |
-| `agy` | Supported; preserves native inventory and `--json-schema` completion; read-only denies built-in writes/edits/commands and injects fresh isolated Git snapshots while `read_file`, `read_url`, and `mcp(*)` stay allowed (configured MCP tools keep their own authority) | Unsupported until both commands and file tools are confined | Unsupported for effective filters (empty `deny: []` inherits) | No fork / fresh full-access `--harness-args` |
-| `pi` | Supported; honors `.pi/settings.json` `defaultTools`; read-only exposes read-only file tools plus isolated `git_status`, `git_diff`, `git_log` (no built-in web search or external MCP runner) | Unsupported (embedded shell runs with host authority) | Full exact-name `allow` & `deny` over registry (empty `allow: []` offers zero tools) | Fork supported / no `--harness-args` |
+| `codex` | Native read-only sandbox | Qualified on macOS | Effective filters unavailable | Native arguments on fresh full-access sessions |
+| `codex-app-server` | Native read-only sandbox with interactive escalation disabled | Qualified on macOS | Effective filters unavailable | Fork available |
+| `claude` | Built-in write and command tools are withheld. Fresh Git context is supplied each turn. | Unavailable | Allow selects exact built-in names. Deny also supports exact MCP names. | Fork available. Native arguments on fresh full-access sessions |
+| `agy` | Native policy denies built-in edits and commands. Fresh Git context is supplied each turn. | Unavailable | Effective filters unavailable | Native arguments on fresh full-access sessions |
+| `pi` | Read-only file tools and bounded Git tools. | Unavailable | Exact-name allow and deny over the registry | Fork available |
 
-Read-only permissions govern each harness's built-in file and command tools; third-party integrations such as configured MCP servers act under their own authority unless excluded by a role `tools` filter or disabled in native harness settings. Common `--effort` accepts `low`, `medium`, or `high` where supported (`codex`, `codex-app-server`, `claude`, non-suffixed `agy` models, and reasoning-capable Diffusion `pi` models) and fails closed on models or custom Pi routers that cannot honor it.
+The two Codex routes permit workspace writes and native scratch in `/tmp` and `$TMPDIR` on the tested macOS version. Git staging and network access were denied in the probes. Third-party integrations, including configured MCP servers, use their own authority. A role can exclude them where its route supports filtering.
+
+An empty denylist inherits the configured inventory. An empty allowlist offers zero optional tools. Claude keeps its structured-output tool available when a schema is supplied. Claude rejects allowlists that name MCP tools because its native allow selector covers built-ins only.
+
+`--effort` accepts `low`, `medium`, or `high` where supported. `--explain` reports route limits before dispatch.
 
 ### When to use a native harness directly
 
-`agent` is intentionally a thin gateway for unattended runs, portable roles, structured output, and retained session control. `--harness-args` is an escape hatch for light full-access flags on `codex`, `claude`, and `agy` without replacing session identity, routing, workdir, output framing, or an active role filter. For extensive provider-specific configuration, interactive approval loops, or custom MCP/UI workflows, invoke the native `codex`, `claude`, or `agy` CLI directly.
+Use `--harness-args` for one quoted argument string on a fresh full-access Codex exec, Claude, or Antigravity session. The gateway reserves session identity, routing, working directory, output framing, and any active role filter. Use the provider's native CLI for interactive approvals or extensive provider-specific configuration.
 
 Run `agent --help` for working-directory selection, session forking, live steering, and structured output. For Rust integrations, see the [library](crates/agent-harness) and the [embedding example](consumers/downstream). The public API provides turn events, cancellation, and session ownership.
 
