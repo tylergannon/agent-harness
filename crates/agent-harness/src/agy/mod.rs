@@ -155,17 +155,16 @@ impl Agy {
         if self.access == Access::ReadOnly {
             settings["toolPermission"] = "request-review".into();
             settings["permissions"] = json!({
-                "allow": ["read_file(*)"],
-                "deny": ["write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)",
-                         "execute_url(*)", "read_url(*)"],
+                "allow": ["read_file(*)", "read_url(*)", "mcp(*)"],
+                "deny": ["write_file(*)", "edit_file(*)", "command(*)", "unsandboxed(*)"],
             });
         }
         project::go_json(&settings)
     }
 
-    /// One invocation's command line. `agent` names the private agent
-    /// definition directory and name, when one is used.
-    fn command(&self, inv: &Invocation<'_>, agent: Option<(&Path, &str)>) -> Command {
+    /// One invocation's command line. `review_dir` carries the private
+    /// per-turn read-only Git review snapshot rule directory when active.
+    fn command(&self, inv: &Invocation<'_>, review_dir: Option<&Path>) -> Command {
         use std::os::unix::process::CommandExt;
         let s = inv.checkpoint;
         let mut cmd = Command::new(&self.config.program);
@@ -206,44 +205,39 @@ impl Agy {
         if self.access == Access::Full {
             cmd.arg("--dangerously-skip-permissions");
         }
-        if let Some((root, name)) = agent {
-            cmd.arg("--add-dir").arg(root).args(["--agent", name]);
+        if let Some(dir) = review_dir {
+            cmd.arg("--add-dir").arg(dir);
         }
         cmd.args(&self.extra_args);
         cmd
     }
 
-    /// Antigravity persists the main agent's tool inventory when a
-    /// conversation is created. `finish` is required for `--json-schema`
-    /// results.
-    fn agent_definition(&self) -> std::io::Result<Option<tempfile::TempDir>> {
-        if !self.extra_args.is_empty() {
+    /// Prepares the session-owned private read-only Git snapshot rule
+    /// directory. Overwriting the same path on each read-only turn ensures
+    /// Antigravity refreshes its rule content on resume without stale
+    /// snapshots, without mutating the prompt, and without touching workdir.
+    fn prepare_review_context(
+        &self,
+        session_dir: &Path,
+        workdir: &Path,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let ctx_dir = session_dir.join("agy-context");
+        let rules_dir = ctx_dir.join(".agents").join("rules");
+        let snap_path = rules_dir.join("git-snapshot.md");
+        if self.access != Access::ReadOnly {
+            match std::fs::remove_file(&snap_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
             return Ok(None);
         }
-        let root = tempfile::Builder::new()
-            .prefix("agent-harness-agy-")
-            .tempdir()?;
-        let name = agent_name(root.path());
-        let dir = root.path().join(".agents").join("agents");
-        crate::durable::create_private_dir_all(&dir)?;
-        let body = format!(
-            "---\nname: {name}\ndescription: Work on the project and report the outcome\nmainAgent: true\nsubagent: false\ntools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]\ninheritMcp: false\ninheritCustomizations: false\n---\nWork on the user's request and report your answer in the final response.\n"
-        );
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(
-            &mut options.open(dir.join(format!("{name}.md")))?,
-            body.as_bytes(),
-        )?;
-        Ok(Some(root))
+        crate::durable::create_private_dir_all(&rules_dir)?;
+        let snapshot = crate::git_review::snapshot(workdir);
+        let body = format!("---\ntrigger: always_on\n---\n\n{snapshot}");
+        crate::durable::write_bytes(&snap_path, body.as_bytes())?;
+        Ok(Some(ctx_dir))
     }
-}
-
-fn agent_name(root: &Path) -> String {
-    root.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
 }
 
 /// One native process's inputs.
@@ -362,7 +356,7 @@ mod tests {
         let ro = agy(Access::ReadOnly, &[]).expect("read-only");
         assert_eq!(
             ro.settings(),
-            r#"{"agentMode":"","allowNonWorkspaceAccess":true,"disableSlashCommands":true,"enableTerminalSandbox":false,"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)","unsandboxed(*)","mcp(*)","execute_url(*)","read_url(*)"]},"toolPermission":"request-review"}"#
+            r#"{"agentMode":"","allowNonWorkspaceAccess":true,"disableSlashCommands":true,"enableTerminalSandbox":false,"permissions":{"allow":["read_file(*)","read_url(*)","mcp(*)"],"deny":["write_file(*)","edit_file(*)","command(*)","unsandboxed(*)"]},"toolPermission":"request-review"}"#
         );
         let go = r#"{"Common":true,"ID":"2abfdeee-1c55-4d5e-9b07-1f2a3b4c5d6e","Model":"gemini-4-neon-low","Effort":"","Workdir":"/w","ConversationID":"55e84b96-f5fc-44b7-9f42-3f5157e49d31"}"#;
         let saved: Checkpoint = serde_json::from_str(go).expect("Go checkpoint");
@@ -381,28 +375,32 @@ mod tests {
     }
 
     #[test]
-    fn writes_a_private_agent_definition() {
-        let run = agy(Access::Full, &[]).expect("full");
-        let root = run.agent_definition().expect("defines").expect("common");
-        let name = agent_name(root.path());
-        let file = root
-            .path()
-            .join(".agents/agents")
-            .join(format!("{name}.md"));
+    fn writes_and_clears_private_review_snapshot_rule() {
+        let session = tempfile::tempdir().expect("session dir");
+        let work = tempfile::tempdir().expect("work dir");
+        let ro = agy(Access::ReadOnly, &[]).expect("read-only");
+        let ctx = ro
+            .prepare_review_context(session.path(), work.path())
+            .expect("prepare ro")
+            .expect("ctx dir");
+        let file = ctx.join(".agents/rules/git-snapshot.md");
         let text = std::fs::read_to_string(&file).expect("reads");
-        assert!(text.starts_with(&format!("---\nname: {name}\n")));
-        assert!(text.contains("tools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]"));
+        assert!(text.starts_with("---\ntrigger: always_on\n---\n"));
+        assert!(text.contains("Local Git review snapshot"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777,
             0o600
         );
+        let full = agy(Access::Full, &[]).expect("full");
         assert!(
-            agy(Access::Full, &["--x"])
-                .expect("args")
-                .agent_definition()
-                .expect("none")
+            full.prepare_review_context(session.path(), work.path())
+                .expect("prepare full")
                 .is_none()
+        );
+        assert!(
+            !file.exists(),
+            "stale read-only snapshot removed on full turn"
         );
     }
 }

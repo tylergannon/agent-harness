@@ -262,7 +262,16 @@ fn fresh_resume_plan_schema_and_close() {
     let args = argv(call);
     assert!(!args.contains(&"--new-project".to_owned()));
     assert!(args.contains(&"--json-schema".to_owned()));
-    assert!(call["tools"].as_str().expect("tools").contains("finish"));
+    assert!(
+        call["tools"].is_null(),
+        "AGY preserves native configured inventory instead of hard-coding --agent"
+    );
+    assert!(
+        call["reviewSnapshot"]
+            .as_str()
+            .is_some_and(|s| s.contains("Local Git review snapshot")),
+        "{call}"
+    );
     let events = lab.events();
     let finish = events
         .iter()

@@ -1628,6 +1628,7 @@ impl OpenSession {
                     AgyTurn {
                         prompt: &prompt,
                         schema,
+                        session_dir: &self.dir,
                         deadline: self.deadline,
                         checkpoint: &mut checkpoint,
                         observe: &mut on_event,
@@ -1664,6 +1665,7 @@ fn qualify_session_error(error: crate::selection::SelectionError) -> SessionErro
         || message.contains("is not supported")
         || message.contains("is unsupported")
         || message.contains("not yet qualified")
+        || message.contains("cannot selectively allow")
     {
         SessionErrorKind::Unsupported
     } else {

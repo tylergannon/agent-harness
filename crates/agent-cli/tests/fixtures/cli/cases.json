@@ -3243,5 +3243,69 @@
     "stdout": "",
     "stderr": "agent: --effort high conflicts with model gemini-4-neon-low\n",
     "exit": 1
+  },
+  {
+    "name": "tools-allow-claude-builtins",
+    "args": [
+      "--explain",
+      "--role",
+      "reader"
+    ],
+    "config": "{\"roles\":{\"reader\":{\"model\":\"sonnet\",\"access\":\"full\",\"tools\":{\"allow\":[\"Read\",\"Glob\",\"Grep\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"reader\\\"].model\",\"role\":\"reader\",\"caller\":\"shell\",\"workdir\":\"$WORK\",\"access\":\"full\",\"accessSource\":\"roles[\\\"reader\\\"].access\",\"tools\":{\"mode\":\"allow\",\"names\":[\"Read\",\"Glob\",\"Grep\"]},\"toolsSource\":\"roles[\\\"reader\\\"].tools\",\"limits\":[\"writes may extend beyond --workdir with current account authority\"]}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "tools-deny-claude-bash-and-mcp",
+    "args": [
+      "--explain",
+      "--role",
+      "no-bash"
+    ],
+    "config": "{\"roles\":{\"no-bash\":{\"model\":\"sonnet\",\"access\":\"full\",\"tools\":{\"deny\":[\"Bash\",\"mcp__srv__tool\"]}}}}",
+    "stdout": "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-sonnet-5-5\",\"effort\":\"\",\"source\":\"roles[\\\"no-bash\\\"].model\",\"role\":\"no-bash\",\"caller\":\"shell\",\"workdir\":\"$WORK\",\"access\":\"full\",\"accessSource\":\"roles[\\\"no-bash\\\"].access\",\"tools\":{\"mode\":\"deny\",\"names\":[\"Bash\",\"mcp__srv__tool\"]},\"toolsSource\":\"roles[\\\"no-bash\\\"].tools\",\"limits\":[\"writes may extend beyond --workdir with current account authority\"]}\n",
+    "stderr": "",
+    "exit": 0
+  },
+  {
+    "name": "tools-allow-claude-mcp-fails-closed",
+    "args": [
+      "--explain",
+      "--role",
+      "mcp-reader"
+    ],
+    "config": "{\"roles\":{\"mcp-reader\":{\"model\":\"sonnet\",\"access\":\"full\",\"tools\":{\"allow\":[\"Read\",\"mcp__srv__tool\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"mcp-reader\"].tools: role \"mcp-reader\" on route claude: Claude Code's native --tools allowlist selector covers only built-in tools and cannot selectively allow individual mcp__* tools (use deny to exclude specific mcp__* tools, or allow only built-in names)\n",
+    "exit": 1
+  },
+  {
+    "name": "tools-harness-args-conflict-claude",
+    "args": [
+      "--explain",
+      "--role",
+      "reader",
+      "--harness-args",
+      "--tools Bash"
+    ],
+    "config": "{\"roles\":{\"reader\":{\"model\":\"sonnet\",\"access\":\"full\",\"tools\":{\"allow\":[\"Read\",\"Glob\",\"Grep\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"reader\"].access: claude: native argument --tools conflicts with the selected role's profile tool filter\n",
+    "exit": 1
+  },
+  {
+    "name": "tools-effective-allow-rejected-on-agy",
+    "args": [
+      "--explain",
+      "--role",
+      "reader",
+      "--provider",
+      "agy"
+    ],
+    "config": "{\"providers\":{\"agy\":\"neon\"},\"roles\":{\"reader\":{\"tools\":{\"allow\":[\"read_file\"]}}}}",
+    "stdout": "",
+    "stderr": "agent: $HOME/.agent/config.json: roles[\"reader\"].tools: role \"reader\" on route agy: Antigravity does not support exact-name profile tool filtering\n",
+    "exit": 1
   }
 ]

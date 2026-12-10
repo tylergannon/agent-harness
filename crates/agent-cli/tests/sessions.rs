@@ -937,7 +937,21 @@ fn claude_keeps_native_login_without_ambient_credentials() {
     assert!(run.status.success(), "{}", stderr(&run));
     assert_eq!(stdout(&run), "fenced\n");
     let call = read_json(&lab.path("work/native-call.json"));
-    assert_eq!(call["tools"], "Read,Glob,Grep");
+    assert!(
+        call["tools"].is_null(),
+        "unfiltered read-only preserves configured research tools"
+    );
+    let disallowed = call["disallowedTools"].as_str().expect("disallowedTools");
+    for tool in ["Edit", "Write", "Bash"] {
+        assert!(disallowed.contains(tool), "{disallowed}");
+    }
+    assert_eq!(call["snapshotMode"], "off");
+    assert!(
+        call["appendSystemPrompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("Local Git review snapshot")),
+        "{call}"
+    );
     // The CLI has no Claude credential override: an exported key, token
     // or endpoint never changes the native login or billing route.
     for key in [

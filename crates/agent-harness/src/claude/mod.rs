@@ -14,8 +14,47 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::policy::{Access, TurnPolicy, validate_harness_args};
+use crate::policy::{Access, ToolFilter, TurnPolicy, validate_harness_args};
 use crate::turn::{CacheTokens, Tokens, Usage};
+
+/// Built-in Claude Code tools that mutate local files, run commands, manage
+/// worktrees/schedules, or spawn subagents; removed from the model-visible
+/// tool menu in read-only mode so user files remain read-only while read and
+/// configured research tools stay available.
+pub(crate) const READ_ONLY_DISALLOWED: &[&str] = &[
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Bash",
+    "Agent",
+    "Task",
+    "ExitPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+    "CronCreate",
+    "CronDelete",
+    "RemoteTrigger",
+    "ScheduleWakeup",
+];
+
+/// Validates a [`ToolFilter`] for Claude Code.
+///
+/// Claude's `--disallowedTools` supports both built-in and exact `mcp__*`
+/// names; `--tools` restricts only built-in tools (paired with
+/// `--disallowedTools mcp__*` so unlisted MCP tools never leak). Allowlists
+/// naming individual `mcp__*` tools cannot be selectively honored without
+/// enumerating unknown MCP inventories, so they fail closed before dispatch.
+pub(crate) fn check_tool_filter(filter: &ToolFilter) -> Result<(), String> {
+    if let ToolFilter::Allow(names) = filter
+        && names.iter().any(|name| name.starts_with("mcp__"))
+    {
+        return Err(
+            "Claude Code's native --tools allowlist selector covers only built-in tools and cannot selectively allow individual mcp__* tools (use deny to exclude specific mcp__* tools, or allow only built-in names)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
 
 pub use wire::Steering;
 pub(crate) use wire::Turn;
@@ -41,7 +80,7 @@ impl Default for ClaudeConfig {
     fn default() -> Self {
         Self {
             program: "claude".into(),
-            user_configuration: false,
+            user_configuration: true,
             interrupt_grace: Duration::from_secs(5),
             auth: ClaudeAuth::default(),
         }
@@ -88,7 +127,7 @@ impl std::fmt::Debug for ClaudeAuth {
 #[derive(Debug)]
 pub(crate) struct Claude {
     pub(super) config: ClaudeConfig,
-    access: Access,
+    policy: TurnPolicy,
     permission: String,
     extra_args: Vec<String>,
 }
@@ -122,21 +161,18 @@ impl Claude {
         policy: &TurnPolicy,
         extra_args: Vec<String>,
     ) -> Result<Self, String> {
-        let permission = match policy.access {
-            Access::Full => "bypassPermissions",
-            Access::ReadOnly => "plan",
-            Access::Workspace => {
-                return Err(
-                    "route claude does not support --access workspace: Claude Code workspace confinement is not qualified across both commands and file tools"
-                        .into(),
-                );
-            }
-        };
+        if policy.access == Access::Workspace {
+            return Err(
+                "route claude does not support --access workspace: Claude Code workspace confinement is not qualified across both commands and file tools"
+                    .into(),
+            );
+        }
+        check_tool_filter(&policy.tools)?;
         validate_harness_args("claude", policy, &extra_args)?;
         Ok(Self {
             config,
-            access: policy.access,
-            permission: permission.into(),
+            policy: policy.clone(),
+            permission: "bypassPermissions".into(),
             extra_args,
         })
     }
@@ -225,21 +261,59 @@ impl Claude {
         if self.permission == "bypassPermissions" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        let read_only = self.access == Access::ReadOnly;
-        if !self.config.user_configuration || read_only {
-            let sources = if read_only { "" } else { "project,local" };
-            cmd.args([
-                "--strict-mcp-config",
-                &format!("--setting-sources={sources}"),
-            ]);
+        let read_only = self.policy.access == Access::ReadOnly;
+        if !self.config.user_configuration {
+            cmd.args(["--strict-mcp-config", "--setting-sources=project,local"]);
+        }
+        let mut disallowed: Vec<String> = Vec::new();
+        let mut add_disallowed = |name: &str| {
+            if !disallowed.iter().any(|existing| existing == name) {
+                disallowed.push(name.to_owned());
+            }
+        };
+        if read_only {
+            for tool in READ_ONLY_DISALLOWED {
+                add_disallowed(tool);
+            }
+        }
+        match &self.policy.tools {
+            ToolFilter::Inherit => {}
+            ToolFilter::Deny(names) => {
+                for name in names {
+                    add_disallowed(name);
+                }
+            }
+            ToolFilter::Allow(names) => {
+                if names.is_empty() {
+                    cmd.arg("--tools=");
+                } else {
+                    cmd.args(["--tools", &names.join(",")]);
+                }
+                // `--tools` restricts only built-in tools; drop all MCP tools so
+                // unlisted integrations never leak past an explicit allowlist.
+                add_disallowed("mcp__*");
+            }
+        }
+        if !disallowed.is_empty() {
+            cmd.args(["--disallowedTools", &disallowed.join(",")]);
         }
         let settings = if read_only {
-            cmd.args(["--tools", "Read,Glob,Grep", "--disable-slash-commands"]);
             r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
         } else {
             r#"{"sandbox":{"enabled":false}}"#
         };
         cmd.args(["--settings", settings]);
+        let empty_allow =
+            matches!(&self.policy.tools, ToolFilter::Allow(names) if names.is_empty());
+        if read_only && !empty_allow {
+            let snapshot = crate::git_review::snapshot(&s.workdir);
+            cmd.args([
+                "--system-prompt-snapshot",
+                "off",
+                "--append-system-prompt",
+                &snapshot,
+            ]);
+        }
         if let Some(schema) = schema {
             cmd.args(["--json-schema", &schema.to_string()]);
         }

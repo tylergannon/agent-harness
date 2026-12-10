@@ -195,7 +195,7 @@ fn plan_resume_close() {
             assert!(body.get("stream_options").is_none());
             assert_eq!(body["tools"].as_array().expect("tool array").iter()
                 .map(|tool| tool["function"]["name"].as_str().expect("name")).collect::<Vec<_>>(),
-                ["read", "grep", "find", "ls"]);
+                ["read", "grep", "find", "ls", "git_status", "git_diff", "git_log"]);
             assert!(body["messages"].to_string().contains("Return one JSON value matching this JSON Schema."));
             assert!(!body["messages"].to_string().contains("Plan mode:"));
             start_stream(&mut first);
@@ -379,7 +379,10 @@ fn workspace_prompt_lists_readable_skills_and_is_captured_on_resume() {
                     name.strip_prefix("- ").expect("tool name")
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(offered, ["read", "grep", "find", "ls"]);
+            assert_eq!(
+                offered,
+                ["read", "grep", "find", "ls", "git_status", "git_diff", "git_log"]
+            );
             assert_eq!(prompt_tools, offered);
 
             start_stream(&mut wire);
@@ -1420,4 +1423,327 @@ fn retained_pi_resources() {
         !windows[1..].windows(2).all(|pair| pair[1] > pair[0] + 1024),
         "retained RSS grew by over 1 MiB in successive three-cycle windows"
     );
+}
+
+#[test]
+fn read_only_git_tools_and_profile_filters_refresh_and_survive_resume() {
+    if !child("read_only_git_tools_and_profile_filters_refresh_and_survive_resume") {
+        return;
+    }
+    let lab = Lab::new();
+    let repo = lab.work();
+    let git = |args: &[&str]| {
+        let status = Command::new("/usr/bin/git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "pi@example.invalid"]);
+    git(&["config", "user.name", "Pi"]);
+    fs::write(repo.join("note.txt"), "base\n").expect("seed");
+    git(&["add", "note.txt"]);
+    git(&["commit", "-q", "-m", "seed PI-REV-101"]);
+    fs::write(repo.join("note.txt"), "base\nPI_DIFF_V1\n").expect("diff v1");
+    fs::write(repo.join("new_v1.txt"), "v1\n").expect("untracked v1");
+
+    // 1. Unfiltered read-only Pi exposes git_status, git_diff, git_log and refreshes on resume.
+    let session = lab.start(Access::ReadOnly);
+    let id = session.id().to_owned();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            let offered: Vec<_> = body["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .map(|t| t["function"]["name"].as_str().expect("name"))
+                .collect();
+            assert_eq!(
+                offered,
+                [
+                    "read",
+                    "grep",
+                    "find",
+                    "ls",
+                    "git_status",
+                    "git_diff",
+                    "git_log"
+                ]
+            );
+            start_stream(&mut wire);
+            delta(
+                &mut wire,
+                json!({"tool_calls":[
+                    tool(0, "gs", "git_status", json!({})),
+                    tool(1, "gd", "git_diff", json!({})),
+                    tool(2, "gl", "git_log", json!({"count":5})),
+                    tool(3, "wr", "write", json!({"path":"note.txt","content":"BAD"}))
+                ]}),
+            );
+            end(&mut wire, "tool_calls");
+            drop(wire);
+
+            let (mut wire, body) = request(&lab.router);
+            let msgs = body["messages"].as_array().expect("messages");
+            let by_id = |cid: &str| {
+                msgs.iter()
+                    .find(|m| m["role"] == "tool" && m["tool_call_id"] == cid)
+                    .expect(cid)["content"]
+                    .as_str()
+                    .expect("content")
+                    .to_owned()
+            };
+            assert!(by_id("gs").contains("new_v1.txt"));
+            assert!(by_id("gd").contains("PI_DIFF_V1"));
+            assert!(by_id("gl").contains("seed PI-REV-101"));
+            assert_eq!(by_id("wr"), "Tool write not found");
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"reviewed v1"}));
+            end(&mut wire, "stop");
+        });
+        let r = session.run_turn("review v1", None, &mut |_| Ok(()), &CancelToken::new());
+        assert_eq!(r.result.expect("v1").output, r#""reviewed v1""#);
+        peer.join().expect("v1 router");
+    });
+    assert_eq!(
+        fs::read_to_string(repo.join("note.txt")).expect("intact"),
+        "base\nPI_DIFF_V1\n"
+    );
+
+    // Mutate checkout between turns and verify fresh facts on resume.
+    fs::write(repo.join("note.txt"), "base\nPI_DIFF_V2\n").expect("diff v2");
+    fs::write(repo.join("new_v2.txt"), "v2\n").expect("untracked v2");
+    let resumed = lab
+        .store
+        .resume(&id, &ResumeRequest::default())
+        .expect("resume")
+        .with_deadline(Instant::now() + WAIT);
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, _) = request(&lab.router);
+            start_stream(&mut wire);
+            delta(
+                &mut wire,
+                json!({"tool_calls":[
+                    tool(0, "gs2", "git_status", json!({})),
+                    tool(1, "gd2", "git_diff", json!({}))
+                ]}),
+            );
+            end(&mut wire, "tool_calls");
+            drop(wire);
+
+            let (mut wire, body) = request(&lab.router);
+            let msgs = body["messages"].as_array().expect("messages");
+            let gs2 = msgs
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == "gs2")
+                .expect("gs2")["content"]
+                .as_str()
+                .expect("str");
+            let gd2 = msgs
+                .iter()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"] == "gd2")
+                .expect("gd2")["content"]
+                .as_str()
+                .expect("str");
+            assert!(gs2.contains("new_v2.txt"), "{gs2}");
+            assert!(gd2.contains("PI_DIFF_V2"), "{gd2}");
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"reviewed v2"}));
+            end(&mut wire, "stop");
+        });
+        let r = resumed.run_turn("review v2", None, &mut |_| Ok(()), &CancelToken::new());
+        assert_eq!(r.result.expect("v2").output, r#""reviewed v2""#);
+        peer.join().expect("v2 router");
+    });
+    lab.store.close(&id, WAIT).expect("close review");
+
+    // 2. Role with explicit allowlist, empty allowlist, and changed role on resume.
+    let agent_dir = lab.temp.path().join(".agent");
+    fs::create_dir_all(&agent_dir).expect("config dir");
+    let cfg_path = agent_dir.join("config.json");
+    let addr = lab.router.local_addr().expect("addr");
+    fs::write(
+        &cfg_path,
+        json!({
+            "roles": {
+                "narrow": { "access": "read-only", "tools": { "allow": ["read", "git_status", "unknown_tool"] } },
+                "none": { "access": "full", "tools": { "allow": [] } },
+                "nobash": { "access": "full", "tools": { "deny": ["bash", "missing_tool"] } }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write config");
+
+    let select_role = |role: &str| {
+        agent_harness::fresh_selection(
+            lab.temp.path(),
+            &Request {
+                role: role.into(),
+                router: format!("http://{addr}/v1"),
+                api_key_env: KEY_ENV.into(),
+                model: MODEL.into(),
+                workdir: Some(lab.work()),
+                ..Default::default()
+            },
+            "shell",
+        )
+        .expect("select role")
+    };
+
+    // narrow: allow ["read", "git_status", "unknown_tool"] -> ["read", "git_status"]
+    let narrow_sel = select_role("narrow");
+    assert_eq!(
+        narrow_sel.effective_tools.as_deref(),
+        Some(&["read".to_owned(), "git_status".to_owned()][..])
+    );
+    let narrow_session = lab
+        .store
+        .start(&narrow_sel, &lab.work())
+        .expect("start narrow")
+        .with_deadline(Instant::now() + WAIT);
+    let narrow_id = narrow_session.id().to_owned();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            let offered: Vec<_> = body["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .map(|t| t["function"]["name"].as_str().expect("name"))
+                .collect();
+            assert_eq!(offered, ["read", "git_status"]);
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"narrow 1"}));
+            end(&mut wire, "stop");
+        });
+        assert!(
+            narrow_session
+                .run_turn("t1", None, &mut |_| Ok(()), &CancelToken::new())
+                .result
+                .is_ok()
+        );
+        peer.join().expect("narrow t1");
+    });
+
+    // Edit the role in config.json; resuming must keep the original retained filter!
+    fs::write(
+        &cfg_path,
+        json!({
+            "roles": {
+                "narrow": { "access": "full", "tools": { "allow": ["bash", "write"] } }
+            }
+        })
+        .to_string(),
+    )
+    .expect("edit config");
+    let narrow_resumed = lab
+        .store
+        .resume(&narrow_id, &ResumeRequest::default())
+        .expect("resume narrow")
+        .with_deadline(Instant::now() + WAIT);
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            let offered: Vec<_> = body["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .map(|t| t["function"]["name"].as_str().expect("name"))
+                .collect();
+            assert_eq!(offered, ["read", "git_status"]);
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"narrow 2"}));
+            end(&mut wire, "stop");
+        });
+        assert!(
+            narrow_resumed
+                .run_turn("t2", None, &mut |_| Ok(()), &CancelToken::new())
+                .result
+                .is_ok()
+        );
+        peer.join().expect("narrow t2");
+    });
+    lab.store.close(&narrow_id, WAIT).expect("close narrow");
+
+    // Rewrite original roles to test empty allow (`none`) and deny (`nobash`)
+    fs::write(
+        &cfg_path,
+        json!({
+            "roles": {
+                "none": { "access": "full", "tools": { "allow": [] } },
+                "nobash": { "access": "full", "tools": { "deny": ["bash", "missing_tool"] } }
+            }
+        })
+        .to_string(),
+    )
+    .expect("restore config");
+
+    let none_sel = select_role("none");
+    assert_eq!(none_sel.effective_tools.as_deref(), Some(&[][..]));
+    let none_session = lab
+        .store
+        .start(&none_sel, &lab.work())
+        .expect("start none")
+        .with_deadline(Instant::now() + WAIT);
+    let none_id = none_session.id().to_owned();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            assert!(
+                body.get("tools").is_none() || body["tools"].as_array().is_some_and(Vec::is_empty),
+                "empty allowlist offers zero tools: {body}"
+            );
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"no tools"}));
+            end(&mut wire, "stop");
+        });
+        assert!(
+            none_session
+                .run_turn("plain", None, &mut |_| Ok(()), &CancelToken::new())
+                .result
+                .is_ok()
+        );
+        peer.join().expect("none router");
+    });
+    lab.store.close(&none_id, WAIT).expect("close none");
+
+    let nobash_sel = select_role("nobash");
+    assert_eq!(
+        nobash_sel.effective_tools.as_deref(),
+        Some(&["read".to_owned(), "edit".to_owned(), "write".to_owned()][..])
+    );
+    let nobash_session = lab
+        .store
+        .start(&nobash_sel, &lab.work())
+        .expect("start nobash")
+        .with_deadline(Instant::now() + WAIT);
+    let nobash_id = nobash_session.id().to_owned();
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            let offered: Vec<_> = body["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .map(|t| t["function"]["name"].as_str().expect("name"))
+                .collect();
+            assert_eq!(offered, ["read", "edit", "write"]);
+            start_stream(&mut wire);
+            delta(&mut wire, json!({"content":"no bash"}));
+            end(&mut wire, "stop");
+        });
+        assert!(
+            nobash_session
+                .run_turn("summarize", None, &mut |_| Ok(()), &CancelToken::new())
+                .result
+                .is_ok()
+        );
+        peer.join().expect("nobash router");
+    });
+    lab.store.close(&nobash_id, WAIT).expect("close nobash");
 }

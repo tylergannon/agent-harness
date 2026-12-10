@@ -25,6 +25,8 @@ pub mod codex_exec;
 pub mod config;
 mod decode;
 mod durable;
+#[cfg(unix)]
+mod git_review;
 mod gotext;
 mod gourl;
 #[cfg(unix)]

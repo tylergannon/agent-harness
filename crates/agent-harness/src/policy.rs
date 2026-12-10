@@ -356,7 +356,13 @@ fn qualify_tools(input: &RouteInput<'_>) -> Result<(), SelectionError> {
             "Codex app-server does not support exact-name profile tool filtering; omit tools or use an empty denylist",
         ),
         "claude" => {
-            unsupported("Claude Code profile tool filtering is not yet qualified on this build")
+            #[cfg(unix)]
+            {
+                if let Err(detail) = crate::claude::check_tool_filter(&input.policy.tools) {
+                    return unsupported(&detail);
+                }
+            }
+            Ok(())
         }
         "agy" => unsupported("Antigravity does not support exact-name profile tool filtering"),
         _ => unsupported("profile tool filtering is unsupported"),
