@@ -60,6 +60,6 @@ sprints:
     updated: "2026-12-10T17:40:53+00:00"
   - id: SPRINT-0011
     title: A compiled sprint planner with Scope
-    status: planned
+    status: done
     created: "2026-12-10T18:23:58+00:00"
-    updated: "2026-12-10T18:23:58+00:00"
+    updated: "2026-12-10T19:41:43+00:00"
