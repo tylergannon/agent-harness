@@ -118,7 +118,7 @@ fn ok(out: &Output) {
 }
 
 #[test]
-fn run_plan_structured_fork_and_close_across_processes() {
+fn full_access_structured_fork_and_close_across_processes() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
@@ -136,16 +136,16 @@ fn run_plan_structured_fork_and_close_across_processes() {
         (&json!(true), &json!(2), &json!("thread-1"))
     );
 
-    let out = lab.run(&["--resume", &id, "--mode", "plan", "think"]);
+    // The resumed thread keeps full access and the prompt as given, with
+    // the configured tools and servers left alone.
+    let out = lab.run(&["--resume", &id, "think"]);
     ok(&out);
     let start = &lab.calls("turn/start")[1];
-    assert_eq!(start["sandboxPolicy"]["type"], "readOnly");
-    assert!(
-        start["input"][0]["text"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("Plan mode:") && t.ends_with("think"))
-    );
-    assert_eq!(lab.calls("thread/resume")[0]["sandbox"], "read-only");
+    assert_eq!(start["sandboxPolicy"]["type"], "dangerFullAccess");
+    assert_eq!(start["input"][0]["text"], "think");
+    let resume = &lab.calls("thread/resume")[0];
+    assert_eq!(resume["sandbox"], "danger-full-access");
+    assert!(resume.get("config").is_none(), "{resume}");
 
     lab.daemon.fake.world().answer = r#"{"n":1}"#.into();
     let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#;
@@ -160,6 +160,10 @@ fn run_plan_structured_fork_and_close_across_processes() {
     let forked = read_json(&lab.session_dir(&fork).join("native.json"));
     assert_ne!(forked["ID"], native["ID"]);
     assert_eq!(lab.calls("thread/fork")[0]["threadId"], "thread-1");
+    assert_eq!(
+        read_json(&lab.session_dir(&fork).join("session.json"))["Access"],
+        "full"
+    );
 
     for session in [&fork, &id] {
         let out = lab.run(&["--close", session]);
@@ -178,13 +182,13 @@ fn run_plan_structured_fork_and_close_across_processes() {
 }
 
 #[test]
-fn legacy_sandbox_flags_select_the_app_server_route() {
+fn workspace_access_uses_the_native_sandbox_through_resume() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
-        "codex",
-        "--codex-sandbox",
-        "workspace-write",
+        "codex-app-server",
+        "--access",
+        "workspace",
         "--model",
         "gpt-test",
         "x",
@@ -196,8 +200,14 @@ fn legacy_sandbox_flags_select_the_app_server_route() {
     let id = session_id(&stderr(&out));
     let native = read_json(&lab.session_dir(&id).join("native.json"));
     assert_eq!(
-        (native.get("CommonPolicy"), &native["Sandbox"]),
-        (None, &json!(1))
+        (&native["CommonPolicy"], &native["Sandbox"]),
+        (&json!(true), &json!(1))
+    );
+    ok(&lab.run(&["--resume", &id, "y"]));
+    assert_eq!(lab.calls("thread/resume")[0]["sandbox"], "workspace-write");
+    assert_eq!(
+        read_json(&lab.session_dir(&id).join("session.json"))["Access"],
+        "workspace"
     );
 }
 

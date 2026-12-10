@@ -101,12 +101,12 @@ if agent:
     definition = Path(root, ".agents", "agents", agent + ".md").read_text()
     assert definition.startswith(f"---\nname: {agent}\n")
     tools = next(l for l in definition.splitlines() if l.startswith("tools: "))
-plan = prompt.startswith("Plan mode:")
+# Read-only access denies mutation paths in the session settings.
+plan = settings is not None and "permissions" in settings
 if plan:
     assert settings["permissions"]["deny"][0] == "write_file(*)"
     assert settings["toolPermission"] == "request-review"
     assert "--dangerously-skip-permissions" not in sys.argv
-    prompt = prompt.split("\n\n", 1)[1]
 elif settings is not None:
     assert "permissions" not in settings
     assert "--dangerously-skip-permissions" in sys.argv

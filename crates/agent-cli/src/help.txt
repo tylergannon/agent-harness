@@ -10,13 +10,16 @@ the next invocation. Pass one quoted prompt when starting or resuming.
 Set up defaults once with --create-config, or start with --model sonnet.
 Use --explain to print the selection as JSON without starting a session.
 Fresh selections read ~/.agent/config.json independently of the state root.
-New sessions default to run mode for
-unattended coding. Use --mode plan for inspection with writes prevented.
+New sessions default to full access for unattended coding with the
+harness's configured tools. Use --access workspace to confine writes to the
+working directory, or --access read-only for inspection. Access comes from
+--access, then the role, then "access" in the config file, then full.
+A route that cannot honor the access or a role's tool filter says so before
+any session starts.
 Select codex for direct execution or codex-app-server for the shared daemon.
 Resume with --resume SESSION and a new prompt. The recorded provider, model,
-working directory, and effort carry over. Common-mode sessions also keep the
-last confirmed mode unless you pass --mode again. Legacy sessions keep their
-saved permissions.
+working directory, effort, access, and tool filter carry over. Legacy
+sessions keep their saved permissions.
 Close with --close SESSION and no prompt. Run records remain on disk.
 
 Put flags before the prompt. Use -- before a prompt that begins with a dash.
@@ -34,21 +37,22 @@ Usage:
 Examples:
   agent --model sonnet 'Review this diff.'
   agent --explain --role df-sprint-plan/claude
-  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'
-  agent --resume SESSION_ID --mode run 'Apply the plan.'
+  agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'
+  agent --role reviewer 'Review my changes.'
+  agent --resume SESSION_ID 'Apply the fix.'
   agent --resume SESSION_ID --output-schema '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}' 'Summarize the result.'
   agent --close SESSION_ID
 
 Flags:
+      --access string          Filesystem access for a new session (full, workspace, or read-only)
       --api-key-env string     Environment variable for a Pi router credential
       --close string           Release an idle session by ID and retain its history
       --create-config          Create ~/.agent/config.json with editable defaults
       --effort string          Native reasoning effort where supported
       --explain                Print the fresh model selection as JSON without dispatch
       --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt
-      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run
+      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity run
   -h, --help                   help for agent
-      --mode string            Execution mode (run or plan, kept on resume)
       --model string           Model alias or native ID for a new session
       --output-schema string   Inline JSON Schema for the answer
       --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)

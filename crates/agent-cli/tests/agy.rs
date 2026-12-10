@@ -198,7 +198,7 @@ fn wait_gone(pid: u32) -> bool {
 }
 
 #[test]
-fn fresh_resume_plan_schema_and_close() {
+fn fresh_resume_schema_and_close() {
     let lab = Lab::new();
     let (fresh, id) = lab.start(&[], "remember the witness");
     assert!(fresh.status.success(), "{}", stderr(&fresh));
@@ -234,35 +234,29 @@ fn fresh_resume_plan_schema_and_close() {
         .collect();
     assert!(!env.contains(&"PLANTED_SECRET") && !env.contains(&"GEMINI_API_KEY"));
 
-    // A resume from another directory keeps the retained workspace and
-    // conversation; the plan prompt and schema reach the native turn.
+    // A resume from another directory keeps the retained workspace,
+    // conversation and full access; the schema reaches the native turn.
     let schema =
         r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#;
     let plan = lab
         .command_in(
             "other",
-            &[
-                "--resume",
-                &id,
-                "--mode",
-                "plan",
-                "--output-schema",
-                schema,
-                "recall",
-            ],
+            &["--resume", &id, "--output-schema", schema, "recall"],
         )
         .output()
         .expect("resume");
     assert!(plan.status.success(), "{}", stderr(&plan));
     assert_eq!(stdout(&plan), "{\"value\":\"remember the witness\"}\n");
     let call = &lab.calls()[1];
-    assert_eq!(call["plan"], true);
+    assert_eq!(call["plan"], false);
     assert_eq!(call["conversation"], conversation);
     assert_eq!(call["cwd"], work);
     let args = argv(call);
     assert!(!args.contains(&"--new-project".to_owned()));
     assert!(args.contains(&"--json-schema".to_owned()));
-    assert!(call["tools"].as_str().expect("tools").contains("finish"));
+    // Without a role filter the configured inventory is left alone.
+    assert!(call["tools"].is_null() && !args.contains(&"--agent".to_owned()));
+    assert_eq!(lab.session(&id)["Access"], "full");
     let events = lab.events();
     let finish = events
         .iter()
@@ -275,6 +269,38 @@ fn fresh_resume_plan_schema_and_close() {
     assert!(close.status.success(), "{}", stderr(&close));
     assert_eq!(lab.session(&id)["Closed"], true);
     assert_eq!(lab.calls().len(), 2, "close makes no native call");
+}
+
+#[test]
+fn read_only_role_filter_reaches_native_settings_and_survives_resume() {
+    let lab = Lab::new();
+    fs::create_dir(lab.path("home/.agent")).expect("config dir");
+    fs::write(
+        lab.path("home/.agent/config.json"),
+        r#"{"roles":{"reader":{"access":"read-only","tools":{"allow":["read_file","grep_search"]}}}}"#,
+    )
+    .expect("config");
+    let (fresh, id) = lab.start(&["--role", "reader"], "remember the witness");
+    assert!(fresh.status.success(), "{}", stderr(&fresh));
+    let record = lab.session(&id);
+    assert_eq!(record["Access"], "read-only");
+    assert_eq!(
+        record["Tools"],
+        serde_json::json!({"Allow": ["read_file", "grep_search"]})
+    );
+    let resumed = lab.run(&["--resume", &id, "recall"]);
+    assert!(resumed.status.success(), "{}", stderr(&resumed));
+    for call in lab.calls() {
+        assert_eq!(call["plan"], true);
+        assert_eq!(call["tools"], "tools: [read_file, grep_search, finish]");
+    }
+    assert_eq!(lab.calls().len(), 2);
+    let changed = lab.run(&["--resume", &id, "--access", "full", "x"]);
+    assert_eq!(
+        stderr(&changed),
+        "agent: --access applies to new sessions; resume retains the saved access\n"
+    );
+    assert_eq!(lab.calls().len(), 2);
 }
 
 #[test]
@@ -299,18 +325,38 @@ fn owned_selectors_and_fork_are_rejected_before_any_state() {
     }
     assert!(!lab.state().join("sessions").exists() || lab.runs().is_empty());
     assert!(lab.calls().is_empty());
-    let plan_args = lab.run(&[
+    let read_only_args = lab.run(&[
         "--provider",
         "agy",
         "--model",
         "gemini-test",
-        "--mode",
-        "plan",
+        "--access",
+        "read-only",
         "--harness-args",
-        "--sandbox",
+        "--log-file=x",
         "x",
     ]);
-    assert!(!plan_args.status.success());
+    assert!(!read_only_args.status.success());
+    assert!(
+        stderr(&read_only_args).contains("--harness-args requires full access"),
+        "{}",
+        stderr(&read_only_args)
+    );
+    let workspace = lab.run(&[
+        "--provider",
+        "agy",
+        "--model",
+        "gemini-test",
+        "--access",
+        "workspace",
+        "x",
+    ]);
+    assert!(!workspace.status.success());
+    assert_eq!(
+        stderr(&workspace),
+        "agent: agy cannot honor access \"workspace\" from --access: it has no native setting that confines writes to the workdir; choose full or read-only\n"
+    );
+    assert!(!lab.state().join("sessions").exists() || lab.runs().is_empty());
     assert!(lab.calls().is_empty());
 }
 
@@ -399,17 +445,17 @@ fn resumed_invocations_without_a_result_retain_the_pending_run() {
 #[test]
 fn close_is_idempotent_for_a_pending_first_turn_with_native_args() {
     let lab = Lab::new();
-    let (out, id) = lab.start(&["--harness-args=--sandbox"], "NO_RESULT");
+    let (out, id) = lab.start(&["--harness-args=--log-file=x"], "NO_RESULT");
     assert!(!out.status.success());
     let before = lab.session(&id);
-    assert!(before["Mode"].is_null());
-    assert_eq!(before["PendingMode"], "run");
+    assert!(before["Mode"].is_null() && before["PendingMode"].is_null());
+    assert_eq!(before["Access"], "full");
     assert!(
         before["PendingRun"]
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
-    assert!(argv(&lab.calls()[0]).contains(&"--sandbox".into()));
+    assert!(argv(&lab.calls()[0]).contains(&"--log-file=x".into()));
     let native = lab.native(&id);
 
     for _ in 0..2 {

@@ -112,10 +112,8 @@ fn request(opt: &Options) -> Request {
         router: opt.router.clone(),
         api_key_env: opt.api_key_env.clone(),
         effort: given("effort", &opt.effort),
-        mode: given("mode", &opt.mode),
+        access: given("access", &opt.access),
         harness_args: given("harness-args", &opt.harness_args),
-        policy: opt.policy.clone(),
-        policy_flags: opt.policy_flags(),
     }
 }
 
@@ -136,6 +134,7 @@ fn execute(opt: &Options, env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Re
         "role",
         "router",
         "api-key-env",
+        "access",
     ] {
         if opt.is_set(name) && opt.string(name).trim().is_empty() {
             return Err(format!("--{name} requires a value"));
@@ -261,11 +260,10 @@ fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
         return Err(format!("invalid session ID {}", go_quote(id)));
     }
     if !fresh {
-        if let Some(flag) = opt.policy_flags().first() {
-            return Err(format!(
-                "--{} applies to new sessions; resume retains the saved permissions",
-                flag.name()
-            ));
+        if opt.is_set("access") {
+            return Err(
+                "--access applies to new sessions; resume retains the saved access".to_owned(),
+            );
         }
         if opt.is_set("harness-args") {
             return Err(
