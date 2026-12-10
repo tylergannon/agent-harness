@@ -1,103 +1,16 @@
-//! Fresh model selection: provider, transport, model, effort, mode, and Pi
-//! router, with the provenance of each choice.
+//! Fresh model and policy selection: provider, transport, model, effort,
+//! filesystem access, profile tool filter, and Pi router, with the provenance
+//! of each choice.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::catalog;
 use crate::config::{UserConfig, valid_provider, validate_name};
 use crate::gotext::{push_json_string, quote};
+pub use crate::policy::{Access, ToolFilter, TurnPolicy};
+use crate::policy::{RouteInput, RouteQualification, qualify_route, validate_effort};
 use crate::router::Router;
-
-/// A legacy permission flag. Each applies only to its own provider and
-/// selects the legacy transport for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PolicyFlag {
-    /// `--agy-mode`
-    AgyMode,
-    /// `--agy-sandbox`
-    AgySandbox,
-    /// `--agy-skip-tool-approval`
-    AgySkipToolApproval,
-    /// `--claude-permission`
-    ClaudePermission,
-    /// `--claude-text-only`
-    ClaudeTextOnly,
-    /// `--codex-sandbox`
-    CodexSandbox,
-    /// `--pi-tools`
-    PiTools,
-}
-
-impl PolicyFlag {
-    /// Every legacy flag.
-    pub const ALL: [Self; 7] = [
-        Self::AgyMode,
-        Self::AgySandbox,
-        Self::AgySkipToolApproval,
-        Self::ClaudePermission,
-        Self::ClaudeTextOnly,
-        Self::CodexSandbox,
-        Self::PiTools,
-    ];
-
-    /// The flag name without dashes.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::AgyMode => "agy-mode",
-            Self::AgySandbox => "agy-sandbox",
-            Self::AgySkipToolApproval => "agy-skip-tool-approval",
-            Self::ClaudePermission => "claude-permission",
-            Self::ClaudeTextOnly => "claude-text-only",
-            Self::CodexSandbox => "codex-sandbox",
-            Self::PiTools => "pi-tools",
-        }
-    }
-
-    /// The provider the flag requires.
-    pub fn provider(self) -> &'static str {
-        match self {
-            Self::AgyMode | Self::AgySandbox | Self::AgySkipToolApproval => "agy",
-            Self::ClaudePermission | Self::ClaudeTextOnly => "claude",
-            Self::CodexSandbox => "codex",
-            Self::PiTools => "pi",
-        }
-    }
-}
-
-/// Legacy native permissions. The defaults match the Go flag defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy {
-    /// Codex sandbox: read-only, workspace-write, or danger-full-access.
-    pub codex_sandbox: String,
-    /// Claude permission mode.
-    pub claude_permission: String,
-    /// Disable Claude tools.
-    pub claude_text_only: bool,
-    /// Pi tools: none, default, or a comma-separated allowlist.
-    pub pi_tools: String,
-    /// Antigravity mode: empty, plan, auto, or accept-edits.
-    pub agy_mode: String,
-    /// Enable the Antigravity sandbox.
-    pub agy_sandbox: bool,
-    /// Skip Antigravity tool approval.
-    pub agy_skip_tool_approval: bool,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            codex_sandbox: "read-only".to_owned(),
-            claude_permission: "default".to_owned(),
-            claude_text_only: false,
-            pi_tools: "none".to_owned(),
-            agy_mode: String::new(),
-            agy_sandbox: false,
-            agy_skip_tool_approval: false,
-        }
-    }
-}
 
 /// The options that shape a fresh selection. Empty strings are unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,14 +27,12 @@ pub struct Request {
     pub api_key_env: String,
     /// `--effort`, which counts as given even when empty.
     pub effort: Option<String>,
-    /// `--mode`
-    pub mode: Option<String>,
+    /// `--access` (`full`, `workspace`, or `read-only`).
+    pub access: Option<String>,
+    /// `--workdir`; `None` uses the current directory (`.`).
+    pub workdir: Option<PathBuf>,
     /// `--harness-args`, unsplit.
     pub harness_args: Option<String>,
-    /// Legacy permission values.
-    pub policy: Policy,
-    /// The legacy permission flags that were given.
-    pub policy_flags: BTreeSet<PolicyFlag>,
 }
 
 /// A resolved fresh selection and where each choice came from.
@@ -133,7 +44,7 @@ pub struct Selection {
     pub transport: String,
     /// The provider-native model ID.
     pub model: String,
-    /// The native reasoning effort, empty for the provider default.
+    /// The common reasoning effort (`""`, `low`, `medium`, or `high`).
     pub effort: String,
     /// The setting that chose the model.
     pub source: String,
@@ -143,19 +54,35 @@ pub struct Selection {
     pub role: String,
     /// The detected caller.
     pub caller: String,
-    /// `run` or `plan`; empty for a legacy-permission session.
-    pub mode: String,
+    /// The resolved working directory (absolute once qualified).
+    pub workdir: PathBuf,
+    /// The resolved turn policy (`access` and `tools`).
+    pub policy: TurnPolicy,
+    /// The setting that chose `policy.access`.
+    pub access_source: String,
+    /// The setting that chose `policy.tools`.
+    pub tools_source: String,
+    /// Model-visible tool names when the adapter knows them statically.
+    pub effective_tools: Option<Vec<String>>,
+    /// Known limits for this route and policy.
+    pub limits: Vec<String>,
     /// The Pi router, for Pi selections.
     pub router: Option<Router>,
-    /// Native arguments for Codex exec or Antigravity run sessions.
+    /// Native arguments for fresh full-access Codex exec, Claude, or AGY sessions.
     pub harness_args: Vec<String>,
-    /// Legacy permission values.
-    pub policy: Policy,
+    /// Config file path used to attribute config-sourced qualification errors.
+    config_path: Option<PathBuf>,
 }
 
-/// A selection the harness rejects. The text matches Go.
+/// A selection the harness rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionError(String);
+
+impl SelectionError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
 
 impl fmt::Display for SelectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -320,23 +247,85 @@ impl Resolver<'_> {
             ),
             _ => (String::new(), String::new()),
         };
-        let mut selection = Selection {
+        let (access, access_source) = if let Some(raw) = &req.access {
+            let parsed =
+                Access::parse(raw).map_err(|e| SelectionError(format!("invalid --access: {e}")))?;
+            (parsed, "--access".to_owned())
+        } else if let Some(role) = role
+            && !role.access.is_empty()
+        {
+            let field = format!("roles[{}].access", quote(&req.role));
+            let parsed = Access::parse(&role.access).map_err(|e| self.attributed(&field, e))?;
+            (parsed, field)
+        } else if !cfg.access.is_empty() {
+            let parsed = Access::parse(&cfg.access).map_err(|e| self.attributed("access", e))?;
+            (parsed, "access".to_owned())
+        } else {
+            (Access::Full, "default".to_owned())
+        };
+        let (tools, tools_source) = if let Some(filter) = role.and_then(|r| r.tools.as_ref()) {
+            let field = format!("roles[{}].tools", quote(&req.role));
+            filter
+                .validate(&field)
+                .map_err(|e| self.attributed(&field, e))?;
+            (filter.clone(), field)
+        } else {
+            (ToolFilter::Inherit, "default".to_owned())
+        };
+        let transport = match model.provider.as_str() {
+            "codex" => "codex-exec".to_owned(),
+            "codex-app-server" | "claude" | "pi" | "agy" => model.provider.clone(),
+            other => return Err(provider_choice_error(other)),
+        };
+        let policy = TurnPolicy { access, tools };
+        let harness_args = if let Some(raw) = &req.harness_args {
+            match transport.as_str() {
+                "codex-exec" | "claude" | "agy" => {}
+                "codex-app-server" => {
+                    return err("--harness-args requires Codex exec; use --provider codex");
+                }
+                _ => {
+                    return err(format!(
+                        "--harness-args is not supported for {}",
+                        model.provider
+                    ));
+                }
+            }
+            if policy.access != Access::Full {
+                return Err(self.attributed(
+                    &access_source,
+                    format!(
+                        "--harness-args requires full access (resolved access is {})",
+                        policy.access
+                    ),
+                ));
+            }
+            split_harness_args(raw).map_err(|e| SelectionError(format!("--harness-args: {e}")))?
+        } else {
+            Vec::new()
+        };
+        validate_effort(&model.provider, &model.id, &effort, router.as_ref())
+            .map_err(|e| self.attributed(&effort_source, e))?;
+
+        Ok(Selection {
             provider: model.provider,
-            transport: String::new(),
+            transport,
             model: model.id,
             effort,
             source,
             effort_source,
             role: req.role.clone(),
             caller: caller.to_owned(),
-            mode: String::new(),
+            workdir: req.workdir.clone().unwrap_or_else(|| PathBuf::from(".")),
+            policy,
+            access_source,
+            tools_source,
+            effective_tools: None,
+            limits: Vec::new(),
             router,
-            harness_args: Vec::new(),
-            policy: req.policy.clone(),
-        };
-        configure_fresh(&mut selection, req)?;
-        validate_effort(&selection).map_err(|e| self.attributed(&selection.effort_source, e))?;
-        Ok(selection)
+            harness_args,
+            config_path: Some(self.config_path.to_owned()),
+        })
     }
 
     fn select_router(&self, req: &Request) -> Result<Router, SelectionError> {
@@ -370,194 +359,51 @@ impl Resolver<'_> {
     }
 }
 
-fn valid_mode(mode: &str) -> bool {
-    mode == "run" || mode == "plan"
-}
-
-fn configure_fresh(s: &mut Selection, req: &Request) -> Result<(), SelectionError> {
-    if let Some(mode) = &req.mode
-        && !valid_mode(mode)
-    {
-        return err(format!(
-            "invalid --mode {} (choose run or plan)",
-            quote(mode)
-        ));
-    }
-    let mut legacy = false;
-    for flag in &req.policy_flags {
-        if flag.provider() != s.provider {
-            return err(format!(
-                "--{} requires --provider {}",
-                flag.name(),
-                flag.provider()
-            ));
-        }
-        if req.mode.is_some() || req.harness_args.is_some() {
-            return err(format!(
-                "--{} cannot be combined with --mode or --harness-args",
-                flag.name()
-            ));
-        }
-        legacy = true;
-    }
-    s.transport = match s.provider.as_str() {
-        "codex" if legacy => "codex-app-server".to_owned(),
-        "codex" => "codex-exec".to_owned(),
-        "codex-app-server" | "claude" | "pi" | "agy" => s.provider.clone(),
-        other => return Err(provider_choice_error(other)),
-    };
-    if let Some(raw) = &req.harness_args {
-        match s.transport.as_str() {
-            "codex-exec" | "agy" => {}
-            "codex-app-server" => {
-                return err("--harness-args requires Codex exec; use --provider codex");
-            }
-            _ => {
-                return err(format!(
-                    "--harness-args is not supported for {}",
-                    s.provider
-                ));
-            }
-        }
-        if req.mode.as_deref() == Some("plan") {
-            return err("--harness-args is available only in run mode");
-        }
-        s.harness_args =
-            split_harness_args(raw).map_err(|e| SelectionError(format!("--harness-args: {e}")))?;
-    }
-    if !legacy {
-        s.mode = req
-            .mode
-            .clone()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "run".to_owned());
-    }
-    Ok(())
-}
-
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-
-fn validate_effort(s: &Selection) -> Result<(), String> {
-    let effort = s.effort.as_str();
-    if effort.is_empty() {
-        return Ok(());
-    }
-    match s.provider.as_str() {
-        "pi" => Err("Pi does not support --effort".to_owned()),
-        "codex" | "codex-app-server" => {
-            if effort == "none" || effort == "minimal" || EFFORTS.contains(&effort) {
-                Ok(())
-            } else {
-                Err(format!("unsupported Codex effort {}", quote(effort)))
-            }
-        }
-        "claude" if !EFFORTS.contains(&effort) => {
-            Err(format!("unsupported Claude effort {}", quote(effort)))
-        }
-        "agy" => {
-            if !EFFORTS.contains(&effort) {
-                return Err(format!("unsupported Antigravity effort {}", quote(effort)));
-            }
-            // Fully qualified Antigravity IDs select their own effort.
-            if let Some((_, suffix)) = s.model.rsplit_once('-')
-                && EFFORTS.contains(&suffix)
-                && suffix != effort
-            {
-                return Err(format!(
-                    "--effort {effort} conflicts with model {}",
-                    s.model
-                ));
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-const PI_TOOLS: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-
 impl Selection {
-    /// Checks what the native adapter would reject when constructed:
-    /// reserved native arguments and legacy permission values. No session
-    /// or process is created.
-    pub fn check_native(&self) -> Result<(), SelectionError> {
-        validate_effort(self).map_err(SelectionError)?;
-        let p = &self.policy;
-        let common = !self.mode.is_empty();
-        match self.transport.as_str() {
-            "codex-exec" => {
-                for arg in &self.harness_args {
-                    if matches!(arg.as_str(), "--" | "resume" | "fork" | "review") {
-                        return err(format!(
-                            "Codex exec argument {} conflicts with Agent Harness session routing; use --flag=value when passing it as an option value",
-                            quote(arg)
-                        ));
-                    }
-                }
-            }
-            "codex" | "codex-app-server" if !common => {
-                if !matches!(
-                    p.codex_sandbox.as_str(),
-                    "read-only" | "workspace-write" | "danger-full-access"
-                ) {
-                    return err(format!("unknown Codex sandbox {}", quote(&p.codex_sandbox)));
-                }
-            }
-            "claude" if !common => {
-                if !matches!(
-                    p.claude_permission.as_str(),
-                    "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
-                ) {
-                    return err(format!(
-                        "unknown Claude permission mode {}",
-                        quote(&p.claude_permission)
-                    ));
-                }
-            }
-            "pi" if !common => {
-                if p.pi_tools != "default" && p.pi_tools != "none" {
-                    for name in p.pi_tools.split(',') {
-                        if !PI_TOOLS.contains(&name) {
-                            return err(format!("unknown Pi tool {}", quote(name)));
-                        }
-                    }
-                }
-            }
-            "agy" if common => {
-                if self.mode == "plan" && !self.harness_args.is_empty() {
-                    return err("agy: plan mode cannot use native arguments");
-                }
-                for arg in &self.harness_args {
-                    let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-                    if let Some(rest) = name.strip_prefix('-') {
-                        let rest = rest.strip_prefix('-').unwrap_or(rest);
-                        if matches!(rest, "conversation" | "resume" | "r" | "continue" | "c") {
-                            return err(format!(
-                                "agy: native argument {name} overrides the retained conversation identity; use agent --resume"
-                            ));
-                        }
-                    }
-                }
-            }
-            "agy" => {
-                if !matches!(p.agy_mode.as_str(), "" | "plan" | "auto" | "accept-edits") {
-                    return err(format!("unknown Antigravity mode {}", quote(&p.agy_mode)));
-                }
-            }
-            "codex" | "codex-app-server" | "claude" | "pi" => {}
-            other => {
-                return err(format!(
-                    "unknown retained provider transport {}",
-                    quote(other)
-                ));
-            }
-        }
+    /// Qualifies this selection for `workdir` using the shared route
+    /// qualification logic, populating `workdir`, `effective_tools`, and
+    /// `limits`. No session or process is created.
+    pub fn qualify(&mut self, workdir: &Path) -> Result<(), SelectionError> {
+        let qualified = self.qualify_for(workdir)?;
+        self.workdir = qualified.workdir;
+        self.effective_tools = qualified.effective_tools;
+        self.limits = qualified.limits;
         Ok(())
     }
 
-    /// The `--explain` document: one JSON object and a newline, encoded as
-    /// Go's `encoding/json` encoder writes it, including its HTML escaping
-    /// and field order.
+    /// Runs the shared route qualification against `workdir` without mutating
+    /// `self`.
+    pub fn qualify_for(&self, workdir: &Path) -> Result<RouteQualification, SelectionError> {
+        qualify_route(&RouteInput {
+            provider: &self.provider,
+            transport: &self.transport,
+            model: &self.model,
+            effort: &self.effort,
+            router: self.router.as_ref(),
+            workdir,
+            policy: &self.policy,
+            harness_args: &self.harness_args,
+            role: &self.role,
+            access_source: &self.access_source,
+            tools_source: &self.tools_source,
+            effort_source: &self.effort_source,
+            config_path: self.config_path.as_deref(),
+        })
+    }
+
+    /// Runs the shared route qualification against this selection's `workdir`
+    /// (defaulting to `.` when empty). No session or process is created.
+    pub fn check_native(&self) -> Result<(), SelectionError> {
+        let workdir = if self.workdir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &self.workdir
+        };
+        self.qualify_for(workdir).map(|_| ())
+    }
+
+    /// The `--explain` document: one JSON object and a newline, with Go's
+    /// HTML escaping (`<`, `>`, `&`) and deterministic field order.
     pub fn explanation_json(&self) -> String {
         let mut out = String::from("{");
         member(&mut out, "provider", &self.provider);
@@ -566,14 +412,37 @@ impl Selection {
         member(&mut out, "effort", &self.effort);
         member(&mut out, "source", &self.source);
         for (name, value) in [
-            ("effortSource", &self.effort_source),
-            ("role", &self.role),
-            ("caller", &self.caller),
-            ("mode", &self.mode),
+            ("effortSource", self.effort_source.as_str()),
+            ("role", self.role.as_str()),
+            ("caller", self.caller.as_str()),
         ] {
             if !value.is_empty() {
                 member(&mut out, name, value);
             }
+        }
+        if !self.workdir.as_os_str().is_empty() {
+            member(&mut out, "workdir", &self.workdir.display().to_string());
+        }
+        member(&mut out, "access", self.policy.access.as_str());
+        if !self.access_source.is_empty() {
+            member(&mut out, "accessSource", &self.access_source);
+        }
+        out.push_str(",\"tools\":");
+        push_tool_filter(&mut out, &self.policy.tools);
+        if !self.tools_source.is_empty() {
+            member(&mut out, "toolsSource", &self.tools_source);
+        }
+        if let Some(effective) = &self.effective_tools {
+            out.push_str(",\"effectiveTools\":");
+            push_string_array(&mut out, effective);
+        }
+        if !self.harness_args.is_empty() {
+            out.push_str(",\"harnessArgs\":");
+            push_string_array(&mut out, &self.harness_args);
+        }
+        if !self.limits.is_empty() {
+            out.push_str(",\"limits\":");
+            push_string_array(&mut out, &self.limits);
         }
         if let Some(r) = &self.router {
             out.push_str(",\"router\":{");
@@ -605,6 +474,37 @@ fn member(out: &mut String, name: &str, value: &str) {
     push_json_string(out, name);
     out.push(':');
     push_json_string(out, value);
+}
+
+fn push_string_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_json_string(out, item);
+    }
+    out.push(']');
+}
+
+fn push_tool_filter(out: &mut String, filter: &ToolFilter) {
+    out.push('{');
+    match filter {
+        ToolFilter::Inherit => {
+            member(out, "mode", "inherit");
+        }
+        ToolFilter::Allow(names) => {
+            member(out, "mode", "allow");
+            out.push_str(",\"names\":");
+            push_string_array(out, names);
+        }
+        ToolFilter::Deny(names) => {
+            member(out, "mode", "deny");
+            out.push_str(",\"names\":");
+            push_string_array(out, names);
+        }
+    }
+    out.push('}');
 }
 
 /// Splits `--harness-args` with shell quoting, without expanding variables,
@@ -773,11 +673,15 @@ mod tests {
         Path::new("/h/.agent/config.json")
     }
 
+    fn select_with(cfg: &UserConfig, req: &Request) -> Result<Selection, String> {
+        let mut s = resolve(req, cfg, "shell", path()).map_err(|e| e.to_string())?;
+        let dir = req.workdir.as_deref().unwrap_or(Path::new("."));
+        s.qualify(dir).map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+
     fn select(req: &Request) -> Result<Selection, String> {
-        let cfg = UserConfig::starter();
-        resolve(req, &cfg, "shell", path())
-            .and_then(|s| s.check_native().map(|()| s))
-            .map_err(|e| e.to_string())
+        select_with(&UserConfig::starter(), req)
     }
 
     #[test]
@@ -809,34 +713,140 @@ mod tests {
     }
 
     #[test]
-    fn default_selection_explains_like_go() {
+    fn default_selection_explains_access_and_tools() {
         let s = select(&Request::default()).expect("default");
         assert_eq!(s.provider, "codex");
         assert_eq!(s.transport, "codex-exec");
         assert_eq!(s.source, "default");
-        assert_eq!(s.mode, "run");
-        assert!(
-            s.explanation_json()
-                .starts_with(r#"{"provider":"codex","transport":"codex-exec","model":""#)
-        );
-        assert!(
-            s.explanation_json()
-                .ends_with("\"caller\":\"shell\",\"mode\":\"run\"}\n")
-        );
+        assert_eq!(s.policy.access, Access::Full);
+        assert_eq!(s.access_source, "default");
+        assert_eq!(s.policy.tools, ToolFilter::Inherit);
+        assert_eq!(s.tools_source, "default");
+        let explained: serde_json::Value =
+            serde_json::from_str(&s.explanation_json()).expect("valid JSON");
+        assert_eq!(explained["provider"], "codex");
+        assert_eq!(explained["access"], "full");
+        assert_eq!(explained["accessSource"], "default");
+        assert_eq!(explained["tools"]["mode"], "inherit");
+        assert_eq!(explained["toolsSource"], "default");
+        assert!(explained.get("mode").is_none());
     }
 
     #[test]
-    fn pi_router_selection() {
+    fn access_and_role_precedence() {
+        let cfg = UserConfig::parse(
+            br#"{
+                "default": "sol",
+                "access": "workspace",
+                "providers": { "claude": "sonnet", "codex": "sol" },
+                "roles": {
+                    "reviewer": { "access": "read-only" },
+                    "reader": { "model": "sonnet", "access": "full", "tools": { "allow": ["Read", "Glob", "Grep"] } },
+                    "empty-deny": { "tools": { "deny": [] } }
+                }
+            }"#,
+        )
+        .expect("parse");
+
+        // Top-level config access applies when neither flag nor role sets it.
+        let top = select_with(&cfg, &Request::default()).expect("top");
+        assert_eq!(top.policy.access, Access::Workspace);
+        assert_eq!(top.access_source, "access");
+
+        // Model-free role overrides config access and inherits model selection.
+        let rev = select_with(
+            &cfg,
+            &Request {
+                role: "reviewer".into(),
+                ..Request::default()
+            },
+        )
+        .expect("reviewer");
+        assert_eq!(rev.provider, "codex");
+        assert_eq!(rev.source, "default");
+        assert_eq!(rev.policy.access, Access::ReadOnly);
+        assert_eq!(rev.access_source, r#"roles["reviewer"].access"#);
+
+        // Model-free role with explicit --provider picks that provider's default.
+        let rev_claude = select_with(
+            &cfg,
+            &Request {
+                provider: "claude".into(),
+                role: "reviewer".into(),
+                ..Request::default()
+            },
+        )
+        .expect("reviewer claude");
+        assert_eq!(rev_claude.provider, "claude");
+        assert_eq!(rev_claude.source, r#"providers["claude"]"#);
+        assert_eq!(rev_claude.policy.access, Access::ReadOnly);
+
+        // Explicit --access wins over role and config.
+        let override_flag = select_with(
+            &cfg,
+            &Request {
+                role: "reviewer".into(),
+                access: Some("full".into()),
+                ..Request::default()
+            },
+        )
+        .expect("flag wins");
+        assert_eq!(override_flag.policy.access, Access::Full);
+        assert_eq!(override_flag.access_source, "--access");
+
+        // Incompatible role model pin fails clearly.
+        let conflict = select_with(
+            &cfg,
+            &Request {
+                provider: "codex".into(),
+                role: "reader".into(),
+                ..Request::default()
+            },
+        )
+        .expect_err("pin conflict");
+        assert!(
+            conflict.contains(r#"roles["reader"].model"#)
+                && conflict.contains("conflicting with --provider codex"),
+            "{conflict}"
+        );
+
+        // Empty denylist is non-effective and succeeds on Codex.
+        let empty_deny = select_with(
+            &cfg,
+            &Request {
+                role: "empty-deny".into(),
+                ..Request::default()
+            },
+        )
+        .expect("empty deny inherits");
+        assert_eq!(empty_deny.policy.tools, ToolFilter::Deny(Vec::new()));
+        assert!(!empty_deny.policy.tools.is_effective());
+    }
+
+    #[test]
+    fn pi_router_and_effort_selection() {
         let s = select(&Request {
             provider: "pi".into(),
+            effort: Some("high".into()),
             ..Request::default()
         })
-        .expect("pi");
+        .expect("pi diffusion high");
         assert_eq!(s.router, Some(Router::diffusion()));
-        assert!(s.explanation_json().ends_with(
-            r#""router":{"baseURL":"https://router.diffusion.io/v1","apiKeyEnv":"DIFFUSION_API_KEY"}}
-"#
-        ));
+        assert_eq!(s.effort, "high");
+        assert_eq!(s.effort_source, "--effort");
+
+        assert!(
+            select(&Request {
+                router: "http://127.0.0.1:8080/v1/".into(),
+                api_key_env: "K".into(),
+                model: "any-model-id".into(),
+                effort: Some("high".into()),
+                ..Request::default()
+            })
+            .expect_err("custom router rejects effort")
+            .contains("does not support --effort")
+        );
+
         assert_eq!(
             select(&Request {
                 router: "http://LOCALHOST:8080/".into(),
@@ -847,22 +857,10 @@ mod tests {
             .expect_err("host spelling"),
             "router selection: baseURL requires HTTPS or loopback HTTP"
         );
-        let local = select(&Request {
-            router: "http://127.0.0.1:8080/v1/".into(),
-            api_key_env: "K".into(),
-            model: "any model-id".replace(' ', "-"),
-            ..Request::default()
-        })
-        .expect("loopback");
-        assert_eq!(
-            local.router.expect("router").base_url,
-            "http://127.0.0.1:8080/v1"
-        );
-        assert_eq!(local.model, "any-model-id");
     }
 
     #[test]
-    fn selection_errors_match_go() {
+    fn selection_errors_and_reserved_args() {
         let e = |req: Request| select(&req).expect_err("rejected");
         assert_eq!(
             e(Request {
@@ -893,15 +891,7 @@ mod tests {
                 effort: Some("none".into()),
                 ..Request::default()
             }),
-            r#"unsupported Claude effort "none""#
-        );
-        assert_eq!(
-            e(Request {
-                model: "sol".into(),
-                policy_flags: [PolicyFlag::ClaudeTextOnly].into(),
-                ..Request::default()
-            }),
-            "--claude-text-only requires --provider claude"
+            r#"unsupported effort "none" (choose low, medium or high)"#
         );
         assert_eq!(
             e(Request {
@@ -911,33 +901,23 @@ mod tests {
             }),
             r#"Codex exec argument "resume" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value"#
         );
-        assert_eq!(
+        assert!(
             e(Request {
-                provider: "codex".into(),
-                policy: Policy {
-                    codex_sandbox: "x".into(),
-                    ..Policy::default()
-                },
-                policy_flags: [PolicyFlag::CodexSandbox].into(),
+                model: "sol".into(),
+                access: Some("workspace".into()),
+                harness_args: Some("--profile=review".into()),
                 ..Request::default()
-            }),
-            r#"unknown Codex sandbox "x""#
+            })
+            .contains("--harness-args requires full access")
         );
-    }
-
-    #[test]
-    fn legacy_selects_app_server_without_mode() {
-        let s = select(&Request {
-            provider: "codex".into(),
-            policy_flags: [PolicyFlag::CodexSandbox].into(),
-            ..Request::default()
-        })
-        .expect("legacy");
-        assert_eq!(
-            (s.transport.as_str(), s.mode.as_str()),
-            ("codex-app-server", "")
+        assert!(
+            e(Request {
+                provider: "pi".into(),
+                access: Some("workspace".into()),
+                ..Request::default()
+            })
+            .contains("does not support --access workspace")
         );
-        assert!(!s.explanation_json().contains("\"mode\""));
     }
 
     #[test]
@@ -1003,6 +983,13 @@ mod tests {
                 "--profile=review"
             ]
         );
+        let claude = select(&Request {
+            provider: "claude".into(),
+            harness_args: Some("--max-budget-usd 1.50".into()),
+            ..Request::default()
+        })
+        .expect("claude harness args");
+        assert_eq!(claude.harness_args, ["--max-budget-usd", "1.50"]);
     }
 
     #[test]

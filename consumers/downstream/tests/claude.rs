@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use agent_harness::claude::{ClaudeAuth, ClaudeConfig};
+use agent_harness::policy::Access;
 use agent_harness::selection::{Request, Selection};
 use agent_harness::session::{
     OpenSession, Progress, ResumeRequest, SessionErrorKind, Store, TurnReport,
@@ -41,13 +42,13 @@ impl Lab {
         }
     }
 
-    fn selection(&self, model: &str, mode: &str) -> Selection {
+    fn selection(&self, model: &str, access: Access) -> Selection {
         agent_harness::fresh_selection(
             &self.work,
             &Request {
                 provider: "claude".into(),
                 model: model.into(),
-                mode: Some(mode.into()),
+                access: Some(access.as_str().into()),
                 ..Request::default()
             },
             "shell",
@@ -57,7 +58,7 @@ impl Lab {
 
     fn start(&self, model: &str) -> OpenSession {
         self.store
-            .start(&self.selection(model, "run"), &self.work)
+            .start(&self.selection(model, Access::Full), &self.work)
             .expect("start")
     }
 
@@ -133,7 +134,7 @@ fn native_resume_fork_policy_and_owned_idempotent_close() {
     assert!(run(session, "witness", None).resumable);
     let parent = lab.call()["id"].clone();
     let req = ResumeRequest {
-        mode: Some("plan".into()),
+        access: Some(Access::ReadOnly),
         ..ResumeRequest::default()
     };
     let session = lab.store.resume(&id, &req).expect("resume");
@@ -336,9 +337,9 @@ fn user_settings_are_explicit_and_plan_still_isolates() {
         user_configuration: true,
         ..ClaudeConfig::default()
     });
-    for (mode, loads_user) in [("run", true), ("plan", false)] {
+    for (access, loads_user) in [(Access::Full, true), (Access::ReadOnly, false)] {
         let session = opted
-            .start(&lab.selection("sonnet", mode), &lab.work)
+            .start(&lab.selection("sonnet", access), &lab.work)
             .expect("start");
         let id = session.id().to_owned();
         assert!(run(session, "opt in", None).resumable);
@@ -391,7 +392,7 @@ fn explicit_claude_auth_reaches_only_the_claude_child_and_stays_redacted() {
     assert!(!format!("{config:?}").contains("explicit.invalid"));
     let store = lab.store.clone().with_claude(config);
     let session = store
-        .start(&lab.selection("sonnet", "run"), &lab.work)
+        .start(&lab.selection("sonnet", Access::Full), &lab.work)
         .expect("start");
     assert!(run(session, "witness", None).result.is_ok());
     let call = lab.call();

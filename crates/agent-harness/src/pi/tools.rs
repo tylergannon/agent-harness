@@ -14,38 +14,45 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Journal, transport::Credential};
+use crate::policy::{Access, ToolFilter};
 use crate::turn::CancelToken;
 
 pub(super) const RUN: &[&str] = &["read", "bash", "edit", "write"];
-pub(super) const PLAN: &[&str] = &["read", "grep", "find", "ls"];
+pub(super) const READ_ONLY: &[&str] = &["read", "grep", "find", "ls"];
 const ALL: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
 const BYTES: usize = 50 * 1024;
 const LINES: usize = 2000;
 
-pub(super) fn selection(mode: &str, legacy: &str) -> Result<Vec<&'static str>, String> {
-    match (mode, legacy) {
-        ("run", _) | ("", "default") => Ok(RUN.to_vec()),
-        ("plan", _) => Ok(PLAN.to_vec()),
-        ("", "none") => Ok(Vec::new()),
-        ("", list) => {
-            let mut names = Vec::new();
-            for name in list.split(',') {
-                let name = ALL
-                    .iter()
-                    .copied()
-                    .find(|known| *known == name)
-                    .ok_or_else(|| format!("unknown Pi tool {}", crate::go_quote(name)))?;
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            Ok(names)
+/// Resolves the effective embedded Pi tool names for `access`, optional
+/// configured `defaultTools` from Pi settings, and the role's `filter`.
+pub(super) fn resolve(
+    access: Access,
+    filter: &ToolFilter,
+    configured: Option<Vec<&str>>,
+) -> Result<Vec<&'static str>, String> {
+    let base: Vec<&'static str> = match access {
+        Access::Full => match configured {
+            Some(list) => known_names(list),
+            None => RUN.to_vec(),
+        },
+        Access::ReadOnly => match configured {
+            Some(list) => known_names(list)
+                .into_iter()
+                .filter(|name| READ_ONLY.contains(name))
+                .collect(),
+            None => READ_ONLY.to_vec(),
+        },
+        Access::Workspace => {
+            return Err(
+                "route pi does not support --access workspace: embedded Pi shell runs with host authority and cannot confine writes to --workdir"
+                    .into(),
+            );
         }
-        _ => Err(format!(
-            "pi: invalid execution mode {}",
-            crate::go_quote(mode)
-        )),
-    }
+    };
+    Ok(base
+        .into_iter()
+        .filter(|name| filter.matches(name))
+        .collect())
 }
 
 pub(super) fn known_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {

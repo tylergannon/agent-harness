@@ -14,6 +14,7 @@ use super::rpc::Limits;
 use super::{
     AppServer, AppServerConfig, Checkpoint, Client, PERMISSIONS_DIFFER, SteerSlot, Tuning, Turn,
 };
+use crate::policy::Access;
 use crate::turn::{CancelToken, OutputSchema, TurnError, TurnResult};
 
 /// The responder and the configuration that reaches it.
@@ -138,7 +139,7 @@ fn output(o: &Outcome) -> &str {
 fn fresh_turn_checkpoints_identity_then_turn_and_projects_the_answer() {
     let lab = Lab::new(false);
     let client = lab.client();
-    let app = AppServer::new(Arc::clone(&client), "run", "").expect("app");
+    let app = AppServer::new(Arc::clone(&client), Access::Full);
     let mut native = None;
     let o = simple(&app, &mut native, &lab.workdir(), "say hello");
     assert_eq!(output(&o), r#""hello <world>""#);
@@ -162,14 +163,11 @@ fn fresh_turn_checkpoints_identity_then_turn_and_projects_the_answer() {
         "{:?}",
         o.kinds
     );
-    // Common mode names configured servers without copying commands.
+    // Unfiltered turns preserve configured Codex tools and MCP servers.
     let start = &lab.fake.calls("thread/start")[0];
     assert_eq!(start["sandbox"], "danger-full-access");
     assert_eq!(start["approvalPolicy"], "never");
-    assert_eq!(
-        start["config"]["mcp_servers"]["private"],
-        json!({"command": "false", "enabled": false})
-    );
+    assert!(start.get("config").is_none(), "{start}");
     let turn = &lab.fake.calls("turn/start")[0];
     assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess");
     assert_eq!(turn["approvalPolicy"], "never");
@@ -185,28 +183,44 @@ fn fresh_turn_checkpoints_identity_then_turn_and_projects_the_answer() {
 }
 
 #[test]
-fn plan_mode_resume_applies_read_only_policy_to_the_loaded_thread() {
+fn access_overrides_on_resume_apply_sandbox_policy_to_the_loaded_thread() {
     let lab = Lab::new(false);
     let client = lab.client();
-    let run_mode = AppServer::new(Arc::clone(&client), "run", "").expect("run");
+    let full = AppServer::new(Arc::clone(&client), Access::Full);
     let mut native = None;
-    output(&simple(&run_mode, &mut native, &lab.workdir(), "one"));
-    let plan = AppServer::new(Arc::clone(&client), "plan", "").expect("plan");
-    plan.validate(native.as_ref().expect("cp"), false)
+    output(&simple(&full, &mut native, &lab.workdir(), "one"));
+    let workspace = AppServer::new(Arc::clone(&client), Access::Workspace);
+    workspace
+        .validate(native.as_ref().expect("cp"), false)
         .expect("common checkpoint");
-    output(&simple(&plan, &mut native, &lab.workdir(), "two"));
-    let resume = &lab.fake.calls("thread/resume")[0];
-    assert_eq!(resume["sandbox"], "read-only");
-    assert!(resume["config"].is_object());
+    output(&simple(&workspace, &mut native, &lab.workdir(), "two"));
+    let read_only = AppServer::new(Arc::clone(&client), Access::ReadOnly);
+    read_only
+        .validate(native.as_ref().expect("cp"), false)
+        .expect("common checkpoint");
+    output(&simple(&read_only, &mut native, &lab.workdir(), "three"));
+    let resumes = lab.fake.calls("thread/resume");
+    assert_eq!(resumes[0]["sandbox"], "workspace-write");
+    assert!(resumes[0].get("config").is_none());
+    assert_eq!(resumes[1]["sandbox"], "read-only");
+    assert!(resumes[1].get("config").is_none());
     let turns = lab.fake.calls("turn/start");
-    assert_eq!(turns[1]["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(
+        turns[1]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [lab.workdir()],
+            "networkAccess": false,
+        })
+    );
+    assert_eq!(turns[2]["sandboxPolicy"]["type"], "readOnly");
 }
 
 #[test]
 fn structured_output_is_raw_and_validated() {
     let lab = Lab::new(false);
     lab.fake.world().answer = r#"{"n":1}"#.into();
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let schema = OutputSchema::optional(Some(
         r#"{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}"#,
     ))
@@ -256,7 +270,7 @@ fn concurrent_sessions_share_one_connection_and_ignore_foreign_threads() {
                 let client = Arc::clone(&client);
                 let workdir = workdir.clone();
                 s.spawn(move || {
-                    let app = AppServer::new(client, "", "workspace-write").expect("legacy");
+                    let app = AppServer::new(client, Access::Workspace);
                     let mut native = None;
                     simple(&app, &mut native, &workdir, &format!("task {i}"))
                 })
@@ -276,6 +290,14 @@ fn concurrent_sessions_share_one_connection_and_ignore_foreign_threads() {
         "workspace-write"
     );
     assert!(lab.fake.calls("thread/start")[0].get("config").is_none());
+    assert_eq!(
+        lab.fake.calls("turn/start")[0]["sandboxPolicy"],
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [workdir],
+            "networkAccess": false,
+        })
+    );
 }
 
 #[test]
@@ -284,7 +306,7 @@ fn contending_starters_start_the_daemon_once() {
     let workdir = lab.workdir();
     std::thread::scope(|s| {
         for _ in 0..3 {
-            let app = AppServer::new(lab.client(), "run", "").expect("app");
+            let app = AppServer::new(lab.client(), Access::Full);
             let workdir = workdir.clone();
             s.spawn(move || output(&simple(&app, &mut None, &workdir, "x")).to_owned());
         }
@@ -296,7 +318,7 @@ fn contending_starters_start_the_daemon_once() {
 #[test]
 fn close_never_starts_the_daemon_and_archives_only_an_idle_thread() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let mut native = None;
     output(&simple(&app, &mut native, &lab.workdir(), "x"));
     let cp = native.expect("cp");
@@ -333,8 +355,7 @@ fn close_never_starts_the_daemon_and_archives_only_an_idle_thread() {
         scratch: Scratch::new(),
         config: lab.config.clone(),
     };
-    let err = AppServer::new(down.client(), "run", "")
-        .expect("app")
+    let err = AppServer::new(down.client(), Access::Full)
         .archive(&cp, Duration::from_secs(1))
         .expect_err("down");
     assert!(
@@ -347,16 +368,20 @@ fn close_never_starts_the_daemon_and_archives_only_an_idle_thread() {
 #[test]
 fn fork_allocates_an_independent_thread_and_archives_it_when_unsaved() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let client = lab.client();
+    let app = AppServer::new(Arc::clone(&client), Access::Full);
     let mut native = None;
     output(&simple(&app, &mut native, &lab.workdir(), "x"));
     let parent = native.expect("cp");
-    let child = app.fork(&parent, &mut |_| Ok(())).expect("fork");
+    let ro_child = AppServer::new(client, Access::ReadOnly);
+    let child = ro_child.fork(&parent, &mut |_| Ok(())).expect("fork");
     assert_ne!(child.id, parent.id);
     assert_eq!(
         lab.fake.calls("thread/fork")[0]["threadId"],
         parent.id.as_str()
     );
+    assert_eq!(lab.fake.calls("thread/fork")[0]["sandbox"], "read-only");
+    assert!(lab.fake.calls("thread/fork")[0].get("config").is_none());
     let err = app
         .fork(&parent, &mut |_| Err(io::Error::other("disk full")))
         .expect_err("unsaved");
@@ -374,7 +399,7 @@ fn fork_allocates_an_independent_thread_and_archives_it_when_unsaved() {
 #[test]
 fn lost_start_reply_settles_from_one_exact_new_turn_without_replay() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let mut native = None;
     output(&simple(&app, &mut native, &lab.workdir(), "first"));
     lab.fake.world().starts.push_back(Start::LoseReply);
@@ -388,7 +413,7 @@ fn lost_start_reply_settles_from_one_exact_new_turn_without_replay() {
 #[test]
 fn disconnect_after_admission_resubscribes_and_follows_the_running_turn() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     lab.fake.world().starts.push_back(Start::CloseAfterReply);
     let fake = lab.fake.clone();
     let finisher = std::thread::spawn(move || {
@@ -410,7 +435,7 @@ fn disconnect_after_admission_resubscribes_and_follows_the_running_turn() {
 #[test]
 fn recovered_active_turn_checks_history_when_no_terminal_event_arrives() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     lab.fake.world().starts.push_back(Start::CloseAfterReply);
     let fake = lab.fake.clone();
     let settle = std::thread::spawn(move || {
@@ -457,7 +482,7 @@ fn recovered_active_turn_checks_history_when_no_terminal_event_arrives() {
 #[test]
 fn paused_recovery_continues_only_after_one_resume_confirmation() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let mut native = None;
     output(&simple(&app, &mut native, &lab.workdir(), "first"));
     // The start is lost and its turn interrupted: history holds the exact
@@ -531,7 +556,7 @@ fn paused_recovery_continues_only_after_one_resume_confirmation() {
 #[test]
 fn recovery_cancels_a_stalled_owned_discovery() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     lab.fake.world().starts.push_back(Start::CloseAfterReply);
     let cancel = CancelToken::new();
     let cancel_in_thread = cancel.clone();
@@ -616,7 +641,7 @@ fn recovery_cancels_a_stalled_owned_discovery() {
 #[test]
 fn unmaterialized_history_cannot_authorize_a_follow_up() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     lab.fake
         .world()
         .starts
@@ -659,7 +684,7 @@ fn unmaterialized_history_cannot_authorize_a_follow_up() {
 fn allocation_identity_is_saved_before_registration_on_a_closed_connection() {
     let lab = Lab::new(false);
     let client = lab.client();
-    let app = AppServer::new(Arc::clone(&client), "run", "").expect("app");
+    let app = AppServer::new(Arc::clone(&client), Access::Full);
     lab.fake.world().close_after_thread_start = true;
     let mut native = None;
     let mut saved = None;
@@ -712,7 +737,7 @@ fn allocation_identity_is_saved_before_registration_on_a_closed_connection() {
 #[test]
 fn cancellation_interrupts_the_admitted_turn_while_the_observer_blocks() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     lab.fake.world().starts.push_back(Start::Hold);
     let cancel = CancelToken::new();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -765,7 +790,7 @@ fn unconfirmed_cancellation_is_uncertain() {
     w.starts.push_back(Start::Hold);
     w.ignore_interrupt = true;
     drop(w);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let cancel = CancelToken::new();
     let (fake, canceller) = (lab.fake.clone(), cancel.clone());
     std::thread::spawn(move || {
@@ -803,7 +828,7 @@ fn unconfirmed_cancellation_is_uncertain() {
 fn server_requests_are_refused_and_the_turn_is_stopped() {
     let lab = Lab::new(false);
     lab.fake.world().starts.push_back(Start::Request);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let o = simple(&app, &mut None, &lab.workdir(), "approve?");
     match o.result {
         Err(TurnError::Failed(e)) => assert_eq!(
@@ -829,7 +854,7 @@ fn server_requests_are_refused_and_the_turn_is_stopped() {
 fn observer_failure_after_dispatch_stops_and_stays_unresolved() {
     let lab = Lab::new(false);
     lab.fake.world().starts.push_back(Start::Hold);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let fake = lab.fake.clone();
     std::thread::spawn(move || {
         fake.wait("dispatch", |w| {
@@ -865,7 +890,7 @@ fn observer_failure_after_dispatch_stops_and_stays_unresolved() {
 #[test]
 fn busy_threads_are_awaited_and_only_our_turn_is_interrupted() {
     let lab = Lab::new(false);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let mut native = None;
     output(&simple(&app, &mut native, &lab.workdir(), "first"));
     let id = native.as_ref().expect("cp").id.clone();
@@ -915,7 +940,7 @@ fn busy_threads_are_awaited_and_only_our_turn_is_interrupted() {
 fn steering_targets_the_running_turn_and_stale_handles_report_false() {
     let lab = Lab::new(false);
     lab.fake.world().starts.push_back(Start::Hold);
-    let app = AppServer::new(lab.client(), "run", "").expect("app");
+    let app = AppServer::new(lab.client(), Access::Full);
     let steering = SteerSlot::default();
     assert_eq!(steering.steer("early"), Ok(false));
     let (fake, handle) = (lab.fake.clone(), steering.clone());
@@ -961,7 +986,7 @@ fn a_slow_observer_loses_only_display_frames_and_is_told() {
         ..Limits::default()
     };
     let client = Client::tuned(lab.config.clone(), Tuning { limits, ..tuning() });
-    let app = AppServer::new(client, "run", "").expect("app");
+    let app = AppServer::new(client, Access::Full);
     let fake = lab.fake.clone();
     let flooded = Arc::new((Mutex::new(false), Condvar::new()));
     let gate = Arc::clone(&flooded);
@@ -1034,7 +1059,7 @@ fn retired_route_is_replaced_before_reconciliation_reads_stale_history() {
         ..Limits::default()
     };
     let client = Client::tuned(lab.config.clone(), Tuning { limits, ..tuning() });
-    let app = AppServer::new(client, "run", "").expect("app");
+    let app = AppServer::new(client, Access::Full);
     lab.fake.world().starts.push_back(Start::HoldWithTool);
     let cancel = CancelToken::new();
     let watchdog = cancel.clone();
@@ -1097,7 +1122,7 @@ fn retired_route_is_replaced_before_reconciliation_reads_stale_history() {
 }
 
 #[test]
-fn go_checkpoints_and_legacy_sandboxes_are_compatible() {
+fn checkpoints_reject_legacy_non_common_on_resume_while_allowing_close() {
     let client = Client::tuned(AppServerConfig::default(), tuning());
     let go: Checkpoint = serde_json::from_str(
         r#"{"CommonPolicy":true,"Sandbox":2,"ID":"t","Model":"m","Effort":"","Workdir":"/w"}"#,
@@ -1107,33 +1132,34 @@ fn go_checkpoints_and_legacy_sandboxes_are_compatible() {
         serde_json::to_string(&go).expect("encode"),
         r#"{"CommonPolicy":true,"Sandbox":2,"ID":"t","Model":"m","Effort":"","Workdir":"/w"}"#
     );
-    let run = AppServer::new(Arc::clone(&client), "run", "").expect("run");
-    let plan = AppServer::new(Arc::clone(&client), "plan", "").expect("plan");
-    run.validate(&go, false).expect("run");
-    plan.validate(&go, false)
-        .expect("modes share a common checkpoint");
+    let full = AppServer::new(Arc::clone(&client), Access::Full);
+    let workspace = AppServer::new(Arc::clone(&client), Access::Workspace);
+    let read_only = AppServer::new(Arc::clone(&client), Access::ReadOnly);
+    full.validate(&go, false).expect("full");
+    workspace
+        .validate(&go, false)
+        .expect("workspace shares common checkpoint");
+    read_only
+        .validate(&go, false)
+        .expect("read-only shares common checkpoint");
     let legacy: Checkpoint =
         serde_json::from_str(r#"{"Sandbox":1,"ID":"t","Model":"m","Effort":"","Workdir":"/w"}"#)
             .expect("go legacy");
-    AppServer::new(Arc::clone(&client), "", "workspace-write")
-        .expect("legacy")
-        .validate(&legacy, false)
-        .expect("same sandbox");
-    let ro = AppServer::new(Arc::clone(&client), "", "read-only").expect("legacy");
     assert_eq!(
-        ro.validate(&legacy, false),
+        workspace.validate(&legacy, false),
         Err(PERMISSIONS_DIFFER.to_owned())
     );
-    ro.validate(&legacy, true)
-        .expect("closing ignores permissions");
     assert_eq!(
-        run.validate(&legacy, false),
+        read_only.validate(&legacy, false),
         Err(PERMISSIONS_DIFFER.to_owned())
     );
-    let err = AppServer::new(Arc::clone(&client), "", "full").expect_err("unknown");
-    assert_eq!(err, r#"unknown Codex sandbox "full""#);
-    let err = AppServer::new(client, "yolo", "").expect_err("mode");
-    assert_eq!(err, r#"codex: invalid execution mode "yolo""#);
+    assert_eq!(
+        full.validate(&legacy, false),
+        Err(PERMISSIONS_DIFFER.to_owned())
+    );
+    read_only
+        .validate(&legacy, true)
+        .expect("closing ignores legacy permissions");
 }
 
 #[test]
@@ -1147,10 +1173,8 @@ fn an_unreachable_daemon_fails_before_dispatch() {
             },
             tuning(),
         ),
-        "run",
-        "",
-    )
-    .expect("app");
+        Access::Full,
+    );
     let mut native = None;
     let o = simple(&app, &mut native, &scratch.0.display().to_string(), "x");
     match o.result {

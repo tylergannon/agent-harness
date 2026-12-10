@@ -2,21 +2,24 @@ Run a prompt in a project directory and keep the native conversation for
 the next invocation. Pass one quoted prompt when starting or resuming.
 
   agent --create-config
-  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]
+  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE] [--access LEVEL]
   agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT
   agent --resume SESSION [flags] PROMPT
   agent --close SESSION [--state-dir DIR] [--timeout DURATION]
 
 Set up defaults once with --create-config, or start with --model sonnet.
-Use --explain to print the selection as JSON without starting a session.
+Use --explain to print the qualified selection as JSON without starting a session.
 Fresh selections read ~/.agent/config.json independently of the state root.
-New sessions default to run mode for
-unattended coding. Use --mode plan for inspection with writes prevented.
+New sessions default to unattended coding with --access full (writes may extend
+beyond --workdir with the current account's authority) and inherit the selected
+harness's configured tools. Set top-level "access" or named "roles" profiles in
+~/.agent/config.json to configure workspace or read-only defaults and optional
+tool allow/deny filters.
 Select codex for direct execution or codex-app-server for the shared daemon.
 Resume with --resume SESSION and a new prompt. The recorded provider, model,
-working directory, and effort carry over. Common-mode sessions also keep the
-last confirmed mode unless you pass --mode again. Legacy sessions keep their
-saved permissions.
+working directory, effort, tool filter, native arguments, and last confirmed
+access carry over unless you pass --access again. Fork overrides apply only to
+the child session.
 Close with --close SESSION and no prompt. Run records remain on disk.
 
 Put flags before the prompt. Use -- before a prompt that begins with a dash.
@@ -27,33 +30,35 @@ Paste the continuation command from stderr to start the next turn.
 
 Codex, Claude Code, and Antigravity need their installed, authenticated CLIs.
 Pi runs in this process. Use --router and --api-key-env for other gateways.
+For extensive provider-specific configuration, use the native harness directly.
 
 Usage:
   agent [flags] PROMPT
 
 Examples:
-  agent --model sonnet 'Review this diff.'
-  agent --explain --role df-sprint-plan/claude
-  agent --provider codex --model luna --workdir ./project --mode plan 'Find the entry point.'
-  agent --resume SESSION_ID --mode run 'Apply the plan.'
+  agent 'Write the sprint plan to plans/next.md'
+  agent --role reviewer 'Review this diff.'
+  agent --explain --role reviewer --provider codex
+  agent --provider codex --access workspace --workdir ./project 'Run the tests.'
+  agent --resume SESSION_ID --access full 'Apply the fix.'
   agent --resume SESSION_ID --output-schema '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}' 'Summarize the result.'
   agent --close SESSION_ID
 
 Flags:
+      --access string          Filesystem access (full, workspace, or read-only, kept on resume)
       --api-key-env string     Environment variable for a Pi router credential
       --close string           Release an idle session by ID and retain its history
       --create-config          Create ~/.agent/config.json with editable defaults
-      --effort string          Native reasoning effort where supported
-      --explain                Print the fresh model selection as JSON without dispatch
+      --effort string          Reasoning effort (low, medium, or high) where supported
+      --explain                Print the qualified fresh selection as JSON without dispatch
       --fork string            Branch a retained Pi, Claude, or Codex app-server session and run a prompt
-      --harness-args string    Quoted native arguments for a new Codex exec or Antigravity run
+      --harness-args string    Quoted native arguments for a new full-access Codex exec, Claude, or Antigravity session
   -h, --help                   help for agent
-      --mode string            Execution mode (run or plan, kept on resume)
       --model string           Model alias or native ID for a new session
       --output-schema string   Inline JSON Schema for the answer
       --provider string        Provider for a new session (codex, codex-app-server, claude, pi, or agy)
       --resume string          Continue an existing session by ID
-      --role string            Role in ~/.agent/config.json
+      --role string            Role profile in ~/.agent/config.json
       --router string          Pi router profile or one-off base URL
       --state-dir string       State root (default AGENT_STATE_DIR, then ~/.agent)
       --steer-file string      Send one live Claude, Antigravity, Codex app-server or Pi steer from an atomically published UTF-8 file

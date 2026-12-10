@@ -137,11 +137,21 @@ fn existing_files_and_links_are_preserved() {
 #[test]
 fn starter_resolves_configured_role() {
     let home = Home::new();
+    let canonical = fs::canonicalize(home.path()).expect("canonical");
     stdout(&home.run(&["--create-config"]));
     let explain = ["--explain", "--role", "df-sprint-plan/claude"];
     let selection = stdout(&home.run(&explain));
-    assert_eq!(
-        selection,
-        "{\"provider\":\"claude\",\"transport\":\"claude\",\"model\":\"claude-fable-5-2\",\"effort\":\"\",\"source\":\"roles[\\\"df-sprint-plan/claude\\\"].model\",\"role\":\"df-sprint-plan/claude\",\"caller\":\"shell\",\"mode\":\"run\"}\n"
-    );
+    let decoded: serde_json::Value = serde_json::from_str(&selection).expect("explain json");
+    assert_eq!(decoded["provider"], "claude");
+    assert_eq!(decoded["transport"], "claude");
+    assert_eq!(decoded["model"], "claude-fable-5-2");
+    assert_eq!(decoded["effort"], "");
+    assert_eq!(decoded["source"], r#"roles["df-sprint-plan/claude"].model"#);
+    assert_eq!(decoded["role"], "df-sprint-plan/claude");
+    assert_eq!(decoded["caller"], "shell");
+    assert_eq!(decoded["workdir"], canonical.display().to_string());
+    assert_eq!(decoded["access"], "full");
+    assert_eq!(decoded["accessSource"], "default");
+    assert_eq!(decoded["tools"], serde_json::json!({"mode": "inherit"}));
+    assert_eq!(decoded["toolsSource"], "default");
 }

@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::policy::{Access, TurnPolicy, validate_harness_args};
 use crate::turn::{CacheTokens, Tokens, Usage};
 
 pub use wire::Steering;
@@ -87,21 +88,25 @@ impl std::fmt::Debug for ClaudeAuth {
 #[derive(Debug)]
 pub(crate) struct Claude {
     pub(super) config: ClaudeConfig,
-    common: bool,
+    access: Access,
     permission: String,
-    text_only: bool,
+    extra_args: Vec<String>,
 }
 
-/// Go's native Claude checkpoint. No native transcript or credential is
+/// Native Claude checkpoint. No native transcript or credential is
 /// read by the harness when loading it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Checkpoint {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     common_policy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text_only: bool,
+    #[serde(default)]
     user_configuration: bool,
     mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_args: Vec<String>,
     #[serde(rename = "ID")]
     pub(crate) id: String,
     pub(crate) model: String,
@@ -114,38 +119,25 @@ pub(crate) struct Checkpoint {
 impl Claude {
     pub(crate) fn new(
         config: ClaudeConfig,
-        mode: &str,
-        legacy: &str,
-        text_only: bool,
+        policy: &TurnPolicy,
+        extra_args: Vec<String>,
     ) -> Result<Self, String> {
-        let permission = match mode {
-            "run" => "bypassPermissions",
-            "plan" => "plan",
-            "" if matches!(
-                legacy,
-                "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
-            ) =>
-            {
-                legacy
-            }
-            "" => {
-                return Err(format!(
-                    "unknown Claude permission mode {}",
-                    crate::go_quote(legacy)
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "claude: invalid execution mode {}",
-                    crate::go_quote(mode)
-                ));
+        let permission = match policy.access {
+            Access::Full => "bypassPermissions",
+            Access::ReadOnly => "plan",
+            Access::Workspace => {
+                return Err(
+                    "route claude does not support --access workspace: Claude Code workspace confinement is not qualified across both commands and file tools"
+                        .into(),
+                );
             }
         };
+        validate_harness_args("claude", policy, &extra_args)?;
         Ok(Self {
             config,
-            common: !mode.is_empty(),
+            access: policy.access,
             permission: permission.into(),
-            text_only: mode.is_empty() && text_only,
+            extra_args,
         })
     }
 
@@ -158,10 +150,11 @@ impl Claude {
     ) -> io::Result<Checkpoint> {
         let id = crate::process::new_native_id()?;
         Ok(Checkpoint {
-            common_policy: self.common,
-            text_only: self.text_only,
+            common_policy: true,
+            text_only: false,
             user_configuration: self.config.user_configuration,
             mode: Some(self.permission.clone()),
+            extra_args: self.extra_args.clone(),
             id,
             model: model.into(),
             effort: effort.into(),
@@ -180,12 +173,10 @@ impl Claude {
             return Err("invalid Claude checkpoint identity".into());
         }
         if !closing
-            && (saved.common_policy != self.common
+            && (!saved.common_policy
+                || saved.text_only
                 || saved.user_configuration != self.config.user_configuration
-                || (!saved.common_policy
-                    && saved.mode.as_deref().is_some_and(|mode| {
-                        mode != self.permission || saved.text_only != self.text_only
-                    })))
+                || saved.extra_args != self.extra_args)
         {
             return Err("claude: session permissions differ from saved checkpoint".into());
         }
@@ -234,30 +225,21 @@ impl Claude {
         if self.permission == "bypassPermissions" {
             cmd.arg("--dangerously-skip-permissions");
         }
-        let plan = self.common && self.permission == "plan";
-        if !self.config.user_configuration || self.text_only || plan {
-            let sources = if self.text_only || plan {
-                ""
-            } else {
-                "project,local"
-            };
+        let read_only = self.access == Access::ReadOnly;
+        if !self.config.user_configuration || read_only {
+            let sources = if read_only { "" } else { "project,local" };
             cmd.args([
                 "--strict-mcp-config",
                 &format!("--setting-sources={sources}"),
             ]);
         }
-        if self.text_only {
-            cmd.arg("--tools=");
-        }
-        if self.common {
-            let settings = if plan {
-                cmd.args(["--tools", "Read,Glob,Grep", "--disable-slash-commands"]);
-                r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
-            } else {
-                r#"{"sandbox":{"enabled":false}}"#
-            };
-            cmd.args(["--settings", settings]);
-        }
+        let settings = if read_only {
+            cmd.args(["--tools", "Read,Glob,Grep", "--disable-slash-commands"]);
+            r#"{"sandbox":{"enabled":false},"disableAllHooks":true}"#
+        } else {
+            r#"{"sandbox":{"enabled":false}}"#
+        };
+        cmd.args(["--settings", settings]);
         if let Some(schema) = schema {
             cmd.args(["--json-schema", &schema.to_string()]);
         }
@@ -277,6 +259,7 @@ impl Claude {
         } else {
             cmd.args(["--resume", &s.id]);
         }
+        cmd.args(&self.extra_args);
         cmd
     }
 }

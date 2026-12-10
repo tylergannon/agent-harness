@@ -29,6 +29,7 @@ mod gotext;
 mod gourl;
 #[cfg(unix)]
 mod pi;
+pub mod policy;
 #[cfg(unix)]
 mod process;
 pub mod router;
@@ -85,7 +86,8 @@ impl From<selection::SelectionError> for Error {
 }
 
 /// Loads `HOME/.agent/config.json`, resolves a fresh selection, and runs
-/// the native preflight, as `agent --explain` does.
+/// the shared route qualification (including working directory validation),
+/// as `agent --explain` and dispatch both do.
 pub fn fresh_selection(
     home: &Path,
     req: &selection::Request,
@@ -93,7 +95,8 @@ pub fn fresh_selection(
 ) -> Result<selection::Selection, Error> {
     let path = config::config_path(home);
     let cfg = config::load(&path)?;
-    let selected = selection::resolve(req, &cfg, caller, &path)?;
-    selected.check_native()?;
+    let mut selected = selection::resolve(req, &cfg, caller, &path)?;
+    let workdir = req.workdir.as_deref().unwrap_or(Path::new("."));
+    selected.qualify(workdir)?;
     Ok(selected)
 }

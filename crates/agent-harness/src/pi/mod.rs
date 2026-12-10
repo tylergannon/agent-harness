@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use pi_agent::{
     AgentContext, AgentEvent, AgentLoopConfig, EventSink, ToolExecutionMode, run_agent_loop,
 };
-use pi_ai::{Message, StopReason};
+use pi_ai::{Message, StopReason, ThinkingLevel};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -27,32 +27,63 @@ pub(crate) use state::Steering;
 use state::{Journal, MAX_PROMPT_BYTES, Mutation, user_message};
 use transport::Authority;
 
+use crate::policy::{Access, ToolFilter, TurnPolicy};
 use crate::router::Router;
 use crate::turn::{CancelToken, Event, OutputSchema, TurnError, TurnResult};
 
 const POLL: Duration = Duration::from_millis(10);
 const MAX_TURN_TIME: Duration = Duration::from_secs(300);
 
+/// Resolves the static tool menu for `workdir` and `policy` for `--explain`.
+pub(crate) fn preview_tools(workdir: &Path, policy: &TurnPolicy) -> Result<Vec<String>, String> {
+    let settings = compaction::Settings::load_workspace(workdir)
+        .map_err(|e| format!("pi: load settings: {e}"))?;
+    let names = tools::resolve(policy.access, &policy.tools, settings.default_tools())?;
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
 #[derive(Debug)]
 pub(crate) struct Pi {
     router: Router,
-    names: Vec<&'static str>,
-    common_policy: bool,
-    legacy: String,
+    access: Access,
+    filter: ToolFilter,
+    effort: Option<ThinkingLevel>,
 }
 
 impl Pi {
-    pub(crate) fn new(router: Router, mode: &str, legacy: &str) -> Result<Self, String> {
+    pub(crate) fn new(router: Router, policy: &TurnPolicy, effort: &str) -> Result<Self, String> {
         router.validate().map_err(|e| format!("pi: router {e}"))?;
+        if policy.access == Access::Workspace {
+            return Err(
+                "route pi does not support --access workspace: embedded Pi shell runs with host authority and cannot confine writes to --workdir"
+                    .into(),
+            );
+        }
+        let effort = if effort.is_empty() {
+            None
+        } else {
+            let level = match effort {
+                "low" => ThinkingLevel::Low,
+                "medium" => ThinkingLevel::Medium,
+                "high" => ThinkingLevel::High,
+                _ => {
+                    return Err(format!(
+                        "unsupported effort {} (choose low, medium or high)",
+                        crate::go_quote(effort)
+                    ));
+                }
+            };
+            if !router.is_diffusion() {
+                return Err("pi: custom router models do not support --effort".to_owned());
+            }
+            Some(level)
+        };
+        policy.validate("tools")?;
         Ok(Self {
             router,
-            names: tools::selection(mode, legacy)?,
-            common_policy: !mode.is_empty(),
-            legacy: if mode.is_empty() {
-                legacy.to_owned()
-            } else {
-                String::new()
-            },
+            access: policy.access,
+            filter: policy.tools.clone(),
+            effort,
         })
     }
 
@@ -76,8 +107,15 @@ impl Pi {
         let fresh = retained.is_none();
         let retained = match retained {
             Some(saved) => saved,
-            None => Checkpoint::create(turn.dir, turn.model, turn.cwd, self)
-                .map_err(|e| TurnError::Failed(format!("pi: create native history: {e}")))?,
+            None => {
+                let preview = compaction::Settings::load_workspace(turn.cwd)
+                    .map_err(|e| TurnError::Failed(format!("pi: load settings: {e}")))?;
+                let initial_names =
+                    tools::resolve(self.access, &self.filter, preview.default_tools())
+                        .map_err(TurnError::Failed)?;
+                Checkpoint::create(turn.dir, turn.model, turn.cwd, self, &initial_names)
+                    .map_err(|e| TurnError::Failed(format!("pi: create native history: {e}")))?
+            }
         };
         let settings = compaction::Settings::load(turn.cwd, &retained.checkpoint.root)
             .map_err(|e| TurnError::Failed(format!("pi: load settings: {e}")))?;
@@ -93,7 +131,7 @@ impl Pi {
                 "pi: history has no capacity for the next prompt".into(),
             ));
         }
-        let names = self.effective_tools(fresh, &settings, &context);
+        let names = self.effective_tools(&settings).map_err(TurnError::Failed)?;
         let lease = turn
             .lease
             .try_clone()
@@ -149,35 +187,9 @@ impl Pi {
 
     fn effective_tools(
         &self,
-        fresh: bool,
         settings: &compaction::Settings,
-        context: &history::Projection,
-    ) -> Vec<&'static str> {
-        if self.common_policy {
-            return self.names.clone();
-        }
-        if fresh {
-            return if self.legacy == "default" {
-                settings
-                    .default_tools()
-                    .map_or_else(|| self.names.clone(), tools::known_names)
-            } else {
-                self.names.clone()
-            };
-        }
-        let declared = self.legacy_declarations(context);
-        tools::known_names(declared.iter().map(|tool| tool.name.as_str()))
-    }
-
-    fn legacy_declarations(&self, context: &history::Projection) -> Vec<pi_ai::Tool> {
-        let mut declared = pi_agent::transcript::declared_tools(context.messages());
-        let allowed = if self.legacy == "default" {
-            tools::known_names(declared.iter().map(|tool| tool.name.as_str()))
-        } else {
-            self.names.clone()
-        };
-        declared.retain(|tool| allowed.contains(&tool.name.as_str()));
-        declared
+    ) -> Result<Vec<&'static str>, String> {
+        tools::resolve(self.access, &self.filter, settings.default_tools())
     }
 
     fn drive(
@@ -218,6 +230,18 @@ impl Pi {
                 let authority = Authority::resolve(&self.router, turn.model, &halt.cancel)
                     .await
                     .map_err(TurnError::Failed)?;
+                if let Some(requested) = self.effort {
+                    let supported = transport::reasoning(&authority.model).is_some()
+                        && pi_ai::simple_options::supported_thinking_levels(&authority.model)
+                            .contains(&requested);
+                    if !supported {
+                        return Err(TurnError::Failed(format!(
+                            "pi: model {} does not support --effort {}",
+                            crate::go_quote(turn.model),
+                            requested.as_str()
+                        )));
+                    }
+                }
                 authority.credential.redact(&mut prompt);
                 let journal = Arc::new(
                     Journal::new(&checkpoint.history, history, authority.credential.clone())
@@ -251,6 +275,7 @@ impl Pi {
                     delivery: &delivery,
                     halt: &halt,
                     settings: &settings,
+                    effort: self.effort,
                 };
                 let result = running.execute(context, prompt, fresh).await;
                 let result = if matches!(result, Ok(_) | Err(TurnError::InvalidOutput { .. }))
@@ -399,6 +424,7 @@ struct Running<'a> {
     delivery: &'a Delivery<'a>,
     halt: &'a Halt,
     settings: &'a compaction::Settings,
+    effort: Option<ThinkingLevel>,
 }
 
 impl Running<'_> {
@@ -424,6 +450,7 @@ impl Running<'_> {
             authority: &self.authority,
             journal: &self.tools.journal,
             settings: self.settings,
+            effort: self.effort,
             native_id: &self.checkpoint.native_id,
             cancel: &self.halt.cancel,
         };
@@ -536,8 +563,9 @@ impl Running<'_> {
             delivery,
             halt,
             settings,
+            effort,
         } = self;
-        let reasoning = settings.thinking(&authority.model, &history);
+        let reasoning = effort.unwrap_or_else(|| settings.thinking(&authority.model, &history));
         let mut context = AgentContext {
             messages: history
                 .entries

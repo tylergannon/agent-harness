@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use agent_harness::config::HomeError;
 use agent_harness::go_quote;
+use agent_harness::policy::Access;
 use agent_harness::selection;
 use agent_harness::session::{Progress, ResumeRequest, Store};
 use agent_harness::turn::{CancelToken, OutputSchema};
@@ -165,12 +166,17 @@ pub(crate) fn dispatch(
         (session, Some(selected))
     } else {
         let given = |name: &str, value: &str| opt.is_set(name).then(|| value.to_owned());
+        let access = opt
+            .is_set("access")
+            .then(|| Access::parse(&opt.access))
+            .transpose()
+            .map_err(|e| format!("invalid --access: {e}"))?;
         let resume = ResumeRequest {
             provider: given("provider", &opt.provider),
             model: given("model", &opt.model),
             effort: given("effort", &opt.effort),
             workdir: opt.is_set("workdir").then(|| PathBuf::from(&opt.workdir)),
-            mode: given("mode", &opt.mode),
+            access,
         };
         let session = if opt.fork.is_empty() {
             store.resume(&opt.resume, &resume)

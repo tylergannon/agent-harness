@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::policy::Access;
 use crate::turn::{CancelToken, TurnError};
 pub(crate) use daemon::ConnectError;
 use rpc::{Connection, Limits};
@@ -87,6 +88,14 @@ pub(crate) enum Sandbox {
 }
 
 impl Sandbox {
+    fn from_access(access: Access) -> Self {
+        match access {
+            Access::ReadOnly => Self::ReadOnly,
+            Access::Workspace => Self::WorkspaceWrite,
+            Access::Full => Self::FullAccess,
+        }
+    }
+
     fn from_ordinal(n: u8) -> Option<Self> {
         match n {
             0 => Some(Self::ReadOnly),
@@ -185,7 +194,6 @@ impl Default for Tuning {
 struct Owned {
     workdir: String,
     sandbox: Sandbox,
-    common: bool,
 }
 
 #[derive(Debug, Default)]
@@ -333,13 +341,12 @@ impl Lease {
     }
 }
 
-/// The app-server route for one session and mode.
+/// The app-server route for one session and access level.
 #[derive(Debug)]
 pub(crate) struct AppServer {
     client: Arc<Client>,
     /// Keeps the shared connection while this open handle lives.
     _scope: Lease,
-    mode: String,
     sandbox: Sandbox,
 }
 
@@ -348,51 +355,25 @@ pub(crate) const PERMISSIONS_DIFFER: &str =
     "codex: session permissions differ from saved checkpoint";
 
 impl AppServer {
-    /// Go's `NewForMode`, or the legacy sandbox when `mode` is empty.
-    pub(crate) fn new(
-        client: Arc<Client>,
-        mode: &str,
-        legacy_sandbox: &str,
-    ) -> Result<Self, String> {
-        let sandbox = match mode {
-            crate::session::MODE_RUN => Sandbox::FullAccess,
-            crate::session::MODE_PLAN => Sandbox::ReadOnly,
-            "" => match legacy_sandbox {
-                "read-only" => Sandbox::ReadOnly,
-                "workspace-write" => Sandbox::WorkspaceWrite,
-                "danger-full-access" => Sandbox::FullAccess,
-                other => {
-                    return Err(format!("unknown Codex sandbox {}", crate::go_quote(other)));
-                }
-            },
-            other => {
-                return Err(format!(
-                    "codex: invalid execution mode {}",
-                    crate::go_quote(other)
-                ));
-            }
-        };
-        Ok(Self {
+    /// Builds an app-server adapter for the resolved filesystem access level.
+    pub(crate) fn new(client: Arc<Client>, access: Access) -> Self {
+        Self {
             _scope: client.lease(),
             client,
-            mode: mode.to_owned(),
-            sandbox,
-        })
-    }
-
-    fn common(&self) -> bool {
-        !self.mode.is_empty()
+            sandbox: Sandbox::from_access(access),
+        }
     }
 
     fn owned(&self, workdir: &str) -> Owned {
         Owned {
             workdir: workdir.to_owned(),
             sandbox: self.sandbox,
-            common: self.common(),
         }
     }
 
-    /// Go's `LoadSession` permission check, plus the native identity.
+    /// Validates the native checkpoint identity and ensures older legacy
+    /// non-common checkpoints are rejected on resume/fork while remaining
+    /// closable.
     pub(crate) fn validate(&self, saved: &Checkpoint, closing: bool) -> Result<(), String> {
         if saved.id.trim().is_empty() {
             return Err("codex: resume session id is blank".to_owned());
@@ -405,10 +386,7 @@ impl AppServer {
         {
             return Err(format!("codex: unknown checkpoint sandbox {n}"));
         }
-        if !closing
-            && (saved.common_policy != self.common()
-                || (!saved.common_policy && saved.sandbox.is_some_and(|s| s != self.sandbox as u8)))
-        {
+        if !closing && !saved.common_policy {
             return Err(PERMISSIONS_DIFFER.to_owned());
         }
         Ok(())
@@ -416,7 +394,7 @@ impl AppServer {
 
     fn checkpoint(&self, id: String, model: &str, effort: &str, workdir: &str) -> Checkpoint {
         Checkpoint {
-            common_policy: self.common(),
+            common_policy: true,
             sandbox: Some(self.sandbox as u8),
             id,
             model: model.to_owned(),
@@ -425,22 +403,6 @@ impl AppServer {
             codex_home: String::new(),
             turn: String::new(),
         }
-    }
-
-    /// Go's `setCodingConfig`: in common mode, disable everything but the
-    /// shell tool, naming configured MCP servers and plugins without
-    /// copying their commands or credentials.
-    fn coding_config(
-        &self,
-        live: &Live,
-        params: &mut Map<String, Value>,
-        deadline: Instant,
-        cancel: &CancelToken,
-    ) -> Result<(), String> {
-        if !self.common() {
-            return Ok(());
-        }
-        thread::coding_config(live, params, deadline, cancel)
     }
 
     /// Checks the daemon scope recorded with a checkpoint.
@@ -482,8 +444,6 @@ impl AppServer {
         params.insert("approvalPolicy".into(), "never".into());
         params.insert("sandbox".into(), self.sandbox.native().into());
         params.insert("experimentalRawEvents".into(), true.into());
-        self.coding_config(&live, &mut params, deadline, &cancel)
-            .map_err(ThreadError::Definite)?;
         let reply = thread::call_thread(&live, "thread/fork", params, deadline, &cancel)?;
         let id = thread::thread_id(&reply).map_err(ThreadError::Uncertain)?;
         if id == parent.id {
