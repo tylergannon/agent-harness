@@ -1,37 +1,49 @@
 # Agent Harness
 
+[![CI on main](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml)
 [![Security checks on main](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml)
-[![CodeQL analysis on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
+[![CodeQL on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
 
-Agent Harness is a headless Rust library and the `agent` command. It starts, resumes, and closes sessions with Antigravity, Claude Code, Codex CLI, Codex app-server, and the embedded Pi runtime. The public Rust API exposes turn events, steering on supported routes, cancellation, and session ownership.
+Agent Harness is a headless Rust library and command-line tool for running coding agents from a terminal, script, or application. Start an agent in a project directory, collect its answer, and continue the same session in a later invocation. Use plan mode for read-only work and JSON Schema when a script needs a structured answer.
 
-## Quick start
+`agent` supports Codex CLI, Codex app-server, Claude Code, Google Antigravity, and embedded Pi. The native routes use their installed, authenticated CLIs. Pi runs inside the harness and uses a configured router profile or an endpoint supplied with `--router` and `--api-key-env`.
 
-Build the CLI from this workspace and use it with your existing `~/.agent/config.json`. If you are starting without a config file, `--create-config` writes an editable starter.
+## Get started
+
+Build from source on macOS or Linux. Rustup selects the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 cargo build --release --locked -p agent-cli
-target/release/agent --explain --provider codex --model gpt-6.2-sol
-target/release/agent --provider codex --model gpt-6.2-sol --mode plan 'Summarize the project'
+target/release/agent --create-config
+target/release/agent --explain --provider codex
+target/release/agent --provider codex --mode plan 'Find the entry point for this project.'
 ```
 
-After a turn, stderr prints a continuation command containing the session ID. Use the same state directory to resume or close that session.
+`--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, and execution settings before starting a session.
+
+Answers go to stdout. Session details and the continuation command go to stderr. Use the same state directory when continuing or closing a session.
 
 ```sh
-target/release/agent --resume SESSION_ID 'What should I read first?'
+target/release/agent --resume SESSION_ID 'What should I read next?'
 target/release/agent --close SESSION_ID
 ```
 
-The native routes use their installed, authenticated CLIs. Select `codex` for direct execution or `codex-app-server` for the shared daemon. Pi runs inside the harness and uses a configured router profile or a `--router` endpoint with a named `--api-key-env` variable. Run `target/release/agent --help` for execution modes, structured output, native arguments, fork, and steering.
-
-In a Pi workspace, `.pi/SYSTEM.md` supplies the base prompt and `.pi/APPEND_SYSTEM.md` adds instructions. When the read tool is available, Pi lists local `.pi/skills/<name>/SKILL.md` files by their YAML frontmatter description. Skill bodies load on demand through the read tool. A resumed session uses the initial system message it recorded.
-
-The workspace includes the `agent-harness` library in `crates/agent-harness`. The `agent-cli` package uses its public API, and `consumers/downstream` demonstrates embedding. The runtime is Unix-only. See the [release qualification](docs/sprints/SPRINT-0009.md) for platform coverage.
+Run `agent --help` for working-directory selection, session forking, live steering, and structured output. For Rust integrations, see the [library](crates/agent-harness) and the [embedding example](consumers/downstream). The public API provides turn events, cancellation, and session ownership.
 
 ## Development
 
-`rust-toolchain.toml` pins Rust 1.99.0 with rustfmt and Clippy. Run the same checks as CI.
+Use `dev` for day-to-day work and local installs. Squash-merge a reviewed promotion from `dev` into `main` when it is ready for qualification.
+
+```sh
+git switch dev
+cargo install --locked --path crates/agent-cli --root "$HOME/.local/agent-dev"
+AGENT_STATE_DIR="$HOME/.agent-dev" "$HOME/.local/agent-dev/bin/agent" --help
+```
+
+Set `AGENT_STATE_DIR` to that same directory for subsequent development runs.
+
+Before promotion, run the repository checks.
 
 ```sh
 cargo fmt --all --check
@@ -39,16 +51,17 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Install the formatting and lint hooks with `prek install --scope worktree` or `prek install --scope repo`. [prek](https://github.com/j178/prek)
+After `main` moves, run [`tools/sync-dev.sh`](tools/sync-dev.sh) from a clean `dev` worktree. It advances local and remote `dev` when the change is a fast-forward or both tips have identical trees.
 
-The CLI conformance table, `crates/agent-cli/tests/conformance/cases.json`, records the Go command's output for each row and needs no Go toolchain. To also check a Go `agent` binary built from the pinned commit, set `AGENT_GO_ORACLE`; adding `AGENT_CONFORMANCE_RECORD=1` rewrites the table from that binary. Go runs only rows that end before a session would start, in an isolated home with an empty `PATH`.
+If development continued during a squash promotion, record the current remote `dev` SHA, then rebase just the pending commits with `git rebase --onto origin/main PROMOTED_DEV_SHA dev`, using the reviewed PR head as `PROMOTED_DEV_SHA`. Push the result with `git push --force-with-lease=refs/heads/dev:PRE_REBASE_DEV_SHA origin dev` using the recorded remote SHA. For a separate PR to `main`, merge its changes into active development work.
+
+An owner can dispatch CI and security checks on the new `main` revision. A release requires passing checks and triaged security findings for its exact commit, plus verification of the binaries that will be published.
 
 ```sh
-AGENT_GO_ORACLE=/path/to/agent cargo test -p agent-cli --locked
+gh api repos/tylergannon/agent-harness/dispatches -f event_type=ci
+gh api repos/tylergannon/agent-harness/dispatches -f event_type=security
 ```
-
-The model catalog is exported from the Go `modelcatalog` package with `tools/catalog-export/export.sh GO_SOURCE_DIR COMMIT > crates/agent-harness/catalog/go-catalog.json`.
 
 ## Security
 
-The badges link to public run histories and the OpenSSF repository practices report. See [scan coverage and vulnerability reporting](SECURITY.md).
+Agent Harness runs code in local workspaces and uses provider credentials, so cybersecurity is part of development and release qualification. Scheduled checks on `main` audit Rust dependencies, scan Git history for secrets, and analyze Rust code and GitHub Actions workflows. CodeQL alerts are triaged separately from the analysis run. The badges link to the public results. See the [security policy](SECURITY.md) for scan coverage and how to report a vulnerability privately.
