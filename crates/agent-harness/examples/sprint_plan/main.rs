@@ -31,7 +31,7 @@ mod unix {
 
     use agent_harness::config;
     use agent_harness::selection::{self, Request, Selection};
-    use agent_harness::session::{MODE_PLAN, Store};
+    use agent_harness::session::Store;
     use agent_harness::workflow::Scope;
     use anyhow::{Context, Result, bail, ensure};
 
@@ -326,7 +326,7 @@ Options:
         for author in drafts.keys() {
             let role_key = format!("df-sprint-plan/{author}");
             let mut req = Request {
-                mode: Some(MODE_PLAN.to_owned()),
+                access: Some("read-only".to_owned()),
                 ..Request::default()
             };
             if cfg.roles.contains_key(&role_key) {
