@@ -1,13 +1,13 @@
 use serde_json::Value;
 
 use super::http::Hooks;
-use crate::auth::OAuthCredential;
+use crate::auth::{AuthError, AuthResult, OAuthCredential};
 
 const GLOBAL_OAUTH_HOST: &str = "https://auth.kimi.ai";
 const MAINLAND_OAUTH_HOST: &str = "https://auth.kimi.com";
 
 pub(super) struct Endpoints {
-    pub oauth_host: String,
+    oauth_host: String,
     pub base_url: Option<String>,
 }
 
@@ -18,6 +18,13 @@ impl Endpoints {
 
     pub fn stored(hooks: &Hooks, credential: &OAuthCredential) -> Self {
         Self::resolve(hooks, Some(credential))
+    }
+
+    pub fn https_oauth_host(&self) -> AuthResult<&str> {
+        if reqwest::Url::parse(&self.oauth_host).is_ok_and(|url| url.scheme() == "https") {
+            return Ok(&self.oauth_host);
+        }
+        Err(AuthError::other("Kimi Code OAuth host must be an HTTPS URL"))
     }
 
     fn resolve(hooks: &Hooks, credential: Option<&OAuthCredential>) -> Self {

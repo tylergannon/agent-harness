@@ -68,7 +68,7 @@ impl KimiCodingOAuth {
         form: &[(&str, &str)],
         cancel: &CancellationToken,
     ) -> Result<Reply, SendError> {
-        let request = self.hooks.post(url).header("Accept", "application/json").form(form);
+        let request = self.hooks.post_https(url).header("Accept", "application/json").form(form);
         send(request, cancel, self.hooks.timeout(REQUEST_TIMEOUT)).await
     }
 
@@ -236,7 +236,8 @@ impl OAuthAuth for KimiCodingOAuth {
         cancel: CancellationToken,
     ) -> AuthResult<OAuthCredential> {
         let endpoints = Endpoints::login(&self.hooks);
-        let device = self.start_device_authorization(&endpoints.oauth_host, &cancel).await?;
+        let oauth_host = endpoints.https_oauth_host()?;
+        let device = self.start_device_authorization(oauth_host, &cancel).await?;
         interaction.notify(AuthEvent::DeviceCode {
             user_code: device.user_code.clone(),
             verification_uri: device.verification_uri_complete.clone(),
@@ -245,13 +246,13 @@ impl OAuthAuth for KimiCodingOAuth {
             open_browser_on_confirm: None,
             copy_code_on_confirm: None,
         });
-        let credential = self.poll_for_token(&endpoints.oauth_host, &device, &cancel).await?;
+        let credential = self.poll_for_token(oauth_host, &device, &cancel).await?;
         Ok(endpoints.remember(credential))
     }
 
     async fn refresh(&self, credential: &OAuthCredential, cancel: CancellationToken) -> AuthResult<OAuthCredential> {
         let endpoints = Endpoints::stored(&self.hooks, credential);
-        let refreshed = self.refresh_token(&endpoints.oauth_host, &credential.refresh, &cancel).await?;
+        let refreshed = self.refresh_token(endpoints.https_oauth_host()?, &credential.refresh, &cancel).await?;
         Ok(endpoints.remember(refreshed))
     }
 

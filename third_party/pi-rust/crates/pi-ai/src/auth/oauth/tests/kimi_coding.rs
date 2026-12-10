@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::support::{MockServer, Recorded, Reply, TestInteraction, expect_err, sequence};
 use crate::auth::oauth::KimiCodingOAuth;
+use crate::auth::oauth::http::Hooks;
 use crate::auth::{AuthEvent, LoginOptions, OAuthAuth, OAuthCredential};
 
 const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
@@ -41,6 +42,16 @@ fn flow(server: &MockServer) -> KimiCodingOAuth {
 
 fn no_prompts() -> TestInteraction {
     TestInteraction::new(|_, _, _| panic!("Kimi Code login should not prompt"))
+}
+
+#[tokio::test]
+async fn rejects_a_plaintext_saved_oauth_host_before_refresh() {
+    let oauth = KimiCodingOAuth { hooks: Hooks { env: Some(Arc::new(|_| None)), ..Hooks::default() } };
+    let mut credential = stored("fixture");
+    credential.extra.insert("oauthHost".into(), json!("http://example.invalid"));
+
+    let error = expect_err(oauth.refresh(&credential, CancellationToken::new()).await);
+    assert_eq!(error, "Kimi Code OAuth host must be an HTTPS URL");
 }
 
 #[tokio::test(start_paused = true)]

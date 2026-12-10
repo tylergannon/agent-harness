@@ -63,6 +63,15 @@ impl Hooks {
     pub fn post(&self, url: &str) -> RequestBuilder {
         self.request(Method::POST, url)
     }
+
+    pub fn post_https(&self, url: &str) -> RequestBuilder {
+        // Only the HTTP mock has a rewrite hook. Production uses an HTTPS-only client.
+        #[cfg(test)]
+        if self.rewrite.is_some() {
+            return self.post(url);
+        }
+        crate::http::https_client_for_env(&Default::default()).post(url)
+    }
 }
 
 /// A fully read HTTP response.
