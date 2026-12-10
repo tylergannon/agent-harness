@@ -3,10 +3,11 @@
 //! This is a sketch of the desired public API. Repo, Roles, parallel and the response types are local
 //! to the subcommand. A model denotes a resolved route, including workdir, plan mode and effort.
 
-use agent_harness::workflow::{Scope, ask}; // proposed
+use agent_harness::workflow::{Scope, ask_all, exchange}; // proposed JSONL caller I/O
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn sprint_plan(args: Args) -> Result<Outcome> {
@@ -34,11 +35,16 @@ fn sprint_plan(args: Args) -> Result<Outcome> {
     let merged: Sprint = cx.run_structured(&roles.editor, MERGE)?;
     let id = repo.next_sprint_id()?; // numeric max of existing sprint documents and ledger IDs + 1
     let packet = render_sprint(id, &seed, &brief, &drafts, &critiques, &answers, merged)?;
-    let preview = packet.preview()?; // temp folder, same bytes and filenames the caller would receive
-    if approve(preview.plan())? {
-        Ok(Outcome::Published(publish(&repo, &packet)?))
+    let candidate = write_candidate(&repo, &packet)?;
+    let destination = repo.root().join(&packet.plan_path);
+    let approval: Approval = exchange(json!({
+        "type": "approval", "candidate": &candidate, "destination": &destination
+    }))?;
+    if approval.approved {
+        publish(&repo, &packet, &candidate, &destination)?;
+        Ok(Outcome::Published { plan: destination })
     } else {
-        Ok(Outcome::Declined)
+        Ok(Outcome::Declined { candidate })
     }
 }
 
@@ -81,8 +87,14 @@ fn critique_peers(cx: &Scope, planners: &Lanes, drafts: &ByLane<Draft>) -> Resul
 fn planning_sources(repo: &Repo, seed: &str, jev: Option<&Jev>) -> Result<Sources> {
     let mut sources = repo.read_context(3)?; // instructions, ledger, recent sprint indexes, reference paths
     if sources.index.is_unspecified() {
-        let answer = ask("Semantic index entrypoint? Enter a path, or leave empty for none.")?;
-        sources.index = repo.resolve_local_index(&answer)?;
+        let answers = ask_all(
+            "",
+            &[(
+                "index",
+                "Semantic index entrypoint? Enter a path, or leave empty for none.",
+            )],
+        )?;
+        sources.index = repo.resolve_local_index(&answers["index"])?;
     }
     let active = repo.active_chapter_summaries()?;
     sources.chapter_candidates = match repo.chapter_named_in(seed, &active)? {
@@ -106,25 +118,29 @@ fn shortlist_chapters(jev: Option<&Jev>, seed: &str, chapters: Vec<Chapter>) -> 
     chapters
 }
 
-fn approve(path: &Path) -> Result<bool> {
-    loop {
-        let answer = ask(&format!(
-            "Read {}. Publish this sprint? [yes/no]",
-            path.display()
-        ))?;
-        match answer.trim() {
-            "yes" => return Ok(true),
-            "no" => return Ok(false),
-            _ => eprintln!("Please answer yes or no."),
-        }
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    approved: bool,
 }
 
-fn publish(repo: &Repo, packet: &SprintPacket) -> Result<PathBuf> {
-    // Destinations include docs/sprints/SPRINT-<id>.md and drafts/SPRINT-<id>-{INTENT,
-    // <LANE>-DRAFT,<LANE>-CRITIQUE,MERGE-NOTES}.md. An occupied sprint ID is an error.
+fn write_candidate(repo: &Repo, packet: &SprintPacket) -> Result<PathBuf> {
+    let tmp = repo.root().join("tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let dir = tempfile::Builder::new()
+        .prefix("sprint-plan-")
+        .tempdir_in(tmp)?
+        .keep();
+    let candidate = dir.join(format!("{}-proposed.md", packet.id)); // e.g. SPRINT-0001-proposed.md
+    std::fs::write(&candidate, &packet.plan_bytes)?;
+    Ok(candidate)
+}
+
+fn publish(repo: &Repo, packet: &SprintPacket, candidate: &Path, destination: &Path) -> Result<()> {
     repo.ensure_id_available(&packet.id)?;
-    for doc in &packet.documents {
+    // rename_new creates the parent directory and moves the reviewed file without replacing a sprint.
+    repo.rename_new(candidate, destination)?;
+    for doc in &packet.supporting_documents {
         repo.write_new(&doc.relative_path, &doc.bytes)?;
     }
     repo.sprints()
@@ -132,7 +148,7 @@ fn publish(repo: &Repo, packet: &SprintPacket) -> Result<PathBuf> {
     if let Some(chapter) = &packet.chapter {
         repo.chapters().link_sprint(chapter, &packet.id)?;
     }
-    Ok(repo.root().join(&packet.plan_path))
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -168,16 +184,20 @@ struct Interview {
 impl Interview {
     fn ask_caller(&self) -> Result<Vec<(String, String)>> {
         ensure!(self.questions.len() <= 4, "Too many interview questions");
-        let mut answers = Vec::new();
-        for (index, question) in self.questions.iter().enumerate() {
-            let prompt = if index == 0 {
-                format!("{} {question}", self.briefing)
-            } else {
-                question.clone()
-            };
-            answers.push((question.clone(), ask(&prompt)?));
+        if self.questions.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(answers)
+        let questions: Vec<_> = self
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(i, text)| (format!("q{}", i + 1), text.as_str()))
+            .collect();
+        let answers = ask_all(&self.briefing, &questions)?;
+        Ok(questions
+            .into_iter()
+            .map(|(id, text)| (text.to_owned(), answers[&id].clone()))
+            .collect())
     }
 }
 
@@ -203,8 +223,11 @@ const MERGE: &str = "Write the sprint sections using the original seed, evidence
 // Sprint = overview, use cases, architecture, ordered tasks, files, definition of done, risks,
 // dependencies, open questions, index entries and merge notes. render_sprint checks required content
 // and supplies numbering, headings, chapter, index anchors and filenames. Model text supplies prose.
-// publish writes the same bytes as the preview. Repo::sprints preserves the existing YAML or TSV format.
-// The CLI reports the resulting path or decline on stderr. Exit codes: 0 published, 2 declined, 1 error.
-// ask folds embedded line breaks in the question to spaces, writes one stdout line, flushes,
-// then reads one stdin line. Empty answers stay empty; EOF is an error.
-// Debug mode reports set values and operation results on stderr at the primitive that owns them.
+// SprintPacket holds the rendered plan bytes, canonical relative path and supporting documents.
+// Repo::sprints preserves the existing YAML or TSV format.
+// exchange writes one compact JSON object plus newline to stdout, flushes and reads one JSON
+// object line from stdin. EOF or malformed input ends the command. There is one outstanding request.
+// ask_all sends {type:"questions", briefing, questions:[{id,text}, ...]} in one exchange and
+// accepts {answers:{id:string, ...}} with exactly the requested keys. An empty string is an answer.
+// The CLI prints one final JSONL result with status "published" and plan, or "declined" and candidate.
+// Exit codes: 0 published, 2 declined, 1 error. Progress, debug details and errors go to stderr.
