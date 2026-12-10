@@ -413,6 +413,42 @@ fn profile_tool_filters_translate_to_claude_selectors_and_fail_closed_for_mcp_al
         .expect_err("mcp allow fails closed");
     assert_eq!(err.kind, SessionErrorKind::Unsupported);
     assert!(err.to_string().contains("mcp__*"), "{err}");
+
+    // Non-exact literals (commas, wildcards, matchers, "default") must never split
+    // into multiple tools or activate Claude native wildcards.
+    let mut literal_allow = lab.selection("sonnet", Access::Full);
+    literal_allow.policy.tools = ToolFilter::Allow(vec![
+        "Read,Write".into(),
+        "default".into(),
+        "*".into(),
+        "mcp__*".into(),
+        "Bash(git *)".into(),
+    ]);
+    let session = lab
+        .store
+        .start(&literal_allow, &lab.work)
+        .expect("literal allow start");
+    assert!(run(session, "literal-allow", None).resumable);
+    let call = lab.call();
+    assert_eq!(call["noTools"], true);
+    assert_eq!(call["tools"], Value::Null);
+    assert_eq!(call["disallowedTools"], "mcp__*");
+
+    let mut literal_deny = lab.selection("sonnet", Access::Full);
+    literal_deny.policy.tools = ToolFilter::Deny(vec![
+        "Read,Write".into(),
+        "*".into(),
+        "mcp__*".into(),
+        "Bash(git *)".into(),
+    ]);
+    let session = lab
+        .store
+        .start(&literal_deny, &lab.work)
+        .expect("literal deny start");
+    assert!(run(session, "literal-deny", None).resumable);
+    let call = lab.call();
+    assert_eq!(call["tools"], Value::Null);
+    assert_eq!(call["disallowedTools"], Value::Null);
 }
 
 fn events(report: &TurnReport) -> Vec<Value> {
