@@ -3,7 +3,7 @@
 //!
 //! A [`Scope`] holds small named Serde bindings, creates isolated child scopes
 //! that inherit the parent's visible bindings at creation, renders prompts
-//! deterministically, and executes fresh plan-mode sessions with typed
+//! deterministically, and executes fresh read-only sessions with typed
 //! [`schemars::JsonSchema`] outputs validated by [`crate::turn::OutputSchema`].
 //! Every owned session is closed on both success and failure.
 
@@ -19,8 +19,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::policy::Access;
 use crate::selection::{Selection, SelectionError};
-use crate::session::{MODE_PLAN, MODE_RUN, Progress, SessionError, Store};
+use crate::session::{Progress, SessionError, Store};
 use crate::turn::{CancelToken, Event, OutputSchema, TurnError};
 
 /// Default timeout used when closing each owned session after a turn.
@@ -48,10 +49,11 @@ impl Route {
         }
     }
 
-    /// Creates a read-only plan-mode route from `selection`, validating native
+    /// Creates a read-only route from `selection`, validating native
     /// constraints before any turn runs.
     pub fn plan(name: impl Into<String>, mut selection: Selection) -> Result<Self, SelectionError> {
-        selection.mode = MODE_PLAN.to_owned();
+        selection.policy.access = Access::ReadOnly;
+        selection.access_source.clear();
         selection.check_native()?;
         Ok(Self::new(name, selection))
     }
@@ -87,8 +89,8 @@ pub struct TurnCapture {
     pub transport: String,
     /// Provider-native model identifier.
     pub model: String,
-    /// Turn execution mode (for example `"plan"`).
-    pub mode: String,
+    /// Filesystem access enforced for this turn.
+    pub access: Access,
     /// Working directory supplied to the session.
     pub workdir: PathBuf,
     /// Deterministic rendered prompt passed to `run_turn_with_schema`.
@@ -413,7 +415,7 @@ pub struct Scope {
     name: String,
     store: Store,
     workdir: PathBuf,
-    mode: String,
+    access: Option<Access>,
     bindings: Vec<(String, Value)>,
     debug: Option<DebugSink>,
     turn_hook: Option<TurnHook>,
@@ -426,7 +428,7 @@ impl fmt::Debug for Scope {
         f.debug_struct("Scope")
             .field("name", &self.name)
             .field("workdir", &self.workdir)
-            .field("mode", &self.mode)
+            .field("access", &self.access)
             .field("bindings", &self.bindings)
             .field("debug", &self.debug.is_some())
             .field("has_turn_hook", &self.turn_hook.is_some())
@@ -437,13 +439,13 @@ impl fmt::Debug for Scope {
 
 impl Scope {
     /// Creates a root workflow scope backed by `store` and running turns in
-    /// `workdir`. By default, turns run in [`MODE_PLAN`].
+    /// `workdir`. By default, turns run with read-only access.
     pub fn new(store: Store, workdir: impl Into<PathBuf>) -> Self {
         Self {
             name: "root".to_owned(),
             store,
             workdir: workdir.into(),
-            mode: MODE_PLAN.to_owned(),
+            access: Some(Access::ReadOnly),
             bindings: Vec::new(),
             debug: None,
             turn_hook: None,
@@ -459,11 +461,11 @@ impl Scope {
         self
     }
 
-    /// Sets the execution mode applied to fresh sessions (defaults to
-    /// [`MODE_PLAN`]).
+    /// Overrides filesystem access for fresh sessions. Use `None` to retain
+    /// each route's access. Scopes default to read-only.
     #[must_use]
-    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
-        self.mode = mode.into();
+    pub fn with_access(mut self, access: Option<Access>) -> Self {
+        self.access = access;
         self
     }
 
@@ -522,9 +524,9 @@ impl Scope {
         &self.store
     }
 
-    /// Returns the execution mode applied to turns in this scope.
-    pub fn mode(&self) -> &str {
-        &self.mode
+    /// Returns the filesystem access override applied by this scope.
+    pub fn access(&self) -> Option<Access> {
+        self.access
     }
 
     /// Returns the visible bindings in deterministic render order.
@@ -541,7 +543,7 @@ impl Scope {
     }
 
     /// Creates a child scope inheriting a snapshot of this scope's visible
-    /// bindings, store, workdir, mode, debug sink, turn hook, cancellation
+    /// bindings, store, workdir, access, debug sink, turn hook, cancellation
     /// token, and close timeout.
     pub fn child(&self, name: impl Into<String>) -> Self {
         let segment = name.into();
@@ -556,7 +558,7 @@ impl Scope {
             name: child_name,
             store: self.store.clone(),
             workdir: self.workdir.clone(),
-            mode: self.mode.clone(),
+            access: self.access,
             bindings: self.bindings.clone(),
             debug: self.debug.clone(),
             turn_hook: self.turn_hook.clone(),
@@ -787,39 +789,16 @@ impl Scope {
         schema: Option<&OutputSchema>,
     ) -> Result<TurnOutcome, WorkflowError> {
         let mut selection = route.selection.clone();
-        if !self.mode.is_empty() {
-            selection.mode.clone_from(&self.mode);
+        if let Some(access) = self.access {
+            selection.policy.access = access;
+            selection.access_source.clear();
         }
-        if selection.mode != MODE_PLAN && selection.mode != MODE_RUN {
-            let err = WorkflowError::new(WorkflowErrorKind::Selection {
-                scope: self.name.clone(),
-                route: route.name.clone(),
-                reason: format!(
-                    "invalid workflow mode {} (choose run or plan)",
-                    crate::go_quote(&selection.mode)
-                ),
-                source: None,
-            });
-            self.trace(&format!(
-                "[workflow:{}] turn({}) error: {err}",
-                self.name, route.name
-            ));
-            return Err(err);
-        }
-        if selection.mode == MODE_PLAN && !selection.harness_args.is_empty() {
-            let err = WorkflowError::new(WorkflowErrorKind::Selection {
-                scope: self.name.clone(),
-                route: route.name.clone(),
-                reason: "--harness-args is available only in run mode".to_owned(),
-                source: None,
-            });
-            self.trace(&format!(
-                "[workflow:{}] turn({}) error: {err}",
-                self.name, route.name
-            ));
-            return Err(err);
-        }
-        if let Err(source) = selection.check_native() {
+        let workdir = route
+            .workdir
+            .as_deref()
+            .unwrap_or(self.workdir.as_path())
+            .to_path_buf();
+        if let Err(source) = selection.qualify(&workdir) {
             let reason = source.to_string();
             let err = WorkflowError::new(WorkflowErrorKind::Selection {
                 scope: self.name.clone(),
@@ -833,11 +812,6 @@ impl Scope {
             ));
             return Err(err);
         }
-        let workdir = route
-            .workdir
-            .as_deref()
-            .unwrap_or(self.workdir.as_path())
-            .to_path_buf();
         let prompt = self.render_prompt(instruction);
         let schema_source = schema.map(|s| s.source().to_owned());
 
@@ -880,7 +854,7 @@ impl Scope {
             provider: selection.provider,
             transport: selection.transport,
             model: selection.model,
-            mode: selection.mode,
+            access: selection.policy.access,
             workdir,
             prompt,
             schema: schema_source,
@@ -935,7 +909,7 @@ struct CaptureBase {
     provider: String,
     transport: String,
     model: String,
-    mode: String,
+    access: Access,
     workdir: PathBuf,
     prompt: String,
     schema: Option<String>,
@@ -952,7 +926,7 @@ impl CaptureBase {
             provider: self.provider,
             transport: self.transport,
             model: self.model,
-            mode: self.mode,
+            access: self.access,
             workdir: self.workdir,
             prompt: self.prompt,
             schema: self.schema,
