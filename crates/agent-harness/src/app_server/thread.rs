@@ -134,7 +134,8 @@ pub(crate) fn resubscribe(
     resume(live, id, params, deadline, cancel).map_err(|e| e.to_string())
 }
 
-/// `thread/resume` leaves the thread's permissions to Codex.
+/// `thread/resume` without access settings, which leave the thread's
+/// permissions to Codex.
 pub(crate) fn resume_params(id: &str, workdir: &str) -> Map<String, Value> {
     let mut params = Map::new();
     params.insert("threadId".into(), id.into());

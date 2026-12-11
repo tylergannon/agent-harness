@@ -38,8 +38,8 @@ const MAX_TURN_TIME: Duration = Duration::from_secs(300);
 #[derive(Debug)]
 pub(crate) struct Pi {
     router: Router,
-    /// The access that selects a new session's tools. A resumed session
-    /// keeps the tools its transcript declares.
+    /// The access that selects this turn's tools. A resumed session
+    /// without it keeps the tools its transcript declares.
     access: Option<Access>,
     filter: ToolFilter,
 }
@@ -152,15 +152,16 @@ impl Pi {
         })
     }
 
-    /// A new session's tools: the configured registry, or Pi's default,
-    /// narrowed to the access and then the role's filter. Once the
-    /// transcript holds a conversation, Pi keeps the tools it declares.
+    /// A new session's tools, or a continuation's under explicit access: the
+    /// configured registry, or Pi's default, narrowed to the access and then
+    /// the role's filter. Otherwise, once the transcript holds a
+    /// conversation, Pi keeps the tools it declares.
     fn tools(
         &self,
         settings: &compaction::Settings,
         context: &history::Projection,
     ) -> Vec<&'static str> {
-        if context.messages().next().is_some() {
+        if self.access.is_none() && context.messages().next().is_some() {
             let declared = pi_agent::transcript::declared_tools(context.messages());
             return tools::known_names(declared.iter().map(|tool| tool.name.as_str()));
         }

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent_harness::selection::Request;
+use agent_harness::selection::{Access, Request};
 use agent_harness::session::{OpenSession, Progress, ResumeRequest, SessionErrorKind, Store};
 use agent_harness::turn::{CancelToken, Event, TurnError, channel_observer};
 use serde_json::{Value, json};
@@ -159,6 +159,68 @@ fn end(wire: &mut TcpStream, reason: &str) {
     wire.write_all(b"data: [DONE]\n\n").expect("SSE done");
 }
 
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Runs one continuation of `id` and returns the tool names it offered.
+/// With `write`, the model first writes that file.
+fn continue_with(
+    lab: &Lab,
+    id: &str,
+    fork: bool,
+    access: Option<Access>,
+    write: Option<&str>,
+) -> (String, Vec<String>) {
+    let req = ResumeRequest {
+        access,
+        ..ResumeRequest::default()
+    };
+    let session = if fork {
+        lab.store.fork(id, &req)
+    } else {
+        lab.store.resume(id, &req)
+    }
+    .expect("continuation")
+    .with_deadline(Instant::now() + WAIT);
+    let child = session.id().to_owned();
+    let names = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            start_stream(&mut wire);
+            if let Some(path) = write {
+                let call = tool(
+                    0,
+                    "write1",
+                    "write",
+                    json!({"path":path,"content":"written"}),
+                );
+                delta(&mut wire, json!({"tool_calls":[call]}));
+                end(&mut wire, "tool_calls");
+                drop(wire);
+                let (mut next, _) = request(&lab.router);
+                start_stream(&mut next);
+                wire = next;
+            }
+            delta(&mut wire, json!({"content":"done"}));
+            end(&mut wire, "stop");
+            tool_names(&body)
+        });
+        let report = session.run_turn("continue", None, &mut |_| Ok(()), &CancelToken::new());
+        report.result.expect("continued Pi turn");
+        peer.join().expect("continuation router")
+    });
+    (child, names)
+}
+
 fn tool(index: usize, id: &str, name: &str, args: Value) -> Value {
     json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
 }
@@ -285,6 +347,8 @@ fn plan_resume_close() {
             let (mut wire, body) = request(&lab.router);
             assert!(body["messages"].to_string().contains("beta"));
             assert!(body["messages"].to_string().contains("inspect first"));
+            // A plain resume keeps the tools the transcript declares.
+            assert_eq!(tool_names(&body), ["read", "grep", "find", "ls"]);
             start_stream(&mut wire);
             delta(&mut wire, json!({"content":"retained"}));
             end(&mut wire, "stop");
@@ -300,6 +364,51 @@ fn plan_resume_close() {
     let after = native_checkpoint(&lab.store.session_dir(&id));
     assert_eq!(before["NativeID"], after["NativeID"]);
     assert_ne!(after["NativeID"], after["ID"]);
+    // Explicit access on a continuation selects that turn's tools from the
+    // configured registry; a plain continuation then follows the transcript.
+    // Pi appends newly declared tools, so compare the sets.
+    let set = |names: Vec<String>| names.into_iter().collect::<std::collections::BTreeSet<_>>();
+    let configured = set(["read", "bash", "edit", "write", "grep", "find", "ls"]
+        .map(Into::into)
+        .into());
+    let read_only = set(["read", "grep", "find", "ls"].map(Into::into).into());
+    let full = continue_with(&lab, &id, false, Some(Access::Full), Some("full.txt"));
+    assert_eq!(set(full.1), configured);
+    assert_eq!(
+        fs::read_to_string(lab.work().join("full.txt")).expect("full write"),
+        "written"
+    );
+    assert_eq!(
+        set(continue_with(&lab, &id, false, None, None).1),
+        configured
+    );
+    let (branch, names) = continue_with(&lab, &id, true, Some(Access::ReadOnly), None);
+    assert_ne!(branch, id);
+    assert_eq!(set(names), read_only);
+    assert_eq!(
+        set(continue_with(&lab, &branch, false, None, None).1),
+        read_only
+    );
+    assert_eq!(
+        set(continue_with(&lab, &id, false, None, None).1),
+        configured
+    );
+    for session in [&id, &branch] {
+        let record = fs::read_to_string(lab.store.session_dir(session).join("session.json"))
+            .expect("record");
+        assert!(!record.contains("Access"), "{record}");
+    }
+    let workspace = lab.store.resume(
+        &id,
+        &ResumeRequest {
+            access: Some(Access::Workspace),
+            ..ResumeRequest::default()
+        },
+    );
+    assert_eq!(
+        workspace.expect_err("unsupported").to_string(),
+        "pi cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only"
+    );
     let close = lab.store.close(&id, WAIT).expect("local Pi close");
     assert!(!close.release_unconfirmed);
 }

@@ -268,10 +268,35 @@ fn fresh_resume_schema_and_close() {
     assert!(finish.is_some(), "the result settles the schema finish");
     assert_eq!(lab.native(&id)["ConversationID"], conversation);
 
+    // Explicit full access on a resume sends Antigravity's native settings
+    // with that conversation turn only; nothing is saved.
+    let full = lab.run(&["--resume", &id, "--access", "full", "again"]);
+    assert!(full.status.success(), "{}", stderr(&full));
+    let call = &lab.calls()[2];
+    assert_eq!(call["conversation"], conversation);
+    let args = argv(call);
+    assert!(!args.contains(&"--new-project".to_owned()));
+    assert!(args.contains(&"--settings".to_owned()));
+    assert!(args.contains(&"--dangerously-skip-permissions".to_owned()));
+    assert!(lab.session(&id).get("Access").is_none());
+    // Unsupported access and the native fork limitation are reported
+    // before dispatch.
+    let read_only = lab.run(&["--resume", &id, "--access", "read-only", "x"]);
+    assert_eq!(
+        stderr(&read_only),
+        "agent: agy cannot honor access \"read-only\": its native modes do not enforce read-only; choose full\n"
+    );
+    let fork = lab.run(&["--fork", &id, "--access", "full", "x"]);
+    assert_eq!(
+        stderr(&fork),
+        "agent: agy: fork is unavailable in print mode\n"
+    );
+    assert_eq!(lab.calls().len(), 3);
+
     let close = lab.run(&["--close", &id]);
     assert!(close.status.success(), "{}", stderr(&close));
     assert_eq!(lab.session(&id)["Closed"], true);
-    assert_eq!(lab.calls().len(), 2, "close makes no native call");
+    assert_eq!(lab.calls().len(), 3, "close makes no native call");
 }
 
 #[test]

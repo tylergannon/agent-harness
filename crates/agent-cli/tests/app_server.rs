@@ -189,7 +189,7 @@ fn full_access_structured_fork_and_close_across_processes() {
 }
 
 #[test]
-fn workspace_access_opens_the_native_sandbox_and_resume_leaves_it_to_codex() {
+fn workspace_access_opens_the_native_sandbox_and_only_explicit_access_overrides_it() {
     let lab = Lab::new();
     let out = lab.run(&[
         "--provider",
@@ -218,6 +218,37 @@ fn workspace_access_opens_the_native_sandbox_and_resume_leaves_it_to_codex() {
             .get("Access")
             .is_none()
     );
+
+    // Explicit access on a resume or fork sends the native settings with
+    // that invocation's thread call only; the next plain resume sends none.
+    let last = |method: &str| lab.calls(method).last().cloned().expect(method);
+    ok(&lab.run(&["--resume", &id, "--access", "read-only", "z"]));
+    let resume = last("thread/resume");
+    assert_eq!(resume["sandbox"], "read-only");
+    assert_eq!(resume["approvalPolicy"], "never");
+    let out = lab.run(&["--fork", &id, "--access", "full", "branch"]);
+    ok(&out);
+    let fork = session_id(&stderr(&out));
+    let forked = last("thread/fork");
+    assert_eq!(forked["sandbox"], "danger-full-access");
+    assert_eq!(forked["approvalPolicy"], "never");
+    assert_eq!(last("thread/resume")["sandbox"], "danger-full-access");
+    let resumes = lab.calls("thread/resume").len();
+    ok(&lab.run(&["--resume", &fork, "again"]));
+    let calls = lab.calls("thread/resume");
+    assert_eq!(calls.len(), resumes + 1);
+    let resume = calls.last().expect("plain resume");
+    assert!(resume.get("sandbox").is_none() && resume.get("approvalPolicy").is_none());
+    for turn in lab.calls("turn/start") {
+        assert!(turn.get("sandboxPolicy").is_none(), "{turn}");
+    }
+    for session in [&id, &fork] {
+        assert!(
+            read_json(&lab.session_dir(session).join("session.json"))
+                .get("Access")
+                .is_none()
+        );
+    }
 }
 
 #[test]

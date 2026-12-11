@@ -9,10 +9,11 @@
 //! the group while it owns the unreaped leader. Output drains are bounded,
 //! and a pipe still held open after that bound leaves release unconfirmed.
 //!
-//! Full access opens the conversation with a session-only `--settings`
-//! object and `--dangerously-skip-permissions`; native arguments also go
-//! only with `--new-project`. Resumed invocations send neither, so
-//! Antigravity keeps the conversation's permissions itself.
+//! Full access sends a session-only `--settings` object and
+//! `--dangerously-skip-permissions` with the invocation it was given for;
+//! native arguments go only with `--new-project`. A resume without access
+//! sends neither, so Antigravity keeps the conversation's permissions
+//! itself.
 //!
 //! Steering interrupts the active invocation and resumes the same native
 //! conversation with the queued message before the turn returns. It is
@@ -78,7 +79,7 @@ pub(crate) struct Checkpoint {
 #[derive(Debug)]
 pub(crate) struct Agy {
     config: AgyConfig,
-    /// The access that opens the native conversation. Continuation leaves
+    /// The access for this invocation. A continuation without it leaves
     /// permissions to Antigravity.
     access: Option<Access>,
     extra_args: Vec<String>,
@@ -156,9 +157,9 @@ impl Agy {
         })
     }
 
-    /// One invocation's command line in Go's order. Access settings and
-    /// native arguments go only with `--new-project`; a resumed
-    /// conversation keeps whatever Antigravity holds for it.
+    /// One invocation's command line in Go's order. Native arguments go
+    /// only with `--new-project`; access settings go wherever access was
+    /// given, and otherwise the conversation keeps what Antigravity holds.
     fn command(&self, inv: &Invocation<'_>) -> Command {
         use std::os::unix::process::CommandExt;
         let s = inv.checkpoint;
@@ -196,10 +197,10 @@ impl Agy {
             cmd.args(["--json-schema", schema]);
         }
         cmd.args(["--print-timeout", &print_timeout(inv.deadline)]);
+        if let Some(settings) = self.settings() {
+            cmd.args(["--settings", &settings, "--dangerously-skip-permissions"]);
+        }
         if opening {
-            if let Some(settings) = self.settings() {
-                cmd.args(["--settings", &settings, "--dangerously-skip-permissions"]);
-            }
             cmd.args(&self.extra_args);
         }
         cmd
@@ -325,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn opens_with_access_and_leaves_continuation_to_agy() {
+    fn access_goes_with_any_invocation_and_native_args_only_with_opening() {
         let full = agy(Access::Full, &["--log-file=x"]).expect("full");
         assert_eq!(
             full.settings().as_deref(),
@@ -351,12 +352,24 @@ mod tests {
         assert!(opening.contains(&"--log-file=x".into()));
         saved.conversation_id = "55e84b96-f5fc-44b7-9f42-3f5157e49d31".into();
         let resumed = args(&saved);
-        for omitted in [
-            "--settings",
-            "--dangerously-skip-permissions",
-            "--log-file=x",
-        ] {
-            assert!(!resumed.contains(&omitted.into()), "{omitted}: {resumed:?}");
+        assert!(resumed.contains(&"--settings".into()), "{resumed:?}");
+        assert!(resumed.contains(&"--dangerously-skip-permissions".into()));
+        assert!(!resumed.contains(&"--log-file=x".into()), "{resumed:?}");
+        // Without access, a resume leaves permissions to Antigravity.
+        let plain = Agy::new(AgyConfig::default(), None, &[], &ToolFilter::default())
+            .expect("plain")
+            .command(&Invocation {
+                checkpoint: &saved,
+                prompt: "p",
+                schema: None,
+                deadline: None,
+            });
+        let plain: Vec<String> = plain
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for omitted in ["--settings", "--dangerously-skip-permissions"] {
+            assert!(!plain.contains(&omitted.into()), "{omitted}: {plain:?}");
         }
     }
 

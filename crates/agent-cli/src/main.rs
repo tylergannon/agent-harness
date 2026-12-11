@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_harness::config::{self, HomeError};
-use agent_harness::selection::{self, Request};
+use agent_harness::selection::{self, Access, Request};
 use agent_harness::turn::OutputSchema;
 use agent_harness::{Error, go_quote};
 
@@ -115,6 +115,20 @@ fn request(opt: &Options) -> Request {
         access: given("access", &opt.access),
         harness_args: given("harness-args", &opt.harness_args),
     }
+}
+
+/// The access given for one continuation, if any. It is sent for that
+/// invocation only and never saved, so omitting it sends no override.
+fn continuation_access(opt: &Options) -> Result<Option<Access>, String> {
+    if !opt.is_set("access") {
+        return Ok(None);
+    }
+    Access::parse(&opt.access).map(Some).ok_or_else(|| {
+        format!(
+            "invalid --access {} (choose full, workspace or read-only)",
+            go_quote(&opt.access)
+        )
+    })
 }
 
 fn caller(env: &Env) -> &'static str {
@@ -260,12 +274,7 @@ fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
         return Err(format!("invalid session ID {}", go_quote(id)));
     }
     if !fresh {
-        if opt.is_set("access") {
-            return Err(
-                "--access applies to new sessions; resume leaves permissions to the provider"
-                    .to_owned(),
-            );
-        }
+        continuation_access(opt)?;
         if opt.is_set("harness-args") {
             return Err(
                 "--harness-args applies to new sessions; resume leaves native options to the provider"

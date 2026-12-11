@@ -34,7 +34,7 @@ New sessions run with `full` access and the harness's configured tools. `--acces
 }
 ```
 
-`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. Access, the filter and `--harness-args` apply when the native session starts. Resume and fork send no permission or tool overrides, so the provider keeps whatever its own session holds.
+`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. The role filter and `--harness-args` apply when the native session starts. On `--resume` or `--fork`, an explicit `--access` applies natively to that invocation only and is not saved; without it, the wrapper sends no permission override and loads no default, so the provider keeps whatever its own session holds. A resumed Pi session uses the tools its transcript declares unless `--access` is given, which selects that turn's tools from the configured registry. Antigravity has no headless fork, and Codex exec forks are not supported.
 
 | Route | Access | Role tool filter |
 | --- | --- | --- |
