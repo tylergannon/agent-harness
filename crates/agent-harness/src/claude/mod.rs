@@ -91,8 +91,7 @@ impl std::fmt::Debug for ClaudeAuth {
 #[derive(Debug)]
 pub(crate) struct Claude {
     pub(super) config: ClaudeConfig,
-    /// The permission mode that opens the native session, if access was
-    /// selected.
+    /// The permission mode for this invocation, if access was given.
     permission: Option<&'static str>,
     tools: ToolFilter,
     args: Vec<String>,
@@ -114,10 +113,10 @@ pub(crate) struct Checkpoint {
 }
 
 impl Claude {
-    /// The adapter for a session opened with `access`, the role's filter
-    /// and native arguments. They apply only to the invocation that opens
-    /// the native session; resume and fork leave permissions and tools to
-    /// Claude.
+    /// The adapter for `access`, the role's filter and native arguments.
+    /// The filter and native arguments apply only to the invocation that
+    /// opens the native session. Access applies to any invocation it is
+    /// given for; resume and fork without it leave permissions to Claude.
     pub(crate) fn new(
         config: ClaudeConfig,
         access: Option<Access>,
@@ -209,10 +208,10 @@ impl Claude {
         if !self.config.user_configuration {
             cmd.args(["--strict-mcp-config", "--setting-sources=project,local"]);
         }
-        // The opening invocation alone carries the selected access, filter
-        // and native arguments.
+        // Access goes with any invocation it was given for. The opening
+        // invocation alone carries the filter and native arguments.
         let opening = s.fresh && s.parent.is_empty();
-        if let Some(permission) = self.permission.filter(|_| opening) {
+        if let Some(permission) = self.permission {
             cmd.args(["--permission-mode", permission]);
             if permission == "bypassPermissions" {
                 cmd.arg("--dangerously-skip-permissions");
@@ -402,23 +401,39 @@ mod tests {
     }
 
     #[test]
-    fn continuation_leaves_permissions_and_tools_to_claude() {
+    fn continuation_sends_only_explicit_access() {
         let allow = ToolFilter {
             allow: Some(vec!["Read".into()]),
             deny: None,
         };
         let claude = Claude::new(ClaudeConfig::default(), Some(Access::ReadOnly), &allow, &[])
             .expect("claude");
+        let plain = Claude::new(ClaudeConfig::default(), None, &ToolFilter::default(), &[])
+            .expect("claude");
         let mut s = claude
             .create("sonnet", "", Path::new("/w"), String::new())
             .expect("checkpoint");
         s.fresh = false;
-        let resumed = strings(&claude.command(&s, None));
-        let forked = claude
+        let fork = claude
             .create("sonnet", "", Path::new("/w"), s.id.clone())
             .expect("fork");
-        let forked = strings(&claude.command(&forked, None));
-        for args in [&resumed, &forked] {
+        // Explicit access reaches a resume and a fork; the filter does not.
+        for args in [
+            strings(&claude.command(&s, None)),
+            strings(&claude.command(&fork, None)),
+        ] {
+            assert_eq!(after(&args, "--permission-mode"), Some("plan"));
+            assert!(!args.contains(&"--tools".to_owned()), "{args:?}");
+            assert!(
+                !args.contains(&"--strict-mcp-config".to_owned()),
+                "{args:?}"
+            );
+        }
+        // Without access, continuation leaves permissions to Claude.
+        for args in [
+            strings(&plain.command(&s, None)),
+            strings(&plain.command(&fork, None)),
+        ] {
             for owned in [
                 "--permission-mode",
                 "--dangerously-skip-permissions",
@@ -429,6 +444,7 @@ mod tests {
                 assert!(!args.contains(&owned.to_owned()), "{owned}: {args:?}");
             }
         }
+        let resumed = strings(&plain.command(&s, None));
         assert!(resumed.ends_with(&["--resume".into(), s.id.clone()]));
     }
 }

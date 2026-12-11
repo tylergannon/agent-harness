@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use crate::selection::Access;
 use crate::turn::{CancelToken, TurnError};
@@ -79,13 +79,19 @@ impl Default for AppServerConfig {
     }
 }
 
-/// The sandbox that opens a thread for an access.
-fn sandbox(access: Access) -> &'static str {
-    match access {
+/// Adds the native approval and sandbox settings for `access`, if given,
+/// to `thread/start`, `thread/resume` or `thread/fork` parameters.
+fn insert_access(params: &mut Map<String, Value>, access: Option<Access>) {
+    let Some(access) = access else {
+        return;
+    };
+    let sandbox = match access {
         Access::ReadOnly => "read-only",
         Access::Workspace => "workspace-write",
         Access::Full => "danger-full-access",
-    }
+    };
+    params.insert("approvalPolicy".into(), "never".into());
+    params.insert("sandbox".into(), sandbox.into());
 }
 
 /// The native checkpoint, Go's `savedSession`, with two optional fields Go
@@ -300,8 +306,8 @@ pub(crate) struct AppServer {
     client: Arc<Client>,
     /// Keeps the shared connection while this open handle lives.
     _scope: Lease,
-    /// The access that opens a new thread. Resumed and forked threads keep
-    /// whatever Codex holds for them.
+    /// The access for this invocation's thread. Resumed and forked threads
+    /// without it keep whatever Codex holds for them.
     access: Option<Access>,
 }
 
@@ -379,6 +385,7 @@ impl AppServer {
         params.insert("threadId".into(), parent.id.clone().into());
         params.insert("cwd".into(), parent.workdir.clone().into());
         params.insert("experimentalRawEvents".into(), true.into());
+        insert_access(&mut params, self.access);
         let reply = thread::call_thread(&live, "thread/fork", params, deadline, &cancel)?;
         let id = thread::thread_id(&reply).map_err(ThreadError::Uncertain)?;
         if id == parent.id {

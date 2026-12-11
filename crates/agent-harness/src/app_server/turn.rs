@@ -983,7 +983,7 @@ pub(crate) fn run(
 }
 
 /// Starts a fresh thread with the opening access and checkpoints it, or
-/// subscribes to a retained one as Codex holds it.
+/// subscribes to a retained one with any access given for this invocation.
 fn attach(
     app: &AppServer,
     live: &Live,
@@ -996,7 +996,8 @@ fn attach(
         AppServer::same_scope(saved, live).map_err(failed)?;
         // Route before notifications can be consumed.
         live.conn.register(&saved.id).map_err(failed)?;
-        let params = resume_params(&saved.id, &saved.workdir);
+        let mut params = resume_params(&saved.id, &saved.workdir);
+        super::insert_access(&mut params, app.access);
         // No prompt has been submitted. Release the local route if
         // resuming the retained thread failed.
         let resume = thread::resume(live, &saved.id, params, deadline, t.cancel);
@@ -1016,10 +1017,7 @@ fn attach(
     let mut params = Map::new();
     params.insert("model".into(), t.model.into());
     params.insert("cwd".into(), t.workdir.into());
-    if let Some(access) = app.access {
-        params.insert("approvalPolicy".into(), "never".into());
-        params.insert("sandbox".into(), super::sandbox(access).into());
-    }
+    super::insert_access(&mut params, app.access);
     params.insert("serviceName".into(), "agent-harness".into());
     params.insert("experimentalRawEvents".into(), true.into());
     let uncertain = |reason| TurnError::DeliveryUncertain {

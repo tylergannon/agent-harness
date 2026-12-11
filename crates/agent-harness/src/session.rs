@@ -2,7 +2,7 @@
 //! checkpoint order.
 //!
 //! ```text
-//! ROOT/sessions/SESSION/session.json   selection, access, pending run
+//! ROOT/sessions/SESSION/session.json   selection, pending run
 //! ROOT/sessions/SESSION/native.json    native thread identity
 //! ROOT/sessions/SESSION/owner.lock     exclusive owner (flock)
 //! ROOT/runs/RUN/run.json               prompt, outcome, uncertainty
@@ -200,8 +200,9 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
-/// Overrides given when continuing a session. Each must agree with the
-/// retained selection.
+/// Overrides given when continuing a session. Provider, model, effort and
+/// workdir must agree with the retained selection. Access applies to this
+/// invocation only and is never saved.
 #[derive(Debug, Clone, Default)]
 pub struct ResumeRequest {
     /// A provider that must match the saved one.
@@ -212,6 +213,10 @@ pub struct ResumeRequest {
     pub effort: Option<String>,
     /// A workspace that must resolve to the saved one.
     pub workdir: Option<PathBuf>,
+    /// Access for this continuation, sent with the provider's native
+    /// controls. `None` sends no permission override, so the provider keeps
+    /// its own session state.
+    pub access: Option<Access>,
 }
 
 /// Progress reported during a turn.
@@ -317,17 +322,19 @@ impl Store {
     }
 
     /// The adapter for `record`. Only a start passes its `opening`
-    /// selection; continuations leave permissions and tools to the provider.
+    /// selection; a continuation passes only the access given for that
+    /// invocation, if any, and leaves the rest to the provider.
     fn adapter(
         &self,
         record: &SessionRecord,
         opening: Option<&Selection>,
+        access: Option<Access>,
     ) -> Result<Adapter, SessionError> {
         let Opening {
             access,
             tools,
             harness_args,
-        } = Opening::of(opening);
+        } = Opening::of(opening, access);
         let transport = if record.transport.is_empty() {
             record.provider.as_str()
         } else {
@@ -341,7 +348,7 @@ impl Store {
                 .transpose()
                 .map_err(|e| SessionError::new(SessionErrorKind::Invalid, e.to_string()))?
                 .unwrap_or_else(Router::diffusion);
-            return pi_adapter(record, router, opening).map(Adapter::Pi);
+            return pi_adapter(record, router, opening, access).map(Adapter::Pi);
         }
         if transport == "claude" {
             if record.provider != "claude" {
@@ -471,7 +478,7 @@ impl Store {
             closed: false,
             release_unconfirmed: false,
         };
-        let adapter = self.adapter(&record, Some(selection))?;
+        let adapter = self.adapter(&record, Some(selection), None)?;
         let dir = self.session_dir(&id);
         durable::create_private_dir_all(&self.root.join("sessions")).map_err(SessionError::io)?;
         durable::create_private_dir(&dir).map_err(SessionError::io)?;
@@ -582,10 +589,10 @@ impl Store {
                 ));
             }
             let retained = pi::Retained::load(&dir, &record)?;
-            let adapter = pi_adapter(&record, retained.checkpoint.router(), None)?;
+            let adapter = pi_adapter(&record, retained.checkpoint.router(), None, req.access)?;
             (Adapter::Pi(adapter), Native::Pi(Box::new(retained)))
         } else {
-            let adapter = self.adapter(&record, None)?;
+            let adapter = self.adapter(&record, None, req.access)?;
             let native = adapter.load_native(&dir, &record)?.ok_or_else(|| {
                 SessionError::new(
                     SessionErrorKind::Invalid,
@@ -609,6 +616,8 @@ impl Store {
     /// Creates a branch from a confirmed retained conversation. A Claude
     /// fork is dispatched on the branch's first turn. A Codex app-server
     /// thread is forked natively at once with an independent identity.
+    /// Explicit access applies to the branch's first turn, including a
+    /// native app-server fork; it is not saved for later turns.
     pub fn fork(&self, id: &str, req: &ResumeRequest) -> Result<OpenSession, SessionError> {
         let parent = self.resume(id, req)?;
         if let (Adapter::Pi(_), Some(Native::Pi(saved))) = (&parent.adapter, &parent.native) {
@@ -779,7 +788,7 @@ impl Store {
         let (adapter, native) = if pi {
             (None, None)
         } else {
-            let adapter = self.adapter(&record, None)?;
+            let adapter = self.adapter(&record, None, None)?;
             let native = adapter.load_native(&dir, &record)?;
             (Some(adapter), native)
         };
@@ -942,7 +951,8 @@ impl Adapter {
     }
 }
 
-/// The selection settings that apply only when a native session opens.
+/// The settings an invocation sends: a start's whole selection, or only a
+/// continuation's explicit access.
 struct Opening<'a> {
     access: Option<Access>,
     tools: &'a ToolFilter,
@@ -950,14 +960,14 @@ struct Opening<'a> {
 }
 
 impl<'a> Opening<'a> {
-    fn of(selection: Option<&'a Selection>) -> Self {
+    fn of(selection: Option<&'a Selection>, access: Option<Access>) -> Self {
         static NONE: ToolFilter = ToolFilter {
             allow: None,
             deny: None,
         };
         selection.map_or(
             Self {
-                access: None,
+                access,
                 tools: &NONE,
                 harness_args: &[],
             },
@@ -974,12 +984,13 @@ fn pi_adapter(
     record: &SessionRecord,
     router: Router,
     opening: Option<&Selection>,
+    access: Option<Access>,
 ) -> Result<Pi, SessionError> {
     let Opening {
         access,
         tools,
         harness_args,
-    } = Opening::of(opening);
+    } = Opening::of(opening, access);
     if !is_pi_record(record) || !harness_args.is_empty() || !record.effort.is_empty() {
         return Err(SessionError::new(
             SessionErrorKind::Conflict,

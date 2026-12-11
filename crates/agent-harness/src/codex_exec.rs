@@ -110,9 +110,9 @@ pub struct TurnInput<'a> {
     pub schema: Option<&'a str>,
 }
 
-/// The direct Codex adapter. Access and native arguments apply only to the
-/// invocation that opens the native thread; a resume leaves permissions to
-/// Codex.
+/// The direct Codex adapter. Native arguments apply only to the invocation
+/// that opens the native thread. Access applies to any invocation it is
+/// given for; a resume without it leaves permissions to Codex.
 #[derive(Debug, Clone)]
 pub struct CodexExec {
     access: Option<Access>,
@@ -176,7 +176,7 @@ impl CodexExec {
         }
         args.push(s.workdir.clone().into_os_string());
         let mut rest = Vec::new();
-        let sandbox = self.access.filter(|_| opening).map(|access| match access {
+        let sandbox = self.access.map(|access| match access {
             Access::Full => "danger-full-access",
             Access::Workspace => "workspace-write",
             Access::ReadOnly => "read-only",
@@ -794,10 +794,34 @@ mod tests {
                     .any(|a| a == "--disable" || a == "--ignore-user-config")
             );
         }
-        // A resume leaves permissions and the opening arguments to Codex.
+        // A resume with access sends its sandbox but not the opening
+        // arguments; a resume without access leaves permissions to Codex.
         s.native_id = "01a25d32-e778-7f43-a411-59f248a668be".into();
         assert_eq!(
             strings(a.command_args(&s, None)),
+            [
+                "exec",
+                "--skip-git-repo-check",
+                "-C",
+                "/w",
+                "--sandbox",
+                "danger-full-access",
+                "--json",
+                "--model",
+                "m",
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "model_reasoning_effort=\"low\"",
+                "resume",
+                "--",
+                "01a25d32-e778-7f43-a411-59f248a668be",
+                "-"
+            ]
+        );
+        let plain = CodexExec::new(None, vec![], CodexConfig::default()).expect("new");
+        assert_eq!(
+            strings(plain.command_args(&s, None)),
             [
                 "exec",
                 "--skip-git-repo-check",

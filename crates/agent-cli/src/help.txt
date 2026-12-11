@@ -4,7 +4,8 @@ the next invocation. Pass one quoted prompt when starting or resuming.
   agent --create-config
   agent --explain [--provider PROVIDER | --model MODEL | --role ROLE]
   agent [--provider PROVIDER] [--model MODEL | --role ROLE] [flags] PROMPT
-  agent --resume SESSION [flags] PROMPT
+  agent --resume SESSION [--access LEVEL] [flags] PROMPT
+  agent --fork SESSION [--access LEVEL] [flags] PROMPT
   agent --close SESSION [--state-dir DIR] [--timeout DURATION]
 
 Set up defaults once with --create-config, or start with --model sonnet.
@@ -19,8 +20,9 @@ A route that cannot honor the access or a role's tool filter says so before
 any session starts.
 Select codex for direct execution or codex-app-server for the shared daemon.
 Resume with --resume SESSION and a new prompt. The recorded provider, model,
-working directory, and effort carry over. Access and a role's tool filter
-apply when a session starts; on resume the provider keeps its own
+working directory, and effort carry over. A role's tool filter applies when
+a session starts. On --resume or --fork, --access applies to that
+invocation only and is not saved; without it, the provider keeps its own
 permissions and tools.
 Close with --close SESSION and no prompt. Run records remain on disk.
 
@@ -42,11 +44,12 @@ Examples:
   agent --provider codex --model luna --workdir ./project --access read-only 'Find the entry point.'
   agent --role reviewer 'Review my changes.'
   agent --resume SESSION_ID 'Apply the fix.'
+  agent --resume SESSION_ID --access full 'Now apply the fix.'
   agent --resume SESSION_ID --output-schema '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}' 'Summarize the result.'
   agent --close SESSION_ID
 
 Flags:
-      --access string          Filesystem access for a new session (full, workspace, or read-only)
+      --access string          Filesystem access for a new session, or for this resume or fork only (full, workspace, or read-only)
       --api-key-env string     Environment variable for a Pi router credential
       --close string           Release an idle session by ID and retain its history
       --create-config          Create ~/.agent/config.json with editable defaults

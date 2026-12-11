@@ -179,17 +179,22 @@ fn fresh_turn_checkpoints_identity_then_turn_and_projects_the_answer() {
 }
 
 #[test]
-fn resume_leaves_permissions_to_codex() {
+fn resume_sends_only_explicit_access() {
     let lab = Lab::new(false);
     let client = lab.client();
     let opener = AppServer::new(Arc::clone(&client), Some(Access::ReadOnly));
     let mut native = None;
     output(&simple(&opener, &mut native, &lab.workdir(), "one"));
     assert_eq!(lab.fake.calls("thread/start")[0]["sandbox"], "read-only");
-    let later = AppServer::new(Arc::clone(&client), Some(Access::ReadOnly));
+    let full = AppServer::new(Arc::clone(&client), Some(Access::Full));
     AppServer::validate(native.as_ref().expect("cp")).expect("identity");
-    output(&simple(&later, &mut native, &lab.workdir(), "two"));
+    output(&simple(&full, &mut native, &lab.workdir(), "two"));
     let resume = &lab.fake.calls("thread/resume")[0];
+    assert_eq!(resume["sandbox"], "danger-full-access");
+    assert_eq!(resume["approvalPolicy"], "never");
+    let later = AppServer::new(Arc::clone(&client), None);
+    output(&simple(&later, &mut native, &lab.workdir(), "three"));
+    let resume = &lab.fake.calls("thread/resume")[1];
     for key in ["sandbox", "approvalPolicy", "config"] {
         assert!(resume.get(key).is_none(), "{key}: {resume}");
     }

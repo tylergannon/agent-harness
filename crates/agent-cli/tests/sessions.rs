@@ -266,10 +266,27 @@ fn fresh_resume_access_and_close() {
     );
     assert!(!lab.calls()[3].contains("--sandbox"), "{}", lab.calls()[3]);
     assert!(!lab.control("prompts").contains("Plan mode:"));
-    let out = lab.run(&["--resume", &read_only, "--access", "full", "x"]);
+    // Explicit access on a resume applies natively to that invocation only.
+    // The next plain resume sends no override, and nothing is saved.
+    let out = lab.run(&["--resume", &read_only, "--access", "full", "fifth"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = lab.run(&["--resume", &read_only, "sixth"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let calls = lab.calls();
+    assert!(
+        calls[4].contains("--sandbox danger-full-access")
+            && calls[4].contains("-c approval_policy=never")
+            && calls[4].contains(" resume -- "),
+        "{}",
+        calls[4]
+    );
+    assert!(!calls[5].contains("--sandbox"), "{}", calls[5]);
+    assert!(!calls[5].contains("approval_policy"), "{}", calls[5]);
+    assert!(lab.session(&read_only).get("Access").is_none());
+    let out = lab.run(&["--resume", &read_only, "--access", "plan", "x"]);
     assert_eq!(
         stderr(&out),
-        "agent: --access applies to new sessions; resume leaves permissions to the provider\n"
+        "agent: invalid --access \"plan\" (choose full, workspace or read-only)\n"
     );
 
     // Selection conflicts are rejected without a native call.
@@ -278,16 +295,16 @@ fn fresh_resume_access_and_close() {
         stderr(&out),
         "agent: selection conflicts with the saved provider, model or effort\n"
     );
-    assert_eq!(lab.calls().len(), 4);
+    assert_eq!(lab.calls().len(), 6);
 
     let out = lab.run(&["--close", &id]);
     assert_eq!(stderr(&out), format!("Closed session {id}\n"));
-    assert!(lab.calls()[4].starts_with(&format!("archive {native_id}")));
+    assert!(lab.calls()[6].starts_with(&format!("archive {native_id}")));
     let out = lab.run(&["--close", &id]);
     assert!(out.status.success(), "close is idempotent");
     assert_eq!(
         lab.calls().len(),
-        5,
+        7,
         "a closed session is not archived again"
     );
     let out = lab.run(&["--resume", &id, "again"]);
@@ -298,7 +315,10 @@ fn fresh_resume_access_and_close() {
     // Each turn's native process holds the lease; archiving runs under the
     // closing owner's lock instead.
     let leases: Vec<String> = lab.control("lease").lines().map(str::to_owned).collect();
-    assert_eq!(leases, ["held", "held", "held", "held", "absent"]);
+    assert_eq!(
+        leases,
+        ["held", "held", "held", "held", "held", "held", "absent"]
+    );
     lab.assert_no_leak();
 }
 
@@ -942,6 +962,45 @@ fn claude_access_and_role_filter_keep_native_login_without_ambient_credentials()
         (&call["bypass"], &call["strict"]),
         (&false.into(), &false.into())
     );
+
+    // Explicit access on a resume or fork uses Claude's native mode for that
+    // invocation only. The role's filter is not reapplied, and the next
+    // plain continuation sends no override.
+    let native = || read_json(&lab.path("work/native-call.json"));
+    let resume = lab.run(&["--resume", &id, "--access", "full", "fenced"]);
+    assert!(resume.status.success(), "{}", stderr(&resume));
+    let call = native();
+    assert_eq!(call["permission"], "bypassPermissions");
+    assert_eq!(call["bypass"], true);
+    assert_eq!(call["flagSettings"], r#"{"sandbox":{"enabled":false}}"#);
+    assert_eq!(call["tools"], serde_json::Value::Null);
+    let fork = lab.run(&["--fork", &id, "--access", "read-only", "fenced"]);
+    assert!(fork.status.success(), "{}", stderr(&fork));
+    let call = native();
+    assert_eq!(
+        (&call["permission"], &call["fork"]),
+        (&"plan".into(), &true.into())
+    );
+    assert_eq!(call["bypass"], false);
+    assert_eq!(call["tools"], serde_json::Value::Null);
+    let child = session_id(&fork);
+    let resume = lab.run(&["--resume", &child, "fenced"]);
+    assert!(resume.status.success(), "{}", stderr(&resume));
+    let call = native();
+    assert_eq!(
+        (&call["permission"], &call["fork"]),
+        (&serde_json::Value::Null, &false.into())
+    );
+    for session in [&id, &child] {
+        assert!(lab.session(session).get("Access").is_none());
+    }
+    fs::remove_file(lab.path("work/native-call.json")).expect("clear call");
+    let resume = lab.run(&["--resume", &id, "--access", "workspace", "fenced"]);
+    assert_eq!(
+        stderr(&resume),
+        "agent: claude cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only\n"
+    );
+    assert!(!lab.path("work/native-call.json").exists());
 
     // An ordinary full-access session keeps the user's configured tools.
     let run = lab.run(&["--provider", "claude", "--model", "sonnet", "fenced"]);
