@@ -1,8 +1,8 @@
 //! The offline model catalog: family shorthands and native model IDs.
 //!
-//! `catalog/go-catalog.json` is exported from the pinned Go harness with
-//! `tools/catalog-export/export.sh`, which reads only the exported
-//! `modelcatalog` accessors. The file records that provenance.
+//! `catalog/go-catalog.json` started as an export from the pinned Go harness
+//! via `tools/catalog-export/export.sh`. The file records that baseline and
+//! includes subsequent model updates maintained here.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -114,7 +114,7 @@ fn catalog() -> &'static Catalog {
     })
 }
 
-/// Returns the provenance of the embedded catalog.
+/// Returns the provenance of the Go baseline for the embedded catalog.
 pub fn provenance() -> &'static Provenance {
     &catalog().provenance
 }
@@ -362,6 +362,12 @@ mod tests {
             ok("diffusion/deepseek-4.1-flash", "pi")
         );
         assert_eq!(route("o3-mini", "", &[]), ok("o3-mini", "codex"));
+        assert_eq!(route("astra", "", &[]), ok("gpt-6.3-astra", "codex"));
+        assert_eq!(
+            route("astra-6.3", "codex-app-server", &[]),
+            ok("gpt-6.3-astra", "codex-app-server")
+        );
+        assert_eq!(route("astra-6.2", "", &[]), ok("gpt-6.2-astra", "codex"));
         assert_eq!(
             route("gpt-6-sol", "codex-app-server", &[]),
             ok("gpt-6-sol", "codex-app-server")

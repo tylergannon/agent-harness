@@ -7,7 +7,7 @@
   "families": [
     {
       "name": "astra",
-      "latest": "6.2",
+      "latest": "6.3",
       "members": [
         {
           "version": "6",
@@ -18,6 +18,11 @@
           "version": "6.2",
           "provider": "codex",
           "id": "gpt-6.2-astra"
+        },
+        {
+          "version": "6.3",
+          "provider": "codex",
+          "id": "gpt-6.3-astra"
         }
       ]
     },
