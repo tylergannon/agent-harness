@@ -118,6 +118,30 @@ resources:
     grep -Eq 'test result: ok\. 1 passed' "$log"
     grep -Eq '0 leaks for 0 total leaked bytes' "$log"
 
+# Fast-forward the root dev checkout and install its agent binary on PATH.
+install-dev:
+    #!/bin/sh
+    set -eu
+
+    if [ "$(git branch --show-current)" != dev ] || [ -n "$(git status --porcelain)" ]; then
+        echo "Run this from the clean root checkout on dev." >&2
+        exit 1
+    fi
+
+    git fetch origin dev
+    git merge --ff-only origin/dev
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/dev)" ]; then
+        echo "Local dev does not match origin/dev." >&2
+        exit 1
+    fi
+
+    cargo install --locked --force --path crates/agent-cli --bin agent --root "$HOME/.local"
+    if [ "$(command -v agent)" != "$HOME/.local/bin/agent" ]; then
+        echo 'Put $HOME/.local/bin on PATH ahead of other agent installs.' >&2
+        exit 1
+    fi
+    agent --version
+
 # Realign dev after a reviewed squash promotion.
 sync-dev:
     #!/bin/sh
