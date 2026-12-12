@@ -28,7 +28,7 @@ The grid describes the versions above. A dash means no implementation is listed.
 
 ## Zig
 
-Zig is in design. The [Zig design notes](zig/README.md) describe how we plan to manage ownership, parallel work and storage reuse.
+Zig is in design. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 

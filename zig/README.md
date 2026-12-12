@@ -1,5 +1,25 @@
 # Agent Harness in Zig
 
+## Development on Bob
+
+Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
+
+From `zig/` on Bob, check the active compiler with `test "$(zig version)" = "$(cat .zigversion)"`. The system package can change independently of the pin.
+
+Once there’s a `build.zig`, keep `zig build -fincremental --watch --debounce 5` running while editing. This gives the compiler [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and waits five milliseconds for edits to settle before rebuilding.
+
+## Before each feature
+
+Start with a question the design has to answer. For example, who owns a provider event after the reader reuses its buffer?
+
+1. Use the [token-cache skill](../.agents/skills/token-cache/SKILL.md) in the checkout connected to Agent Harness’s Mission Control project. If a linked worktree lacks the local pointer, use the main checkout’s `.agents/token-cache.local.json`. Follow the index README to a task, then a leaf, then the cited source lines.
+2. Look for a worked example with the same constraints. Check the relevant API against the pinned Zig source and tests. Older projects, development builds and proposals can illustrate good designs even when their APIs differ.
+3. In the design discussion or PR, cite the example by revision, file and lines. Explain what you’ll adopt or change and why. If nothing fits, say where you looked and reason from the promises below. A missing example needn’t block the work.
+
+For instance, [Andrew Kelley’s queue example](https://codeberg.org/andrewrk/async-io-examples/src/commit/3b2e8ec165172e9115ee23383481df7d3caf0ff5/example9.zig#L6-L34) passes a slice backed by a string literal. That works for the example. A slice into a reusable network buffer has a shorter lifetime. Before letting the reader overwrite it, copy the bytes into storage the receiver owns or hand off the buffer itself.
+
+Use Mission Control’s **Sources** page to add useful missing references and **Update index** to make them discoverable.
+
 ## Three promises
 
 1. **Allocate by lifetime.** Give temporary data a common owner, such as a turn or a workflow branch. Reclaim it together. Backing storage can outlive many uses, but no reference to the old contents survives a reset.

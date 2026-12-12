@@ -11,7 +11,7 @@ This repository will absorb [agent-harness-go](https://github.com/tylergannon/ag
 - During scheduled feature reviews, have Dot surface new capabilities and ask the owner separately for each other language whether to commission a design, defer, or explicitly omit the feature. Record the decision and its rationale with the feature. Leave unanswered decisions open. A design request alone does not authorize implementation.
 - **Design every feature explicitly for its target language. Never cargo-cult another implementation.** Before coding, consider how that language's idioms, libraries, and existing architecture should shape the design. Explain the choices that matter for ownership and lifetimes, error handling, concurrency, cancellation, or public APIs. Use other implementations to understand behavior and edge cases. Do not mechanically translate their types, control flow, abstractions, or tests.
 
-For Zig work, follow the [three ownership and concurrency promises](zig/README.md). Keep them intact when optimizing storage or removing copies.
+Do Zig development on Bob with the [pinned compiler](zig/.zigversion). Before designing each new Zig feature, [look for a worked example](zig/README.md#before-each-feature) in Agent Harness’s Mission Control token cache. Read the cited code and explain briefly what fits or what you couldn’t find. Keep the [three ownership and concurrency promises](zig/README.md#three-promises) intact when optimizing storage or removing copies.
 
 ## Independent versions and releases
 
