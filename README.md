@@ -60,11 +60,13 @@ Target `dev` for normal PRs and local installs. Once the exact `dev` head is qua
 
 ```sh
 git switch dev
-cargo install --locked --path crates/agent-cli --root "$HOME/.local/agent-dev"
-AGENT_STATE_DIR="$HOME/.agent-dev" "$HOME/.local/agent-dev/bin/agent" --help
+just install-dev
+agent --version
 ```
 
-Set `AGENT_STATE_DIR` to that same directory for subsequent development runs.
+From a clean root checkout, `just install-dev` fast-forwards to `origin/dev`, installs `~/.local/bin/agent`, and verifies the build on your PATH. Each install embeds its UTC build time and Git revision, for example `agent 0.1.0-dev.20261212T031706Z+g3622dd72dddb`. Plain Cargo builds keep the package version.
+
+To keep development sessions separate, set `AGENT_STATE_DIR="$HOME/.agent-dev"` for development runs.
 
 Use `just check` for formatting, strict Clippy, and locked workspace tests. To qualify a release candidate, use a clean checkout of the exact remote `dev` head on the trusted macOS provider host.
 
