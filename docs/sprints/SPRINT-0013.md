@@ -8,7 +8,7 @@
   - Let callers cap concurrency and decide when to stop.
   - Interrupt outstanding turns inside the group and join every worker before returning.
   - Require an independent adversarial review of the finished implementation for scope creep and unnecessary complexity.
-- **L2** [Use cases](#use-cases) show the calls. [Architecture](#architecture) defines ordering and cancellation. [Implementation plan](#implementation-plan) and [Definition of done](#definition-of-done) cover delivery and proof.
+- **L2** [Use cases](#use-cases) show the calls. [Architecture](#architecture) defines results and cancellation. [Implementation plan](#implementation-plan) and [Definition of done](#definition-of-done) cover delivery and proof.
 
 ## Overview
 
@@ -40,22 +40,22 @@ Accept `IntoIterator`, including borrowed items. Call `review(child_scope, item)
 
 Return `Vec<T>` for any worker output `T` that can cross threads, including `Result`. No implicit cap. A positive limit bounds active callbacks and a free slot can start another item without waiting for a batch. Document a panic on `.concurrency(0)` before dispatch.
 
-The coordinator evaluates `FnMut(&[T]) -> bool` once per received value in arrival order, before refilling. Empty input returns an empty vector without invoking the predicate.
+The coordinator evaluates `FnMut(&[T]) -> bool` once per accepted value, before refilling, over every value accepted so far. Results are in no particular order. Empty input returns an empty vector without invoking the predicate.
 
 | How the run ends | What the caller receives |
 |---|---|
-| All items finish without a match | Every value in input order |
-| The predicate first returns true | Exactly the values it saw in arrival order, including the triggering value |
-| An enclosing fan-out cancels this run | Values already accepted in arrival order |
+| All items finish without a match | Every value |
+| The predicate first returns true | Exactly the slice it saw, including the triggering value |
+| An enclosing fan-out cancels this run | Values already accepted |
 
 On a stop, dispatch no more work. Request cancellation down this group, join every worker and discard later values. A late success can be lost. Return an item ID alongside each value when attribution matters.
 
 ## Implementation plan
 
-1. Compile the two call shapes early. Use scoped threads so items and callbacks can borrow local data. Keep the iterator and predicate on the calling thread. Check ready completions between launches even without a cap. Preserve indices for exhaustive ordering.
+1. Compile the two call shapes early. Use scoped threads so items and callbacks can borrow local data. Keep the iterator and predicate on the calling thread. Check ready completions between launches even without a cap. Collect accepted values in one vector and use item indices only to name child scopes.
 2. Give each fan-out its own cancellation token. Ordinary child scopes and turns share the current token. Link nested groups downward so stopping one leaves its parent and unrelated groups usable. Expose `Scope::is_cancelled()` for cooperative Rust callbacks. Check before opening a session, pass the token into `run_turn_with_schema` and keep the existing close path.
 3. Ensure a worker panic wakes the coordinator. On a worker or predicate panic, cancel before joining and propagate the panic after cleanup. Use normal Rust lifetimes. Keep diagnostics lightweight. Drop cannot infer whether the caller returned an error.
-4. Replace the scoped threads in `run_peer_reviews` with an exhaustive fan-out over borrowed critics. Return critic-labelled results. Keep self-exclusion, peer validation and collection of all failures before the editor runs. Handle reviewer panics locally so they still produce a labelled error and the other reviews finish.
+4. Replace the scoped threads in `run_peer_reviews` with an exhaustive fan-out over borrowed critics. Return critic-labelled results. Keep self-exclusion, peer validation and collection of all failures, sorted for stable diagnostics, before the editor runs. Handle reviewer panics locally so they still produce a labelled error and the other reviews finish.
 5. After development and before merge, have an independent reviewer conduct an adversarial review of the full implementation diff against this sprint. Ask what can be deleted or simplified without losing required behavior. Challenge extra public API, scheduling machinery, cancellation bookkeeping and complexity pushed onto callers. For each finding, identify a simpler alternative and the behavior it must preserve.
 
 ## Files summary
@@ -66,7 +66,7 @@ On a stop, dispatch no more work. Request cancellation down this group, join eve
 
 ## Definition of done
 
-- Compile examples using borrowed inputs. Use channels or barriers to prove overlap, isolated bindings, reverse completion restored to input order, bounded refill and no new dispatch after a match.
+- Compile examples using borrowed inputs. Use channels or barriers to prove overlap, isolated bindings, bounded refill and no new dispatch after a match. Check results by membership or sorted copies. Only the cutoff slice is exact.
 - Force a late result and verify the exact cutoff, including a failed result before quorum. Check an unmet quorum, empty input, zero limit and panic cleanup.
 - Hold a nested turn with the [fake app server](../../crates/fake-app-server/src/lib.rs). Let a sibling win only after the turn starts. Observe `turn/interrupt` within the fixture's bounded wait, without manually releasing the turn. Verify archival, session close and worker exit before return. Parent and unrelated work must still run.
 - Show the planner reports a panic and an ordinary failure together by critic. Run `just check` offline.
