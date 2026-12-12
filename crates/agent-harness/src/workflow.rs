@@ -1,11 +1,11 @@
-//! Minimal scope-based workflow API for running typed plan-mode model turns.
+//! Minimal scope-based workflow API for running typed model turns.
 //!
 //! A [`Scope`] carries named Serde bindings, a harness [`Store`], and a target
 //! working directory. Child scopes inherit their parent's bindings at creation
 //! while keeping subsequent writes local. Each [`Scope::run_structured`] call
 //! derives the response JSON Schema from the target Rust type with Schemars,
 //! renders visible bindings deterministically ahead of the prompt, executes a
-//! fresh plan-mode turn via the harness's session and schema APIs, decodes the
+//! fresh turn via the harness's session and schema APIs, decodes the
 //! validated JSON answer, and closes the session on both success and failure.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::selection::{Access, Selection};
+use crate::selection::Selection;
 use crate::session::{Progress, SessionError, Store};
 use crate::turn::{CancelToken, OutputSchema};
 
@@ -47,7 +47,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Named Serde bindings and harness context for fresh plan-mode model turns.
+/// Named Serde bindings and harness context for fresh model turns.
 #[derive(Debug, Clone)]
 pub struct Scope {
     name: String,
@@ -117,7 +117,14 @@ impl Scope {
         Ok(())
     }
 
-    /// Runs one fresh plan-mode turn on `route`, validating and decoding `T`.
+    /// Runs one fresh turn on `route`, validating and decoding `T`.
+    ///
+    /// The orchestration program controls access through the resolved
+    /// [`Selection`]. Access defaults to full. Only the caller can select
+    /// read-only access, directly or through a role or configuration.
+    /// Planning, review, and structured output never change access. After
+    /// [`Selection::check_native`] succeeds, the session receives the original
+    /// selection, including its native arguments.
     ///
     /// Visible bindings are rendered deterministically ahead of `prompt`. The
     /// JSON Schema is derived from `T` using Schemars and validated through
@@ -144,29 +151,17 @@ impl Scope {
             ))
         })?;
 
-        if !route.harness_args.is_empty() {
-            return Err(Error::msg(format!(
-                "workflow {}: plan mode does not allow harness arguments",
-                self.name
-            )));
-        }
-        let mut plan_route = route.clone();
-        plan_route.access = Access::ReadOnly;
-        plan_route.access_source = format!("workflow {}", self.name);
-        plan_route.check_native().map_err(|e| {
-            Error::msg(format!(
-                "workflow {}: invalid plan-mode route: {e}",
-                self.name
-            ))
-        })?;
+        route
+            .check_native()
+            .map_err(|e| Error::msg(format!("workflow {}: invalid route: {e}", self.name)))?;
 
         let rendered = self.render_prompt(prompt);
         if self.debug {
             eprintln!(
                 "[workflow:{}] run_structured route={}/{} bindings={} prompt_bytes={}",
                 self.name,
-                plan_route.provider,
-                plan_route.model,
+                route.provider,
+                route.model,
                 self.bindings.len(),
                 rendered.len()
             );
@@ -174,7 +169,7 @@ impl Scope {
 
         let session = self
             .store
-            .start(&plan_route, &self.workdir)
+            .start(route, &self.workdir)
             .map_err(|e| Error::msg(format!("workflow {}: start session: {e}", self.name)))?;
         let session_id = session.id().to_owned();
         let cancel = CancelToken::new();
@@ -267,6 +262,7 @@ mod tests {
     use serde::Deserialize;
 
     use crate::app_server::AppServerConfig;
+    use crate::codex_exec::CodexConfig;
     use crate::config::UserConfig;
     use crate::selection::{self, Request};
     use crate::session::SessionRecord;
@@ -280,16 +276,15 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    fn app_server_route() -> Selection {
-        let cfg = UserConfig::starter();
+    fn app_server_route(cfg: &UserConfig, access: Option<&str>) -> Selection {
         let req = Request {
             provider: "codex-app-server".to_owned(),
             model: "sol".to_owned(),
-            access: Some("read-only".to_owned()),
+            access: access.map(str::to_owned),
             ..Default::default()
         };
         let path = PathBuf::from("/tmp/config.json");
-        let sel = selection::resolve(&req, &cfg, "shell", &path).expect("resolve route");
+        let sel = selection::resolve(&req, cfg, "shell", &path).expect("resolve route");
         sel.check_native().expect("native preflight");
         sel
     }
@@ -363,31 +358,84 @@ mod tests {
     }
 
     #[test]
-    fn run_structured_rejects_harness_args_in_plan_mode() {
+    fn run_structured_preserves_native_arguments_and_checks_reserved_options() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state_dir = dir.path().join("state");
-        let scope = Scope::new(Store::new(&state_dir), dir.path(), false);
-        let mut route = app_server_route();
-        route.harness_args = vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()];
+        let home = dir.path();
+        let state_dir = home.join("state");
+        let store = Store::new(&state_dir).with_codex(CodexConfig {
+            program: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../agent-cli/tests/fixtures/codex"
+            )
+            .into(),
+            home: Some(home.to_owned()),
+            ..Default::default()
+        });
+        let scope = Scope::new(store, home, false);
+        let cfg = UserConfig::starter();
+        let route = |args: &str| {
+            let req = Request {
+                provider: "codex".into(),
+                harness_args: Some(args.into()),
+                ..Default::default()
+            };
+            selection::resolve(&req, &cfg, "shell", &home.join("config.json")).expect("resolve")
+        };
 
         let err = scope
-            .run_structured::<Verdict>(&route, "Return your verdict.")
-            .expect_err("harness args must be rejected in plan mode");
-        assert!(err.to_string().contains("harness arguments"), "{err}");
+            .run_structured::<Verdict>(&route("--sandbox=read-only"), "Return your verdict.")
+            .expect_err("reserved option");
+        assert!(
+            err.to_string()
+                .contains("overrides a setting the session owns"),
+            "{err}"
+        );
         assert!(!state_dir.join("sessions").exists());
+
+        let answer = r#"{"summary":"ok","items":[]}"#;
+        fs::write(
+            home.join("answer"),
+            serde_json::to_string(answer).expect("encode answer"),
+        )
+        .expect("write answer");
+        scope
+            .run_structured::<Verdict>(&route("--profile=review"), "Return your verdict.")
+            .expect("valid native argument");
+        let calls = fs::read_to_string(home.join("calls")).expect("Codex calls");
+        assert!(calls.contains("--profile=review"), "{calls}");
     }
 
     #[test]
-    fn run_structured_executes_plan_turn_decodes_and_closes_session() {
+    fn run_structured_honors_configured_access_and_explicit_overrides() {
+        let cfg = UserConfig {
+            access: "workspace".into(),
+            ..UserConfig::starter()
+        };
+        for (access, sandbox) in [
+            (None, "workspace-write"),
+            (Some("full"), "danger-full-access"),
+            (Some("read-only"), "read-only"),
+        ] {
+            let daemon = Daemon::new(false);
+            daemon.fake.world().answer = r#"{"summary":"ok","items":[]}"#.to_owned();
+            let (scope, _) = fake_scope(&daemon);
+            let route = app_server_route(&cfg, access);
+            scope
+                .run_structured::<Verdict>(&route, "Return your verdict.")
+                .expect("structured turn");
+            assert_eq!(daemon.fake.calls("thread/start")[0]["sandbox"], sandbox);
+        }
+    }
+
+    #[test]
+    fn run_structured_defaults_to_full_access_decodes_and_closes_session() {
         let daemon = Daemon::new(false);
         daemon.fake.world().answer =
             r#"{"summary":"looks good","items":["keep tests"]}"#.to_owned();
         let (mut scope, state_dir) = fake_scope(&daemon);
         scope.set("intent", &"Ship Sprint 11").expect("set intent");
 
-        let mut route = app_server_route();
-        // Verify workflow requests read-only even if the caller passed full.
-        route.access = Access::Full;
+        let route = app_server_route(&UserConfig::starter(), None);
 
         let verdict: Verdict = scope
             .child("critic")
@@ -411,7 +459,7 @@ mod tests {
             .iter()
             .find(|(_, method, _)| method == "thread/start")
             .expect("thread/start logged");
-        assert_eq!(thread_start.2["sandbox"], "read-only");
+        assert_eq!(thread_start.2["sandbox"], "danger-full-access");
         assert_eq!(thread_start.2["approvalPolicy"], "never");
         let turn_start = world
             .log
@@ -437,7 +485,7 @@ mod tests {
         let daemon = Daemon::new(false);
         daemon.fake.world().answer = r#"{"summary":"missing items"}"#.to_owned();
         let (scope, state_dir) = fake_scope(&daemon);
-        let route = app_server_route();
+        let route = app_server_route(&UserConfig::starter(), None);
 
         let err = scope
             .run_structured::<Verdict>(&route, "Return your verdict.")

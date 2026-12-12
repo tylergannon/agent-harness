@@ -8,6 +8,10 @@ publish.workspace = true
 repository.workspace = true
 license = "MIT"
 
+[[example]]
+name = "sprint_plan"
+test = true
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
