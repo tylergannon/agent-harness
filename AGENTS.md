@@ -1,5 +1,22 @@
 # Repository instructions
 
+## One product, three implementations
+
+This repository will absorb [agent-harness-go](https://github.com/tylergannon/agent-harness-go) and add Zig alongside Rust. Keep product decisions, provider behavior, protocols, research, and reusable fixtures in one place. Keep language-specific architecture, dependencies, tests, and build instructions with their implementation. Any language may lead on a feature.
+
+## Feature decisions
+
+- **Never automatically implement a feature in all three languages.** A request for one implementation authorizes work in that language only. A feature landing elsewhere is a reason to consider it, never an instruction to port it.
+- Keep the [README feature grid](README.md#implementations-and-features) current when capabilities or versions change. Distinguish released versions from development versions and unstarted ports. Record provider limits and deliberate omissions accurately. The grid describes availability and carries no promise of parity.
+- During scheduled feature reviews, have Dot surface new capabilities and ask the owner separately for each other language whether to commission a design, defer, or explicitly omit the feature. Record the decision and its rationale with the feature. Leave unanswered decisions open. A design request alone does not authorize implementation.
+- **Design every feature explicitly for its target language. Never cargo-cult another implementation.** Before coding, consider how that language's idioms, libraries, and existing architecture should shape the design. Explain the choices that matter for ownership and lifetimes, error handling, concurrency, cancellation, or public APIs. Use other implementations to understand behavior and edge cases. Do not mechanically translate their types, control flow, abstractions, or tests.
+
+## Independent versions and releases
+
+- Go, Rust, and Zig each own their version, changelog, checks, qualification, artifacts, installation, and release schedule. Versions may diverge. Use language-prefixed tags for monorepo releases, for example `go/v0.6.0`, `rust/v0.1.0`, and `zig/v0.1.0`. Leave existing release tags intact.
+- Scope CI to affected implementations. For shared changes, check each affected consumer. Keep release paths separate so each language can qualify and publish independently.
+- **Never hold a release because another implementation lacks a feature.** An undecided, deferred, omitted, or unfinished port elsewhere cannot block shipping. Qualify the releasing implementation against its own requirements.
+
 ## Agent access
 
 Agents should only be read-only when the orchestration program makes them read-only. Honor the caller’s resolved `Selection` unchanged. New sessions use explicit access, then role access, then configured access, then `full`. Never infer access restrictions from the task, including planning, review, or structured output.
@@ -11,6 +28,8 @@ Agents should only be read-only when the orchestration program makes them read-o
 - Verify that the directory is gone and that `git worktree list` no longer lists it. If Git refuses removal, inspect the remaining changes and preserve them before retrying. Keep the root checkout on `dev`.
 
 ## Pull requests and promotions
+
+Use the shared PR process below. The current `agent` install and exact-commit qualification commands apply to Rust. Go and Zig must have their own release paths as they join the repository.
 
 1. Start normal work from `dev`. Open and merge feature, fix, planning, and documentation PRs into `dev`. Set the PR base explicitly, for example with `gh pr create --base dev`. Ordinary work is “done” or “landed” when its PR has merged into `dev` and the change is present there.
 2. **Rebuild and install `agent` after every PR we merge into `dev` from this workspace.** Before reporting completion, run [`just install-dev`](Justfile) from the root checkout. It fast-forwards `dev` to `origin/dev`, builds and installs `agent` into `~/.local/bin`, and verifies that `agent` runs from that path.

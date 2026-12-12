@@ -1,0 +1,2 @@
+- The README tracks Go releases in agent-harness-go until the import. Rust 0.1.0 is the workspace version on dev and has no published release. Zig has no version yet.
+- The current Rust qualification checks the exact dev head. Keep that requirement for Rust while planning separate release paths for Go and Zig. A missing feature or pending decision in another language must never delay a release.

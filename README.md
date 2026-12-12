@@ -5,11 +5,32 @@
 [![CodeQL on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
 
-Agent Harness is a headless Rust library and command-line tool for running coding agents from a terminal, script, or application. Start an agent in a project directory, collect its answer, and continue the same session in a later invocation. Choose how much of the filesystem the agent may change, and use JSON Schema when a script needs a structured answer.
+Agent Harness is a headless library and CLI for running coding agents from a terminal, script, or application. Start an agent in a project directory, stream its work, collect a structured answer, and continue the same session later.
+
+## Implementations and features
+
+This repository is becoming the shared home of Agent Harness in Go, Rust, and Zig. Rust lives here today. The existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here, and Zig will join as the third implementation. All three share product knowledge and make independent feature and release decisions.
+
+| Capability | Go | Rust | Zig |
+| --- | --- | --- | --- |
+| **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | Planned, no version yet |
+| Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | — |
+| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
+| Embedded Pi with configurable model routing | Yes | Yes | — |
+| Stream turn events and cancel a turn | Yes | Yes | — |
+| Validate answers against JSON Schema | Yes | Yes | — |
+| Resume and close sessions across invocations | Yes | Yes | — |
+| Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
+| Control agent access | Run and plan modes | Access levels and role tool filters | — |
+| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
+
+The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
+
+## Rust
 
 `agent` supports Codex CLI, Codex app-server, Claude Code, Google Antigravity, and embedded Pi. The native routes use their installed, authenticated CLIs. Pi runs inside the harness and uses a configured router profile or an endpoint supplied with `--router` and `--api-key-env`.
 
-## Get started
+### Get started
 
 Build from source on macOS or Linux. Rustup selects the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
 
@@ -54,9 +75,9 @@ target/release/agent --close SESSION_ID
 
 Run `agent --help` for working-directory selection, session forking, live steering, and structured output. For Rust integrations, see the [library](crates/agent-harness) and the [embedding example](consumers/downstream). The public API provides turn events, cancellation, and session ownership.
 
-## Development
+### Development
 
-Target `dev` for normal PRs and local installs. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
+Target `dev` for normal PRs and local installs. The following commands and promotion checks apply to Rust. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
 
 ```sh
 git switch dev
