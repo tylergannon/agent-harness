@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use num_traits::ToPrimitive;
@@ -360,7 +360,23 @@ impl<'de> Visitor<'de> for UniqueNames {
 /// A cancellation request shared between a turn and its owner. Cancelling
 /// asks the native side to interrupt; it does not prove that work stopped.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<(Mutex<Option<Instant>>, Condvar)>);
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    at: Mutex<Cancelled>,
+    cv: Condvar,
+    /// Keeps the parent's link to this token alive while this token lives,
+    /// even after every other handle to the parent is dropped.
+    _parent: Option<CancelToken>,
+}
+
+#[derive(Debug, Default)]
+struct Cancelled {
+    at: Option<Instant>,
+    /// Tokens cancelled with this one. See [`CancelToken::child`].
+    children: Vec<Weak<CancelState>>,
+}
 
 impl CancelToken {
     /// A token that has not been cancelled.
@@ -368,13 +384,40 @@ impl CancelToken {
         Self::default()
     }
 
-    /// Requests cancellation. Idempotent.
+    /// A token cancelled whenever this one is, which can also be cancelled
+    /// alone. It starts cancelled if this one already is.
+    pub(crate) fn child(&self) -> Self {
+        let mut state = self.lock();
+        if state.at.is_some() {
+            drop(state);
+            let child = Self::new();
+            child.cancel();
+            return child;
+        }
+        let child = Self(Arc::new(CancelState {
+            _parent: Some(self.clone()),
+            ..CancelState::default()
+        }));
+        state.children.retain(|c| c.strong_count() > 0);
+        state.children.push(Arc::downgrade(&child.0));
+        child
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Cancelled> {
+        self.0.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Requests cancellation, and that of every child. Idempotent.
     pub fn cancel(&self) {
-        let (at, cv) = &*self.0;
-        at.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(Instant::now);
-        cv.notify_all();
+        let children = {
+            let mut state = self.lock();
+            state.at.get_or_insert_with(Instant::now);
+            std::mem::take(&mut state.children)
+        };
+        self.0.cv.notify_all();
+        for child in children.iter().filter_map(Weak::upgrade) {
+            Self(child).cancel();
+        }
     }
 
     /// Whether cancellation was requested.
@@ -383,23 +426,29 @@ impl CancelToken {
     }
 
     pub(crate) fn cancelled_at(&self) -> Option<Instant> {
-        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lock().at
     }
 
-    /// Serializes the native spawn with cancellation.
+    /// Serializes the native spawn with cancellation. A refused `start` is
+    /// dropped after the lock is released.
     pub(crate) fn unless_cancelled<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
-        let at = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        at.is_none().then(start)
+        let state = self.lock();
+        if state.at.is_some() {
+            drop(state);
+            return None;
+        }
+        Some(start())
     }
 
     /// Waits until cancellation or the timeout; returns whether cancelled.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let (at, cv) = &*self.0;
-        let guard = at.lock().unwrap_or_else(PoisonError::into_inner);
-        let (guard, _) = cv
-            .wait_timeout_while(guard, timeout, |at| at.is_none())
+        let guard = self.lock();
+        let (guard, _) = self
+            .0
+            .cv
+            .wait_timeout_while(guard, timeout, |state| state.at.is_none())
             .unwrap_or_else(PoisonError::into_inner);
-        guard.is_some()
+        guard.at.is_some()
     }
 }
 
@@ -504,6 +553,38 @@ mod tests {
             event.to_go_json(),
             r#"{"type":"x\u003c","data":{"t":"a\u003cb\u003e\u0026c"}}"#
         );
+    }
+
+    #[test]
+    fn child_tokens_cancel_downward_only() {
+        let root = CancelToken::new();
+        let group = root.child();
+        let nested = group.child();
+        let sibling = root.child();
+        nested.cancel();
+        assert!(!group.is_cancelled() && !root.is_cancelled());
+        group.cancel();
+        assert!(nested.is_cancelled() && !root.is_cancelled() && !sibling.is_cancelled());
+        // A child created after cancellation starts cancelled.
+        assert!(group.child().is_cancelled());
+        root.cancel();
+        assert!(sibling.is_cancelled());
+
+        // Dropping an intermediate token keeps its descendants linked.
+        let root = CancelToken::new();
+        let inner = root.child().child();
+        root.cancel();
+        assert!(inner.is_cancelled());
+
+        // A child created while another thread cancels its parent is never missed.
+        for _ in 0..200 {
+            let parent = CancelToken::new();
+            let canceller = parent.clone();
+            let t = std::thread::spawn(move || canceller.cancel());
+            let child = parent.child();
+            t.join().expect("cancel thread");
+            assert!(child.wait_timeout(Duration::from_secs(1)));
+        }
     }
 
     #[test]

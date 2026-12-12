@@ -28,6 +28,7 @@ mod unix {
     use std::collections::BTreeMap;
     use std::env;
     use std::fs;
+    use std::panic::{self, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
 
@@ -252,45 +253,53 @@ Options:
         critics: &BTreeMap<String, Selection>,
         drafts: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Review>> {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = critics
-                .iter()
-                .map(|(critic, route)| {
+        peer_reviews(cx, critics, drafts, |lane, route| {
+            Ok(lane.run_structured(route, CRITIQUE)?)
+        })
+    }
+
+    /// Runs every critic's `critique` of its peers' drafts in parallel and
+    /// reports every failure, including a panic, by critic.
+    fn peer_reviews(
+        cx: &Scope,
+        critics: &BTreeMap<String, Selection>,
+        drafts: &BTreeMap<String, String>,
+        critique: impl Fn(&Scope, &Selection) -> Result<Review> + Sync,
+    ) -> Result<BTreeMap<String, Review>> {
+        let reviews = cx
+            .fan_out("reviews", critics)
+            .run(|mut lane, (critic, route)| {
+                let review = panic::catch_unwind(AssertUnwindSafe(|| -> Result<Review> {
                     let peers: BTreeMap<&str, &str> = drafts
                         .iter()
-                        .filter(|(author, _)| author.as_str() != critic.as_str())
+                        .filter(|(author, _)| *author != critic)
                         .map(|(author, body)| (author.as_str(), body.as_str()))
                         .collect();
-                    (
-                        critic.as_str(),
-                        scope.spawn(move || -> Result<Review> {
-                            let mut lane = cx.child(critic.as_str());
-                            lane.set("peer_drafts", &peers)?;
-                            let review: Review = lane.run_structured(route, CRITIQUE)?;
-                            let expected: Vec<&str> = peers.keys().copied().collect();
-                            review.validate_peers(critic, &expected)?;
-                            Ok(review)
-                        }),
-                    )
-                })
-                .collect();
+                    lane.set("peer_drafts", &peers)?;
+                    let review = critique(&lane, route)?;
+                    let expected: Vec<&str> = peers.keys().copied().collect();
+                    review.validate_peers(critic, &expected)?;
+                    Ok(review)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("review panicked")));
+                (critic, review)
+            });
 
-            let mut results = BTreeMap::new();
-            let mut errors = Vec::new();
-            for (critic, handle) in handles {
-                match handle.join() {
-                    Ok(Ok(review)) => {
-                        results.insert(critic.to_owned(), review);
-                    }
-                    Ok(Err(err)) => errors.push(format!("{critic}: {err:#}")),
-                    Err(_) => errors.push(format!("{critic}: review thread panicked")),
+        let mut results = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (critic, review) in reviews {
+            match review {
+                Ok(review) => {
+                    results.insert(critic.clone(), review);
                 }
+                Err(err) => errors.push(format!("{critic}: {err:#}")),
             }
-            if !errors.is_empty() {
-                bail!("peer review failed:\n  {}", errors.join("\n  "));
-            }
-            Ok(results)
-        })
+        }
+        if !errors.is_empty() {
+            errors.sort();
+            bail!("peer review failed:\n  {}", errors.join("\n  "));
+        }
+        Ok(results)
     }
 
     fn read_nonblank(label: &str, path: &Path) -> Result<String> {
@@ -385,6 +394,50 @@ Options:
         let routes = resolve_routes(home.path(), &drafts, "codex")?;
         assert_eq!(routes.editor.access, Access::Workspace);
         assert_eq!(routes.critics["claude"].access, Access::ReadOnly);
+        Ok(())
+    }
+
+    #[test]
+    fn planner_reports_every_failed_review_by_critic() -> Result<()> {
+        use crate::plan::DraftReview;
+
+        let home = tempfile::tempdir()?;
+        fs::create_dir(home.path().join(".agent"))?;
+        fs::write(config::config_path(home.path()), config::STARTER_JSON)?;
+        let drafts = BTreeMap::from([
+            ("claude".into(), "claude draft".into()),
+            ("codex".into(), "codex draft".into()),
+            ("gemini".into(), "gemini draft".into()),
+        ]);
+        let routes = resolve_routes(home.path(), &drafts, "claude")?;
+        let mut cx = Scope::new(Store::new(home.path().join("state")), home.path(), false);
+        cx.set("intent", &"Ship it")?;
+
+        let outcome = peer_reviews(&cx, &routes.critics, &drafts, |lane, route| {
+            match route.provider.as_str() {
+                "claude" => panic!("critic bug"),
+                "agy" => anyhow::bail!("turn failed"),
+                _ => {
+                    assert!(!lane.is_cancelled(), "siblings must not cancel a review");
+                    Ok(Review {
+                        per_draft: ["claude", "gemini"]
+                            .map(|author| DraftReview {
+                                author: author.into(),
+                                keep: Vec::new(),
+                                fix: Vec::new(),
+                            })
+                            .into(),
+                    })
+                }
+            }
+        });
+        let Err(err) = outcome else {
+            panic!("two critics failed");
+        };
+        assert_eq!(
+            format!("{err:#}"),
+            "peer review failed:\n  claude: review panicked\n  gemini: turn failed"
+        );
         Ok(())
     }
 }

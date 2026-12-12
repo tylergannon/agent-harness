@@ -7,6 +7,7 @@
 //! renders visible bindings deterministically ahead of the prompt, executes a
 //! fresh turn via the harness's session and schema APIs, decodes the
 //! validated JSON answer, and closes the session on both success and failure.
+//! [`Scope::fan_out`] runs independent child scopes in parallel.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,6 +21,10 @@ use serde::de::DeserializeOwned;
 use crate::selection::Selection;
 use crate::session::{Progress, SessionError, Store};
 use crate::turn::{CancelToken, OutputSchema};
+
+mod fan_out;
+
+pub use fan_out::FanOut;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEBUG_PREVIEW_CHARS: usize = 160;
@@ -55,6 +60,7 @@ pub struct Scope {
     workdir: PathBuf,
     debug: bool,
     bindings: BTreeMap<String, serde_json::Value>,
+    cancel: CancelToken,
 }
 
 impl Scope {
@@ -66,12 +72,14 @@ impl Scope {
             workdir: workdir.into(),
             debug,
             bindings: BTreeMap::new(),
+            cancel: CancelToken::new(),
         }
     }
 
     /// Creates a child scope that inherits the parent's current bindings.
     ///
     /// Changes made in the child do not affect the parent or sibling scopes.
+    /// The child shares the parent's cancellation.
     pub fn child(&self, name: impl Into<String>) -> Self {
         let label = name.into();
         let trimmed = label.trim();
@@ -86,7 +94,17 @@ impl Scope {
             workdir: self.workdir.clone(),
             debug: self.debug,
             bindings: self.bindings.clone(),
+            cancel: self.cancel.clone(),
         }
+    }
+
+    /// Whether an enclosing [`Scope::fan_out`] has stopped this scope's work.
+    ///
+    /// Turns started from a cancelled scope fail without opening a session,
+    /// and a running turn is interrupted. Long-running Rust callbacks can
+    /// check this to stop early.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     /// Binds a Serde-serializable value under `name` in this scope.
@@ -129,7 +147,7 @@ impl Scope {
     /// Visible bindings are rendered deterministically ahead of `prompt`. The
     /// JSON Schema is derived from `T` using Schemars and validated through
     /// [`OutputSchema`]. The underlying harness session is closed on both
-    /// success and failure.
+    /// success and failure. A cancelled scope fails before opening a session.
     pub fn run_structured<T: DeserializeOwned + JsonSchema>(
         &self,
         route: &Selection,
@@ -167,14 +185,17 @@ impl Scope {
             );
         }
 
+        if self.is_cancelled() {
+            return Err(Error::msg(format!("workflow {}: cancelled", self.name)));
+        }
         let session = self
             .store
             .start(route, &self.workdir)
             .map_err(|e| Error::msg(format!("workflow {}: start session: {e}", self.name)))?;
         let session_id = session.id().to_owned();
-        let cancel = CancelToken::new();
         let mut observe = |_progress: Progress<'_>| Ok(());
-        let report = session.run_turn_with_schema(&rendered, Some(&schema), &mut observe, &cancel);
+        let report =
+            session.run_turn_with_schema(&rendered, Some(&schema), &mut observe, &self.cancel);
         let close_result = self.store.close(&session_id, CLOSE_TIMEOUT);
 
         let outcome = match report.result {
@@ -258,7 +279,10 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use fake_app_server::Daemon;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use fake_app_server::{Daemon, Start};
     use serde::Deserialize;
 
     use crate::app_server::AppServerConfig;
@@ -495,5 +519,84 @@ mod tests {
         let record = single_session_record(&state_dir);
         assert!(record.closed, "session must be closed on failure");
         assert_eq!(daemon.fake.count("thread/archive"), 1);
+    }
+
+    #[test]
+    fn fan_out_interrupts_a_nested_turn_and_leaves_other_work_usable() {
+        let daemon = Daemon::new(false);
+        daemon.fake.world().answer = r#"{"summary":"ok","items":[]}"#.to_owned();
+        daemon.fake.world().starts.push_back(Start::Hold);
+        let fake = &daemon.fake;
+        let (cx, state_dir) = fake_scope(&daemon);
+        let route = app_server_route(&UserConfig::starter(), None);
+        let sessions = || -> Vec<SessionRecord> {
+            fs::read_dir(state_dir.join("sessions"))
+                .expect("sessions")
+                .map(|e| {
+                    let path = e.expect("entry").path().join("session.json");
+                    serde_json::from_slice(&fs::read(path).expect("read")).expect("decode")
+                })
+                .collect()
+        };
+
+        let unrelated = cx.fan_out("unrelated", [()]).run(|unrelated, ()| {
+            // The race runs on an owned thread, so a missed interrupt fails
+            // the bounded wait below instead of hanging a join.
+            let nested_exited = Arc::new(AtomicBool::new(false));
+            let race = std::thread::spawn({
+                let (cx, route, fake) = (cx.clone(), route.clone(), fake.clone());
+                let nested_exited = Arc::clone(&nested_exited);
+                move || {
+                    cx.fan_out("race", ["nested", "sibling"])
+                        .until(|done: &[Result<&str, Error>]| done.iter().any(|r| r.is_ok()))
+                        .run(|cx, which| {
+                            if which == "sibling" {
+                                fake.wait("held turn", |w| w.threads.values().any(|t| t.active));
+                                return Ok(which);
+                            }
+                            let inner = cx
+                                .fan_out("inner", [()])
+                                .run(|cx, ()| cx.run_structured::<Verdict>(&route, "Hold."));
+                            nested_exited.store(true, Ordering::SeqCst);
+                            Err(Error::msg(format!("nested returned {}", inner.len())))
+                        })
+                }
+            });
+            fake.wait("turn/interrupt", |w| {
+                w.log.iter().any(|(_, m, _)| m == "turn/interrupt")
+            });
+            let raced = race.join().expect("race");
+
+            // When the winning group returns, the held turn was interrupted,
+            // its session archived and closed, and its worker joined.
+            assert!(matches!(raced.as_slice(), [Ok("sibling")]), "{raced:?}");
+            assert!(nested_exited.load(Ordering::SeqCst), "nested worker joined");
+            let held = fake.calls("turn/start")[0]["threadId"].clone();
+            let interrupts = fake.calls("turn/interrupt");
+            assert_eq!(interrupts.len(), 1);
+            assert_eq!(interrupts[0]["threadId"], held);
+            let archives = fake.calls("thread/archive");
+            assert_eq!(archives.len(), 1);
+            assert_eq!(archives[0]["threadId"], held);
+            assert!(
+                single_session_record(&state_dir).closed,
+                "held session closed"
+            );
+
+            assert!(!unrelated.is_cancelled());
+            unrelated.run_structured::<Verdict>(&route, "Unrelated.")
+        });
+        assert!(matches!(unrelated.as_slice(), [Ok(_)]), "{unrelated:?}");
+
+        // The parent is still usable after the group stopped.
+        assert!(!cx.is_cancelled());
+        cx.run_structured::<Verdict>(&route, "After.")
+            .expect("parent turn");
+
+        // Every session was archived and closed.
+        assert_eq!(fake.count("thread/archive"), 3);
+        let records = sessions();
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|r| r.closed));
     }
 }

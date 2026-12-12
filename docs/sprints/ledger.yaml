@@ -70,6 +70,6 @@ sprints:
     updated: "2026-12-10T22:33:46+00:00"
   - id: SPRINT-0013
     title: Fan-out for Rust workflows
-    status: planned
+    status: done
     created: "2026-12-12T03:57:07+00:00"
-    updated: "2026-12-12T03:57:07+00:00"
+    updated: "2026-12-12T04:35:28+00:00"
