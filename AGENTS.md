@@ -11,6 +11,8 @@ This repository will absorb [agent-harness-go](https://github.com/tylergannon/ag
 - During scheduled feature reviews, have Dot surface new capabilities and ask the owner separately for each other language whether to commission a design, defer, or explicitly omit the feature. Record the decision and its rationale with the feature. Leave unanswered decisions open. A design request alone does not authorize implementation.
 - **Design every feature explicitly for its target language. Never cargo-cult another implementation.** Before coding, consider how that language's idioms, libraries, and existing architecture should shape the design. Explain the choices that matter for ownership and lifetimes, error handling, concurrency, cancellation, or public APIs. Use other implementations to understand behavior and edge cases. Do not mechanically translate their types, control flow, abstractions, or tests.
 
+For Zig work, follow the [three ownership and concurrency promises](zig/README.md). Keep them intact when optimizing storage or removing copies.
+
 ## Independent versions and releases
 
 - Go, Rust, and Zig each own their version, changelog, checks, qualification, artifacts, installation, and release schedule. Versions may diverge. Use language-prefixed tags for monorepo releases, for example `go/v0.6.0`, `rust/v0.1.0`, and `zig/v0.1.0`. Leave existing release tags intact.

@@ -26,6 +26,10 @@ This repository is becoming the shared home of Agent Harness in Go, Rust, and Zi
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
 
+## Zig
+
+Zig is in design. The [Zig design notes](zig/README.md) describe how we plan to manage ownership, parallel work and storage reuse.
+
 ## Rust
 
 `agent` supports Codex CLI, Codex app-server, Claude Code, Google Antigravity, and embedded Pi. The native routes use their installed, authenticated CLIs. Pi runs inside the harness and uses a configured router profile or an endpoint supplied with `--router` and `--api-key-env`.
