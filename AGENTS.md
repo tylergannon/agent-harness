@@ -1,5 +1,9 @@
 # Repository instructions
 
+## Agent access
+
+Agents should only be read-only when the orchestration program makes them read-only. Honor the caller’s resolved `Selection` unchanged. New sessions use explicit access, then role access, then configured access, then `full`. Never infer access restrictions from the task, including planning, review, or structured output.
+
 ## Task worktrees
 
 - **Start the build immediately.** When starting a task that will compile or test Rust, launch `cargo build --workspace --locked` in the background from the task worktree as your first command there. Read the code and plan the change while Cargo compiles dependencies. Keep the build output and exit status available, then run the checks required for your finished changes. Use Cargo’s default worktree-local `target/`.

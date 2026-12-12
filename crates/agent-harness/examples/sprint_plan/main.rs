@@ -4,6 +4,8 @@
 //! caller's project directory, asks one batched JSONL interview on stdout/stdin
 //! (skipped when empty), synthesizes the sprint in a fresh editor turn, and
 //! publishes the exact reviewed candidate bytes on explicit caller approval.
+//! Critics and the editor use their configured role or global access, defaulting
+//! to full access. Approval governs publication of the candidate file only.
 
 #[cfg(unix)]
 mod exchange;
@@ -325,10 +327,7 @@ Options:
         let mut critics = BTreeMap::new();
         for author in drafts.keys() {
             let role_key = format!("df-sprint-plan/{author}");
-            let mut req = Request {
-                access: Some("read-only".to_owned()),
-                ..Request::default()
-            };
+            let mut req = Request::default();
             if cfg.roles.contains_key(&role_key) {
                 req.role = role_key;
             } else if author == "gemini" {
@@ -357,5 +356,35 @@ Options:
             anyhow::anyhow!("missing resolved route for editor {editor_author:?}")
         })?;
         Ok(Routes { critics, editor })
+    }
+
+    #[test]
+    fn planner_uses_default_and_configured_access() -> Result<()> {
+        use agent_harness::selection::Access;
+
+        let home = tempfile::tempdir()?;
+        let config_path = config::config_path(home.path());
+        fs::create_dir(home.path().join(".agent"))?;
+        fs::write(&config_path, config::STARTER_JSON)?;
+        let drafts = BTreeMap::from([
+            ("claude".into(), String::new()),
+            ("codex".into(), String::new()),
+        ]);
+        let routes = resolve_routes(home.path(), &drafts, "codex")?;
+        assert_eq!(routes.editor.access, Access::Full);
+        assert_eq!(routes.critics["claude"].access, Access::Full);
+
+        fs::write(
+            config_path,
+            r#"{
+                "access": "read-only",
+                "providers": {"claude": "sonnet"},
+                "roles": {"df-sprint-plan/codex": {"model": "sol", "access": "workspace"}}
+            }"#,
+        )?;
+        let routes = resolve_routes(home.path(), &drafts, "codex")?;
+        assert_eq!(routes.editor.access, Access::Workspace);
+        assert_eq!(routes.critics["claude"].access, Access::ReadOnly);
+        Ok(())
     }
 }
