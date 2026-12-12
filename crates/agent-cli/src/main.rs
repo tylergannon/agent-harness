@@ -98,7 +98,11 @@ fn run(args: &[String], env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Resu
         return write(out, HELP);
     }
     if opt.version {
-        return write(out, &format!("agent {}\n", env!("CARGO_PKG_VERSION")));
+        let version = env!("CARGO_PKG_VERSION");
+        return match option_env!("AGENT_DEV_BUILD") {
+            Some(build) => write(out, &format!("agent {version}-dev.{build}\n")),
+            None => write(out, &format!("agent {version}\n")),
+        };
     }
     execute(&opt, env, out, cancel)
 }

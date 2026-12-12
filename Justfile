@@ -135,12 +135,19 @@ install-dev:
         exit 1
     fi
 
-    cargo install --locked --force --path crates/agent-cli --bin agent --root "$HOME/.local"
+    revision=$(git rev-parse --short=12 HEAD)
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    build="$stamp+g$revision"
+    AGENT_DEV_BUILD="$build" cargo install --locked --force --path crates/agent-cli --bin agent --root "$HOME/.local"
     if [ "$(command -v agent)" != "$HOME/.local/bin/agent" ]; then
         echo 'Put $HOME/.local/bin on PATH ahead of other agent installs.' >&2
         exit 1
     fi
-    agent --version
+    version=$(agent --version)
+    case "$version" in
+        "agent "*"-dev.$build") echo "$version" ;;
+        *) echo "Expected dev build $build, got $version" >&2; exit 1 ;;
+    esac
 
 # Realign dev after a reviewed squash promotion.
 sync-dev:
