@@ -1,0 +1,433 @@
+{
+  "aggregate": {
+    "eval_count": 26,
+    "mean_citation_precision": 1.0,
+    "mean_path_length": 0.12,
+    "mean_tool_call_estimate": 16.88,
+    "misses": [],
+    "route_hit_rate": 1.0,
+    "success_at_1": 1.0,
+    "success_at_3": 1.0
+  },
+  "evals_path": "/home/tyler/src/agent-harness/docs/rust-index/.semantic-index/evals.jsonl",
+  "index": "/home/tyler/src/agent-harness/docs/rust-index",
+  "results": [
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/workflow.md"
+      ],
+      "files_read": 18,
+      "id": "q01",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "How do child scopes isolate bindings without copying a working directory?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 16
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/workflow.md"
+      ],
+      "files_read": 18,
+      "id": "q02",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does run_structured handle a schema mismatch and session close?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/workflow.md"
+      ],
+      "files_read": 18,
+      "id": "q03",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Can I cap concurrent reviews and stop on a quorum without cancelling the parent?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/planner.md"
+      ],
+      "files_read": 18,
+      "id": "q04",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How do I supply saved drafts and prevent a critic from reviewing its own work?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/planner.md"
+      ],
+      "files_read": 18,
+      "id": "q05",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "What happens after the JSONL questions if a caller declines publication?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/cli.md"
+      ],
+      "files_read": 18,
+      "id": "q06",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How do I pass a prompt beginning with a dash and read the answer from stdout?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/cli.md"
+      ],
+      "files_read": 18,
+      "id": "q07",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "What supervises a lost foreground process during a CLI turn?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/configuration.md"
+      ],
+      "files_read": 18,
+      "id": "q08",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Where do model aliases and provider defaults come from?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/configuration.md"
+      ],
+      "files_read": 18,
+      "id": "q09",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How is read-only access selected and how can roles narrow available tools?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/configuration.md"
+      ],
+      "files_read": 18,
+      "id": "q10",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How do I select a router without leaking the API key?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/sessions.md"
+      ],
+      "files_read": 18,
+      "id": "q11",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "When can I resume or fork a conversation after losing a response?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/sessions.md"
+      ],
+      "files_read": 18,
+      "id": "q12",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Can invalid structured output be distinguished from uncertain delivery?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/sessions.md"
+      ],
+      "files_read": 18,
+      "id": "q13",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does a stalled event observer interact with cancellation?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/codex-exec.md"
+      ],
+      "files_read": 18,
+      "id": "q14",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does direct Codex recognize a native thread and archive its rollout?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/app-server.md"
+      ],
+      "files_read": 18,
+      "id": "q15",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "Who owns the shared Codex daemon and connection?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 15
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/app-server-recovery.md"
+      ],
+      "files_read": 18,
+      "id": "q16",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "What happens if the Codex app server loses the reply to a turn start?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 17
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/claude.md"
+      ],
+      "files_read": 18,
+      "id": "q17",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does Claude handle user settings on resume and explicit authentication?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/antigravity.md"
+      ],
+      "files_read": 18,
+      "id": "q18",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How can a steer continue an existing Antigravity conversation?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 15
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-runtime.md"
+      ],
+      "files_read": 18,
+      "id": "q19",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How are Pi stream events delivered and steering acknowledged?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 16
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-tools.md"
+      ],
+      "files_read": 18,
+      "id": "q20",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Which file tools can a read-only Pi turn use?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-tools.md"
+      ],
+      "files_read": 18,
+      "id": "q21",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "How are workspace instructions and skills discovered?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 16
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-history.md"
+      ],
+      "files_read": 18,
+      "id": "q22",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Which Pi history can be forked after a tool interruption?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-history.md"
+      ],
+      "files_read": 18,
+      "id": "q23",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "When does the Pi context compact and what survives?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 14
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-loop.md"
+      ],
+      "files_read": 18,
+      "id": "q24",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does the embedded agent loop decide to execute a tool or continue a turn?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/pi-codec.md"
+      ],
+      "files_read": 18,
+      "id": "q25",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How does the router protect streamed credentials and bound tool call fragments?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 18
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/release.md"
+      ],
+      "files_read": 18,
+      "id": "q26",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How is a development build identified and how is a release qualified?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 11
+    }
+  ],
+  "run_at": "2026-12-13T00:13:43+00:00"
+}

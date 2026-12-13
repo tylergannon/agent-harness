@@ -5,8 +5,6 @@ chapters:
     doc: docs/chapters/CHAPTER-0001-headless-rust-harness.md
     created: "2026-12-09T23:02:55Z"
     updated: "2026-12-10T05:58:51Z"
-    summary: >-
-      Working headless Rust sessions on five routes, usable configuration, public Pi events and steering, safe recovery, and measured memory use.
     sprint_ids:
       - SPRINT-0001
       - SPRINT-0002
@@ -17,3 +15,14 @@ chapters:
       - SPRINT-0007
       - SPRINT-0008
       - SPRINT-0009
+    summary: >-
+      Working headless Rust sessions on five routes, usable configuration, public Pi events and steering, safe recovery, and measured memory use.
+  - id: CHAPTER-0002
+    title: The headless Zig harness
+    status: active
+    doc: docs/chapters/CHAPTER-0002-headless-zig-harness.md
+    created: "2026-12-12T23:39:58Z"
+    updated: "2026-12-13T00:19:39Z"
+    summary: >-
+      Build the Zig 0.17.1 session and workflow APIs, CLI, five provider routes including embedded Pi, and a compiled sprint planner with parallel typed reviews.
+    sprint_ids: []

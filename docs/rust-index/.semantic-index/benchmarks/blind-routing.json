@@ -1,0 +1,72 @@
+{
+  "model": "gpt-6.3-astra",
+  "protocol": "Independent readers chose one leaf per question using README.md and topics.md without expected answers. Only exact matches count. The second pass followed a router label change and cross-links.",
+  "passes": [
+    {
+      "picks": {
+        "q01": "sources/workflow.md",
+        "q02": "sources/workflow.md",
+        "q03": "sources/workflow.md",
+        "q04": "sources/planner.md",
+        "q05": "sources/planner.md",
+        "q06": "sources/cli.md",
+        "q07": "sources/cli.md",
+        "q08": "sources/configuration.md",
+        "q09": "sources/configuration.md",
+        "q10": "sources/pi-runtime.md",
+        "q11": "sources/sessions.md",
+        "q12": "sources/sessions.md",
+        "q13": "sources/sessions.md",
+        "q14": "sources/codex-exec.md",
+        "q15": "sources/app-server.md",
+        "q16": "sources/app-server-recovery.md",
+        "q17": "sources/claude.md",
+        "q18": "sources/antigravity.md",
+        "q19": "sources/pi-runtime.md",
+        "q20": "sources/pi-tools.md",
+        "q21": "sources/pi-tools.md",
+        "q22": "sources/pi-history.md",
+        "q23": "sources/pi-history.md",
+        "q24": "sources/pi-loop.md",
+        "q25": "sources/pi-codec.md",
+        "q26": "sources/release.md"
+      },
+      "correct": 25,
+      "misses": [
+        "q10"
+      ]
+    },
+    {
+      "picks": {
+        "q01": "sources/workflow.md",
+        "q02": "sources/workflow.md",
+        "q03": "sources/workflow.md",
+        "q04": "sources/planner.md",
+        "q05": "sources/planner.md",
+        "q06": "sources/cli.md",
+        "q07": "sources/cli.md",
+        "q08": "sources/configuration.md",
+        "q09": "sources/configuration.md",
+        "q10": "sources/configuration.md",
+        "q11": "sources/sessions.md",
+        "q12": "sources/sessions.md",
+        "q13": "sources/sessions.md",
+        "q14": "sources/codex-exec.md",
+        "q15": "sources/app-server.md",
+        "q16": "sources/app-server-recovery.md",
+        "q17": "sources/claude.md",
+        "q18": "sources/antigravity.md",
+        "q19": "sources/pi-runtime.md",
+        "q20": "sources/pi-tools.md",
+        "q21": "sources/pi-tools.md",
+        "q22": "sources/pi-history.md",
+        "q23": "sources/pi-history.md",
+        "q24": "sources/pi-loop.md",
+        "q25": "sources/pi-codec.md",
+        "q26": "sources/release.md"
+      },
+      "correct": 26,
+      "misses": []
+    }
+  ]
+}
