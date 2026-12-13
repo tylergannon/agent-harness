@@ -1,0 +1,7 @@
+.{
+    .name = .agent_harness,
+    .fingerprint = 0xef27534e19326b9f,
+    .version = "0.1.0-dev",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests.zig", "tests", "testdata" },
+}

@@ -9,16 +9,16 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-This repository is becoming the shared home of Agent Harness in Go, Rust, and Zig. Rust lives here today. The existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here, and Zig will join as the third implementation. All three share product knowledge and make independent feature and release decisions.
+This repository is becoming the shared home of Agent Harness in Go, Rust, and Zig. Rust and the first Zig module live here today. The existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here. All three share product knowledge and make independent feature and release decisions.
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
-| **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | Planned, no version yet |
+| **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
 | Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | — |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
-| Validate answers against JSON Schema | Yes | Yes | — |
+| Validate answers against JSON Schema | Yes | Yes | [Declared Zig shapes only](zig/docs/typed-json.md) |
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | — |
@@ -28,7 +28,7 @@ The grid describes the versions above. A dash means no implementation is listed.
 
 ## Zig
 
-Zig is in design. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+Zig derives schemas and decodes typed JSON answers offline. Provider sessions and the CLI are planned. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 

@@ -22,7 +22,8 @@ chapters:
     status: active
     doc: docs/chapters/CHAPTER-0002-headless-zig-harness.md
     created: "2026-12-12T23:39:58Z"
-    updated: "2026-12-13T00:19:39Z"
+    updated: "2026-12-13T21:01:29Z"
     summary: >-
       Build the Zig 0.17.1 session and workflow APIs, CLI, five provider routes including embedded Pi, and a compiled sprint planner with parallel typed reviews.
-    sprint_ids: []
+    sprint_ids:
+      - SPRINT-0014

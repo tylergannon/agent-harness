@@ -1,0 +1,6 @@
+{"structured_output":{"state":"completed","value":{"ok":true}}}
+{"structured_output":{"state":"waiting","message":"pending","value":null}}
+{"structured_output":{"state":"completed"}}
+{"structured_output":{"state":"completed","value":null}}
+{"structured_output":{"state":"completed","value":{"a":1,"a":2}}}
+{"structured_output":{"state":"completed","value":{"n":18446744073709551615}}}

@@ -2,3 +2,6 @@
 /.env.*
 /target/
 /ephemeral/chapter-runs/
+
+/zig/.zig-cache/
+/zig/zig-out/
