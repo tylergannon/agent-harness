@@ -2,13 +2,25 @@
 
 [CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes and compiled sprint planner. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
+## Typed JSON
+
+The development module `agent_harness` exports [Codec(T)](docs/typed-json.md) for deriving JSON Schema, encoding values and decoding model answers. See the [public import test](tests/public.zig), [caller ownership](docs/ownership.md), [provider study](docs/provider-payloads.md) and [dependency review](docs/dependencies.md). Provider sessions and the CLI are future work.
+
+From this directory on Bob, run the offline checks with an empty cache if desired.
+
+```sh
+test "$(zig version)" = "$(cat .zigversion)" && zig build check
+```
+
+The check runs Debug and ReleaseSafe tests plus expected compile failures. It needs no external checkout, credentials or network. To force a clean build, set `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` to fresh directories before running the command.
+
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
 
 From `zig/` on Bob, check the active compiler with `test "$(zig version)" = "$(cat .zigversion)"`. The system package can change independently of the pin.
 
-Once there’s a `build.zig`, keep `zig build -fincremental --watch --debounce 5` running while editing. This gives the compiler [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and waits five milliseconds for edits to settle before rebuilding.
+Keep `zig build -fincremental --watch --debounce 5` running while editing. This gives the compiler [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and waits five milliseconds for edits to settle before rebuilding.
 
 ## Before each feature
 

@@ -1,0 +1,6 @@
+{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","structured_output":{"fact":"x"}}}
+{"event":"result","result":{"status":"SUCCESS"}}
+{"event":"result","result":{"status":"SUCCESS","structured_output":null}}
+{"event":"result","result":{"status":"SUCCESS","extra":1,"structured_output":{"fact":"x"}}}
+{"event":"result","result":{"status":"SUCCESS","structured_output":{"fact":"x","extra":1}}}
+{"event":"result","result":{"status":"SUCCESS","structured_output":{"n":1.2300e+02}}}
