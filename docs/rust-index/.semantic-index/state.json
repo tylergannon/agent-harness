@@ -1,0 +1,93 @@
+{
+  "index_metrics": {
+    "balance_ratio": 1.5,
+    "benchmark_file_count": 4,
+    "breadth_by_level": {
+      "1": 4,
+      "2": 19,
+      "3": 3
+    },
+    "citation_count": 667,
+    "citation_density_per_leaf": 41.69,
+    "debt_marker_count": 20,
+    "exists": true,
+    "extension_counts": {
+      ".json": 3,
+      ".jsonl": 1,
+      ".md": 18,
+      ".py": 1
+    },
+    "fan_out": {
+      "max": 21,
+      "mean": 12,
+      "skewed_nodes": [],
+      "variance": 162
+    },
+    "file_count": 23,
+    "last_benchmark_at": "2026-12-13T00:15:25+00:00",
+    "likely_leaf_count": 16,
+    "max_file_depth": 3,
+    "mean_leaf_depth": 2,
+    "orphan_leaf_count": 0,
+    "orphan_leaves": [],
+    "path": "/home/tyler/src/agent-harness/docs/rust-index",
+    "routing_density": 95.29,
+    "routing_file_count": 7,
+    "routing_files": [
+      ".semantic-index/benchmarks/blind-routing.json",
+      ".semantic-index/benchmarks/run-20261213T001343Z.json",
+      ".semantic-index/benchmarks/run-20261213T001510Z.json",
+      ".semantic-index/check.py",
+      ".semantic-index/evals.jsonl",
+      "README.md",
+      "topics.md"
+    ],
+    "sample_likely_leaves": [
+      "sources/antigravity.md",
+      "sources/app-server-recovery.md",
+      "sources/app-server.md",
+      "sources/claude.md",
+      "sources/cli.md",
+      "sources/codex-exec.md",
+      "sources/configuration.md",
+      "sources/pi-codec.md",
+      "sources/pi-history.md",
+      "sources/pi-loop.md",
+      "sources/pi-runtime.md",
+      "sources/pi-tools.md",
+      "sources/planner.md",
+      "sources/release.md",
+      "sources/sessions.md",
+      "sources/workflow.md"
+    ],
+    "state": null
+  },
+  "last_housekeeping_at": "2026-12-13T00:15:37+00:00",
+  "last_mode": "scratch-build",
+  "source": {
+    "exists": true,
+    "extension_counts": {
+      ".b64": 1,
+      ".go": 1,
+      ".idx": 1,
+      ".json": 13,
+      ".jsonl": 2,
+      ".lock": 2,
+      ".md": 99,
+      ".pack": 1,
+      ".pem": 1,
+      ".py": 1,
+      ".rev": 1,
+      ".rs": 386,
+      ".sample": 14,
+      ".sh": 1,
+      ".toml": 12,
+      ".txt": 1,
+      ".yaml": 3,
+      ".yml": 5,
+      "[none]": 26
+    },
+    "file_count": 571,
+    "path": "/home/tyler/src/agent-harness"
+  }
+}

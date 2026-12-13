@@ -1,5 +1,7 @@
 # Agent Harness in Zig
 
+[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes and compiled sprint planner. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
