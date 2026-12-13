@@ -73,3 +73,9 @@ sprints:
     status: done
     created: "2026-12-12T03:57:07+00:00"
     updated: "2026-12-12T04:35:28+00:00"
+  - id: SPRINT-0014
+    title: Typed JSON for the Zig harness
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-13T20:44:00Z"
+    updated: "2026-12-13T21:01:29Z"
