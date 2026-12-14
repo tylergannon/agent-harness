@@ -43,6 +43,10 @@ pub fn Members(comptime T: type, comptime tag: ?[]const u8) type {
                 }
             }
             if (c.peek() != '"') return c.fail(error.Syntax, c.pos);
+            if (count == 0 and tag == null) {
+                var copy = c.*;
+                _ = try text.measure(&copy);
+            }
             return c.fail(error.UnknownKey, c.pos);
         }
         pub fn mark(self: *Self, c: *Cursor, id: usize, at: usize) E!void {

@@ -8,7 +8,8 @@ test "one measurement and direct fixed children" {
     lib.Cursor.Monitor.active = &trace;
     defer lib.Cursor.Monitor.active = null;
     _ = try lib.Codec([1]u16).decode(t.failing_allocator, "[4]", null);
-    try t.expect(trace.measures == 0);
+    _ = try lib.Codec([0][]u16).decode(t.failing_allocator, "[]", null);
+    try t.expect(lib.facts.Shape([0][]u16).depth == 1 and trace.measures == 0);
     var buf: [100]u8 align(8) = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&buf);
     const T = struct { a: [1]u16, b: Text, c: []const bool };
@@ -65,6 +66,7 @@ test "baseline zero bytes, escape-heavy text, mixed alignment and zero-sized ele
     _ = try verify(struct { a: []u16, b: []u64, c: []bool }, &buf,
         \\{"c":[false,true],"a":[1,2,3],"b":[9]}
     , &.{ 3, 1, 2 }, &.{ 8, 0, 14 }, 0, 8, 16);
+    _ = try verify(struct { empty: [0][]u16, b: []u16 }, &buf, "{\"empty\":[],\"b\":[4]}", &.{1}, &.{0}, 0, 2, 2);
     const z = try verify([]const struct {}, &buf, "[{},{},{}]", &.{3}, &.{0}, 0, 1, 0);
     try t.expectEqual(3, z.len);
 }
@@ -98,6 +100,8 @@ test "late within late selects before typing and counts only active positions" {
     defer lib.Cursor.Monitor.active = null;
     var arena = std.heap.FixedBufferAllocator.init(&buf);
     _ = try lib.Codec(U).decode(arena.allocator(), input, null);
+    try t.expectError(error.MissingKey, lib.Codec(U).decode(t.failing_allocator, "{}", null));
+    try t.expect(trace.choosing == 0);
     try t.expect(trace.selections == 4 and trace.premature == 0);
 }
 test "omitted payload member is initialized on both paths" {
@@ -113,4 +117,21 @@ test "omitted payload member is initialized on both paths" {
     try t.expectError(error.DuplicateKey, lib.Codec(U).decode(t.failing_allocator,
         \\{"a":true,"type":"v","ty\u0070e":"v"}
     , null));
+}
+
+test "optional slices have a present payload even in zeroed storage" {
+    var buf: [80]u8 align(8) = @splat(0);
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    const Z = lib.Codec(?[]const struct {});
+    try t.expect(try Z.decode(t.failing_allocator, "null", null) == null);
+    try t.expect((try Z.decode(t.failing_allocator, "[]", null)).?.len == 0);
+    try t.expect((try Z.decode(t.failing_allocator, "[{}]", null)).?.len == 1);
+    const v = try lib.Codec([]?[]const u8).decode(arena.allocator(), "[\"x\",null,\"\"]", null);
+    try t.expectEqualStrings("x", v[0].?);
+    try t.expect(v[1] == null and v[2].?.len == 0);
+    try t.expect((try lib.Codec(?[]const u16).decode(t.failing_allocator, "[]", null)).?.len == 0);
+}
+
+test "empty record validates malformed key before unknown key" {
+    try t.expectError(error.InvalidText, lib.Codec(struct {}).decode(t.failing_allocator, "{\"\\u00zz\":1}", null));
 }

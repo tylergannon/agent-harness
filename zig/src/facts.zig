@@ -101,7 +101,7 @@ fn visit(comptime T: type, comptime path: Str, comptime active: []const type, co
         .int => |i| if (i.bits == 0 or i.bits > 64) reject(path, "integer width outside 1-64"),
         .float => if (T != f32 and T != f64) reject(path, "unsupported float"),
         .pointer => |p| {
-            if (p.size != .slice or p.sentinel_ptr != null or p.attrs.@"volatile" or p.attrs.@"allowzero" or (p.attrs.@"align" orelse @alignOf(p.child)) != @alignOf(p.child)) reject(path, "unsupported pointer");
+            if (p.size != .slice or p.sentinel_ptr != null or p.attrs.@"volatile" or p.attrs.@"allowzero" or (p.attrs.@"addrspace" orelse .generic) != .generic or (p.attrs.@"align" orelse @alignOf(p.child)) != @alignOf(p.child)) reject(path, "unsupported pointer");
             seen = visit(p.child, path ++ "[]", next, seen);
         },
         .array => |a| {
@@ -219,7 +219,8 @@ pub fn Shape(comptime T: type) type {
         };
         pub const positions: []const type = switch (kind) {
             .list => &[_]type{child} ++ Shape(child).positions,
-            .optional, .array => Shape(child).positions,
+            .optional => Shape(child).positions,
+            .array => if (length == 0) &.{} else Shape(child).positions,
             .record, .tagged => blk: {
                 var all: []const type = &.{};
                 for (fields) |f| all = all ++ Shape(f.T).positions;
@@ -228,7 +229,8 @@ pub fn Shape(comptime T: type) type {
             else => &.{},
         };
         pub const depth: usize = switch (kind) {
-            .list, .array => 1 + Shape(child).depth,
+            .list => 1 + Shape(child).depth,
+            .array => if (length == 0) 1 else 1 + Shape(child).depth,
             .optional => Shape(child).depth,
             .record, .tagged => blk: {
                 var max: usize = 0;

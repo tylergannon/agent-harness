@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         .{ "cycle", "JSON $.children[]: cycle" },
         .{ "duplicate", "JSON $.a: duplicate wire name" },
         .{ "collision", "JSON $.a: discriminator collision" },
+        .{ "address_space", "JSON $.bad: unsupported pointer" },
         .{ "pointer", "JSON $.bad: unsupported pointer" },
         .{ "optional", "JSON $.bad: nested optional" },
         .{ "presence", "JSON $.x: omittable non-nullable field" },

@@ -75,8 +75,10 @@ const Fill = struct {
         const n = self.counts[pos];
         if (n == 0) return &.{};
         if (@sizeOf(Child) == 0) {
-            const ptr: [*]Child = undefined;
-            return ptr[0..n];
+            // Preserve the non-null pointer even inside an optional slice.
+            var run: []Child = &.{};
+            run.len = n;
+            return run;
         }
         const ptr: [*]Child = @ptrCast(@alignCast(self.storage.ptr + self.offsets[pos]));
         return ptr[0..n];

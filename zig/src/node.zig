@@ -46,7 +46,12 @@ pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, ba
                 try c.literal("null");
                 put(T, a, out, null);
             } else {
-                if (a != .measure) out.* = @as(F.child, undefined);
+                // Optional slices encode absence in the pointer itself. Establish
+                // a real non-null payload before taking its address.
+                if (a != .measure) out.* = switch (Shape(F.child).kind) {
+                    .text, .list => @as(F.child, &.{}),
+                    else => @as(F.child, undefined),
+                };
                 try read(F.child, a, c, state, base, if (a == .measure) {} else &out.*.?);
             }
         },
@@ -134,27 +139,32 @@ pub fn select(comptime U: type, c: *Cursor) E!usize {
 fn tagged(comptime U: type, comptime a: Action, c: *Cursor, state: anytype, base: usize, out: Target(U, a)) E!void {
     const F = Shape(U);
     const open = c.pos;
-    if (Cursor.Monitor.active) |trace| trace.choosing += 1;
-    var first = c.*;
-    try first.need('{');
-    first.ws();
-    const early = first.peek() == '"' and try key.match(&first, F.tag);
     var reader: Cursor = undefined;
-    const id = if (early) blk: {
-        try key.colon(&first);
-        const index = try select(U, &first);
-        reader = first;
-        break :blk index;
-    } else blk: {
-        const span = try probe(U, c.*);
-        var site = c.bounded(span.site, span.end);
-        const index = try select(U, &site);
-        reader = c.bounded(open, span.end);
-        try reader.need('{');
-        break :blk index;
+    var early: bool = undefined;
+    const id = selection: {
+        if (Cursor.Monitor.active) |trace| trace.choosing += 1;
+        defer if (Cursor.Monitor.active) |trace| {
+            trace.choosing -= 1;
+        };
+        var first = c.*;
+        try first.need('{');
+        first.ws();
+        early = first.peek() == '"' and try key.match(&first, F.tag);
+        if (early) {
+            try key.colon(&first);
+            const index = try select(U, &first);
+            reader = first;
+            break :selection index;
+        } else {
+            const span = try probe(U, c.*);
+            var site = c.bounded(span.site, span.end);
+            const index = try select(U, &site);
+            reader = c.bounded(open, span.end);
+            try reader.need('{');
+            break :selection index;
+        }
     };
     if (Cursor.Monitor.active) |trace| {
-        trace.choosing -= 1;
         trace.selections += 1;
     }
     inline for (F.fields, 0..) |f, i| {
