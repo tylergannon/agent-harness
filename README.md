@@ -9,7 +9,7 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-This repository is becoming the shared home of Agent Harness in Go, Rust, and Zig. Rust and the first Zig module live here today. The existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here. All three share product knowledge and make independent feature and release decisions.
+This repository is becoming the shared home of Agent Harness in Go, Rust, and Zig. The Rust implementation and Zig package live here today. The existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here. All three share product knowledge and make independent feature and release decisions.
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ This repository is becoming the shared home of Agent Harness in Go, Rust, and Zi
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
-| Validate answers against JSON Schema | Yes | Yes | [Declared Zig shapes with caller-provided memory budgets](zig/docs/typed-json.md) |
+| Validate answers against JSON Schema | Yes | Yes | — |
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | — |
@@ -28,7 +28,7 @@ The grid describes the versions above. A dash means no implementation is listed.
 
 ## Zig
 
-Zig derives schemas and decodes typed JSON answers offline. Provider sessions and the CLI are planned. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+The Zig package has build and test tooling in place. It currently exports no public API. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 
