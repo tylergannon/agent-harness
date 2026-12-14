@@ -124,7 +124,7 @@ Work on Bob in the task worktree with `just zig-watch` running. Zig only.
 
 8. **Finish limit removal.** In `zig/src/shape.zig`, replace `max_depth` with the comptime depth of `T` and reject recursive types by compile error. Size `Diagnostic` path storage from `T`. Check narrow offsets and counts. Bound strings by input length in place of the scanner's 4 MiB default. Add public tests for the three large decodes, the `[` rejection, the recursive-type failure and one too-small-allocator test per large case. Enable each stress case as it passes. Rerun the common table on task 7's last seed and fix any slowed row.
 
-9. **Stress, default, deliver.** Run `just zig-bench stress` and at least one stress experiment, then rerun the common table on a matched seed. Set the default variant from common tables on three seeds and name the supporting rows. Rerun `just zig-check`, `just zig-fuzz` and `just zig-bench all`. Link the doc from `zig/README.md`. Open a PR to `dev`. After merge, run `just install-dev`, stop the watcher and remove the worktree.
+9. **Stress, default, deliver.** Run `just zig-bench stress` and at least one stress experiment, then rerun the common table on a matched seed. Set the default variant from common tables on three seeds and name the supporting rows. Rerun `just zig-check`, `just zig-fuzz` and `just zig-bench all`. Link the doc from `zig/README.md`. Open a PR to `dev`. After merge, fast-forward the root checkout on `dev`, stop the watcher and remove the worktree.
 
 ## Files Summary
 
@@ -151,7 +151,7 @@ Unchanged: Rust, Go, provider code and `zig/testdata/`.
 - **Bounded failure.** A megabyte of `[` and the rejection table return errors with path and offset, without panic or leak. Exhaustive allocation failure passes on small cases. Each large case returns `OutOfMemory` cleanly under a too-small allocator.
 - **Evidence.** The doc holds experiment 1, two common follow-ups and one stress experiment. Each has seed, counts, bytes, measurements and a verdict. Wins show matched-seed and fresh-seed runs. Every stress case is enabled or explained. Remaining ideas are `untried`. Profile numbers are labelled assumptions.
 - **Default.** The doc names the default and its supporting common rows on three seeds. No common row slowed beyond spread after a kept stress change.
-- **Delivered.** PR merged to `dev` with no shim, alias or retained old reader. `just install-dev` run. Worktree removed.
+- **Delivered.** PR merged to `dev` with no shim, alias or retained old reader. Root checkout fast-forwarded and task worktree removed.
 
 ## Risks & Mitigations
 
