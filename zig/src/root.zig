@@ -12,15 +12,22 @@ const encoder = @import("encode.zig");
 pub const EncodeError = encoder.Error;
 pub const DecodeError = d.WireError || error{OutOfMemory};
 
+/// Generate the reader, encoder and schema for a closed, finite answer type.
 pub fn Codec(comptime T: type) type {
     facts.validate(T);
     return struct {
+        /// Emit one value. The caller owns flushing and any partial prefix.
         pub fn encode(w: *std.Io.Writer, value: T) EncodeError!void {
             return encoder.write(T, w, &value);
         }
+
+        /// Project the same wire rules into a closed JSON Schema.
         pub fn writeSchema(w: *std.Io.Writer) std.Io.Writer.Error!void {
             return @import("schema.zig").write(T, w);
         }
+
+        /// Decode one complete immutable answer. Retained slices live until
+        /// the region is reset. Only wire errors write the optional diagnostic.
         pub fn decode(region: std.mem.Allocator, input: []const u8, diag: ?*Diagnostic) DecodeError!T {
             var c: Cursor = .{ .input = input, .diag = diag };
             var result: T = undefined;

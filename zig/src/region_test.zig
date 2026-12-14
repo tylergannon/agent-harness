@@ -19,7 +19,7 @@ test "one measurement and direct fixed children" {
     try t.expect(v.a[0] == 5 and v.c[0] and trace.measures == 1 and trace.during_fill == 0 and trace.direct == 2);
 }
 
-const Guard = @import("guard_test.zig");
+const Guard = @import("guard");
 fn verify(comptime T: type, buf: []u8, input: Text, counts: []const usize, offsets: []const usize, text: usize, alignment: usize, total: usize) !T {
     var c: lib.Cursor = .{ .input = input };
     const p = try lib.region.measure(T, &c);

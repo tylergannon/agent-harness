@@ -24,6 +24,14 @@ zig-watch: zig-pin
 zig-check: zig-pin
     cd zig && exec zig build check --summary all
 
+# Run a longer stream of Zig JSON cases and mutations.
+zig-fuzz: zig-pin
+    cd zig && exec zig build fuzz --summary all
+
+# Measure prepared Zig JSON answers.
+zig-bench: zig-pin
+    cd zig && exec zig build bench
+
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: (smoke "fixture")
 

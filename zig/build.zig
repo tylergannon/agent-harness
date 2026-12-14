@@ -3,10 +3,30 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const harness = b.addModule("agent_harness", .{ .root_source_file = b.path("src/root.zig"), .target = target });
     const internal = b.createModule(.{ .root_source_file = b.path("src/internal.zig"), .target = target });
+    const guard = b.createModule(.{ .root_source_file = b.path("src/guard_test.zig"), .target = target });
+    const bench = b.addExecutable(.{ .name = "json-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("bench.zig"),
+        .target = target,
+        .optimize = .safe,
+        .imports = &.{ .{ .name = "internal", .module = internal }, .{ .name = "guard", .module = guard } },
+    }) });
+    b.step("bench", "Measure five prepared JSON workloads").dependOn(&b.addRunArtifact(bench).step);
+    const fuzz = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("fixtures/fuzz.zig"),
+        .target = target,
+        .optimize = .safe,
+        .imports = &.{ .{ .name = "agent_harness", .module = harness }, .{ .name = "guard", .module = guard } },
+    }) });
+    b.step("fuzz", "Run extended typed answers and mutations").dependOn(&b.addRunArtifact(fuzz).step);
     const check = b.step("check", "Run offline tests in Debug and ReleaseSafe");
     for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
         inline for (.{ .{ "tests.zig", "agent_harness", harness }, .{ "src/unit.zig", "internal", internal } }) |suite| {
-            const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(suite[0]), .target = target, .optimize = mode, .imports = &.{.{ .name = suite[1], .module = suite[2] }} }) });
+            const tests = b.addTest(.{ .root_module = b.createModule(.{
+                .root_source_file = b.path(suite[0]),
+                .target = target,
+                .optimize = mode,
+                .imports = &.{ .{ .name = suite[1], .module = suite[2] }, .{ .name = "guard", .module = guard } },
+            }) });
             const run = b.addRunArtifact(tests);
             check.dependOn(&run.step);
             if (mode == .debug) b.default_step.dependOn(&run.step);
@@ -24,7 +44,11 @@ pub fn build(b: *std.Build) void {
         .{ "integer", "JSON $.x: integer width outside 1-64" },
         .{ "float", "JSON $.x: unsupported float" },
     }) |case| {
-        const obj = b.addObject(.{ .name = case[0], .root_module = b.createModule(.{ .root_source_file = b.path("tests/compile_fail/" ++ case[0] ++ ".zig"), .target = target, .imports = &.{.{ .name = "internal", .module = internal }} }) });
+        const obj = b.addObject(.{ .name = case[0], .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/compile_fail/" ++ case[0] ++ ".zig"),
+            .target = target,
+            .imports = &.{.{ .name = "internal", .module = internal }},
+        }) });
         obj.expect_errors = .{ .contains = case[1] };
         check.dependOn(&obj.step);
     }

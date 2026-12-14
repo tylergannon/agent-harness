@@ -101,7 +101,10 @@ fn visit(comptime T: type, comptime path: Str, comptime active: []const type, co
         .int => |i| if (i.bits == 0 or i.bits > 64) reject(path, "integer width outside 1-64"),
         .float => if (T != f32 and T != f64) reject(path, "unsupported float"),
         .pointer => |p| {
-            if (p.size != .slice or p.sentinel_ptr != null or p.attrs.@"volatile" or p.attrs.@"allowzero" or (p.attrs.@"addrspace" orelse .generic) != .generic or (p.attrs.@"align" orelse @alignOf(p.child)) != @alignOf(p.child)) reject(path, "unsupported pointer");
+            if (p.size != .slice) reject(path, "unsupported pointer");
+            const generic = (p.attrs.@"addrspace" orelse .generic) == .generic;
+            const natural = (p.attrs.@"align" orelse @alignOf(p.child)) == @alignOf(p.child);
+            if (p.sentinel_ptr != null or p.attrs.@"volatile" or p.attrs.@"allowzero" or !generic or !natural) reject(path, "unsupported pointer");
             seen = visit(p.child, path ++ "[]", next, seen);
         },
         .array => |a| {
@@ -141,14 +144,23 @@ fn visit(comptime T: type, comptime path: Str, comptime active: []const type, co
 
 pub fn quoted(comptime s: Str) Str {
     comptime {
-        var result: Str = "\"";
+        @setEvalBranchQuota(1000 + 10 * s.len);
         const hex = "0123456789abcdef";
-        for (s) |b| result = result ++ switch (b) {
-            '"', '\\' => &[_]u8{ '\\', b },
-            0...31 => &[_]u8{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 15] },
-            else => &[_]u8{b},
-        };
-        return result ++ "\"";
+        var buf: [2 + 6 * s.len]u8 = undefined;
+        var n: usize = 1;
+        buf[0] = '"';
+        for (s) |b| {
+            const bytes: Str = switch (b) {
+                '"', '\\' => &.{ '\\', b },
+                0...31 => &.{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 15] },
+                else => &.{b},
+            };
+            @memcpy(buf[n..][0..bytes.len], bytes);
+            n += bytes.len;
+        }
+        buf[n] = '"';
+        const result = buf[0 .. n + 1].*;
+        return &result;
     }
 }
 
@@ -162,6 +174,7 @@ const Field = struct {
 };
 
 fn fieldsOf(comptime T: type) []const Field {
+    @setEvalBranchQuota(1000000);
     const m = metadata(T);
     const c = switch (@typeInfo(T)) {
         .@"struct" => |s| s,
@@ -172,8 +185,16 @@ fn fieldsOf(comptime T: type) []const Field {
     var base: usize = 0;
     for (c.field_names, c.field_types, 0..) |name, Child, i| {
         const rule = if (@hasField(@TypeOf(m), "fields") and @hasField(@TypeOf(m.fields), name)) @field(m.fields, name) else .{};
-        const required = if (@hasField(@TypeOf(rule), "required")) rule.required else @typeInfo(Child) != .optional or !@hasField(@TypeOf(m), "require_nullable_fields") or m.require_nullable_fields;
-        fields[i] = .{ .name = name, .T = Child, .required = required, .description = if (@hasField(@TypeOf(rule), "description")) rule.description else null, .base = base, .token = quoted(name) ++ ":" };
+        const all_required = !@hasField(@TypeOf(m), "require_nullable_fields") or m.require_nullable_fields;
+        const required = if (@hasField(@TypeOf(rule), "required")) rule.required else @typeInfo(Child) != .optional or all_required;
+        fields[i] = .{
+            .name = name,
+            .T = Child,
+            .required = required,
+            .description = if (@hasField(@TypeOf(rule), "description")) rule.description else null,
+            .base = base,
+            .token = quoted(name) ++ ":",
+        };
         base += Shape(Child).positions.len;
     }
     const frozen = fields;

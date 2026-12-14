@@ -142,3 +142,17 @@ test "large text, whitespace, row count and empty objects have no fixed ceiling"
     const empty = try h.Codec([]const struct {}).decode(t.failing_allocator, w.buffered(), null);
     try t.expectEqual(32767, empty.len);
 }
+
+test "same child list in sibling fields and nested rows" {
+    const Answer = struct { a: []const u16, b: []const u16, rows: []const struct { items: []const u16 } };
+    var buf: [44]u8 align(8) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&buf);
+    const answer = try h.Codec(Answer).decode(region.allocator(),
+        \\{"b":[1],"rows":[{"items":[2,3]},{"items":[4]}],"a":[5,6]}
+    , null);
+    try t.expectEqualSlices(u16, &.{1}, answer.b);
+    try t.expectEqualSlices(u16, &.{ 2, 3 }, answer.rows[0].items);
+    try t.expectEqualSlices(u16, &.{4}, answer.rows[1].items);
+    try t.expectEqualSlices(u16, &.{ 5, 6 }, answer.a);
+    try t.expectEqual(44, region.end_index);
+}
