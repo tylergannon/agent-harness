@@ -48,6 +48,20 @@ I read lines 1–5576 including the discussion, bibliography and inventory from 
 | <a id="p-aggregate"></a>182, 525 | gap · proposal · searched JSON routes and checked R044 bc55f19d `include/glaze/json/read.hpp:2359–2463` | Counting alone cannot establish nonoverlap. | `region.zig Fill.bind` subtracts independent cursors. | region_test interleaved addresses, empty and zero-sized runs |
 | <a id="p-tag"></a>359–387 | R050 8a361a43 `src/msgspec/_core.c:19833–19857`, R035 7ba78ebc `src/runtime/json_parser.c:1032–1053,1085–1106` | Fast continuation needs a bounded fallback. | `node.zig tagged` selects before entering a payload, with absolute offsets in replay. | region_test exclusive end, nested selection counter and omission on both paths |
 
+### Coder final
+
+I checked the implementation against the same 5,576 lines and digest recorded above. The progress review prompted regression cases for [optional slices](#codex-progress-null), [zero multiplicity](#codex-progress-fixed), [address spaces](#codex-progress-graph), [empty records](#neon-prog-keys) and [failed selection](#neon-prog-unions).
+
+| Synthesis | Original passage opened | Adaptation or limit | Decision | Check |
+|---|---|---|---|---|
+| <a id="final-presence"></a>34–44, 95–106, 447–453 | R016 443bd1c3 `src/encode.zig:198–212,290–349`, R437 fd1f0eff `examples/sealed_interface_slices/jsonschema/Batch.json:1–22,49–53` | Presence belongs to each field even when its value can be null. | `encode.fields` and `schema.object` use `Shape.fields`. | static/writers exact schema, static/answers Batch |
+| <a id="final-storage"></a>79–93, 167–217 | R298 be248cc1 `lib/std/mem/Allocator.zig:280–326,392–396`, `src/codegen/llvm/FuncGen.zig:2961–2974` | Optional slices use the pointer for presence even for zero-sized children. | `node.read` establishes a non-null slice and `Fill.elements` preserves it. | region_test optional slices, tests/contract guards and input reuse |
+| <a id="final-read"></a>108–165, 252–262, 359–387 | R016 443bd1c3 `src/decode.zig:1152–1221`, R035 7ba78ebc `src/runtime/json_parser.c:1032–1053,1085–1106` | A prediction can only select a key. A branch needs the actual tag. | `Members.identify`, `node.tagged` continue or replay with absolute positions. | static/answers all single flips, tests/contract nested path, 256 fields |
+| <a id="final-convert"></a>99, 412–422 | R298 be248cc1 `lib/std/fmt/parse_float.zig:19–69`, `lib/std/fmt/parse_float/decimal.zig:19–82,271–310`, `lib/std/mem.zig:5250–5262` | Explicit exponent saturation can precede cancellation. Suffix formatting has a fixed writer. | `number.long` normalizes before conversion. | kernels_test compensated ties, tests/contract long input |
+| <a id="final-sink"></a>329–347, 447–453 | R298 be248cc1 `lib/std/Io/Writer.zig:125–157,625–639,1711–1732` | Fixed sinks can fail midway. | `encode.write` checks finite values and UTF-8 and propagates writer errors. | static/writers signed zero, invalid UTF-8, failing sink |
+| <a id="final-stream"></a>489–517 | R016 443bd1c3 `src/fuzz.zig:1–39,78–119`, R298 be248cc1 `lib/std/json/Scanner.zig:1397–1410` | Syntax acceptance cannot establish typed equality. | `fixtures/check.exercise` checks known values, bit equality and stable encoding. | tests.zig two rounds and fixtures/fuzz 256 rounds |
+| <a id="final-bench"></a>298–327, 467–517 | R046 dec40775 `zig/bench.zig:44–95`, R298 be248cc1 `lib/std/Io.zig:1021–1033,1121–1124` | Total time alone cannot isolate the first traversal. | `bench.run` prepares and verifies cases separately, times measurement and consumes both outputs. | zig-bench five workloads, region_test private measures |
+
 ## Codex reviewer
 
 I independently read lines 1–5576 of the copy at `1a4f841`, including the discussion, bibliography and inventory. SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351`.

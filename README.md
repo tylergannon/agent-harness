@@ -19,6 +19,7 @@ This repository is becoming the shared home of Agent Harness in Go, Rust, and Zi
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
 | Validate answers against JSON Schema | Yes | Yes | — |
+| Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | — |
@@ -28,7 +29,7 @@ The grid describes the versions above. A dash means no implementation is listed.
 
 ## Zig
 
-The Zig package has build and test tooling in place. It currently exports no public API. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+The Zig package generates a decoder, encoder and JSON Schema writer from a finite result type. The caller supplies a complete answer and owns the decoded storage. Provider integration and the Zig CLI remain planned. The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 

@@ -2,16 +2,36 @@
 
 [CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes and compiled sprint planner. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
-The `agent_harness` module currently exports no public API. The [smoke test](tests.zig) checks that a consumer can import the package.
+## Typed JSON answers
+
+Use `agent_harness.Codec(T)` for one complete answer. Its [public API](src/root.zig) has three operations. This example uses a result allocator `region`, input bytes and two `*std.Io.Writer` sinks.
+
+```zig
+const Answer = struct { ok: bool, note: ?[]const u8 };
+const C = @import("agent_harness").Codec(Answer);
+try C.writeSchema(schema_writer);
+const answer = try C.decode(region, input, null);
+try C.encode(answer_writer, answer);
+```
+
+Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `var d: agent_harness.Diagnostic = .{ .storage = &segments };` with a writable array of `agent_harness.Segment` and pass `&d`. Only a wire error writes the reason, absolute byte offset, path prefix and full depth. Success and `error.OutOfMemory` leave both the diagnostic and the array untouched.
+
+The input stays immutable until decode returns. Retained text and lists live in the caller’s region. Release the region as a unit after the last use of every copy of the answer. A fixed buffer works through `std.heap.FixedBufferAllocator`. Fixed shapes and zero-byte results request no storage. The current implementation validates a dynamic result before one exact aligned request for its nonempty storage.
+
+Objects are closed. A nullable field like `note` above still needs its key. Add `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` inside the struct to accept absence and omit null on output. See [wire rules](docs/codec-architecture.md#wire-rules), [examples](tests/static/answers.zig) and [implementation evidence](docs/codec-evidence.md). Framing and provider-specific schema restrictions belong to the adapter.
 
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
 
-Run these recipes from the repository root. Both check the active compiler against the pin.
+Run these recipes from the repository root. Each checks the active compiler against the pin.
 
 - `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
-- `just zig-check` runs the tests once in Debug and ReleaseSafe. It needs no external checkout, credentials or network.
+- `just zig-check` runs public and internal tests in Debug and ReleaseSafe and checks the expected errors for invalid declarations.
+- `just zig-fuzz` runs longer batches of independent answers and mutations in ReleaseSafe.
+- `just zig-bench` times five prepared workloads in ReleaseSafe. The table includes result storage and reset, with a separate sizing pass for dynamic workloads.
+
+These checks need no external checkout, credentials or network.
 
 Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
 
