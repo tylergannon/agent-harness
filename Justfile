@@ -9,6 +9,21 @@ check:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     cargo test --workspace --locked
 
+[private]
+zig-pin:
+    @set -e; expected=$(cat zig/.zigversion); actual=$(zig version); \
+    if [ "$actual" != "$expected" ]; then \
+        echo "Expected Zig $expected, found $actual" >&2; exit 1; \
+    fi
+
+# Keep the incremental compiler and Debug tests running while editing.
+zig-watch: zig-pin
+    cd zig && exec zig build -fincremental --watch --debounce 5
+
+# Run the offline Zig suite in Debug and ReleaseSafe, including compile failures.
+zig-check: zig-pin
+    cd zig && exec zig build check --summary all
+
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: (smoke "fixture")
 

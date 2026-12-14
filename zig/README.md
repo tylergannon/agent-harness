@@ -6,21 +6,16 @@
 
 The development module `agent_harness` exports [Codec(T)](docs/typed-json.md) for deriving JSON Schema, encoding values and decoding model answers. See the [public import test](tests/public.zig), [caller ownership](docs/ownership.md), [provider study](docs/provider-payloads.md) and [dependency review](docs/dependencies.md). Provider sessions and the CLI are future work.
 
-From this directory on Bob, run the offline checks with an empty cache if desired.
-
-```sh
-test "$(zig version)" = "$(cat .zigversion)" && zig build check
-```
-
-The check runs Debug and ReleaseSafe tests plus expected compile failures. It needs no external checkout, credentials or network. To force a clean build, set `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` to fresh directories before running the command.
-
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
 
-From `zig/` on Bob, check the active compiler with `test "$(zig version)" = "$(cat .zigversion)"`. The system package can change independently of the pin.
+Run these recipes from the repository root. Both check the active compiler against the pin.
 
-Keep `zig build -fincremental --watch --debounce 5` running while editing. This gives the compiler [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and waits five milliseconds for edits to settle before rebuilding.
+- `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
+- `just zig-check` runs Debug, ReleaseSafe and expected compile failures once. It needs no external checkout, credentials or network.
+
+Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
 
 ## Before each feature
 
