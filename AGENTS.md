@@ -2,13 +2,13 @@
 
 ## One product, three implementations
 
-This repository will absorb [agent-harness-go](https://github.com/tylergannon/agent-harness-go) and add Zig alongside Rust. Keep product decisions, provider behavior, protocols, research, and reusable fixtures in one place. Keep language-specific architecture, dependencies, tests, and build instructions with their implementation. Any language may lead on a feature.
+
+Zig, Go, and Rust. Keep product decisions, provider behavior, protocols, research, and reusable fixtures in one place. Keep language-specific architecture, dependencies, tests, and build instructions with their implementation. Any language may lead on a feature and there is no immediate requirement to implement it on the other languages.
 
 ## Feature decisions
 
 - **Never automatically implement a feature in all three languages.** A request for one implementation authorizes work in that language only. A feature landing elsewhere is a reason to consider it, never an instruction to port it.
-- Keep the [README feature grid](README.md#implementations-and-features) current when capabilities or versions change. Distinguish released versions from development versions and unstarted ports. Record provider limits and deliberate omissions accurately. The grid describes availability and carries no promise of parity.
-- During scheduled feature reviews, have Dot surface new capabilities and ask the owner separately for each other language whether to commission a design, defer, or explicitly omit the feature. Record the decision and its rationale with the feature. Leave unanswered decisions open. A design request alone does not authorize implementation.
+- Keep the [README feature grid](README.md#implementations-and-features) current when capabilities or versions change. Record provider limits and deliberate omissions accurately. The grid describes availability and carries no promise of parity.
 - **Design every feature explicitly for its target language. Never cargo-cult another implementation.** Before coding, consider how that language's idioms, libraries, and existing architecture should shape the design. Explain the choices that matter for ownership and lifetimes, error handling, concurrency, cancellation, or public APIs. Use other implementations to understand behavior and edge cases. Do not mechanically translate their types, control flow, abstractions, or tests.
 
 Do Zig development on Bob with the [pinned compiler](zig/.zigversion). Before designing each new Zig feature, [look for a worked example](zig/README.md#before-each-feature) in Agent Harness’s Mission Control token cache. Read the cited code and explain briefly what fits or what you couldn’t find. Keep the [three ownership and concurrency promises](zig/README.md#three-promises) intact when optimizing storage or removing copies.
@@ -21,14 +21,14 @@ Do Zig development on Bob with the [pinned compiler](zig/.zigversion). Before de
 
 ## Agent access
 
-Agents should only be read-only when the orchestration program makes them read-only. Honor the caller’s resolved `Selection` unchanged. New sessions use explicit access, then role access, then configured access, then `full`. Never infer access restrictions from the task, including planning, review, or structured output.
+Assume read-write access on agent tasks unless specified read-only.  For example "planning tasks" that need to write a plan file MUST NOT be run using the harness's read-only 
+"plan" mode.
 
 ## Task worktrees
 
 - **Zig.** Keep `just zig-watch` running in the background while editing. Check its output after changes and run `just zig-check` before delivery.
 - **Start the build immediately.** When starting a task that will compile or test Rust, launch `cargo build --workspace --locked` in the background from the task worktree as your first command there. Read the code and plan the change while Cargo compiles dependencies. Keep the build output and exit status available, then run the checks required for your finished changes. Use Cargo’s default worktree-local `target/`.
-- **Remove the task worktree before reporting the task complete.** Once its PR merges, or the task ends without a PR, stop any builds, watchers, and other processes you started there. Preserve work that still needs to be kept. From the root checkout, run `git worktree remove <task-worktree-path>`. This removes the checkout and its local `target/`, reclaiming the build space.
-- Verify that the directory is gone and that `git worktree list` no longer lists it. If Git refuses removal, inspect the remaining changes and preserve them before retrying. Keep the root checkout on `dev`.
+- **Remove the task worktree before reporting the task complete.** Once its PR merges, or the human notifies you the session is done, stop any builds, watchers, and other processes you started there.
 
 ## Pull requests and promotions
 
