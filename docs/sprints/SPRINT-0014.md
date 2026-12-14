@@ -26,7 +26,7 @@ The first sprint of [the Zig chapter](https://github.com/tylergannon/agent-harne
 
 ## Implementation and review
 
-[Codec(T)](../../zig/src/root.zig) is the first Zig module. See the [route evidence](../../zig/docs/provider-payloads.md), [schema decisions](../../zig/docs/typed-json.md), [lifetime examples](../../zig/docs/ownership.md) and [importing test](../../zig/tests/public.zig). No provider implementation or release is included.
+[Codec(T)](https://github.com/tylergannon/agent-harness/blob/779a1780be30cef753a9c29fca804c24ce4aba18/zig/src/root.zig) is the first Zig module. See the [route evidence](https://github.com/tylergannon/agent-harness/blob/779a1780be30cef753a9c29fca804c24ce4aba18/zig/docs/provider-payloads.md), [schema decisions](https://github.com/tylergannon/agent-harness/blob/779a1780be30cef753a9c29fca804c24ce4aba18/zig/docs/typed-json.md), [lifetime examples](https://github.com/tylergannon/agent-harness/blob/779a1780be30cef753a9c29fca804c24ce4aba18/zig/docs/ownership.md) and [importing test](https://github.com/tylergannon/agent-harness/blob/779a1780be30cef753a9c29fca804c24ce4aba18/zig/tests/public.zig). No provider implementation or release is included.
 
 Both independent reviews through `agent` favored the compile-time namespace, caller-owned allocators, plain results and a JSON stream for composition. Claude Fable 5.2 and Gemini 4 Neon reproduced the same two issues in the initial implementation. Partial escape fragments exhausted the scanner token budget, and a bare error could not identify a failing list element. The final tests cover a single string with 66,000 escapes and a caller-owned path identifying `findings[1].line` after scratch teardown. The three-argument decode stays intact.
 

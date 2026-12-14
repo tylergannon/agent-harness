@@ -1,9 +1,0 @@
-{
-  "type":"object", "additionalProperties":false,
-  "properties":{
-    "summary":{"type":"string"},
-    "recommendation":{"type":["string","null"]},
-    "confidence":{"type":["number","null"]}
-  },
-  "required":["summary","recommendation"]
-}

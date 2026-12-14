@@ -2,9 +2,7 @@
 
 [CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes and compiled sprint planner. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
-## Typed JSON
-
-The development module `agent_harness` exports [Codec(T)](docs/typed-json.md) for deriving JSON Schema, encoding values and decoding model answers. See the [public import test](tests/public.zig), [caller ownership](docs/ownership.md), [provider study](docs/provider-payloads.md), [dependency review](docs/dependencies.md) and [decoder experiments](docs/decoder-experiments.md). Provider sessions and the CLI are future work.
+The `agent_harness` module currently exports no public API. The [smoke test](tests.zig) checks that a consumer can import the package.
 
 ## Development on Bob
 
@@ -13,9 +11,7 @@ Use Bob’s native `x86_64-linux` environment for Zig development, including edi
 Run these recipes from the repository root. Both check the active compiler against the pin.
 
 - `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
-- `just zig-check` runs Debug, ReleaseSafe and expected compile failures once. It needs no external checkout, credentials or network.
-- `just zig-bench` runs the ReleaseSafe seeded decoder benchmark pinned to one core (`--seed N`, `pairs`, `stress`, `all`, `[filter]`).
-- `just zig-fuzz` runs the bounded ReleaseSafe decoder fuzz test.
+- `just zig-check` runs the tests once in Debug and ReleaseSafe. It needs no external checkout, credentials or network.
 
 Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
 
