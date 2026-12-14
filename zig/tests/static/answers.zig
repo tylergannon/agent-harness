@@ -156,3 +156,28 @@ test "same child list in sibling fields and nested rows" {
     try t.expectEqualSlices(u16, &.{ 5, 6 }, answer.a);
     try t.expectEqual(44, region.end_index);
 }
+
+test "late numeric tags preserve integer precision and floating minus zero across siblings" {
+    const Measurement = union(enum) {
+        Counts: struct { values: []const u64 },
+        Ratios: struct { values: []const f64 },
+    };
+    var buf: [512]u8 align(8) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&buf);
+    const v = try h.Codec([]const Measurement).decode(region.allocator(),
+        \\[{"values":[9007199254740993,-0,0,-0],"type":"Counts"},
+        \\ {"values":[9007199254740993,-0,0,-0],"type":"Ratios"},
+        \\ {"values":[18446744073709551615],"type":"Counts"},
+        \\ {"values":[1e0,18446744073709551616],"type":"Ratios"},
+        \\ {"values":[],"type":"Counts"},{"values":[],"type":"Ratios"}]
+    , null);
+    try t.expectEqualSlices(u64, &.{ 9007199254740993, 0, 0, 0 }, v[0].Counts.values);
+    const bits = [_]u64{ 0x4340000000000000, 0x8000000000000000, 0, 0x8000000000000000 };
+    for (v[1].Ratios.values, bits) |x, want| try t.expectEqual(want, @as(u64, @bitCast(x)));
+    try t.expectEqualSlices(u64, &.{18446744073709551615}, v[2].Counts.values);
+    try t.expectEqualSlices(f64, &.{ 1, 18446744073709551616.0 }, v[3].Ratios.values);
+    try t.expect(v[4].Counts.values.len == 0 and v[5].Ratios.values.len == 0);
+    try reject(Measurement, "{\"values\":[1e0],\"type\":\"Counts\"}", error.InvalidNumber, 11);
+    try reject(Measurement, "{\"values\":[1e+],\"type\":\"Ratios\"}", error.InvalidNumber, 14);
+    try reject(Measurement, "{\"values\":[18446744073709551616],\"type\":\"Counts\"}", error.OutOfRange, 11);
+}

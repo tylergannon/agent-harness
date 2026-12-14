@@ -186,6 +186,8 @@ pub const Prose = struct {
 
 const Matrix = struct {
     rows: []const []const i16,
+    // Vary the enclosing object depth independently of both list lengths.
+    view: ?struct { axes: struct { origin: struct { x: i16 } } },
     pub fn generate(g: *Stream, a: A) !Matrix {
         const rows = try a.alloc([]const i16, g.pick(7));
         for (rows) |*row| {
@@ -193,7 +195,10 @@ const Matrix = struct {
             for (items) |*x| x.* = @as(i16, @intCast(g.pick(30000))) - 15000;
             row.* = items;
         }
-        return .{ .rows = rows };
+        return .{
+            .rows = rows,
+            .view = if (g.coin()) .{ .axes = .{ .origin = .{ .x = @intCast(g.pick(100)) } } } else null,
+        };
     }
     pub fn render(v: Matrix, g: *Stream, w: *W) !void {
         try w.writeAll("{\"rows\":[");
@@ -207,7 +212,13 @@ const Matrix = struct {
             }
             try w.writeByte(']');
         }
-        try w.writeAll("]}");
+        try w.writeAll("],\"view\":");
+        if (v.view) |view| {
+            try w.writeAll("{\"axes\":{\"origin\":{\"x\":");
+            try w.print("{d}", .{view.axes.origin.x});
+            try w.writeAll("}}}");
+        } else try w.writeAll("null");
+        try w.writeByte('}');
     }
 };
 
