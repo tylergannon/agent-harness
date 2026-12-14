@@ -4,13 +4,14 @@ const write = @import("write.zig");
 const read = @import("read.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Stringify;
-pub const Diagnostic = read.Diagnostic;
 
 /// Compile-time model answer contract. All functions operate on caller-owned state.
 pub fn Codec(comptime T: type) type {
-    @setEvalBranchQuota(100_000);
-    const required = shape.check(T, @typeName(T), 0);
+    @setEvalBranchQuota(500_000);
+    const required = shape.check(T, @typeName(T), &.{});
     return struct {
+        pub const Diagnostic = read.Diagnostic(T);
+
         /// Structural subset only. Provider-specific quotas still apply.
         pub const strict_shape = @typeInfo(T) == .@"struct" and required;
 

@@ -80,7 +80,7 @@ test "two reviews survive scratch reuse, late failure, teardown and re-encoding"
 }
 
 test "diagnostic path outlives failed answer, scratch and allocation failure" {
-    var location: @import("agent_harness").Diagnostic = undefined;
+    var location: C.Diagnostic = undefined;
     {
         var scratch = std.heap.ArenaAllocator.init(t.allocator);
         defer scratch.deinit();

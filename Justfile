@@ -24,6 +24,14 @@ zig-watch: zig-pin
 zig-check: zig-pin
     cd zig && exec zig build check --summary all
 
+# Run the ReleaseSafe Zig decoder benchmarks pinned to core 0.
+zig-bench *args: zig-pin
+    cd zig && zig build bench && exec taskset -c 0 ./zig-out/bin/zig-bench "$@"
+
+# Run the bounded ReleaseSafe Zig decoder fuzz test.
+zig-fuzz limit="256": zig-pin
+    cd zig && exec zig build fuzz --fuzz={{limit}} -j2
+
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: (smoke "fixture")
 

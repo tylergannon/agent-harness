@@ -6,8 +6,8 @@
 
 * Use a namespace per type. A reusable decoder would still need an allocator policy, while the caller already has reusable scratch storage. No mutable instance or worker is necessary.
 * Take a std.json.Stringify pointer. Its value grammar covers files, a nested outputSchema, and indented prompts. Reject options that change strings or numbers into other JSON types.
-* Preflight with Scanner, then parse a temporary std.json.Value with duplicate rejection and parse_numbers disabled. Claude’s raw answer, the late Batch tag and full-width integers survive. A token-only implementation would need buffering or a second lookup for late tags and array lengths. The map costs more space but gives exact result lengths and straightforward cleanup. No shared reference graph.
-* Bound decoding before building the tree. Allow 1 MiB (four Pi prompt budgets, ample headroom for reviews), 32 containers (examples need only a handful), and 65,536 complete scanner tokens (including keys and container delimiters, counting each escaped string once) to limit dense arrays. These local limits are independent of model quotas. Tree overhead can greatly exceed input bytes. In a review probe on Bob, a 32,000-key object of about 283 KB needed about 19 MB of scratch before unknown-field rejection. This example is not an upper bound. Use bounded allocators for hard memory budgets.
+* Decode directly from `std.json.Scanner` without materializing a `std.json.Value` tree. Two comptime-specialized paths (`direct` and `scanned`) handle late union tags and list sizing while preserving duplicate-key rejection, full-width integers, and exact ownership semantics.
+* No arbitrary byte or token caps. Decoding is bounded by the target type `T` and the caller's allocators; a bounded allocator yields `OutOfMemory`. See [decoder-experiments.md](decoder-experiments.md) for measurements and default-path selection.
 * Encode omittable nulls as absent. A field description wins over a type description. Keep a compile-time structural strictness flag for the generated subset. Open objects cannot be declared. Local validation remains stricter than schema numeric categories.
 
 ## Worked examples

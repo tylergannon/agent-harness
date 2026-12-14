@@ -110,28 +110,87 @@ test "invalid bytes remain available to the caller" {
     try t.expectError(error.WriteFailed, Codec(bool).writeSchema(&w));
 }
 
-test "byte, nesting and scanner token boundaries" {
+test "no arbitrary byte, token or depth caps" {
     const bytes = try t.allocator.alloc(u8, (1 << 20) + 1);
     defer t.allocator.free(bytes);
     @memset(bytes, ' ');
     bytes[0] = '0';
-    _ = try Codec(u32).decode(t.allocator, t.allocator, bytes[0 .. 1 << 20]);
-    try c.reject(u32, bytes, error.InputTooLong);
-    for ([_]usize{ 32, 33 }) |n| {
-        @memset(bytes[0..n], '[');
-        @memset(bytes[n .. 2 * n], ']');
-        try c.reject(u32, bytes[0 .. 2 * n], if (n == 32) error.WrongType else error.TooDeep);
+    try t.expectEqual(@as(u32, 0), try Codec(u32).decode(t.allocator, t.allocator, bytes[0 .. 1 << 20]));
+    try t.expectEqual(@as(u32, 0), try Codec(u32).decode(t.allocator, t.allocator, bytes));
+
+    // 1 MiB of '[' rejected cleanly with offset and empty path, no panic or leak
+    @memset(bytes[0 .. 1 << 20], '[');
+    var diag: Codec(u32).Diagnostic = undefined;
+    try t.expectError(error.TooDeep, Codec(u32).decodeWithDiagnostic(t.allocator, t.allocator, bytes[0 .. 1 << 20], &diag));
+    try t.expect(diag.byte_offset != null);
+    try t.expectEqual(@as(usize, 0), diag.path().len);
+}
+
+fn DeepType(comptime n: usize) type {
+    if (n == 0) return u32;
+    return struct { next: DeepType(n - 1) };
+}
+
+test "large decodes: 1M integers, 5 MiB string, 40-deep type, and allocator budgets" {
+    // 1. 1,000,000 integers
+    {
+        const n = 1_000_000;
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try out.writer.writeByte('[');
+        for (0..n) |i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try out.writer.print("{d}", .{i % 10});
+        }
+        try out.writer.writeByte(']');
+        const input = out.written();
+
+        const ints = try Codec([]const u32).decode(t.allocator, t.allocator, input);
+        defer t.allocator.free(ints);
+        try t.expectEqual(@as(usize, n), ints.len);
+        try t.expectEqual(@as(u32, 9), ints[999_999]);
+
+        var small_buf: [1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+        try t.expectError(error.OutOfMemory, Codec([]const u32).decode(fba.allocator(), t.allocator, input));
     }
-    bytes[0] = '[';
-    for (0..65535) |i| {
-        bytes[1 + 2 * i] = '0';
-        bytes[2 + 2 * i] = ',';
+
+    // 2. 5 MiB string
+    {
+        const len = 5 * 1024 * 1024;
+        const input = try t.allocator.alloc(u8, len + 2);
+        defer t.allocator.free(input);
+        input[0] = '"';
+        @memset(input[1 .. len + 1], 'a');
+        input[len + 1] = '"';
+
+        const s = try Codec(Text).decode(t.allocator, t.allocator, input);
+        defer t.allocator.free(s);
+        try t.expectEqual(@as(usize, len), s.len);
+        try t.expectEqual(@as(u8, 'a'), s[len - 1]);
+
+        var small_buf: [1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+        try t.expectError(error.OutOfMemory, Codec(Text).decode(fba.allocator(), t.allocator, input));
     }
-    bytes[131068] = ']';
-    try c.reject(u32, bytes[0..131069], error.WrongType);
-    bytes[131068] = ',';
-    bytes[131070] = ']';
-    try c.reject(u32, bytes[0..131071], error.TooManyTokens);
+
+    // 3. 40-deep container type
+    {
+        const Deep40 = DeepType(40);
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        for (0..40) |_| try out.writer.writeAll("{\"next\":");
+        try out.writer.writeAll("42");
+        for (0..40) |_| try out.writer.writeByte('}');
+        const input = out.written();
+
+        const v = try Codec(Deep40).decode(t.allocator, t.allocator, input);
+        try t.expectEqual(@as(u32, 42), v.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next.next);
+
+        var small_buf: [4]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&small_buf);
+        try t.expectError(error.OutOfMemory, Codec(Deep40).decode(t.allocator, fba.allocator(), input));
+    }
 }
 
 test "optional nested description resolves to one override" {
