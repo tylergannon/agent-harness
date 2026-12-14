@@ -1,7 +1,6 @@
 //! Comptime checks and the metadata shared by all three operations.
 const std = @import("std");
 const Text = []const u8;
-pub const max_depth = 32;
 
 fn metadata(comptime T: type) @TypeOf(if (@hasDecl(T, "json_schema")) T.json_schema else .{}) {
     return if (@hasDecl(T, "json_schema")) T.json_schema else .{};
@@ -70,11 +69,44 @@ fn checkMetadata(comptime T: type) void {
     if (description(T)) |s| checkText(s, @typeName(T));
 }
 
+fn containsType(comptime list: []const type, comptime T: type) bool {
+    for (list) |item| {
+        if (item == T) return true;
+    }
+    return false;
+}
+
+/// Exact container nesting depth of `T` derived at comptime.
+pub fn maxDepth(comptime T: type) usize {
+    @setEvalBranchQuota(500_000);
+    if (T == Text) return 0;
+    return switch (@typeInfo(T)) {
+        .optional => |o| maxDepth(o.child),
+        .pointer => |p| 1 + maxDepth(p.child),
+        .@"struct" => |s| blk: {
+            var best: usize = 0;
+            for (s.field_types) |F| {
+                best = @max(best, maxDepth(F));
+            }
+            break :blk 1 + best;
+        },
+        .@"union" => |u| blk: {
+            var best: usize = 0;
+            for (u.field_types) |F| {
+                best = @max(best, maxDepth(F));
+            }
+            break :blk best;
+        },
+        else => 0,
+    };
+}
+
 /// Validate every branch even after discovering an omittable field.
-pub fn check(comptime T: type, comptime path: Text, comptime depth: usize) bool {
+pub fn check(comptime T: type, comptime path: Text, comptime ancestors: []const type) bool {
+    @setEvalBranchQuota(500_000);
     if (T == Text) return true;
-    if (depth >= max_depth and (@typeInfo(T) == .pointer or @typeInfo(T) == .@"struct"))
-        @compileError(path ++ ": recursive or too deeply nested type");
+    if (containsType(ancestors, T))
+        @compileError(path ++ ": recursive type " ++ @typeName(T));
     var strict = true;
     switch (@typeInfo(T)) {
         .bool => {},
@@ -82,11 +114,11 @@ pub fn check(comptime T: type, comptime path: Text, comptime depth: usize) bool 
         .float => if (T != f32 and T != f64) @compileError(path ++ ": expected f32 or f64"),
         .optional => |o| {
             if (@typeInfo(o.child) == .optional) @compileError(path ++ ": ambiguous nested optional");
-            return check(o.child, path, depth);
+            return check(o.child, path, ancestors);
         },
         .pointer => |p| {
             if (T != []const p.child) @compileError(path ++ ": unsupported pointer " ++ @typeName(T));
-            return check(p.child, path, depth + 1);
+            return check(p.child, path, ancestors ++ .{T});
         },
         .@"enum" => |e| {
             checkMetadata(T);
@@ -96,24 +128,26 @@ pub fn check(comptime T: type, comptime path: Text, comptime depth: usize) bool 
         .@"struct" => |s| {
             checkMetadata(T);
             if (s.is_tuple) @compileError(path ++ ": tuple unsupported");
+            const next_ancestors = ancestors ++ .{T};
             for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| {
                 const child = path ++ "." ++ name;
                 if (attrs.@"comptime") @compileError(child ++ ": comptime field");
                 checkText(name, child);
                 const f = field(T, name);
                 if (f.description) |d| checkText(d, child);
-                if (!check(F, child, depth + 1) or !f.required) strict = false;
+                if (!check(F, child, next_ancestors) or !f.required) strict = false;
             }
         },
         .@"union" => |u| {
             checkMetadata(T);
             if (u.tag_type == null or u.field_names.len == 0) @compileError(path ++ ": expected tagged union");
             checkText(discriminator(T), path);
+            const next_ancestors = ancestors ++ .{T};
             for (u.field_names, u.field_types) |name, F| {
                 checkText(name, path);
                 if (@typeInfo(F) != .@"struct" or @hasField(F, discriminator(T)))
                     @compileError(path ++ "." ++ name ++ ": expected object without discriminator field");
-                if (!check(F, path ++ "." ++ name, depth)) strict = false;
+                if (!check(F, path ++ "." ++ name, next_ancestors)) strict = false;
             }
         },
         else => @compileError(path ++ ": unsupported type " ++ @typeName(T)),

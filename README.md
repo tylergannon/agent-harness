@@ -18,7 +18,7 @@ This repository is becoming the shared home of Agent Harness in Go, Rust, and Zi
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
-| Validate answers against JSON Schema | Yes | Yes | [Declared Zig shapes only](zig/docs/typed-json.md) |
+| Validate answers against JSON Schema | Yes | Yes | [Declared Zig shapes with caller-provided memory budgets](zig/docs/typed-json.md) |
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | — |
