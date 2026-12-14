@@ -205,6 +205,7 @@ pub fn Shape(comptime T: type) type {
         pub const fields = fieldsOf(T);
         pub const names = info.@"enum".field_names;
         pub const tag = tagKey(T);
+        pub const Tag = info.@"union".tag_type.?;
         pub const description: ?Str = switch (kind) {
             .record, .tagged, .enumeration => if (@hasField(@TypeOf(metadata(T)), "description")) metadata(T).description else null,
             else => null,
