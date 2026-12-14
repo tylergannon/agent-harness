@@ -79,3 +79,9 @@ sprints:
     chapter: CHAPTER-0002
     created: "2026-12-13T20:44:00Z"
     updated: "2026-12-13T21:01:29Z"
+  - id: SPRINT-0015
+    title: Thin Zig decoder benchmark on seeded random answers, with common-case-first experiments toward a new default decoder
+    status: planned
+    chapter: CHAPTER-0002
+    created: "2026-12-14T05:18:29.533385822Z"
+    updated: "2026-12-14T05:18:29.533385822Z"
