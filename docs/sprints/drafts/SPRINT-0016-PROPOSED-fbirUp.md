@@ -1,15 +1,15 @@
-# Sprint 0016: Replace the Zig JSON codec with a comptime shape-specialized architecture
+# Sprint 0016: Build the comptime shape-specialized Zig JSON codec
 
 Chapter: `CHAPTER-0002` - The headless Zig harness
 
 ## Pyramid Index
 
-**L0.** Delete the Scanner-era Zig codec with its tests, fixtures and benchmarks. Land a new `Codec(T)` whose decoder, encoder and schema writer are generated from one comptime fact layer. `decode` returns plain `T` into the caller's result region with zero temporary heap. Each of the synthesis's fourteen optimizations gets a named seam with a simple correct first implementation or a recorded deferral. The coder and every reviewer read the whole synthesis first and keep source-to-decision and source-to-test evidence throughout.
+**L0.** Add a new `Codec(T)` to the minimal Zig package. Its decoder, encoder and schema writer are generated from one comptime fact layer. `decode` returns plain `T` into the caller's result region with zero temporary heap. Each of the synthesis's fourteen optimizations gets a named seam with a simple correct first implementation or a recorded deferral. The coder and every reviewer read the whole synthesis first and keep source-to-decision and source-to-test evidence throughout.
 
 **L1.**
 - **Controlling input.** The synthesis *A Zig JSON codec compiled for the answer* (5,576 lines, SHA-256 `49820a94…bb351`) is committed verbatim as the first commit.
-- **Reading gate.** The coder and every reviewer, including any added or replacement reviewer, independently read all of it (discussion, bibliography and inventory included) before their work. Each uses it and its cited resources for planning, implementation or review, and validation, and keeps one compact evidence record per stage: design, progress and final.
-- **Delete without a shim.** `read.zig`, `write.zig`, `shape.zig`, both bench files, all old tests, all of `zig/testdata` (with the Polytype `LICENSE`) and five old docs go in one commit that also lands the replacement build roots, so `just zig-watch` keeps running.
+- **Reading gate.** The coder and every reviewer, including any added or replacement reviewer, independently read all of it (discussion, bibliography and inventory included) before their work. Each uses it and its cited resources for inspiration and planning, implementation or review, and validation, and keeps one compact evidence record per stage: design, progress and final.
+- **Clean new implementation.** Work starts from the minimal Zig package on `dev`. Every codec source file, test root, fixture, benchmark and fuzz entry is new sprint work. There are zero compatibility, migration, parity or historical benchmark obligations.
 - **Public surface.** `decode(region, input, diag)`, `encode` and `writeSchema` only. Measurement is private and directly unit-tested.
 - **Placement.** Fixed subtrees write directly with no allocation. Subtrees that need dynamic placement use measure, one exact aligned request, then construct. Each region has one measurement owner. The mode is a per-subtree comptime fact.
 - **Code identity versus position identity.** Identical types with identical rules share generated code. Each list position that can overlap another keeps its own region and cursor, even when the element type is the same.
@@ -17,9 +17,9 @@ Chapter: `CHAPTER-0002` - The headless Zig harness
 - **Late tags.** Tag-first continuation, plus a structural probe that finds the tag and the object's exclusive end, then one replay through the selected reader. No speculative typed decoding.
 - **Numbers.** A strict JSON number lexer sits in front of conversion. Integers keep the declared width and sign, including odd widths.
 - **Fixtures.** A substantial hand-specified static suite, a randomized streaming fixture provider independent of the encoder and fact layer, and a separate mutation fuzz path.
-- **Measurement.** `just zig-bench` prints one small per-workload table, with the measure-walk time beside the total for dynamic shapes.
+- **Measurement.** A new `just zig-bench` prints one small per-workload table with first-pass timings, with the measure-walk time beside the total for dynamic shapes.
 - **Optimization 6 stays alive.** Bounded-string first-read extraction is a named outstanding experiment with its seam, facts, rules and tests.
-- **Delivery.** Zig only, on Bob with Zig 0.17.1, `just zig-check` green, one ready-for-review PR to `dev`, no Rust reinstall, worktree removed. Execution needs Tyler's explicit go-ahead, separate from publication of this plan.
+- **Delivery.** Zig only, on Bob with Zig 0.17.1, `just zig-check` green, a working watcher throughout, one ready-for-review PR to `dev`, no Rust reinstall, worktree removed. Execution needs Tyler's explicit go-ahead, separate from publication of this plan.
 
 **L2.**
 - Synthesis source: `/home/tyler/.codex/visualizations/2026/12/14/01a27588-9419-7d03-8648-b52ef9a2fd00/zig-json-codec.md`, committed at `zig/docs/research/zig-json-codec.md`. Sections by line:
@@ -32,14 +32,23 @@ Chapter: `CHAPTER-0002` - The headless Zig harness
   - bibliography and inventory 631–5576
 - Cache root: `/home/tyler/src/agent-harness-token-cache`, through the root checkout's `.agents/token-cache.local.json`. Route: `semantic-index/README.md` → `routes/zig-json/topics.md` → leaves.
 - Closest worked model: R016 `repos/df4839703a6f66138d77e803/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig:1152-1221`.
-- Code to replace: `zig/src/{root,read,write,shape}.zig`, `zig/bench.zig`, `zig/bench_gen.zig`, `zig/tests.zig`, `zig/tests/*`, `zig/testdata/**`, `zig/docs/{typed-json,ownership,decoder-experiments,dependencies,provider-payloads}.md`, `zig/build.zig`, `zig/build.zig.zon` (`paths`), `Justfile` Zig recipes, `README.md:21,31`, `zig/README.md:7`.
+- Starting tree: `zig/.zigversion` (pin), `zig/build.zig` and `zig/build.zig.zon` (register the empty module `zig/src/root.zig`), `zig/tests.zig` (import smoke test), `Justfile` recipes `zig-pin`, `zig-watch`, `zig-check`, `README.md` feature grid and Zig section, `zig/README.md`.
 - Rules: `AGENTS.md`, `zig/README.md#before-each-feature`, `zig/README.md#three-promises`, `docs/chapters/CHAPTER-0002-headless-zig-harness.md`.
 
 ## Overview
 
-The typed-JSON work from SPRINT-0014 and SPRINT-0015 has no callers and no demonstrated value. Its reader sits on `std.json.Scanner` (which owns an allocator-backed `BitStack`) and uses `ArrayList` plan tables, a scratch allocator and probe scanners. The synthesis rules out each of these (lines 89–93). This sprint removes that code and everything built around it, then lands the synthesis's architecture.
+This sprint builds the Zig typed-JSON codec as a new implementation. It adds `Codec(T)`, whose schema writer, encoder and decoder are generated at compile time from the destination type, following the architecture in the controlling synthesis.
 
-The radical changes happen now so that each later optimization is a local change:
+**Starting point.** Work starts from `dev` with the minimal Zig package:
+- `zig/.zigversion` pins Zig 0.17.1.
+- `zig/build.zig` and `zig/build.zig.zon` register the module `agent_harness`, rooted at the empty `zig/src/root.zig`.
+- `zig/tests.zig` holds an import smoke test.
+- `just zig-watch` runs incremental Debug tests. `just zig-check` runs Debug and ReleaseSafe.
+- `README.md` and `zig/README.md` are current and advertise no Zig API.
+
+All other Zig code is new sprint work. The sprint adds internal test roots, build and manifest wiring, compile-failure fixtures, and benchmark and fuzz recipes with their entry points, each at the task that first needs it.
+
+The radical choices are made now so that each later optimization is a local change:
 - a region-lifetime API with one public decode entry point
 - stack-only temporaries across the whole call graph
 - a per-node operation family (`decode`, `measure`, `construct`, `skip`, with `capture` reserved) over one typed grammar
@@ -51,20 +60,19 @@ The radical changes happen now so that each later optimization is a local change
 Each seam starts scalar and simple. SIMD, bounded windows, first-read text extraction, candidate-mask narrowing and numeric staging are not implemented. Each is mapped to the file and function where it will go.
 
 **Rules for all work in this sprint.**
-- **Read first, use throughout.** The coding agent and every reviewer read the entire verified synthesis before their work, including its bibliography and inventory. They use the whole document and its pinned, cited resources for inspiration and planning, for implementation or review, and for validation, at every stage. The reading gate in the implementation plan sets out what each must record.
-- **No inherited behavior.** There are zero compatibility and parity obligations. No wire rule, ownership choice or API is copied from Go or Rust because that language or its standard library does it that way. Each one is justified from the product, the synthesis, Zig and the actual application. Other implementations are examples or counterexamples only.
-- **No old baselines.** No comparison against the old Zig implementation, historical scores or other languages. No inherited goldens, migration or parity gates.
+- **Read first, use throughout.** The coding agent and every reviewer read the entire verified synthesis before their work, including its bibliography and inventory. They use the whole document and its pinned, cited original sources for inspiration and planning, for implementation or review, and for validation, at every stage. The reading gate in the implementation plan sets out what each must record.
+- **No inherited behavior.** There are zero compatibility, migration and parity obligations. No wire rule, ownership choice or API is copied from Go or Rust because that language or its standard library does it that way. Each one is justified from the product, the synthesis, Zig and the actual application. Other implementations are examples or counterexamples only.
+- **No historical baselines.** No comparison against earlier scores or other languages. No inherited goldens.
 - **The contract is never relaxed.** Zero temporary heap, result ownership, strict validation and generated per-shape specialization hold throughout.
 - **Authorization.** Publishing this plan does not authorize executing it. Work starts only on Tyler's explicit instruction to execute.
 
-**Chapter fit.** CHAPTER-0002 needs typed turns that derive a schema from the result type, then validate and decode the answer. This sprint rebuilds that foundation. It advances no session, CLI, route or planner acceptance row.
+**Chapter fit.** CHAPTER-0002 needs typed turns that derive a schema from the result type, then validate and decode the answer. This sprint builds that foundation. It advances no session, CLI, route or planner acceptance row.
 
 **Out of scope.**
 - Rust and Go, provider routes, session, CLI, workflow and planner APIs, and releases
 - Envelope extraction and provider schema-dialect adaptation, including `strict_shape`
 - The optimization programme itself, performance targets, blended scores and strategy-switch matrices
 - Any public decoding entry other than `decode`, declaration bounds and hints, seed selection and replay tooling
-- Any migration or compatibility path
 
 ## Use Cases
 
@@ -120,7 +128,7 @@ A later finish-locally mode may request final storage before the whole answer is
 - *Coalescing.* Positions are coalesced only after a proof that their runs cannot interleave. This sprint coalesces nothing except decoded text, which shares one byte region because a decoded string contains no child allocations (line 182).
 - *Why it matters.* An open list owns a contiguous run of its position's region. A descendant that appended to the same region while that run was open would break the cursor-subtraction binding.
 
-**Placement.** The placement mode is a comptime fact of each subtree, not a root-wide switch (synthesis 121–125).
+**Placement.** The placement mode is a comptime fact of each subtree, not a root-wide switch (synthesis 121–125). A dynamic descendant never forces every shape through two full traversals.
 
 | Mode | This sprint | Use |
 |---|---|---|
@@ -133,7 +141,7 @@ A later finish-locally mode may request final storage before the whole answer is
 - **Layout** follows synthesis 167–217. Totals are per list position across occurrences, keyed by position identity. Position regions are sorted by descending alignment at comptime. Arithmetic is checked. Slices are bound by cursor subtraction at list close, and every final cursor is verified against its total. A mismatch is a decoder fault and never a returned slice.
 - Lists of zero-sized elements keep logical counts and take no bytes.
 - The per-position aggregate design is the synthesis's proposal, not a proven design (line 525). The note labels it so.
-- Nodes ask their children for their mode. A later sprint can switch one subtree to local completion without changing its ancestors or the readers.
+- Nodes ask their children for their mode. A later sprint can switch one subtree to local completion, SIMD measurement or first-walk extraction without changing its ancestors or the readers.
 
 **Modules and seams.** Production files are `zig/src/*.zig` other than `*_test.zig`, `unit.zig` and `internal.zig`. They contain no `test` blocks.
 
@@ -173,9 +181,9 @@ Kernels (`key`, `text`, `number`, `skip`, `cursor`) take no allocator parameter.
 - Exactly one root value, no trailing data, full UTF-8 and escape validation.
 - No byte, token or depth caps. Runtime nesting is bounded by the finite type graph.
 
-**Encoder and schema.** Tag-first output, omittable null omitted, negative zero preserved. Invalid UTF-8 and nonfinite floats are encode errors. Writer failures propagate. Schemas are closed with `additionalProperties: false`, separate nullability, fixed-array lengths and constant tags per union branch. No `std.json.Stringify`.
+**Encoder and schema.** Tag-first output, omittable null omitted, negative zero preserved. Invalid UTF-8 and nonfinite floats are encode errors. Writer failures propagate. Schemas are closed with `additionalProperties: false`, separate nullability, fixed-array lengths and constant tags per union branch. Both writers emit directly from the facts, without a generic JSON serializer.
 
-**Declaration language.** Keep `pub const json_schema` with `description`, `discriminator`, `require_nullable_fields` and `fields.{required, description}`, re-implemented in `facts.zig`. Synthesis line 97 names this declaration. No bounds or hints are added.
+**Declaration language.** A type declares its rules with `pub const json_schema`, carrying `description`, `discriminator`, `require_nullable_fields` and `fields.{required, description}`, read by `facts.zig`. Synthesis line 97 names this declaration. No bounds or hints are added.
 
 **Float conversion.** The lexer accepts only JSON number spellings, so the non-JSON spellings the pinned `std.fmt.parseFloat` accepts never reach it. The pinned slow path saturates long exponents (R298 `fmt/parse_float/decimal.zig:271-310`). Long mantissas with compensating exponents are therefore tested against independent bit expectations. If a case fails or an allocator is reachable, a stack-only correction lands behind `number.zig` in this sprint, with no input length cap.
 
@@ -227,9 +235,9 @@ Kernels (`key`, `text`, `number`, `skip`, `cursor`) take no allocator parameter.
 
 Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing starts until Tyler explicitly authorizes execution.
 
-**Reading gate (applies to tasks 3, 6, 14 and 23).** It binds the coding agent and every reviewer. A reviewer added or substituted later meets it in full before any of their findings or approvals count.
+**Reading gate (applies to tasks 3, 6, 13 and 22).** It binds the coding agent and every reviewer. A reviewer added or substituted later meets it in full before any of their findings or approvals count.
 - **Read first.** Read the committed synthesis from line 1 to line 5,576 before starting work. This includes the discussion record and the whole bibliography and inventory. State the digest of the copy read.
-- **Use throughout.** Use the entire document and its referenced resources for inspiration and planning, for implementation or review, and for validation, at every stage of the sprint.
+- **Use throughout.** Use the entire document and its referenced original sources for inspiration and planning, for implementation or review, and for validation, at every stage of the sprint.
 - **Work independently.** Each role opens the sources itself. Copying another role's record does not count.
 - **One compact record per role and stage** in `zig/docs/codec-evidence.md`. Each role has one section with one table per stage (design, progress, final). Each row is a single source-to-decision and source-to-test line:
   - synthesis section and lines
@@ -244,13 +252,13 @@ Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing sta
 
 1. **Set up.**
    - Create a read-write task worktree from `dev` on Bob. Do not use read-only plan mode. Confirm Zig 0.17.1 with `just zig-pin`.
-   - Start `just zig-watch` in the background and confirm it is green on the untouched tree.
+   - Start `just zig-watch` in the background and confirm it is green on the starting tree. Keep it running for the whole sprint and check its output after every change.
    - Use the root checkout's `.agents/token-cache.local.json` (`cache_root` = `/home/tyler/src/agent-harness-token-cache`).
-2. **Commit the synthesis.** Copy it verbatim to `zig/docs/research/zig-json-codec.md`. Verify SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351` and 5,576 lines. Record the digest in `zig-json-codec.md.sha256` beside it. This is the first commit. All later line references use this copy.
+2. **Commit the synthesis.** Copy it verbatim to `zig/docs/research/zig-json-codec.md`. Verify SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351` and 5,576 lines. Record the digest in `zig-json-codec.md.sha256` beside it. Add `docs` to the `paths` in `zig/build.zig.zon` if the package should carry it. This is the first commit. All later line references use this copy.
 3. **Coder reads the whole synthesis** under the reading gate and opens the coder section of the evidence record.
 4. **Worked-example pass** per `zig/README.md#before-each-feature`.
    - Open every passage under "Specific lines to inspect" (synthesis from 547) and the "Read this location first" table (530–545).
-   - Re-open the intent's ten cache ranges (R016 ×2, R044 ×2, R031, R298 ×3, R035, R041), plus R050 `src/msgspec/_core.c:19833-19857`, R035 `json_parser.c:1085-1106`, and R298 `fmt/parse_float/decimal.zig:19-82,271-310` and `fmt/parse_float.zig:19-69`.
+   - Open every cache range listed under Key sources in Dependencies.
    - Record what fits, what transfers only in part, and what was not found. Example: R298 `Args.zig:479-506` uses growing lists, so only its slice-binding step transfers.
 5. **Write the design note** `zig/docs/codec-architecture.md` and commit it. Push the branch. Do not open a PR. The note contains:
    - the public surface, the diagnostic's role, the three promises, the permanent-versus-baseline table and the module seam table
@@ -262,47 +270,46 @@ Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing sta
 6. **Design review before code.** Each reviewer (claude and codex) meets the reading gate, then reviews the design note in the pushed branch.
    - Each checks the fact layer (15–44), wire contract (95–106), storage (79–93), subtree operation (108–165), aggregate layout (167–217), optimization 6 (298–327) and optimization 9 (359–387) against the note, line by line.
    - Each adds its design-stage table to the evidence record and reports findings. A finding cites a synthesis section or R ID with cache lines, or links a record row. A finding about build or project behavior may stand on direct project evidence.
-   - The coder answers every finding with a change or a cited reason. No production code lands before both reviewers accept the design.
-7. **Replace the old tree in one commit**, so the watcher never sees a half-deleted build.
-   - Delete `zig/src/read.zig`, `write.zig`, `shape.zig`, `zig/bench.zig`, `zig/bench_gen.zig`, every file under `zig/tests/`, all of `zig/testdata/`, and `zig/docs/{typed-json,ownership,decoder-experiments,dependencies,provider-payloads}.md`.
-   - In the same commit add a stub `zig/src/root.zig`, `zig/src/internal.zig`, a unit-test root `zig/src/unit.zig`, and a new minimal `zig/tests.zig`.
-   - Rewrite `zig/build.zig` so `check` runs `tests.zig` and `unit.zig` in Debug and ReleaseSafe, with an empty compile-fail list. Remove the `bench` and `fuzz` steps and the `zig-bench` and `zig-fuzz` recipes. They return in tasks 17 and 19 with their new roots.
-   - Update `build.zig.zon` `paths`. Fix every link to a removed file. The historical provider study stays reachable at commit `e190e67`, which the synthesis cites.
-   - Restart `just zig-watch` and confirm it is green.
-8. **`facts.zig`.** Build the interned fact table and every compile error with a path-bearing message: cycle, ambiguous or duplicate wire name, discriminator collision, unsupported pointer, nested optional, omittable non-nullable, bad metadata, integer width outside 1–64, float other than `f32` or `f64`. Add each compile-fail root under `zig/tests/compile_fail/` together with its `build.zig` entry.
+   - The coder answers every finding with a change or a cited reason. No codec source lands before both reviewers accept the design.
+7. **`facts.zig` with the internal roots and build wiring.**
+   - Add `zig/src/internal.zig` as the root of a build-only internal module and `zig/src/unit.zig` as the unit-test root. Extend `zig/build.zig` so `check` runs `tests.zig` and `unit.zig` in Debug and ReleaseSafe, and so the default step still runs Debug tests for the watcher. Confirm on the pinned compiler that each compilation sees a source file through one module only.
+   - Add a compile-failure harness to `zig/build.zig`: each fixture under `zig/tests/compile_fail/` must fail to compile with an expected message, as part of `check`.
+   - Update `paths` in `zig/build.zig.zon` for every new top-level path the package needs.
+   - Build the interned fact table and every compile error with a path-bearing message: cycle, ambiguous or duplicate wire name, discriminator collision, unsupported pointer, nested optional, omittable non-nullable, bad metadata, integer width outside 1–64, float other than `f32` or `f64`. Add one compile-failure fixture per error.
    - Assign code identities and position identities separately. A comptime test on a shape that uses the same element type at two sibling list positions and at one nested list position asserts one shared code node and three distinct position identities.
-9. **`cursor.zig`, `diag.zig`, `skip.zig`**, with unit tests in `*_test.zig`. Skip tests cover:
+   - Confirm `just zig-watch` picks up the new roots and is green.
+8. **`cursor.zig`, `diag.zig`, `skip.zig`**, with unit tests in `*_test.zig`. Skip tests cover:
    - strings containing brackets and escaped quotes
    - mismatched closers (`[{]}`, `{[}]`)
    - truncation
    - nesting one past the shape-derived bound
    - a shape whose legal depth exceeds 32
-10. **`text.zig` and `number.zig`**, with table tests.
-    - Text: every escape, surrogate pairs and lone surrogates, raw controls, overlong and truncated UTF-8. Measured length equals emitted length.
-    - Encoded versus decoded length: the quoted literal A consumes three input bytes and its quoted six-character Unicode escape consumes eight. Each measures and emits one decoded byte.
-    - Lexer: rejects leading `+`, leading zeros, bare `.`, hex, `inf`, `nan`, underscores and a trailing `.`.
-    - Integers: minimum, maximum and one past each at `u1`, `i1`, `u7`, `i7`, `u13`, `i13`, `u63`, `i63`, `u64` and `i64`. Also `-0`, negative nonzero unsigned, fraction, exponent and quoted-number rejection.
-    - Floats: signed zero, subnormals, ties at destination precision, underflow to zero, overflow rejected, long mantissas with compensating exponents against hand-computed bits.
-    - Record the float finding. Land the correction behind `number.zig` if one is needed.
-11. **`key.zig` and fixed-shape `node.zig`.** Struct, optional, enum, scalar and fixed-array readers with the `decode` action. Predicted-key path, exact fallback, seen and required masks. Static cases for these shapes start here and grow with each later task.
-12. **`region.zig`, dynamic nodes and `decode` in `root.zig`.** `measure` and `construct` for text and slices, per-subtree placement mode, one region and cursor per position identity, alignment-sorted layout, cursor verification, the single allocation site and the single measure call.
+9. **`text.zig` and `number.zig`**, with table tests.
+   - Text: every escape, surrogate pairs and lone surrogates, raw controls, overlong and truncated UTF-8. Measured length equals emitted length.
+   - Encoded versus decoded length: the quoted literal A consumes three input bytes and its quoted six-character Unicode escape consumes eight. Each measures and emits one decoded byte.
+   - Lexer: rejects leading `+`, leading zeros, bare `.`, hex, `inf`, `nan`, underscores and a trailing `.`.
+   - Integers: minimum, maximum and one past each at `u1`, `i1`, `u7`, `i7`, `u13`, `i13`, `u63`, `i63`, `u64` and `i64`. Also `-0`, negative nonzero unsigned, fraction, exponent and quoted-number rejection.
+   - Floats: signed zero, subnormals, ties at destination precision, underflow to zero, overflow rejected, long mantissas with compensating exponents against hand-computed bits.
+   - Record the float finding. Land the correction behind `number.zig` if one is needed.
+10. **`key.zig` and fixed-shape `node.zig`.** Struct, optional, enum, scalar and fixed-array readers with the `decode` action. Predicted-key path, exact fallback, seen and required masks. Static cases for these shapes start here and grow with each later task.
+11. **`region.zig`, dynamic nodes and `decode` in `root.zig`.** `measure` and `construct` for text and slices, per-subtree placement mode, one region and cursor per position identity, alignment-sorted layout, cursor verification, the single allocation site and the single measure call.
     - **Private measurement tests** call the same internal function `decode` uses, on predetermined inputs. Each asserts hand-calculated per-position counts, decoded text bytes, alignment and padding, and exact total bytes. Each then compares these with the actual allocation request and the final cursors after construct.
     - Cases: both worked layouts from synthesis 169–217, a zero-byte result, escape-heavy text, nested dynamic rows, mixed alignment, and a nonempty list of zero-sized elements.
     - **Same child type at distinct positions.** One shape holds the same element type in two sibling lists and in a list nested inside another list's rows. The test asserts a separate hand-calculated count, region and final cursor for each position, that each returned slice is one contiguous run inside its own position's region, that no two runs overlap, and that the values are correct when the positions' elements interleave in the input.
     - A test-only counter shows one measure per dynamic decode, none for a fixed shape, and none during construct.
-13. **Unions.** Tag-first path, then probe and replay as specified in Architecture. Only the selected variant's dynamic descendants are counted. Tests:
+12. **Unions.** Tag-first path, then probe and replay as specified in Architecture. Only the selected variant's dynamic descendants are counted. Tests:
     - the probe's exclusive end equals the offset past the matching brace
     - a duplicate tag is rejected
     - a test-only counter shows no typed action runs before selection
     - a late-tag union nested in a late-tag union decodes correctly
-14. **Progress recheck.** Each reviewer re-reads the sections that govern the code now present. They check `facts`, the kernels, `node`, `region` and unions against the synthesis and the passages they opened, add their progress-stage table to the evidence record and report findings. The coder resolves them before going on.
-15. **`encode.zig` and `schema.zig`** from the same facts. Tests:
+13. **Progress recheck.** Each reviewer re-reads the sections that govern the code now present. They check `facts`, the kernels, `node`, `region` and unions against the synthesis and the original passages they opened, add their progress-stage table to the evidence record and report findings. The coder resolves them before going on.
+14. **`encode.zig` and `schema.zig`** from the same facts. Tests:
     - omittable null encodes as omission
     - negative zero survives
     - invalid UTF-8 and nonfinite floats are rejected
     - a failing writer propagates its error
     - schema closure, cardinalities, nullability and disjoint constant-tag branches match hand-written expectations
-16. **Complete the static fixture suite** (`zig/tests/static/`). Hand-specified wire bytes inline in Zig, each with an independently known value or an expected reason and offset, and storage expectations where relevant. No goldens produced by the codec. Coverage:
+15. **Complete the static fixture suite** (`zig/tests/static/`). Hand-specified wire bytes inline in Zig, each with an independently known value or an expected reason and offset, and storage expectations where relevant. No expectation is produced by the codec. Coverage:
     - ordinary application answers (reviews with findings, reports, tagged batches)
     - primitive and numeric boundaries, including the odd widths
     - nested arrays and records, fixed arrays, the same element type at distinct list positions
@@ -312,7 +319,7 @@ Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing sta
     - truly ambiguous shared payloads, including the keep/flip fixture from synthesis line 383, where changing any one tag changes the leaf type
     - malformed inputs: separators, extra roots, trailing data, duplicate and unknown keys including escaped spellings
     - extreme legal inputs: a string over 4 MiB, 100,000 rows, 32,767 empty objects, heavy whitespace
-17. **Streaming fixture provider** (`zig/fixtures/`), shared by tests, fuzz and benchmark.
+16. **Streaming fixture provider and fuzz entry** (`zig/fixtures/`), shared by tests, fuzz and benchmark.
     - A family of at least eight comptime-known shapes spanning fixed, dynamic, nested and tagged cases.
     - Each shape has a handwritten `generate` that produces a known typed value and a handwritten `render` that writes equivalent JSON with literal wire names. Neither imports `encode.zig` or `facts.zig`. Shared helpers cover only string escaping, number spelling, whitespace and member ordering.
     - It supplies fresh cases continuously in bounded batches. "Streaming" describes delivery. The codec always receives one complete immutable answer.
@@ -322,9 +329,9 @@ Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing sta
       - encode → decode → encode is stable
       - `std.json.validate` (tests only) accepts every input the codec accepts
     - Separate invalid path: mutate valid cases (delete, insert, flip, truncate, duplicate a member, swap a closer). Assert no crash, the baseline zero requests on rejection, and that anything accepted is valid JSON and round-trips.
-    - `zig build check` runs a bounded number of batches. Re-add the `fuzz` step and `just zig-fuzz`, which runs the same paths longer.
+    - `zig build check` runs a bounded number of batches. Add a `fuzz` build step with its own entry point and a `just zig-fuzz` recipe that runs the same paths longer.
     - On failure, print the shape and the failing wire bytes. Seed selection and replay tooling are deferred.
-18. **Contract tests.**
+17. **Contract tests.**
     - *Permanent contract.*
       - A wrapping allocator fails any free, resize or remap, across valid, malformed, late-tag and long-float inputs.
       - Zero requests for fixed shapes and zero-byte results.
@@ -339,34 +346,33 @@ Ordered. Each task leaves the tree compiling under `just zig-watch`. Nothing sta
     - *Production source check.* A unit test embeds each production file and fails on `std.json`, `std.heap`, `ArrayList`, `BitStack` or `Stringify`, and on `Allocator` outside `root.zig` and `region.zig`. Test files, fixtures and the benchmark are not checked.
     - *Call-graph review.* A written supplement in the architecture note covering diagnostics, malformed lookahead and decimal conversion.
     - *Compile cost.* A 64-field and a 256-field struct instantiate successfully.
-19. **Small benchmark** (new `zig/bench.zig`). Re-add the `bench` step and `just zig-bench`.
+18. **Small benchmark** (new `zig/bench.zig`). Add a `bench` build step and a `just zig-bench` recipe.
     - One ReleaseSafe run prints one table: workload, ns/value, MB/s, allocations/value. Workloads: small review, typical review, tagged batch, dense numbers, escaped prose.
     - Batches come from the fixture provider with one constant in-source seed, so two runs see the same prepared batches. There are no flags.
     - Generation and correctness checks happen outside the timed region. The timed region includes result allocation and consumes the decoded result. The table header states how cleanup is treated.
     - Allocation counts come from a separate instrumented pass, not the timed one.
     - For dynamic workloads, a separate pass times the private measure function and prints measure-walk ns/value beside the total.
     - No comparator, threshold, stored results, provenance, tracking or variant machinery. Run it, change code, run it again and compare the numbers.
-20. **Docs and wiring.**
+19. **Docs and wiring.**
     - Complete the trace table, wire-rule table, stack accounting, optimization map and deferred list. Add the coder's final-stage table to the evidence record.
-    - Update `zig/README.md` (line 7, the recipe list and the explicit-`null` note), `README.md:21` and `:31`, `zig/build.zig`, `zig/build.zig.zon` and `Justfile` to describe only what exists. No performance claim.
-21. **Verify.**
-    - Run `just zig-check` (Debug, ReleaseSafe, compile-fail), `just zig-fuzz` and `just zig-bench`.
-    - Confirm the deleted paths are absent and that `zig/build.zig`, `zig/build.zig.zon` and the Justfile name no removed file.
-    - Check for dangling links: `rg -n "typed-json|ownership\.md|decoder-experiments|dependencies\.md|provider-payloads|testdata/" README.md zig docs/chapters --glob '!zig/docs/research/**'` returns nothing.
-22. **Open one PR to `dev`**, ready for review (`gh pr create --base dev`). The body is short and links rather than repeats:
+    - Update `zig/README.md` (the public API paragraph, the recipe list with `zig-fuzz` and `zig-bench`, and the explicit-`null` note) and the `README.md` feature grid and Zig section to describe what now exists. No performance claim.
+    - Confirm `zig/build.zig`, `zig/build.zig.zon` `paths` and the `Justfile` match the files present.
+20. **Verify.**
+    - Run `just zig-check` (Debug, ReleaseSafe, compile-failure fixtures), `just zig-fuzz` and `just zig-bench`. Confirm `just zig-watch` is still running and green.
+    - Check documentation links: every relative link in `README.md`, `zig/README.md`, `zig/docs/codec-architecture.md` and `zig/docs/codec-evidence.md` resolves to a file present at the branch head, and every anchor the new docs use exists.
+21. **Open one PR to `dev`**, ready for review (`gh pr create --base dev`). The body is short and links rather than repeats:
     - links to the architecture note (trace table, float finding, stack accounting, call-graph review) and to the evidence record
-    - the deletion list with one-line reasons
     - the `just zig-check` output and the first benchmark table
     - deviations from this plan
-23. **Final verification.** Each reviewer works from the PR head and adds its final-stage table to the evidence record. That table covers:
+22. **Final verification.** Each reviewer works from the PR head and adds its final-stage table to the evidence record. That table covers:
     - the digest of the copy they read
     - the fact layer, wire contract, storage, subtree operation and aggregate layout checked line by line against code
     - for each "Specific lines to inspect" passage, the cache `file:line` they opened and the code or test they compared it with
     - a seam audit: for three optimizations of their choice, including optimization 6, the files a future change would touch
     - a check of the coder's `gap` rows by following the cache route themselves
-    
+
     The reviewer's report on the PR lists findings and a verdict and links to those rows. Findings are cited as in task 6. The coder answers every finding with a fix or a cited reason. If the head changes, reviewers recheck the changed parts.
-24. **Land and clean up.** Merge into `dev`. In the root checkout run `git fetch origin dev && git merge --ff-only origin/dev`. No Rust reinstall. Stop `zig-watch` and remove the task worktree.
+23. **Land and clean up.** Merge into `dev`. In the root checkout run `git fetch origin dev && git merge --ff-only origin/dev`. No Rust reinstall. Stop `zig-watch` and remove the task worktree.
 
 If the sprint cannot meet every item in the Definition of Done, the coder stops and reports to Tyler. Nothing is cut silently.
 
@@ -374,37 +380,32 @@ If the sprint cannot meet every item in the Definition of Done, the coder stops 
 
 | Path | Action |
 |---|---|
-| `zig/docs/research/zig-json-codec.md`, `zig-json-codec.md.sha256` | New, first commit: the synthesis verbatim and its recorded digest |
-| `zig/docs/codec-architecture.md` | New: design, permanent-versus-baseline table, code and position identity rule, wire-rule table, trace table, optimization map, bounded-strings experiment, stack accounting, call-graph review, deferred list |
-| `zig/docs/codec-evidence.md` | New: one section per role (coder, each reviewer) with one compact table per stage (design, progress, final). Other documents link here. |
-| `zig/src/root.zig` | Rewrite: `Codec(T)` with `decode`, `encode`, `writeSchema`. The single allocation site and single measure call. |
-| `zig/src/facts.zig` | New: comptime fact layer with shared code nodes, separate storage position identities and all declaration errors. Replaces `shape.zig`. |
-| `zig/src/cursor.zig`, `skip.zig`, `diag.zig` | New: cursor and sub-reader, delimiter-stack boundary finder, diagnostics |
-| `zig/src/key.zig`, `text.zig`, `number.zig` | New: key selection, string kernel, strict number lexer and conversion |
-| `zig/src/node.zig`, `region.zig` | New: per-type operation builders, union probe, private measurement, per-position regions and cursors, layout and placement |
-| `zig/src/encode.zig`, `schema.zig` | New: fact-driven writers. Replace `write.zig`. |
-| `zig/src/internal.zig`, `unit.zig`, `*_test.zig` | New: build-only internal module root, unit-test root, private unit tests including measurement tests and the production source check |
-| `zig/src/read.zig`, `write.zig`, `shape.zig` | Delete |
-| `zig/bench.zig` | Delete in task 7. New small benchmark under the same name in task 19. |
-| `zig/bench_gen.zig` | Delete |
-| `zig/tests.zig` | Replace in task 7 with a new root for the public tests |
-| `zig/tests/*.zig` (13 old files) | Delete. New: `zig/tests/static/*`, contract tests, `zig/tests/compile_fail/*` |
-| `zig/fixtures/*` | New: shape family, handwritten generators and renderers, batch provider, mutation path |
-| `zig/testdata/**` (local, Polytype with `LICENSE`, providers) | Delete |
-| `zig/docs/typed-json.md`, `ownership.md`, `decoder-experiments.md`, `dependencies.md`, `provider-payloads.md` | Delete |
-| `zig/build.zig`, `zig/build.zig.zon`, `Justfile` | Task 7: new `check`, no bench or fuzz. Tasks 17 and 19: re-add `fuzz` and `bench` steps and recipes. Update package `paths`. |
-| `README.md` (lines 21, 31), `zig/README.md` (line 7, recipes) | Update the capability claim, links and the explicit-`null` note |
+| `zig/docs/research/zig-json-codec.md`, `zig-json-codec.md.sha256` | Add, first commit: the synthesis verbatim and its recorded digest |
+| `zig/docs/codec-architecture.md` | Add: design, permanent-versus-baseline table, code and position identity rule, wire-rule table, trace table, optimization map, bounded-strings experiment, stack accounting, call-graph review, deferred list |
+| `zig/docs/codec-evidence.md` | Add: one section per role (coder, each reviewer) with one compact table per stage (design, progress, final). Other documents link here. |
+| `zig/src/root.zig` | Extend the empty module: `Codec(T)` with `decode`, `encode`, `writeSchema`. The single allocation site and single measure call. |
+| `zig/src/facts.zig` | Add: comptime fact layer with shared code nodes, separate storage position identities and all declaration errors |
+| `zig/src/cursor.zig`, `skip.zig`, `diag.zig` | Add: cursor and sub-reader, delimiter-stack boundary finder, diagnostics |
+| `zig/src/key.zig`, `text.zig`, `number.zig` | Add: key selection, string kernel, strict number lexer and conversion |
+| `zig/src/node.zig`, `region.zig` | Add: per-type operation builders, union probe, private measurement, per-position regions and cursors, layout and placement |
+| `zig/src/encode.zig`, `schema.zig` | Add: fact-driven writers |
+| `zig/src/internal.zig`, `unit.zig`, `*_test.zig` | Add: build-only internal module root, unit-test root, private unit tests including measurement tests and the production source check |
+| `zig/tests.zig` | Extend: keep the import smoke test and become the root for the public tests |
+| `zig/tests/static/*` | Add: hand-specified static fixture suite |
+| `zig/tests/*.zig` | Add: contract tests (allocation, ownership, diagnostics, existing storage) |
+| `zig/tests/compile_fail/*` | Add: one compile-failure fixture per declaration error |
+| `zig/fixtures/*` | Add: shape family, handwritten generators and renderers, batch provider, mutation path, fuzz entry point |
+| `zig/bench.zig` | Add: small benchmark entry point |
+| `zig/build.zig` | Extend: internal module, unit-test root, compile-failure harness (task 7), `fuzz` step (task 16), `bench` step (task 18). The default step keeps running Debug tests for the watcher. |
+| `zig/build.zig.zon` | Update `paths` for the new top-level files and directories |
+| `Justfile` | Add `zig-fuzz` (task 16) and `zig-bench` (task 18). `zig-pin`, `zig-watch` and `zig-check` keep working. |
+| `README.md` (feature grid, Zig section), `zig/README.md` (API paragraph, recipes) | Update to describe the new codec, the new recipes and the explicit-`null` note |
 
 No Rust or Go file changes.
 
 ## Definition of Done
 
 Every item is required. None is conditional.
-
-**Replacement**
-- [ ] `read.zig`, `write.zig`, `shape.zig`, `bench_gen.zig`, the old `bench.zig`, every old test file, all of `zig/testdata` and the five old docs are absent from the PR head. No shim or alias exists.
-- [ ] The dangling-link search in task 21 returns nothing. `zig/build.zig`, `zig/build.zig.zon` and the Justfile name no removed file.
-- [ ] The tree compiled under `just zig-watch` at every task boundary, including the replacement commit.
 
 **Architecture**
 - [ ] `Codec(T)` exposes exactly `decode`, `encode` and `writeSchema`. No other public decoding entry exists, and `root.zig` re-exports no internal module.
@@ -413,6 +414,7 @@ Every item is required. None is conditional.
 - [ ] The placement mode is a per-subtree fact. A test shows a fixed subtree inside a dynamic parent is written directly during construct.
 - [ ] Code identity and position identity are separate facts. A comptime test shows one shared code node and distinct position identities for the same element type used at two sibling list positions and one nested list position.
 - [ ] The production source check passes: no `std.json`, `std.heap`, `ArrayList`, `BitStack` or `Stringify` in production files, and `Allocator` appears only in `root.zig` and `region.zig`.
+- [ ] Every declaration error in task 7 has a compile-failure fixture that runs in `just zig-check`.
 
 **Contract**
 - [ ] Permanent contract tests pass:
@@ -431,11 +433,11 @@ Every item is required. None is conditional.
 - [ ] The skip walker rejects `[{]}`, `{[}]` and nesting past the shape-derived bound, and accepts a legal shape deeper than 32.
 - [ ] Integer tests pass at the minimum, maximum and one past each for `u1`, `i1`, `u7`, `i7`, `u13`, `i13`, `u63`, `i63`, `u64` and `i64`.
 - [ ] The text kernel test passes for encoded versus decoded length: the quoted literal A consumes three input bytes, its quoted six-character Unicode escape consumes eight, and each yields one decoded byte.
-- [ ] The lexer rejects every non-JSON spelling in task 10. Long-mantissa cases match hand-computed bits. The float finding is recorded as either "pinned converter sufficient" or "correction landed".
+- [ ] The lexer rejects every non-JSON spelling in task 9. Long-mantissa cases match hand-computed bits. The float finding is recorded as either "pinned converter sufficient" or "correction landed".
 - [ ] Encoder tests pass for negative zero, invalid UTF-8, nonfinite floats and writer failure. Schema tests pass for closure, cardinalities, nullability and tagged branches.
 
 **Fixtures and measurement**
-- [ ] The static suite covers every category listed in task 16, with wire bytes and expectations written by hand.
+- [ ] The static suite covers every category listed in task 15, with wire bytes and expectations written by hand.
 - [ ] The streaming provider covers at least eight shapes and varies every listed dimension. It imports neither `encode.zig` nor `facts.zig`. A bounded number of batches passes in `just zig-check`.
 - [ ] The mutation path runs in `just zig-check` and for longer under `just zig-fuzz`. A failure prints the shape and wire bytes.
 - [ ] `just zig-bench` prints one table with ns/value, MB/s and allocations/value for the five workloads, plus measure-walk ns/value beside the total for dynamic ones. The first table is in the PR. No threshold, stored result, comparator, tracking machinery or flag exists.
@@ -444,15 +446,17 @@ Every item is required. None is conditional.
 - [ ] The committed synthesis matches SHA-256 `49820a94…bb351` and has 5,576 lines.
 - [ ] `zig/docs/codec-evidence.md` has one section for the coder and one for each reviewer. Each states the digest read and has one compact table at each of the design, progress and final stages. Each row carries section and lines, R ID, cache revision and `path:lines` (or a `gap` entry saying what was searched), adaptation or limitation, the decision, and the test.
 - [ ] The evidence appears once. The trace table, review findings, reviewer reports and the PR body link to record rows and do not restate them.
-- [ ] The design was accepted by both reviewers before the replacement commit. The progress recheck took place before task 15.
+- [ ] The design was accepted by both reviewers before task 7 began. The progress recheck took place before task 14.
 - [ ] `zig/docs/codec-architecture.md` has a trace row for every synthesis heading in lines 13–563, every bibliography subsection and all fourteen optimizations. Each row has a decision, seam, status, evidence label and record link.
-- [ ] The wire-rule table justifies every rule without appeal to Go, Rust or the old code.
+- [ ] The wire-rule table justifies every rule from the product, the synthesis, Zig or the application, without appeal to Go or Rust.
 - [ ] The bounded-strings entry states its seam, the separate count and byte bounds, required facts, rules, test plan and the evidence needed. It is marked outstanding.
 - [ ] Each reviewer's final-stage table names the sections and passages checked with cache lines and includes a three-optimization seam audit with optimization 6. All findings are resolved or answered with citations.
 
 **Delivery**
 - [ ] `just zig-check` passes in Debug and ReleaseSafe on Bob with Zig 0.17.1, with output attached to the PR.
-- [ ] The README grid and `zig/README.md` describe only what exists, with no performance claim.
+- [ ] The tree compiled under a running `just zig-watch` at every task boundary, and the watcher still works with the new roots.
+- [ ] `zig/build.zig`, `zig/build.zig.zon` `paths` and the `Justfile` match the files present. `just zig-fuzz` and `just zig-bench` run from the repository root.
+- [ ] The README grid and `zig/README.md` describe what exists, with no performance claim. Every relative link in `README.md`, `zig/README.md` and the two new docs resolves at the PR head.
 - [ ] One PR is merged into `dev`, the root checkout is fast-forwarded, the watcher is stopped and the worktree is removed. No Rust or Go file changed.
 
 ## Risks & Mitigations
@@ -468,6 +472,7 @@ Every item is required. None is conditional.
 | Replay revisits bytes under nested late tags (`V` up to `N × D`) | Recorded as the correctness baseline with work stated as `O(N + V + R)`. The mask seam is reserved in the key-to-variant facts and the probe step. |
 | The pinned float converter mishandles long compensating exponents, or a helper allocates | Strict lexer first. Long-mantissa tests against hand-computed bits. The source check and allocation tests catch heap use. A correction lands behind `number.zig` if needed. |
 | A source file ends up in two modules and the build fails | Internal access goes through one build-only module. The coder confirms the arrangement on the pinned compiler in task 7. |
+| New build roots break the incremental watcher | Each wiring change (tasks 7, 16, 18) ends with a check that `just zig-watch` rebuilds and is green. The default step keeps running Debug tests. |
 | Handwritten renderers drift from the codec's wire names | That independence is the point. A mismatch fails on the first batch, and the static suite pins the names by hand. |
 | Random cases fail without a replay tool | Bounded batches, and the failing shape and wire bytes are printed. Seed replay is an explicit later item. |
 | The benchmark grows into infrastructure | One file, one table, one constant seed, no flags. Reviewers reject ledgers, variants, tracking and stored results. |
@@ -475,28 +480,27 @@ Every item is required. None is conditional.
 | "Read everything" becomes a box-tick | Per-role records at three stages need opened source lines, an adaptation note, a decision and a test per row. Reviewers open the passages themselves and check the coder's gap rows. |
 | Evidence paperwork is duplicated across note, reports and PR | One record per role and stage in `codec-evidence.md`. Everything else links to it. |
 | A source does not support a decision | The row is marked `gap` with the synthesis's own label. No citation is invented. |
-| Cargo-culting from Go, Rust or the deleted code | The wire-rule table demands a justification per rule. Reviewers reject "the other implementation does it". |
+| Cargo-culting from Go or Rust | The wire-rule table demands a justification per rule. Reviewers reject "the other implementation does it". |
 | Comptime cost on wide or deep shapes | Intern code nodes once, share cold routines, and compile 64-field and 256-field structs in the check. |
 | Zig 0.17.1 API drift from model memory | Verify every std API against the cached pinned revision (R298) and cite the lines. |
 
 ## Dependencies
 
 - **Execution authorization.** Tyler's explicit instruction to execute. Publication of this plan does not supply it.
+- **Base.** `dev` containing the minimal Zig package described under Starting point in the Overview. No dependency on Rust or Go work in either direction.
 - **Machine and toolchain.** Bob (`x86_64-linux`), Zig 0.17.1 per `zig/.zigversion`, `just`, `gh`.
-- **Synthesis.** `/home/tyler/.codex/visualizations/2026/12/14/01a27588-9419-7d03-8648-b52ef9a2fd00/zig-json-codec.md`, 5,576 lines, SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351`. Both were re-verified on Bob while this plan was revised, along with the line references cited in this plan. The path is needed only until task 2 commits the file.
+- **Synthesis.** `/home/tyler/.codex/visualizations/2026/12/14/01a27588-9419-7d03-8648-b52ef9a2fd00/zig-json-codec.md`, 5,576 lines, SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351`. The path is needed only until task 2 commits the file.
 - **Mission Control cache.** `/home/tyler/src/agent-harness-token-cache`, reached through the root checkout's `.agents/token-cache.local.json` because task worktrees lack the pointer. No sync is required.
-- **Key sources.**
-  - R016 `443bd1c3…`: `src/decode.zig:1097-1105,1152-1221`, `src/encode.zig:206,290-349`
+- **Key sources** (paths under the cache root's `repos/`).
+  - R016 `df4839703a6f66138d77e803/443bd1c3…`: `src/decode.zig:1097-1105,1152-1221`, `src/encode.zig:206,290-349`
   - R050 `8a361a43…`: `src/msgspec/_core.c:19833-19857`
-  - R035 `7ba78ebc…`: `src/runtime/json_parser.c:1032-1053,1085-1106`
-  - R031 `95af2bda…`: `json.h:2242-2254`
-  - R044 `bc55f19d…`: `include/glaze/json/read.hpp:2452-2463,4227-4241`
-  - R298 `be248cc1…`: `lib/std/process/Args.zig:479-506`, `multi_array_list.zig:181-211`, `json/Scanner.zig:50-80`, `fmt/parse_float/decimal.zig:19-82,271-310`, `fmt/parse_float.zig:19-69`
-  - R041 `dac4b963…`: `skip.inc.h:64-90`
+  - R035 `57bf99bb66ebf845701f2426/7ba78ebc…`: `src/runtime/json_parser.c:1032-1053,1085-1106`
+  - R031 `425dccb09a60bb090d15cfad/95af2bda…`: `json.h:2242-2254`
+  - R044 `8a6253b1d141d0e0f22f951d/bc55f19d…`: `include/glaze/json/read.hpp:2452-2463,4227-4241`
+  - R298 `70ac8e94f0a9ad3faaf9edff/be248cc1…`: `lib/std/process/Args.zig:479-506`, `lib/std/multi_array_list.zig:181-211`, `lib/std/json/Scanner.zig:50-80`, `lib/std/fmt/parse_float/decimal.zig:19-82,271-310`, `lib/std/fmt/parse_float.zig:19-69`
+  - R041 `8112a24df5e2e530b132564a/dac4b963…`: `include/sonic/internal/arch/common/x86_common/skip.inc.h:64-90`
   - R051: conformance categories
 - **Leads outside the cache.** JSON Tiles, SIMD JSONPath, Arrow and simdjson PR 2042 are optional reading. They are recorded as `gap` rows and are not a gate.
-- **Prior sprints.** SPRINT-0014 and SPRINT-0015 are done. Their code is the deletion target and nothing from them is a premise.
-- **Base.** `dev` at `e190e67` or later. No dependency on Rust or Go work in either direction.
 - **Access and reviewers.** Agents need read-write access. The reviewers are claude and codex. Any added or replacement reviewer meets the full reading gate first.
 
 ## Open Questions
@@ -504,7 +508,8 @@ Every item is required. None is conditional.
 The interview settled placement, public surface, fixtures and benchmark. What remains:
 
 1. **Diagnostic parameter, flagged for Tyler.** The plan keeps `decode(region, input, diag: ?*Diagnostic)` as the one entry. The interview answer named only the allocator and the input. The optional output is how reason, offset and static path reach a caller without allocation. Zig has no default arguments, so every caller that wants no diagnostics writes `null`. Say so if diagnostics should travel another way.
-2. **Float kernel.** Decided by experiment on Bob in task 10: the pinned converter behind the strict lexer, or a stack-only correction if the long-exponent cases fail. The outcome is reported in the PR.
+2. **Float kernel.** Decided by experiment on Bob in task 9: the pinned converter behind the strict lexer, or a stack-only correction if the long-exponent cases fail. The outcome is reported in the PR.
 3. **Bounded strings (optimization 6).** Outstanding experiment. Feasibility, cost and value stay open until the benchmark shows what the first traversal costs. A decoded-byte bound needs declaration syntax that this sprint does not add.
 4. **Seed selection and replay.** Deferred by decision. The first sprint that needs reproducible random failures adds it.
 5. **Deferred surfaces.** A caller-span entry or public measurement, declaration bounds and hints, `strict_shape`, and candidate masks each wait for a caller or an experiment that needs them.
+6. **Research file in the package.** Task 2 leaves it to the coder whether `zig/build.zig.zon` `paths` should include `docs`, so the 387 KB synthesis ships with the package or stays repository-only. Say so if you have a preference.
