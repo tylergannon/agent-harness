@@ -85,3 +85,9 @@ sprints:
     chapter: CHAPTER-0002
     created: "2026-12-14T05:18:29.533385822Z"
     updated: "2026-12-14T05:40:56.267735668Z"
+  - id: SPRINT-0016
+    title: Build the comptime shape-specialized Zig JSON codec
+    status: planned
+    chapter: CHAPTER-0002
+    created: "2026-12-14T19:15:50.105024714Z"
+    updated: "2026-12-14T19:15:50.105024714Z"
