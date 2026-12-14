@@ -36,6 +36,18 @@ I read lines 1–5576 including the discussion, bibliography and inventory from 
 | <a id="split-gap"></a>389–410 | gap · Hypothesis · same routes, numeric split, R062 and R298 above | Conversion evidence gives no staging result. | Reserve capture, select before `number.zig` converts. | Task 15 ambiguous integers, floats and minus zero |
 | <a id="external-gap"></a>629, 5417–5576 | gap · leads only · searched current inventory and JSON routes for JSON Tiles, SIMD JSONPath, Apache Arrow and simdjson PR 2042 | No independent cached authority for these leads. | Keep `region.zig` scalar and `skip.zig` iterative. | Tasks 8, 11 delimiter and layout checks |
 
+### Coder progress
+
+| Synthesis | Original passage opened | Adaptation or limit | Decision | Check |
+|---|---|---|---|---|
+| <a id="p-shape"></a>15–77, 95–100 | R298 be248cc1 `lib/std/lang.zig:681–852` | Parallel arrays describe children, not position identities. | `facts.zig visit` validates declarations and `fieldsOf` assigns relative bases. | facts_test and nine compile failures |
+| <a id="p-key"></a>108–165, 252–262 | R016 443bd1c3 `src/decode.zig:1152–1221` | A miss must preserve position and presence. | `key.zig Members.next` marks one seen bit after either lookup. | fixed.zig escaped duplicate and reordered enum |
+| <a id="p-text"></a>298–357 | R298 be248cc1 `lib/std/unicode.zig:28–72,101–116,231–310` | Validate raw scalar boundaries independently of JSON escape expansion. | `text.zig walk` shares validation and emits only into checked extents. | kernels_test raw and escaped A, malformed Unicode |
+| <a id="p-round"></a>99, 412–422 | R298 be248cc1 `lib/std/fmt/parse_float/decimal.zig:19–82,271–310` | Saturated exponents break distant cancellation. | `number.zig long` rebases while retaining sticky information. | kernels_test both widths, 700,000 digits |
+| <a id="p-storage"></a>79–93, 167–217 | R298 be248cc1 `lib/std/mem/Allocator.zig:280–307`, `lib/std/math.zig:560–576` | A single aligned byte request still needs checked extents. | `region.zig Plan.layout` checks arithmetic before `root.zig decode` allocates. | region_test measured and observed request for report, conversation and mixed alignment |
+| <a id="p-aggregate"></a>182, 525 | gap · proposal · searched JSON routes and checked R044 bc55f19d `include/glaze/json/read.hpp:2359–2463` | Counting alone cannot establish nonoverlap. | `region.zig Fill.bind` subtracts independent cursors. | region_test interleaved addresses, empty and zero-sized runs |
+| <a id="p-tag"></a>359–387 | R050 8a361a43 `src/msgspec/_core.c:19833–19857`, R035 7ba78ebc `src/runtime/json_parser.c:1032–1053,1085–1106` | Fast continuation needs a bounded fallback. | `node.zig tagged` selects before entering a payload, with absolute offsets in replay. | region_test exclusive end, nested selection counter and omission on both paths |
+
 ## Codex reviewer
 
 I independently read lines 1–5576 of the copy at `1a4f841`, including the discussion, bibliography and inventory. SHA-256 `49820a9468a140574dbf63ea29af240a0cf4e1a2604f5cb763cdfe73278bb351`.

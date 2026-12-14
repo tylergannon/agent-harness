@@ -54,3 +54,21 @@ pub fn more(c: *Cursor, first: bool, close: u8) d.WireError!bool {
     }
     return true;
 }
+
+pub const Trace = struct {
+    measures: usize = 0,
+    during_fill: usize = 0,
+    direct: usize = 0,
+    filling: bool = false,
+    choosing: usize = 0,
+    premature: usize = 0,
+    selections: usize = 0,
+    ends: []usize = &.{},
+    text_end: usize = 0,
+};
+// Only test binaries contain the observer. Each test installs its own.
+pub const Monitor = if (@import("builtin").is_test) struct {
+    pub threadlocal var active: ?*Trace = null;
+} else struct {
+    pub const active: ?*Trace = null;
+};

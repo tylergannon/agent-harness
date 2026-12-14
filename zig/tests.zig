@@ -1,3 +1,3 @@
-test "import the public module" {
-    _ = @import("agent_harness");
+test {
+    _ = @import("tests/static/fixed.zig");
 }

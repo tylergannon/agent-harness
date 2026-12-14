@@ -4,3 +4,6 @@ pub const diag = @import("diag.zig");
 pub const skip = @import("skip.zig");
 pub const text = @import("text.zig");
 pub const number = @import("number.zig");
+pub const region = @import("region.zig");
+pub const Codec = @import("root.zig").Codec;
+pub const node = @import("node.zig");
