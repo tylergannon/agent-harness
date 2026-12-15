@@ -1136,3 +1136,154 @@ fn an_unreachable_daemon_fails_before_dispatch() {
     }
     assert!(native.is_none() && o.saves.is_empty());
 }
+
+#[test]
+fn supervised_operations_gate_rotation_and_release_idle_children() {
+    use super::supervisor;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lab = Lab::new(false);
+    let temp = tempfile::Builder::new()
+        .prefix("ah")
+        .tempdir_in("/tmp")
+        .expect("short directory");
+    let dir = temp.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("private");
+    let link = dir.join("codex");
+    let select = |name: &str, version: &str| {
+        let bin = dir.join(name);
+        // Forward the child's private endpoint to the scripted responder.
+        // The shell and its extra helper belong to the new process group.
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "codex-cli {version}"; exit; fi
+[ "$1 $2" = "app-server --listen" ] || exit 9
+echo '{name}' >> '{}/starts'
+trap 'exit 0' HUP
+sleep 60 &
+ln -s '{}/d.sock' "${{3#unix://}}"
+wait
+"#,
+            dir.display(),
+            lab.scratch.0.display()
+        );
+        fs::write(&bin, script).expect("script");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("executable");
+        symlink(&bin, dir.join("new")).expect("link");
+        fs::rename(dir.join("new"), &link).expect("atomic switch");
+    };
+    let starts = || fs::read_to_string(dir.join("starts")).unwrap_or_default();
+    let wait_for = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor timeout: {}",
+                starts()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    select("first", "0.177.4");
+    let stop = AtomicBool::new(false);
+    // Ensure the owner loop stops on an assertion failure, too.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    std::thread::scope(|scope| {
+        let owner = scope.spawn(|| supervisor::serve(dir, &stop, Duration::from_millis(500)));
+        let guard = Stop(&stop);
+        wait_for(&|| dir.join("control.sock").exists());
+        assert!(supervisor::serve(dir, &AtomicBool::new(true), Duration::ZERO).is_err());
+        let get = |start, ms| {
+            supervisor::acquire(
+                dir,
+                start,
+                Instant::now() + Duration::from_millis(ms),
+                &CancelToken::new(),
+            )
+        };
+        assert!(matches!(
+            get(false, 500),
+            Err(super::ConnectError::NotRunning)
+        ));
+        assert_eq!(starts(), "");
+        let app = AppServer::new(
+            Client::configured(AppServerConfig::default(), tuning(), Some(dir.into())),
+            None,
+        );
+        let mut native = None;
+        let work = lab.workdir();
+        lab.fake.world().starts.push_back(Start::HoldWithTool);
+        let mut checked = false;
+        let one = run(
+            &app,
+            &mut native,
+            &work,
+            "one",
+            None,
+            (&CancelToken::new(), &SteerSlot::default()),
+            &mut |_| {
+                if !std::mem::replace(&mut checked, true) {
+                    lab.fake
+                        .wait("held turn", |w| w.threads.values().any(|t| t.active));
+                    // A second independent operation shares this generation.
+                    drop(get(true, 3000).expect("second process permit"));
+                    assert_eq!(starts(), "first\n");
+                    select("second", "0.177.4");
+                    // Even a pooled connection must wait. The original
+                    // turn outlives the idle interval with no CPU activity.
+                    let waiting = app.client.lease().connect(
+                        true,
+                        Instant::now() + Duration::from_millis(750),
+                        &CancelToken::new(),
+                    );
+                    assert!(
+                        waiting
+                            .expect_err("bounded gate")
+                            .to_string()
+                            .contains("deadline")
+                    );
+                    assert_eq!(starts(), "first\n");
+                    lab.fake.complete("thread-1", "turn-2", "finished once");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(output(&one), r#""finished once""#);
+        assert!(simple(&app, &mut native, &work, "two").result.is_ok());
+        assert_eq!(starts(), "first\nsecond\n");
+        assert_eq!(lab.fake.count("turn/start"), 2);
+        // A retained session is not an active task.
+        wait_for(&|| {
+            !dir.read_dir()
+                .expect("directory")
+                .flatten()
+                .any(|item| item.file_name().to_string_lossy().starts_with("gen-"))
+        });
+        assert!(matches!(
+            get(false, 500),
+            Err(super::ConnectError::NotRunning)
+        ));
+        select("mismatch", "0.177.5");
+        let failed = simple(&app, &mut native, &work, "never sent");
+        assert!(
+            failed
+                .result
+                .expect_err("version mismatch")
+                .to_string()
+                .contains("expected Codex")
+        );
+        assert_eq!(lab.fake.count("turn/start"), 2);
+        select("fixed", "0.177.4");
+        assert!(simple(&app, &mut native, &work, "three").result.is_ok());
+        assert_eq!(lab.fake.count("turn/start"), 3);
+        assert_eq!(starts(), "first\nsecond\nmismatch\nfixed\n");
+        drop(guard);
+        owner.join().expect("owner").expect("clean exit");
+    });
+}

@@ -1,10 +1,10 @@
 //! Codex sessions on the shared `codex app-server` daemon, ported from Go's
 //! `codex` package.
 //!
-//! The daemon is machine-wide: other clients, Codex Desktop included, use
-//! it at the same time and it outlives this process. The library attaches
-//! to it, starting it only for a turn-capable operation when it is absent,
-//! and never stops or restarts it. One lazily dialed connection serves a
+//! By default the daemon belongs to Codex and may have unrelated clients.
+//! The adapter can start it for turn-capable operations but never stops it.
+//! With the optional supervisor, each operation holds a separate permit
+//! to a harness-owned server. One lazily dialed connection serves a
 //! [`crate::session::Store`] and its clones while any operation holds a
 //! lease; the last lease closes the socket and joins its driver. Idle
 //! retained sessions and stale steering handles hold no connection.
@@ -19,6 +19,7 @@
 mod daemon;
 mod project;
 mod rpc;
+mod supervisor;
 mod thread;
 mod turn;
 
@@ -37,6 +38,7 @@ use crate::selection::Access;
 use crate::turn::{CancelToken, TurnError};
 pub(crate) use daemon::ConnectError;
 use rpc::{Connection, Limits};
+pub use supervisor::supervise;
 pub(crate) use thread::ThreadError;
 pub(crate) use turn::{SteerSlot, Turn};
 
@@ -157,6 +159,7 @@ struct Owned {
 
 #[derive(Debug, Default)]
 struct Pool {
+    endpoint: Option<PathBuf>,
     conn: Option<Arc<Connection>>,
     connecting: bool,
     codex_home: String,
@@ -167,6 +170,7 @@ struct Pool {
 /// The connection pool shared by a store and its clones.
 #[derive(Debug)]
 pub(crate) struct Client {
+    supervisor: Option<PathBuf>,
     config: AppServerConfig,
     tuning: Tuning,
     pool: Mutex<Pool>,
@@ -183,7 +187,7 @@ pub(crate) struct Live {
 
 /// One operation's hold on the pooled connection.
 #[derive(Debug)]
-pub(crate) struct Lease(Arc<Client>);
+pub(crate) struct Lease(Arc<Client>, Mutex<Option<supervisor::Permit>>);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -208,7 +212,24 @@ impl Client {
     }
 
     pub(crate) fn tuned(config: AppServerConfig, tuning: Tuning) -> Arc<Self> {
+        Self::configured(config, tuning, None)
+    }
+
+    pub(crate) fn local() -> Arc<Self> {
+        Self::configured(
+            AppServerConfig::default(),
+            Tuning::default(),
+            supervisor::installed(),
+        )
+    }
+
+    fn configured(
+        config: AppServerConfig,
+        tuning: Tuning,
+        supervisor: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            supervisor,
             config,
             tuning,
             pool: Mutex::new(Pool::default()),
@@ -222,7 +243,7 @@ impl Client {
 
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
         self.pool().users += 1;
-        Lease(Arc::clone(self))
+        Lease(Arc::clone(self), Mutex::new(None))
     }
 
     /// Whether this client holds a connection, for tests.
@@ -247,10 +268,26 @@ impl Lease {
         cancel: &CancelToken,
     ) -> Result<Live, ConnectError> {
         let client = &self.0;
+        // Admission precedes pool lookup, even on a warm cloned Store.
+        // Recovery keeps the same permit while this generation is alive.
+        let endpoint = if let Some(dir) = &client.supervisor {
+            let mut permit = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(current) = permit.as_mut().filter(|p| p.alive()) {
+                Some(current.socket.clone())
+            } else {
+                let grant = supervisor::acquire(dir, start, deadline, cancel)?;
+                let socket = grant.socket.clone();
+                *permit = Some(grant);
+                Some(socket)
+            }
+        } else {
+            None
+        };
         let mut pool = client.pool();
         loop {
             check_budget(deadline, cancel).map_err(|e| ConnectError::Failed(e.to_string()))?;
             if let Some(conn) = &pool.conn
+                && pool.endpoint == endpoint
                 && conn.dead().is_none()
             {
                 return Ok(Live {
@@ -277,13 +314,17 @@ impl Lease {
         if let Some(old) = old {
             old.shutdown("replaced");
         }
-        let connected = daemon::connect(
-            &client.config,
-            start,
-            client.tuning.limits,
-            deadline,
-            cancel,
-        );
+        let connected = if let Some(socket) = &endpoint {
+            daemon::dial(socket, client.tuning.limits, deadline, cancel, None)
+        } else {
+            daemon::connect(
+                &client.config,
+                start,
+                client.tuning.limits,
+                deadline,
+                cancel,
+            )
+        };
         let mut pool = client.pool();
         pool.connecting = false;
         client.changed.notify_all();
@@ -293,6 +334,7 @@ impl Lease {
             codex_home: connected.codex_home,
             generation: pool.generation + 1,
         };
+        pool.endpoint = endpoint;
         pool.conn = Some(Arc::clone(&live.conn));
         pool.codex_home.clone_from(&live.codex_home);
         pool.generation = live.generation;

@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent Harness Codex supervisor
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/agent --supervise-codex
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=default.target

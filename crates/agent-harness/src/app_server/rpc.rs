@@ -451,7 +451,7 @@ struct SocketIo {
     handshake: Option<(Instant, CancelToken)>,
 }
 
-fn wait_ready(
+pub(super) fn wait_ready(
     fd: &impl AsFd,
     interest: PollFlags,
     deadline: Instant,
@@ -511,6 +511,42 @@ impl Write for SocketIo {
     }
 }
 
+pub(super) fn connect_unix(
+    path: &Path,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> io::Result<UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let address = SockAddr::unix(path)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    loop {
+        super::check_budget(deadline, cancel)?;
+        match socket.connect(&address) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(Errno::EINPROGRESS as i32) => {
+                wait_ready(&socket, PollFlags::POLLOUT, deadline, cancel)?;
+                if let Some(e) = socket.take_error()? {
+                    return Err(e);
+                }
+                break;
+            }
+            // A full Unix listener backlog can require retrying connect.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                cancel.wait_timeout(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let fd = std::os::fd::OwnedFd::from(socket);
+    Ok(UnixStream::from(fd))
+}
+
 impl Connection {
     /// Dials and handshakes using the caller's discovery budget.
     pub(crate) fn open(
@@ -519,35 +555,12 @@ impl Connection {
         deadline: Instant,
         cancel: &CancelToken,
     ) -> io::Result<Self> {
-        use socket2::{Domain, SockAddr, Socket, Type};
-
-        let address = SockAddr::unix(path)?;
-        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-        socket.set_nonblocking(true)?;
-        loop {
-            super::check_budget(deadline, cancel)?;
-            match socket.connect(&address) {
-                Ok(()) => break,
-                Err(e) if e.raw_os_error() == Some(Errno::EINPROGRESS as i32) => {
-                    wait_ready(&socket, PollFlags::POLLOUT, deadline, cancel)?;
-                    if let Some(e) = socket.take_error()? {
-                        return Err(e);
-                    }
-                    break;
-                }
-                // A full Unix listener backlog can require retrying connect.
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    cancel.wait_timeout(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(10)),
-                    );
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let fd = std::os::fd::OwnedFd::from(socket);
-        Self::over(UnixStream::from(fd), limits, deadline, cancel)
+        Self::over(
+            connect_unix(path, deadline, cancel)?,
+            limits,
+            deadline,
+            cancel,
+        )
     }
 
     fn over(

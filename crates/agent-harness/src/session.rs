@@ -278,7 +278,7 @@ impl Store {
             codex: CodexConfig::default(),
             claude: ClaudeConfig::default(),
             agy: AgyConfig::default(),
-            app_server: AppServerClient::new(AppServerConfig::default()),
+            app_server: AppServerClient::local(),
         }
     }
 
