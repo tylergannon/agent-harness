@@ -16,6 +16,7 @@ This repository is becoming the shared home of Agent Harness in Go, Rust, and Zi
 | **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
 | Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | — |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
+| On-demand Codex app-server supervisor | — | [Linux and macOS user services](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
 | Validate answers against JSON Schema | Yes | Yes | — |

@@ -36,6 +36,7 @@ dependencies = [
  "pi-ai",
  "regex",
  "reqwest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

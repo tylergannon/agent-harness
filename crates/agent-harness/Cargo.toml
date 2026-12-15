@@ -36,6 +36,7 @@ regex = "1"
 globset = "0.4"
 ignore = "0.4"
 
+rustix = { version = "1.1.6", features = ["process"] }
 command-fds.workspace = true
 nix = { workspace = true, features = ["dir"] }
 schemars.workspace = true
