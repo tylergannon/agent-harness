@@ -19,8 +19,13 @@ pub fn build(b: *std.Build) void {
     }) });
     b.step("fuzz", "Run extended typed answers and mutations").dependOn(&b.addRunArtifact(fuzz).step);
     const check = b.step("check", "Run offline tests in Debug and ReleaseSafe");
+    const proofs = b.step("proofs", "Run private reader component tests in Debug and ReleaseSafe");
     for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
-        inline for (.{ .{ "tests.zig", "agent_harness", harness }, .{ "src/unit.zig", "internal", internal } }) |suite| {
+        inline for (.{
+            .{ "tests.zig", "agent_harness", harness },
+            .{ "src/unit.zig", "internal", internal },
+            .{ "proofs.zig", "internal", internal },
+        }) |suite| {
             const tests = b.addTest(.{ .root_module = b.createModule(.{
                 .root_source_file = b.path(suite[0]),
                 .target = target,
@@ -29,6 +34,7 @@ pub fn build(b: *std.Build) void {
             }) });
             const run = b.addRunArtifact(tests);
             check.dependOn(&run.step);
+            if (comptime std.mem.eql(u8, suite[0], "proofs.zig")) proofs.dependOn(&run.step);
             if (mode == .debug) b.default_step.dependOn(&run.step);
         }
     }

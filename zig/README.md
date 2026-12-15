@@ -31,6 +31,8 @@ Run these recipes from the repository root. Each checks the active compiler agai
 - `just zig-fuzz` runs longer batches of independent answers and mutations in ReleaseSafe.
 - `just zig-bench` times five prepared workloads in ReleaseSafe. The table includes result storage and reset, with a separate sizing pass for dynamic workloads.
 
+To run just the private reader component tests, use `cd zig && zig build proofs --summary all`. The [test root](proofs.zig) imports reusable [components and unit tests](tests/proofs). The [report fixtures](tests/proofs/report.zig) check capture and construction independently against literal expectations. They make no claim about a combined call or its performance. The watch and check recipes include these tests. They add no public codec entry.
+
 These checks need no external checkout, credentials or network.
 
 Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
