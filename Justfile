@@ -141,7 +141,7 @@ resources:
     grep -Eq 'test result: ok\. 1 passed' "$log"
     grep -Eq '0 leaks for 0 total leaked bytes' "$log"
 
-# Fast-forward the root dev checkout and install its agent binary on PATH.
+# Fast-forward the root dev checkout and install its Rust executables on PATH.
 install-dev:
     #!/bin/sh
     set -eu
@@ -161,7 +161,7 @@ install-dev:
     revision=$(git rev-parse --short=12 HEAD)
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     build="$stamp+g$revision"
-    AGENT_DEV_BUILD="$build" cargo install --locked --force --path crates/agent-cli --bin agent --root "$HOME/.local"
+    AGENT_DEV_BUILD="$build" cargo install --locked --force --path crates/agent-cli --bin agent --bin codex-supervisor --root "$HOME/.local"
     if [ "$(command -v agent)" != "$HOME/.local/bin/agent" ]; then
         echo 'Put $HOME/.local/bin on PATH ahead of other agent installs.' >&2
         exit 1
@@ -170,6 +170,11 @@ install-dev:
     case "$version" in
         "agent "*"-dev.$build") echo "$version" ;;
         *) echo "Expected dev build $build, got $version" >&2; exit 1 ;;
+    esac
+    version=$("$HOME/.local/bin/codex-supervisor" --version)
+    case "$version" in
+        "codex-supervisor "*"-dev.$build") echo "$version" ;;
+        *) echo "Expected codex-supervisor dev build $build, got $version" >&2; exit 1 ;;
     esac
 
 # Realign dev after a reviewed squash promotion.

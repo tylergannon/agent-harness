@@ -30,23 +30,6 @@ use crate::flags::Options;
 
 const SIGNALS: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 
-pub(crate) fn supervise() -> ExitCode {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let run = || -> io::Result<()> {
-        for signal in [SIGINT, SIGTERM] {
-            signal_hook::flag::register(signal, Arc::clone(&stop))?;
-        }
-        agent_harness::app_server::supervise(&stop)
-    };
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("agent: supervisor: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 /// Runs the worker and relays its exit. The worker writes the answer and
 /// every diagnostic itself.
 pub(crate) fn foreground(_: &[String]) -> ExitCode {

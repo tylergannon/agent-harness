@@ -1,10 +1,10 @@
 # Codex supervisor for Rust
 
-Install once per user on Linux or macOS. The service runs `agent --supervise-codex` in the foreground. The default Rust Store and `agent --provider codex-app-server` opt in when `~/.agent/supervisor/codex` is a symlink. Direct `codex exec`, explicit `Store::with_app_server` configurations and nondefault `CODEX_HOME` values keep their existing behavior.
+Install once per user on Linux or macOS. The service runs the standalone `codex-supervisor` executable in the foreground. The default Rust Store and `agent --provider codex-app-server` opt in when `~/.agent/supervisor/codex` is a symlink. Direct `codex exec`, explicit `Store::with_app_server` configurations and nondefault `CODEX_HOME` values keep their existing behavior.
 
 ## Setup
 
-Start with the current Rust `agent` and a logged-in default Codex home. The service uses `~/.local/bin/agent` by default. Finish any existing app-server turns before switching. The service launches its own private Unix socket and uses the same native session files. Avoid concurrent writers to a single native thread.
+Start with the current Rust `agent` and `codex-supervisor` from `just install-dev` and a logged-in default Codex home. Finish any existing app-server turns before switching. The service launches its own private Unix socket and uses the same native session files. Avoid concurrent writers to a single native thread.
 
 From this directory, point the link at the **native executable** your package manager updates. Use the stable package path, including any package-managed symlink. Avoid shell launchers and the separate `app-server daemon start` package. The example path is for Arch Linux. Use a build with Unix socket and graceful SIGHUP support, tested on 0.177.3 and 0.177.4.
 
@@ -25,16 +25,18 @@ systemctl --user status agent-supervisor.service
 journalctl --user -u agent-supervisor.service -n 20
 ```
 
+After replacing the unit or installing a new `codex-supervisor` build, finish pending turns and run `systemctl --user restart agent-supervisor.service`.
+
 ### macOS
 
-Set up the `codex` link above using the stable path to your macOS native Codex executable. Run the installer as the logged-in user from the service directory with `python3` available. It registers the LaunchAgent at login and starts the supervisor now. Use `--agent /absolute/path/to/agent` for a different installation. The LaunchAgent's PATH includes `~/.local/bin`, Homebrew and macOS system directories.
+Set up the `codex` link above using the stable path to your macOS native Codex executable. Run the installer as the logged-in user from the service directory with `python3` available. It copies `~/.local/bin/codex-supervisor` to `~/.local/libexec/Agent Harness Codex Supervisor` so macOS displays that name in Background App Activity. It registers the LaunchAgent at login and starts the supervisor now. Use `--supervisor /absolute/path/to/codex-supervisor` for a different installation. The LaunchAgent's PATH includes `~/.local/bin`, Homebrew and macOS system directories.
 
 ```sh
 ./install-launchagent
 launchctl print "gui/$(id -u)/com.tylergannon.agent-supervisor"
 ```
 
-Running the installer again with the same configuration keeps the running job. To switch its executable path or load a new `agent` build, first finish pending turns, then run `launchctl bootout "gui/$(id -u)/com.tylergannon.agent-supervisor"` and rerun the installer. The supervisor picks up updates to the native Codex binary through its link during normal operation.
+Running the installer again with the same configuration and executable keeps the running job. To migrate from the original LaunchAgent or load a new supervisor build, first finish pending turns, then run `launchctl bootout "gui/$(id -u)/com.tylergannon.agent-supervisor"` and rerun the installer. The supervisor picks up updates to the native Codex binary through its link during normal operation.
 
 ## Verify over 24 hours
 
