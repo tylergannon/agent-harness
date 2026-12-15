@@ -20,6 +20,8 @@ The input stays immutable until decode returns. Retained text and lists live in 
 
 Objects are closed. A nullable field like `note` above still needs its key. Add `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` inside the struct to accept absence and omit null on output. See [wire rules](docs/codec-architecture.md#wire-rules), [examples](tests/static/answers.zig) and [implementation evidence](docs/codec-evidence.md). Framing and provider-specific schema restrictions belong to the adapter.
 
+The [Sprint 0017 restart proposal](docs/SPRINT-0017-proposed-architecture.md) describes the planned reader and the [standalone proofs to complete before the build](docs/SPRINT-0017-proposed-architecture.md#pending-proofs-before-the-build).
+
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
