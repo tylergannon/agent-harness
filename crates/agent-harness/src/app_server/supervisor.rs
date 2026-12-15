@@ -5,7 +5,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,36 @@ use crate::turn::CancelToken;
 
 const IDLE: Duration = Duration::from_secs(60);
 const CONTROL: &str = "control.sock";
+const LOG_LIMIT: u64 = 1024 * 1024;
+
+// Only the owner loop writes this log. A logging failure must never prevent
+// admission, shutdown or reaping. Keep RPC contents and diagnostics out.
+fn record(dir: &Path, event: std::fmt::Arguments<'_>) {
+    let line = format!(
+        "{} supervisor={} {event}\n",
+        crate::durable::now(),
+        std::process::id()
+    );
+    let append = || -> io::Result<()> {
+        let path = dir.join("lifecycle.log");
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() >= LOG_LIMIT)
+        {
+            fs::rename(&path, dir.join("lifecycle.log.1"))?;
+        }
+        File::options()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?
+            .write_all(line.as_bytes())
+    };
+    if let Err(e) = append() {
+        eprintln!("supervisor lifecycle log failed ({e}): {}", line.trim_end());
+    }
+}
 
 fn directory() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
@@ -133,7 +163,7 @@ struct Server {
     child: Child,
     image: Image,
     generation: TempDir,
-    draining: bool,
+    drain_reason: Option<&'static str>,
 }
 
 impl Server {
@@ -161,15 +191,19 @@ impl Server {
             child,
             image,
             generation,
-            draining: false,
+            drain_reason: None,
         };
         let result = server.ready(dir, &socket, &version, deadline, &cancel);
         if let Err(e) = result {
             // No operation has been granted. Failed startup cannot have
             // admitted work. The group leader is still ours, even on exit.
-            server.reap()?;
+            server.reap(dir, "startup_failed")?;
             return Err(e);
         }
+        record(
+            dir,
+            format_args!("event=started pid={} version={version}", server.child.id()),
+        );
         eprintln!(
             "Codex {version} started (pid {}, {})",
             server.child.id(),
@@ -202,12 +236,20 @@ impl Server {
         Ok(())
     }
 
-    fn retire(&mut self) -> io::Result<()> {
-        if !self.draining {
+    fn retire(&mut self, dir: &Path, reason: &'static str, idle: Duration) -> io::Result<()> {
+        if self.drain_reason.is_none() {
             // SIGHUP closes native admission and waits for any work that
             // outlived its caller. Never escalate a slow drain on upgrade.
             kill_process(Pid::from_child(&self.child), Signal::HUP)?;
-            self.draining = true;
+            self.drain_reason = Some(reason);
+            record(
+                dir,
+                format_args!(
+                    "event=drain pid={} reason={reason} signal=HUP idle_ms={}",
+                    self.child.id(),
+                    idle.as_millis()
+                ),
+            );
         }
         Ok(())
     }
@@ -220,14 +262,22 @@ impl Server {
         Ok(waitid(WaitId::Pid(pid), options)?.is_some())
     }
 
-    fn reap(&mut self) -> io::Result<()> {
+    fn reap(&mut self, dir: &Path, reason: &str) -> io::Result<()> {
         let pid = Pid::from_child(&self.child);
         if let Err(e) = kill_process_group(pid, Signal::KILL)
             && e != rustix::io::Errno::SRCH
         {
+            record(dir, format_args!("event=cleanup_failed pid={pid}"));
             eprintln!("Codex helper cleanup failed: {e}");
         }
         let status = self.child.wait()?;
+        record(
+            dir,
+            format_args!(
+                "event=reaped pid={pid} reason={reason} success={} status=\"{status}\"",
+                status.success()
+            ),
+        );
         eprintln!("Codex pid {pid} exited: {status}");
         Ok(())
     }
@@ -269,6 +319,10 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
     }
     let listener = UnixListener::bind(&path)?;
     listener.set_nonblocking(true)?;
+    record(
+        dir,
+        format_args!("event=ready idle_ms={}", idle.as_millis()),
+    );
     let mut server: Option<Server> = None;
     let mut users: Vec<UnixStream> = Vec::new();
     let mut last = Instant::now();
@@ -279,7 +333,7 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
                 .iter()
                 .map(|s| PollFd::new(s.as_fd(), PollFlags::POLLIN)),
         );
-        let tick = if server.as_ref().is_some_and(|s| s.draining) {
+        let tick = if server.as_ref().is_some_and(|s| s.drain_reason.is_some()) {
             25u16
         } else {
             500
@@ -291,11 +345,16 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
         if !users.is_empty() {
             users.retain(open);
             last = Instant::now();
+            if users.is_empty()
+                && let Some(current) = &server
+            {
+                record(dir, format_args!("event=idle pid={}", current.child.id()));
+            }
         }
         if let Some(current) = &mut server
             && current.exited()?
         {
-            current.reap()?;
+            current.reap(dir, current.drain_reason.unwrap_or("unexpected"))?;
             users.clear();
             server = None;
         }
@@ -304,7 +363,8 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
             && (stopping || last.elapsed() >= idle)
             && let Some(current) = &mut server
         {
-            current.retire()?;
+            let reason = if stopping { "shutdown" } else { "idle" };
+            current.retire(dir, reason, last.elapsed())?;
         }
         if stopping && server.is_none() {
             return fs::remove_file(path);
@@ -339,14 +399,15 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
         let image = match Image::read(dir) {
             Ok(image) => image,
             Err(e) => {
+                record(dir, format_args!("event=resolve_failed"));
                 let _ = writeln!(stream, "cannot resolve Codex: {e}");
                 continue;
             }
         };
         if let Some(current) = &mut server {
-            if current.draining || current.image != image {
+            if current.drain_reason.is_some() || current.image != image {
                 if users.is_empty() {
-                    current.retire()?;
+                    current.retire(dir, "binary_changed", last.elapsed())?;
                 }
                 let _ = writeln!(stream, "draining");
                 continue;
@@ -355,6 +416,7 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
             match Server::start(dir, image) {
                 Ok(child) => server = Some(child),
                 Err(e) => {
+                    record(dir, format_args!("event=start_failed"));
                     eprintln!("Codex startup failed: {e}");
                     let _ = writeln!(stream, "Codex startup failed: {e}");
                     continue;
@@ -369,7 +431,38 @@ pub(super) fn serve(dir: &Path, stop: &AtomicBool, idle: Duration) -> io::Result
             .expect("generation name");
         last = Instant::now();
         if writeln!(stream, "ready {}", name.to_string_lossy()).is_ok() {
+            if users.is_empty() {
+                record(dir, format_args!("event=busy pid={}", current.child.id()));
+            }
             users.push(stream);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_log_rotates_privately_and_tolerates_write_failure() {
+        let dir = tempfile::tempdir().expect("directory");
+        let log = dir.path().join("lifecycle.log");
+        let old = dir.path().join("lifecycle.log.1");
+        File::create(&log)
+            .expect("file")
+            .set_len(LOG_LIMIT)
+            .expect("size");
+        record(dir.path(), format_args!("event=ready"));
+        assert_eq!(old.metadata().expect("rotated").len(), LOG_LIMIT);
+        assert_eq!(log.metadata().expect("log").mode() & 0o777, 0o600);
+        assert!(
+            fs::read_to_string(&log)
+                .expect("log")
+                .ends_with("event=ready\n")
+        );
+        fs::remove_file(&log).expect("remove");
+        std::os::unix::fs::symlink(&old, &log).expect("symlink");
+        record(dir.path(), format_args!("event=ready"));
+        assert_eq!(old.metadata().expect("untouched").len(), LOG_LIMIT);
     }
 }

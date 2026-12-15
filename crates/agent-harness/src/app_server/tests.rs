@@ -1286,4 +1286,35 @@ wait
         drop(guard);
         owner.join().expect("owner").expect("clean exit");
     });
+
+    let log = fs::read_to_string(dir.join("lifecycle.log")).expect("lifecycle log");
+    let events: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("event=drain ") || line.contains("event=reaped "))
+        .collect();
+    assert_eq!(events.len(), 7, "{log}");
+    for (i, reason) in [(0, "binary_changed"), (2, "idle"), (5, "shutdown")] {
+        let pid = events[i]
+            .split_whitespace()
+            .find(|field| field.starts_with("pid="))
+            .expect("child pid");
+        assert!(
+            events[i].contains(&format!("event=drain {pid} reason={reason} signal=HUP")),
+            "{log}"
+        );
+        assert!(
+            events[i + 1].contains(&format!("event=reaped {pid} reason={reason} success=true")),
+            "{log}"
+        );
+    }
+    let idle_ms: u64 = events[2]
+        .split_once("idle_ms=")
+        .expect("idle interval")
+        .1
+        .parse()
+        .expect("milliseconds");
+    assert!(idle_ms >= 500);
+    assert!(events[4].contains("reason=startup_failed"));
+    assert!(log.contains("event=start_failed"));
+    assert!(!log.contains("finished once"));
 }

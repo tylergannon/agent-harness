@@ -48,7 +48,15 @@ launchctl bootstrap "gui/$(id -u)" "$job"
 launchctl print "gui/$(id -u)/com.tylergannon.agent-supervisor"
 ```
 
-## Verify and remove
+## Verify over 24 hours
+
+On either platform, inspect the private UTC log with `tail -F ~/.agent/supervisor/lifecycle.log`. The supervisor keeps one previous file (`lifecycle.log.1`) and rotates at 1 MiB. Write failures go to stderr and do not stop the service. The file records process events without prompts, session IDs or tool output.
+
+1. Note the start time and the supervisor PID from `event=ready`. Run the check below once. Then leave normal traffic alone. Polling by starting new operations would reset the idle timer.
+2. After 24 hours, follow each child PID from `started` through `busy` and `idle`. A new `busy` cancels the idle interval. After an uninterrupted minute, expect one `drain` with `reason=idle` and `idle_ms` of at least 60000. This confirms delivery of SIGHUP. A matching `reaped` with `success=true` confirms a clean exit. Binary changes and service stops have separate reasons.
+3. Check service status and investigate failures, unexpected exits or restarts, overdue idle children and drains with no matching exit. Check for ongoing work before intervening. A busy child can legitimately span the end of the window. A quiet day with no additional starts gives no further evidence of reuse.
+
+## Smoke test and removal
 
 Run two app-server calls within a minute, check for one child PID, wait 61 seconds and verify only the supervisor remains. Resume the first session and check that a new PID serves the retained thread. Close while the server is warm. Close alone never starts an absent server.
 
