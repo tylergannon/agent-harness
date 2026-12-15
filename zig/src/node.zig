@@ -88,7 +88,7 @@ pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, ou
     }
 }
 
-fn record(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(T, a), comptime tag: ?[]const u8, first_tag: bool) ReadError(a)!void {
+pub fn record(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(T, a), comptime tag: ?[]const u8, first_tag: bool) ReadError(a)!void {
     const F = Shape(T);
     @setEvalBranchQuota(1000 + 32 * F.fields.len);
     var keys: key.Members(T, tag) = .{};

@@ -253,3 +253,37 @@ test "over-aligned class, sibling zero-sized runs and size overflow without diag
     p.counts[0] = std.math.maxInt(usize) / @sizeOf(u64) + 1;
     try t.expectError(error.SizeOverflow, p.layout());
 }
+
+test "early fixed mixed root dispatches once without measuring or allocating" {
+    const U = union(enum) {
+        stop: struct {},
+        go: struct { rows: []const u16 },
+    };
+    var trace: lib.Cursor.Trace = .{};
+    lib.Cursor.Monitor.active = &trace;
+    defer lib.Cursor.Monitor.active = null;
+
+    // Early fixed branch: 1 selection, 0 measures, 0 allocator requests.
+    const stopped = try lib.Codec(U).decode(t.failing_allocator, "{\"type\":\"stop\"}", null);
+    try t.expect(stopped == .stop);
+    try t.expectEqual(0, trace.measures);
+    try t.expectEqual(1, trace.selections);
+
+    // Escaped first tag still takes the early fixed path.
+    trace = .{};
+    const stopped_esc = try lib.Codec(U).decode(t.failing_allocator, "{\"ty\\u0070e\":\"stop\"}", null);
+    try t.expect(stopped_esc == .stop);
+    try t.expectEqual(0, trace.measures);
+    try t.expectEqual(1, trace.selections);
+
+    // Early dynamic branch: 1 selection, 1 measure, 1 allocator request.
+    trace = .{};
+    var buf: [16]u8 align(8) = undefined;
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    var guard: Guard = .{ .backing = arena.allocator() };
+    const gone = try lib.Codec(U).decode(guard.allocator(), "{\"type\":\"go\",\"rows\":[4,5]}", null);
+    try t.expectEqualSlices(u16, &.{ 4, 5 }, gone.go.rows);
+    try t.expectEqual(1, trace.measures);
+    try t.expectEqual(1, trace.selections);
+    try t.expectEqual(1, guard.requests);
+}

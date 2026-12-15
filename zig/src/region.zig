@@ -100,6 +100,19 @@ pub fn measure(comptime T: type, c: *Cursor) MeasureError!Plan(T) {
     return p;
 }
 
+pub fn measureContinuation(comptime T: type, c: *Cursor, comptime tag: []const u8) MeasureError!Plan(T) {
+    if (Cursor.Monitor.active) |trace| {
+        trace.measures += 1;
+        if (trace.filling) trace.during_fill += 1;
+    }
+    var p: Plan(T) = .{};
+    const counts: Counts(T) = .{ .items = &p.counts, .text = &p.text };
+    try node.record(T, .measure, c, counts, {}, tag, true);
+    try c.finish();
+    try p.layout();
+    return p;
+}
+
 fn Fill(comptime Root: type) type {
     const P = Plan(Root);
     return struct {
@@ -151,6 +164,20 @@ pub fn construct(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8,
     var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
     if (Cursor.Monitor.active) |trace| trace.filling = true;
     node.read(T, .construct, c, &fill, out) catch @panic("validated input diverged");
+    c.finish() catch @panic("root did not finish");
+    if (fill.used != p.text or !std.mem.eql(usize, &ends, &p.counts)) @panic("region cursor mismatch");
+    if (Cursor.Monitor.active) |trace| {
+        trace.filling = false;
+        if (trace.ends.len != 0) @memcpy(trace.ends, &ends);
+        trace.text_end = fill.used;
+    }
+}
+
+pub fn constructContinuation(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T, comptime tag: []const u8) void {
+    var ends: [Shape(T).classes.len]usize = @splat(0);
+    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
+    if (Cursor.Monitor.active) |trace| trace.filling = true;
+    node.record(T, .construct, c, &fill, out, tag, true) catch @panic("validated input diverged");
     c.finish() catch @panic("root did not finish");
     if (fill.used != p.text or !std.mem.eql(usize, &ends, &p.counts)) @panic("region cursor mismatch");
     if (Cursor.Monitor.active) |trace| {
