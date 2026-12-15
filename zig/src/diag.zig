@@ -1,5 +1,6 @@
-pub const WireError = error{ Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey, DuplicateKey, MissingKey, InvalidLength, UnknownEnum, UnknownTag, DepthExceeded, SizeOverflow };
-pub const Reason = enum { Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey, DuplicateKey, MissingKey, InvalidLength, UnknownEnum, UnknownTag, DepthExceeded, SizeOverflow };
+pub const WireError = error{ Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey, DuplicateKey, MissingKey, InvalidLength, UnknownEnum, UnknownTag, DepthExceeded };
+pub const MeasureError = WireError || error{SizeOverflow};
+pub const Reason = enum { Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey, DuplicateKey, MissingKey, InvalidLength, UnknownEnum, UnknownTag, DepthExceeded };
 pub const Segment = union(enum) { field: []const u8, index: usize };
 pub const Diagnostic = struct {
     storage: []Segment,

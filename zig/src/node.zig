@@ -7,26 +7,29 @@ const number = @import("number.zig");
 const key = @import("key.zig");
 
 pub const Action = enum { decode, measure, construct, skip, capture };
+fn ReadError(comptime a: Action) type {
+    return if (a == .measure) d.MeasureError else d.WireError;
+}
 fn Target(comptime T: type, comptime a: Action) type {
     return if (a == .measure) void else *T;
 }
 fn put(comptime T: type, comptime a: Action, out: Target(T, a), v: T) void {
     if (a != .measure) out.* = v;
 }
-fn child(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, base: usize, out: Target(T, a), segment: d.Segment) E!void {
+fn child(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(T, a), segment: d.Segment) ReadError(a)!void {
     var frame: d.Frame = undefined;
     c.push(&frame, segment);
     defer c.path = frame.parent;
-    try read(T, a, c, state, base, out);
+    try read(T, a, c, state, out);
 }
-pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, base: usize, out: Target(T, a)) E!void {
+pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(T, a)) ReadError(a)!void {
     const F = Shape(T);
     if (Cursor.Monitor.active) |trace| if (trace.choosing != 0) {
         trace.premature += 1;
     };
     if (a == .construct and F.mode == .place_now) {
         if (Cursor.Monitor.active) |trace| trace.direct += 1;
-        return read(T, .decode, c, {}, base, out);
+        return read(T, .decode, c, {}, out);
     }
     c.ws();
     switch (F.kind) {
@@ -52,7 +55,7 @@ pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, ba
                     .text, .list => @as(F.child, &.{}),
                     else => @as(F.child, undefined),
                 };
-                try read(F.child, a, c, state, base, if (a == .measure) {} else &out.*.?);
+                try read(F.child, a, c, state, if (a == .measure) {} else &out.*.?);
             }
         },
         .array => {
@@ -60,33 +63,34 @@ pub fn read(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, ba
             var i: usize = 0;
             while (try c.more(i == 0, ']')) : (i += 1) {
                 if (i == F.length) return c.fail(error.InvalidLength, c.pos);
-                if (F.length != 0) try child(F.child, a, c, state, base, if (a == .measure) {} else &out[i], .{ .index = i });
+                if (F.length != 0) try child(F.child, a, c, state, if (a == .measure) {} else &out[i], .{ .index = i });
             }
             if (i != F.length) return c.fail(error.InvalidLength, c.pos - 1);
         },
         .record => {
             try c.need('{');
-            try record(T, a, c, state, base, out, null, false);
+            try record(T, a, c, state, out, null, false);
         },
-        .text => if (a == .measure) try state.bytes(c, try @import("text.zig").measure(c)) else {
+        .text => if (a == .measure) try state.bytes(try @import("text.zig").measure(c)) else {
             out.* = try state.string(c);
         },
         .list => {
             try c.need('[');
-            const start = if (a == .measure) {} else state.ends[base];
+            const start = if (a == .measure) {} else state.mark(F.child);
             var i: usize = 0;
             while (try c.more(i == 0, ']')) : (i += 1) {
-                if (a == .measure) try state.add(c, base);
-                try child(F.child, a, c, state, base + 1, if (a == .measure) {} else state.claim(F.child, base), .{ .index = i });
+                if (a == .measure) try state.add(F.child);
+                try child(F.child, a, c, state, if (a == .measure) {} else state.claim(F.child), .{ .index = i });
             }
-            if (a != .measure) out.* = state.bind(F.child, base, start);
+            if (a != .measure) out.* = state.bind(F.child, start);
         },
-        .tagged => try tagged(T, a, c, state, base, out),
+        .tagged => try tagged(T, a, c, state, out),
     }
 }
 
-fn record(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, base: usize, out: Target(T, a), comptime tag: ?[]const u8, first_tag: bool) E!void {
+fn record(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(T, a), comptime tag: ?[]const u8, first_tag: bool) ReadError(a)!void {
     const F = Shape(T);
+    @setEvalBranchQuota(1000 + 32 * F.fields.len);
     var keys: key.Members(T, tag) = .{};
     if (tag != null and first_tag) try keys.mark(c, F.fields.len, c.pos);
     if (a != .measure) inline for (F.fields) |f| if (!f.required) {
@@ -101,7 +105,7 @@ fn record(comptime T: type, comptime a: Action, c: *Cursor, state: anytype, base
         }
         inline for (F.fields, 0..) |f, i| {
             if (i == id) {
-                try child(f.T, a, c, state, base + f.base, if (a == .measure) {} else &@field(out, f.name), .{ .field = f.name });
+                try child(f.T, a, c, state, if (a == .measure) {} else &@field(out, f.name), .{ .field = f.name });
                 break;
             }
         }
@@ -136,7 +140,7 @@ pub fn select(comptime U: type, c: *Cursor) E!usize {
     inline for (Shape(U).fields, 0..) |f, i| if (try key.match(c, f.name)) return i;
     return c.fail(error.UnknownTag, c.pos);
 }
-fn tagged(comptime U: type, comptime a: Action, c: *Cursor, state: anytype, base: usize, out: Target(U, a)) E!void {
+fn tagged(comptime U: type, comptime a: Action, c: *Cursor, state: anytype, out: Target(U, a)) ReadError(a)!void {
     const F = Shape(U);
     const open = c.pos;
     var reader: Cursor = undefined;
@@ -170,7 +174,7 @@ fn tagged(comptime U: type, comptime a: Action, c: *Cursor, state: anytype, base
     inline for (F.fields, 0..) |f, i| {
         if (i == id) {
             if (a != .measure) out.* = @unionInit(U, f.name, undefined);
-            try record(f.T, a, &reader, state, base + f.base, if (a == .measure) {} else &@field(out, f.name), F.tag, early);
+            try record(f.T, a, &reader, state, if (a == .measure) {} else &@field(out, f.name), F.tag, early);
             if (!early) try reader.finish();
             c.pos = reader.pos;
             return;

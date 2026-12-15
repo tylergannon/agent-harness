@@ -1,7 +1,7 @@
 const std = @import("std");
 const facts = @import("internal").facts;
 const Shape = facts.Shape;
-test "one code node, distinct positions for sibling and nested lists" {
+test "one code node, shared element class for sibling and nested lists" {
     const Row = struct { items: []const u16 };
     const T = struct { a: []const u16, b: []const u16, rows: []const Row };
     comptime {
@@ -9,8 +9,8 @@ test "one code node, distinct positions for sibling and nested lists" {
         const f = Shape(T).fields;
         const g = Shape(Row).fields[0];
         if (Shape(f[0].T) != Shape(f[1].T) or Shape(f[1].T) != Shape(g.T)) @compileError("shared list");
-        if (f[0].base != 0 or f[1].base != 1 or f[2].base + 1 + g.base != 3) @compileError("distinct positions");
-        for ([_]usize{ 0, 1, 3 }) |p| if (Shape(T).positions[p] != u16) @compileError("element");
+        if (Shape(T).classes.len != 2) @compileError("expected two deduplicated classes");
+        if (Shape(T).classes[0] != u16 or Shape(T).classes[1] != Row) @compileError("unexpected class order");
     }
 }
 test "string count differs from byte bound and placement" {

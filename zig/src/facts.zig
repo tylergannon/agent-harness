@@ -11,7 +11,8 @@ pub const Count = struct {
 
     fn plus(a: Count, b: Count) Count {
         if (a.kind == .unbounded or b.kind == .unbounded) return unlimited;
-        return .{ .kind = if (a.kind == .exact and b.kind == .exact) .exact else .maximum, .n = a.n + b.n };
+        const n = std.math.add(usize, a.n, b.n) catch return unlimited;
+        return .{ .kind = if (a.kind == .exact and b.kind == .exact) .exact else .maximum, .n = n };
     }
     fn either(a: Count, b: Count) Count {
         if (a.kind == .unbounded or b.kind == .unbounded) return unlimited;
@@ -169,7 +170,6 @@ const Field = struct {
     T: type,
     required: bool,
     description: ?Str,
-    base: usize,
     token: Str,
 };
 
@@ -182,7 +182,6 @@ fn fieldsOf(comptime T: type) []const Field {
         else => unreachable,
     };
     var fields: [c.field_names.len]Field = undefined;
-    var base: usize = 0;
     for (c.field_names, c.field_types, 0..) |name, Child, i| {
         const rule = if (@hasField(@TypeOf(m), "fields") and @hasField(@TypeOf(m.fields), name)) @field(m.fields, name) else .{};
         const all_required = !@hasField(@TypeOf(m), "require_nullable_fields") or m.require_nullable_fields;
@@ -192,14 +191,47 @@ fn fieldsOf(comptime T: type) []const Field {
             .T = Child,
             .required = required,
             .description = if (@hasField(@TypeOf(rule), "description")) rule.description else null,
-            .base = base,
             .token = quoted(name) ++ ":",
         };
-        base += Shape(Child).positions.len;
     }
     const frozen = fields;
     return &frozen;
 }
+
+const ClassCollector = struct {
+    done: []const type = &.{},
+    classes: []const type = &.{},
+
+    fn contains(comptime list: []const type, comptime T: type) bool {
+        for (list) |item| if (item == T) return true;
+        return false;
+    }
+
+    fn addClass(comptime self: ClassCollector, comptime E: type) ClassCollector {
+        if (contains(self.classes, E)) return self;
+        return .{ .done = self.done, .classes = self.classes ++ .{E} };
+    }
+
+    fn walk(comptime self: ClassCollector, comptime T: type) ClassCollector {
+        if (contains(self.done, T)) return self;
+        var cur: ClassCollector = .{ .done = self.done ++ .{T}, .classes = self.classes };
+        switch (@typeInfo(T)) {
+            .pointer => |p| if (p.child != u8) {
+                cur = cur.addClass(p.child);
+                cur = cur.walk(p.child);
+            },
+            .array => |a| if (a.len != 0) {
+                cur = cur.walk(a.child);
+            },
+            .optional => |o| cur = cur.walk(o.child),
+            inline .@"struct", .@"union" => |c| {
+                for (c.field_types) |Child| cur = cur.walk(Child);
+            },
+            else => {},
+        }
+        return cur;
+    }
+};
 
 pub fn Shape(comptime T: type) type {
     return struct {
@@ -239,22 +271,16 @@ pub fn Shape(comptime T: type) type {
             .list, .array => "[",
             .optional => "n" ++ Shape(child).initial,
         };
-        pub const positions: []const type = switch (kind) {
-            .list => &[_]type{child} ++ Shape(child).positions,
-            .optional => Shape(child).positions,
-            .array => if (length == 0) &.{} else Shape(child).positions,
-            .record, .tagged => blk: {
-                var all: []const type = &.{};
-                for (fields) |f| all = all ++ Shape(f.T).positions;
-                break :blk all;
-            },
-            else => &.{},
+        pub const classes: []const type = blk: {
+            @setEvalBranchQuota(10000000);
+            break :blk (ClassCollector{}).walk(T).classes;
         };
         pub const depth: usize = switch (kind) {
             .list => 1 + Shape(child).depth,
             .array => if (length == 0) 1 else 1 + Shape(child).depth,
             .optional => Shape(child).depth,
             .record, .tagged => blk: {
+                @setEvalBranchQuota(1000 + 10 * fields.len);
                 var max: usize = 0;
                 for (fields) |f| max = @max(max, Shape(f.T).depth);
                 break :blk max + @as(usize, @intFromBool(kind == .record));
@@ -267,9 +293,13 @@ pub fn Shape(comptime T: type) type {
             .list => if (Shape(child).strings.n == 0 and Shape(child).strings.kind == .exact) .{} else unlimited,
             .array => blk: {
                 const s = Shape(child).strings;
-                break :blk if (length == 0) .{} else .{ .kind = s.kind, .n = s.n * length };
+                if (length == 0) break :blk .{};
+                if (s.kind == .unbounded) break :blk unlimited;
+                const n = std.math.mul(usize, s.n, length) catch break :blk unlimited;
+                break :blk .{ .kind = s.kind, .n = n };
             },
             .record, .tagged => blk: {
+                @setEvalBranchQuota(1000 + 10 * fields.len);
                 var total: Count = .{};
                 for (fields, 0..) |f, i| {
                     const s = Shape(f.T).strings;
@@ -279,9 +309,10 @@ pub fn Shape(comptime T: type) type {
             },
             else => .{},
         };
-        pub const mode: Mode = if (positions.len != 0 or strings.kind == .unbounded or strings.n != 0) .size_and_fill else .place_now;
+        pub const mode: Mode = if (classes.len != 0 or strings.kind == .unbounded or strings.n != 0) .size_and_fill else .place_now;
         pub const Mask = @Int(.unsigned, fields.len);
         pub const required: Mask = blk: {
+            @setEvalBranchQuota(1000 + 10 * fields.len);
             var bits: Mask = 0;
             for (fields, 0..) |f, i| if (f.required) {
                 bits |= @as(Mask, 1) << i;

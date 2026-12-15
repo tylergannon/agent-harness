@@ -10,7 +10,7 @@ pub const Segment = d.Segment;
 pub const Reason = d.Reason;
 const encoder = @import("encode.zig");
 pub const EncodeError = encoder.Error;
-pub const DecodeError = d.WireError || error{OutOfMemory};
+pub const DecodeError = d.WireError || error{ OutOfMemory, SizeOverflow };
 
 /// Generate the reader, encoder and schema for a closed, finite answer type.
 pub fn Codec(comptime T: type) type {
@@ -32,7 +32,7 @@ pub fn Codec(comptime T: type) type {
             var c: Cursor = .{ .input = input, .diag = diag };
             var result: T = undefined;
             if (facts.Shape(T).mode == .place_now) {
-                try node.read(T, .decode, &c, {}, 0, &result);
+                try node.read(T, .decode, &c, {}, &result);
                 try c.finish();
             } else {
                 const plan = try layout.measure(T, &c);

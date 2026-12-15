@@ -2,108 +2,155 @@ const std = @import("std");
 const Cursor = @import("cursor.zig");
 const Shape = @import("facts.zig").Shape;
 const node = @import("node.zig");
-const E = @import("diag.zig").WireError;
+const d = @import("diag.zig");
+const E = d.WireError;
+pub const MeasureError = d.MeasureError;
 
-fn plus(c: *Cursor, x: usize, y: usize) E!usize {
-    return std.math.add(usize, x, y) catch return c.fail(error.SizeOverflow, c.pos);
+fn plus(x: usize, y: usize) error{SizeOverflow}!usize {
+    return std.math.add(usize, x, y) catch return error.SizeOverflow;
 }
 
 pub fn Plan(comptime T: type) type {
-    const types = Shape(T).positions;
+    const types = Shape(T).classes;
     const N = types.len;
     return struct {
+        pub const classes = types;
         counts: [N]usize = @splat(0),
         offsets: [N]usize = undefined,
         padding: [N]usize = undefined,
         text: usize = 0,
         total: usize = 0,
-        pub const order = blk: {
+        pub fn classOf(comptime Child: type) usize {
+            inline for (types, 0..) |C, i| if (C == Child) return i;
+            unreachable;
+        }
+        pub const order: [N]usize = blk: {
+            @setEvalBranchQuota(1000 + 32 * N);
+            if (N == 0) break :blk .{};
+            var max_log2: usize = 0;
+            for (types) |Child| {
+                const a: usize = @max(1, @alignOf(Child));
+                const l: usize = @ctz(a);
+                if (l > max_log2) max_log2 = l;
+            }
+            var bucket_counts: [max_log2 + 1]usize = @splat(0);
+            for (types) |Child| {
+                const a: usize = @max(1, @alignOf(Child));
+                bucket_counts[@ctz(a)] += 1;
+            }
+            var bucket_starts: [max_log2 + 1]usize = undefined;
+            var pos: usize = 0;
+            var b: usize = max_log2 + 1;
+            while (b > 0) {
+                b -= 1;
+                bucket_starts[b] = pos;
+                pos += bucket_counts[b];
+            }
             var ids: [N]usize = undefined;
             for (types, 0..) |Child, i| {
-                var j = i;
-                while (j > 0 and @alignOf(Child) > @alignOf(types[ids[j - 1]])) : (j -= 1) ids[j] = ids[j - 1];
-                ids[j] = i;
+                const a: usize = @max(1, @alignOf(Child));
+                const l: usize = @ctz(a);
+                ids[bucket_starts[l]] = i;
+                bucket_starts[l] += 1;
             }
             break :blk ids;
         };
         pub const alignment = if (N == 0) 1 else @max(1, @alignOf(types[order[0]]));
-        fn layout(p: *@This(), c: *Cursor) E!void {
+        pub fn layout(p: *@This()) error{SizeOverflow}!void {
+            p.total = 0;
             inline for (order) |i| {
                 const Child = types[i];
                 const mask: usize = @max(1, @alignOf(Child)) - 1;
                 p.padding[i] = (0 -% p.total) & mask;
-                p.offsets[i] = try plus(c, p.total, p.padding[i]);
-                const bytes = std.math.mul(usize, p.counts[i], @sizeOf(Child)) catch return c.fail(error.SizeOverflow, c.pos);
-                p.total = try plus(c, p.offsets[i], bytes);
+                p.offsets[i] = try plus(p.total, p.padding[i]);
+                const bytes = std.math.mul(usize, p.counts[i], @sizeOf(Child)) catch return error.SizeOverflow;
+                p.total = try plus(p.offsets[i], bytes);
             }
-            p.total = try plus(c, p.total, p.text);
+            p.total = try plus(p.total, p.text);
         }
     };
 }
 
-// Keep the parent's type and position out of generated child code.
-const Counts = struct {
-    items: []usize,
-    text: *usize,
-    pub fn add(self: Counts, c: *Cursor, pos: usize) E!void {
-        self.items[pos] = try plus(c, self.items[pos], 1);
-    }
-    pub fn bytes(self: Counts, c: *Cursor, n: usize) E!void {
-        self.text.* = try plus(c, self.text.*, n);
-    }
-};
-pub fn measure(comptime T: type, c: *Cursor) E!Plan(T) {
+// Root-specific counts resolve classOf(Child) at comptime from deduplicated list types.
+fn Counts(comptime Root: type) type {
+    const P = Plan(Root);
+    return struct {
+        items: *[P.classes.len]usize,
+        text: *usize,
+        pub fn add(self: @This(), comptime Child: type) error{SizeOverflow}!void {
+            const idx = comptime P.classOf(Child);
+            self.items[idx] = try plus(self.items[idx], 1);
+        }
+        pub fn bytes(self: @This(), n: usize) error{SizeOverflow}!void {
+            self.text.* = try plus(self.text.*, n);
+        }
+    };
+}
+
+pub fn measure(comptime T: type, c: *Cursor) MeasureError!Plan(T) {
     if (Cursor.Monitor.active) |trace| {
         trace.measures += 1;
         if (trace.filling) trace.during_fill += 1;
     }
     var p: Plan(T) = .{};
-    const counts: Counts = .{ .items = &p.counts, .text = &p.text };
-    try node.read(T, .measure, c, counts, 0, {});
+    const counts: Counts(T) = .{ .items = &p.counts, .text = &p.text };
+    try node.read(T, .measure, c, counts, {});
     try c.finish();
-    try p.layout(c);
+    try p.layout();
     return p;
 }
-const Fill = struct {
-    storage: []u8,
-    counts: []const usize,
-    offsets: []const usize,
-    ends: []usize,
-    pool: []u8,
-    used: usize = 0,
-    fn elements(self: *Fill, comptime Child: type, pos: usize) []Child {
-        const n = self.counts[pos];
-        if (n == 0) return &.{};
-        if (@sizeOf(Child) == 0) {
-            // Preserve the non-null pointer even inside an optional slice.
-            var run: []Child = &.{};
-            run.len = n;
-            return run;
+
+fn Fill(comptime Root: type) type {
+    const P = Plan(Root);
+    return struct {
+        storage: []u8,
+        counts: *const [P.classes.len]usize,
+        offsets: *const [P.classes.len]usize,
+        ends: *[P.classes.len]usize,
+        pool: []u8,
+        used: usize = 0,
+        fn elements(self: *@This(), comptime Child: type) []Child {
+            const idx = comptime P.classOf(Child);
+            const n = self.counts[idx];
+            if (n == 0) return &.{};
+            if (@sizeOf(Child) == 0) {
+                // Preserve the non-null pointer even inside an optional slice.
+                var run: []Child = &.{};
+                run.len = n;
+                return run;
+            }
+            const ptr: [*]Child = @ptrCast(@alignCast(self.storage.ptr + self.offsets[idx]));
+            return ptr[0..n];
         }
-        const ptr: [*]Child = @ptrCast(@alignCast(self.storage.ptr + self.offsets[pos]));
-        return ptr[0..n];
-    }
-    pub fn claim(self: *Fill, comptime Child: type, pos: usize) *Child {
-        const i = self.ends[pos];
-        if (i >= self.counts[pos]) @panic("measured list exhausted");
-        self.ends[pos] += 1;
-        return &self.elements(Child, pos)[i];
-    }
-    pub fn bind(self: *Fill, comptime Child: type, pos: usize, start: usize) []Child {
-        const n = self.ends[pos] - start;
-        return self.elements(Child, pos)[start..][0..n];
-    }
-    pub fn string(self: *Fill, c: *Cursor) E![]u8 {
-        const start = self.used;
-        self.used += try @import("text.zig").emit(c, self.pool[start..]);
-        return self.pool[start..self.used];
-    }
-};
+        pub fn mark(self: *const @This(), comptime Child: type) usize {
+            const idx = comptime P.classOf(Child);
+            return self.ends[idx];
+        }
+        pub fn claim(self: *@This(), comptime Child: type) *Child {
+            const idx = comptime P.classOf(Child);
+            const i = self.ends[idx];
+            if (i >= self.counts[idx]) @panic("measured list exhausted");
+            self.ends[idx] += 1;
+            return &self.elements(Child)[i];
+        }
+        pub fn bind(self: *@This(), comptime Child: type, start: usize) []Child {
+            const idx = comptime P.classOf(Child);
+            const n = self.ends[idx] - start;
+            return self.elements(Child)[start..][0..n];
+        }
+        pub fn string(self: *@This(), c: *Cursor) E![]u8 {
+            const start = self.used;
+            self.used += try @import("text.zig").emit(c, self.pool[start..]);
+            return self.pool[start..self.used];
+        }
+    };
+}
+
 pub fn construct(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T) void {
-    var ends: [Shape(T).positions.len]usize = @splat(0);
-    var fill: Fill = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
+    var ends: [Shape(T).classes.len]usize = @splat(0);
+    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
     if (Cursor.Monitor.active) |trace| trace.filling = true;
-    node.read(T, .construct, c, &fill, 0, out) catch @panic("validated input diverged");
+    node.read(T, .construct, c, &fill, out) catch @panic("validated input diverged");
     c.finish() catch @panic("root did not finish");
     if (fill.used != p.text or !std.mem.eql(usize, &ends, &p.counts)) @panic("region cursor mismatch");
     if (Cursor.Monitor.active) |trace| {

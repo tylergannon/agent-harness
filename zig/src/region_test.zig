@@ -30,7 +30,7 @@ fn verify(comptime T: type, buf: []u8, input: Text, counts: []const usize, offse
     try t.expect(p.text == text and p.total == total and lib.region.Plan(T).alignment == alignment);
     var arena = std.heap.FixedBufferAllocator.init(buf);
     var guard: Guard = .{ .backing = arena.allocator() };
-    var ends: [lib.facts.Shape(T).positions.len]usize = undefined;
+    var ends: [lib.facts.Shape(T).classes.len]usize = undefined;
     var trace: lib.Cursor.Trace = .{ .ends = &ends };
     lib.Cursor.Monitor.active = &trace;
     defer lib.Cursor.Monitor.active = null;
@@ -70,15 +70,15 @@ test "baseline zero bytes, escape-heavy text, mixed alignment and zero-sized ele
     const z = try verify([]const struct {}, &buf, "[{},{},{}]", &.{3}, &.{0}, 0, 1, 0);
     try t.expectEqual(3, z.len);
 }
-test "baseline interleaved positions share code but never overlap" {
+test "baseline interleaved classes share storage without overlap" {
     const Row = struct { items: []const u16 };
     const T = struct { a: []const u16, b: []const u16, rows: []const Row };
     var buf: [48]u8 align(8) = undefined;
     const v = try verify(T, &buf,
         \\{"b":[6,7,8],"rows":[{"items":[3]},{"items":[4,5]}],"a":[1,2]}
-    , &.{ 2, 3, 2, 3 }, &.{ 32, 36, 0, 42 }, 0, 8, 48);
+    , &.{ 8, 2 }, &.{ 32, 0 }, 0, 8, 48);
     try t.expect(@intFromPtr(v.rows.ptr) == @intFromPtr(&buf));
-    inline for (.{ v.a, v.b, v.rows[0].items, v.rows[1].items }, .{ 32, 36, 42, 44 }, .{ &[_]u16{ 1, 2 }, &[_]u16{ 6, 7, 8 }, &[_]u16{3}, &[_]u16{ 4, 5 } }) |run, offset, want| {
+    inline for (.{ v.b, v.rows[0].items, v.rows[1].items, v.a }, .{ 32, 38, 40, 44 }, .{ &[_]u16{ 6, 7, 8 }, &[_]u16{3}, &[_]u16{ 4, 5 }, &[_]u16{ 1, 2 } }) |run, offset, want| {
         try t.expect(@intFromPtr(run.ptr) == @intFromPtr(&buf) + offset);
         try t.expectEqualSlices(u16, want, run);
     }
@@ -134,4 +134,122 @@ test "optional slices have a present payload even in zeroed storage" {
 
 test "empty record validates malformed key before unknown key" {
     try t.expectError(error.InvalidText, lib.Codec(struct {}).decode(t.failing_allocator, "{\"\\u00zz\":1}", null));
+}
+
+fn KeepFlip(comptime depth: usize, comptime flipped: bool) type {
+    if (depth == 0) return if (flipped) []const f64 else []const u32;
+    return union(enum) {
+        keep: struct { inner: KeepFlip(depth - 1, flipped) },
+        flip: struct { inner: KeepFlip(depth - 1, !flipped) },
+    };
+}
+
+test "keep/flip depths 1, 4, 7, 8, 10 and 16 compile and decode with constant class plan" {
+    const expected_plan_size = @sizeOf(lib.region.Plan(KeepFlip(1, false)));
+    inline for (.{ 1, 4, 7, 8, 10, 16 }) |depth| {
+        const T = KeepFlip(depth, false);
+        try t.expectEqual(2, lib.facts.Shape(T).classes.len);
+        try t.expectEqual(expected_plan_size, @sizeOf(lib.region.Plan(T)));
+
+        // All keep -> u32 leaf
+        var wire_buf: [2048]u8 = undefined;
+        var w = std.Io.Writer.fixed(&wire_buf);
+        for (0..depth) |_| try w.writeAll("{\"inner\":");
+        try w.writeAll("[1,2]");
+        for (0..depth) |_| try w.writeAll(",\"type\":\"keep\"}");
+        var res_buf: [64]u8 align(8) = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&res_buf);
+        const keep_val = try lib.Codec(T).decode(fba.allocator(), w.buffered(), null);
+        try t.expectEqual(8, fba.end_index);
+        std.mem.doNotOptimizeAway(&keep_val);
+
+        // Single flip at root -> f64 leaf
+        w = std.Io.Writer.fixed(&wire_buf);
+        for (0..depth) |_| try w.writeAll("{\"inner\":");
+        try w.writeAll("[3.5]");
+        for (0..depth - 1) |_| try w.writeAll(",\"type\":\"keep\"}");
+        try w.writeAll(",\"type\":\"flip\"}");
+        fba.reset();
+        const flip_val = try lib.Codec(T).decode(fba.allocator(), w.buffered(), null);
+        try t.expectEqual(8, fba.end_index);
+        std.mem.doNotOptimizeAway(&flip_val);
+    }
+}
+
+fn WideSplit(comptime n: usize) type {
+    @setEvalBranchQuota(500000);
+    var names: [n][]const u8 = undefined;
+    var types: [n]type = undefined;
+    for (&names, &types, 0..) |*name, *T, i| {
+        name.* = std.fmt.comptimePrint("x{d}", .{i});
+        T.* = if (i < n / 2) []const u16 else []const u64;
+    }
+    return @Struct(.auto, null, &names, &types, &@splat(.{}));
+}
+
+fn DistinctClass(comptime i: usize) type {
+    const a: usize = @as(usize, 1) << @intCast(i % 4);
+    return struct {
+        v: u8 align(a),
+        pub const tag_id = i;
+    };
+}
+
+fn WideDistinct(comptime n: usize) type {
+    @setEvalBranchQuota(500000);
+    var names: [n][]const u8 = undefined;
+    var types: [n]type = undefined;
+    for (&names, &types, 0..) |*name, *T, i| {
+        name.* = std.fmt.comptimePrint("c{d}", .{i});
+        T.* = []const DistinctClass(i);
+    }
+    return @Struct(.auto, null, &names, &types, &@splat(.{}));
+}
+
+test "wide 64/256 split lists and 64 distinct alignment-bucketed classes" {
+    const W64 = WideSplit(64);
+    try t.expectEqual(2, lib.facts.Shape(W64).classes.len);
+    try t.expectError(error.MissingKey, lib.Codec(W64).decode(t.failing_allocator, "{}", null));
+
+    const W256 = WideSplit(256);
+    try t.expectEqual(2, lib.facts.Shape(W256).classes.len);
+    try t.expectError(error.MissingKey, lib.Codec(W256).decode(t.failing_allocator, "{}", null));
+
+    const D64 = WideDistinct(64);
+    try t.expectEqual(64, lib.facts.Shape(D64).classes.len);
+    const order = lib.region.Plan(D64).order;
+    const classes = lib.facts.Shape(D64).classes;
+    // Verify descending alignment and stability within each bucket.
+    inline for (1..64) |idx| {
+        const prev_align = @alignOf(classes[order[idx - 1]]);
+        const cur_align = @alignOf(classes[order[idx]]);
+        try t.expect(prev_align >= cur_align);
+        if (prev_align == cur_align) try t.expect(order[idx - 1] < order[idx]);
+    }
+    try t.expectError(error.MissingKey, lib.Codec(D64).decode(t.failing_allocator, "{}", null));
+}
+
+test "over-aligned class, sibling zero-sized runs and size overflow without diagnostic" {
+    const Z = struct {};
+    const OverAligned = struct { x: u8 align(64) };
+    const Mixed = struct {
+        z1: []const Z,
+        z2: []const Z,
+        o: []const OverAligned,
+        u: []const u16,
+    };
+    var buf: [128]u8 align(64) = undefined;
+    const v = try verify(Mixed, &buf,
+        \\{"z1":[{},{}],"z2":[{}],"o":[{"x":9}],"u":[7]}
+    , &.{ 3, 1, 1 }, &.{ 66, 0, 64 }, 0, 64, 66);
+    try t.expectEqual(2, v.z1.len);
+    try t.expectEqual(1, v.z2.len);
+    try t.expectEqual(9, v.o[0].x);
+    try t.expectEqual(7, v.u[0]);
+    try t.expect(@intFromPtr(v.o.ptr) % 64 == 0);
+
+    // Forced arithmetic overflow in Plan.layout returns SizeOverflow and does not touch diagnostics.
+    var p: lib.region.Plan([]const u64) = .{};
+    p.counts[0] = std.math.maxInt(usize) / @sizeOf(u64) + 1;
+    try t.expectError(error.SizeOverflow, p.layout());
 }
