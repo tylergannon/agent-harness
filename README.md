@@ -91,7 +91,7 @@ just install-dev
 agent --version
 ```
 
-From a clean root checkout, `just install-dev` fast-forwards to `origin/dev`, installs `~/.local/bin/agent`, and verifies the build on your PATH. Each install embeds its UTC build time and Git revision, for example `agent 0.1.0-dev.20261212T031706Z+g3622dd72dddb`. Plain Cargo builds keep the package version.
+From a clean root checkout, `just install-dev` fast-forwards to `origin/dev`, installs `agent` and `codex-supervisor` in `~/.local/bin`, and verifies both builds. Each install embeds its UTC build time and Git revision, for example `agent 0.1.0-dev.20261212T031706Z+g3622dd72dddb`. Plain Cargo builds keep the package version.
 
 To keep development sessions separate, set `AGENT_STATE_DIR="$HOME/.agent-dev"` for development runs.
 

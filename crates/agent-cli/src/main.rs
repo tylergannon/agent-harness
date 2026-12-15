@@ -58,10 +58,6 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     #[cfg(unix)]
-    if args == ["--supervise-codex"] {
-        return worker::supervise();
-    }
-    #[cfg(unix)]
     let cancel = match args.split_first() {
         Some((first, _)) if first == "_turn" => worker::watch(),
         _ => return worker::foreground(&args),

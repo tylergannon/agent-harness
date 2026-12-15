@@ -6,8 +6,7 @@
     <string>com.tylergannon.agent-supervisor</string>
     <key>ProgramArguments</key>
     <array>
-        <string>@HOME@/.local/bin/agent</string>
-        <string>--supervise-codex</string>
+        <string>@HOME@/.local/libexec/Agent Harness Codex Supervisor</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>

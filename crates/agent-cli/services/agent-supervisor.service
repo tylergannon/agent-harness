@@ -5,7 +5,7 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-ExecStart=%h/.local/bin/agent --supervise-codex
+ExecStart=%h/.local/bin/codex-supervisor
 UMask=0077
 Restart=on-failure
 RestartSec=5s
