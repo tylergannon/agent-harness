@@ -91,3 +91,9 @@ sprints:
     chapter: CHAPTER-0002
     created: "2026-12-14T19:15:50.105024714Z"
     updated: "2026-12-14T20:39:13Z"
+  - id: SPRINT-0017
+    title: "What should the generated Zig JSON reader remember?"
+    created: "2026-12-15T01:03:21.551060609Z"
+    updated: "2026-12-15T01:03:21.551060609Z"
+    status: planned
+    chapter: CHAPTER-0002
