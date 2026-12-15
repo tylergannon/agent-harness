@@ -1,5 +1,7 @@
 # Rust release and update proposal
 
+**Deferred pending the Zig CLI replacement.** Use `just install-dev` for a manual Rust install or reinstall, and follow the [service setup](../crates/agent-cli/services/README.md) for the user supervisor. Revisit the distribution plan when Zig is ready to ship.
+
 Publish one set of versioned artifacts to GitHub Releases. Add an `agent-harness-rust` cask to the existing Homebrew tap and an `agent-harness-rust-bin` AUR package for Omarchy. Sparkle fits a future macOS app that manages its own updates. The current product is a CLI with an opt-in user service. [Existing Go cask](https://github.com/tylergannon/homebrew-agent-harness/blob/main/Casks/agent-harness.rb) · [Homebrew Cask Cookbook](https://docs.brew.sh/Cask-Cookbook#stanza-binary) · [Omarchy updates](https://omarchy.org/manual/updates/) · [Sparkle setup](https://sparkle-project.org/documentation/)
 
 ## 1. Build and publish the first Rust release
