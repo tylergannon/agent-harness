@@ -159,30 +159,56 @@ fn Fill(comptime Root: type) type {
     };
 }
 
-pub fn construct(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T) void {
+fn verifyStorage(comptime T: type, p: *const Plan(T), storage: []u8) void {
+    const types = Plan(T).classes;
+    if (p.total > storage.len) @panic("storage slab shorter than plan");
+    if (p.text > p.total) @panic("text span exceeds plan total");
+    inline for (types, 0..) |Child, i| {
+        const n = p.counts[i];
+        if (n > 0 and @sizeOf(Child) > 0) {
+            const bytes = std.math.mul(usize, n, @sizeOf(Child)) catch @panic("class byte size overflow");
+            const off = p.offsets[i];
+            if (off > storage.len or bytes > storage.len - off) @panic("class span out of bounds");
+            if ((@intFromPtr(storage.ptr) + off) % @alignOf(Child) != 0) @panic("class span misaligned");
+        }
+    }
+}
+
+pub fn construct(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T) E!void {
+    verifyStorage(T, p, storage);
     var ends: [Shape(T).classes.len]usize = @splat(0);
-    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
+    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text .. p.total] };
     if (Cursor.Monitor.active) |trace| trace.filling = true;
-    node.read(T, .construct, c, &fill, out) catch @panic("validated input diverged");
-    c.finish() catch @panic("root did not finish");
+    defer if (Cursor.Monitor.active) |trace| {
+        trace.filling = false;
+    };
+    try node.read(T, .construct, c, &fill, out);
+    try c.finish();
     if (fill.used != p.text or !std.mem.eql(usize, &ends, &p.counts)) @panic("region cursor mismatch");
     if (Cursor.Monitor.active) |trace| {
-        trace.filling = false;
         if (trace.ends.len != 0) @memcpy(trace.ends, &ends);
         trace.text_end = fill.used;
     }
 }
 
-pub fn constructContinuation(comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T, comptime tag: []const u8) void {
+pub fn constructContinuation(comptime Root: type, comptime T: type, c: *Cursor, p: *const Plan(T), storage: []u8, out: *T, comptime tag: []const u8) E!void {
+    verifyStorage(T, p, storage);
     var ends: [Shape(T).classes.len]usize = @splat(0);
-    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text ..] };
+    var fill: Fill(T) = .{ .storage = storage, .counts = &p.counts, .offsets = &p.offsets, .ends = &ends, .pool = storage[p.total - p.text .. p.total] };
     if (Cursor.Monitor.active) |trace| trace.filling = true;
-    node.record(T, .construct, c, &fill, out, tag, true) catch @panic("validated input diverged");
-    c.finish() catch @panic("root did not finish");
+    defer if (Cursor.Monitor.active) |trace| {
+        trace.filling = false;
+    };
+    try node.record(T, .construct, c, &fill, out, tag, true);
+    try c.finish();
     if (fill.used != p.text or !std.mem.eql(usize, &ends, &p.counts)) @panic("region cursor mismatch");
     if (Cursor.Monitor.active) |trace| {
-        trace.filling = false;
-        if (trace.ends.len != 0) @memcpy(trace.ends, &ends);
+        if (trace.ends.len != 0) {
+            @memset(trace.ends, 0);
+            inline for (Plan(T).classes, 0..) |Child, i| {
+                trace.ends[Plan(Root).classOf(Child)] = ends[i];
+            }
+        }
         trace.text_end = fill.used;
     }
 }

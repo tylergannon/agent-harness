@@ -315,3 +315,57 @@ test "single key walk counts walks separately from comparisons and validates ove
     // Overlong unknown key with malformed suffix -> InvalidText.
     try t.expectError(error.InvalidText, lib.Codec(S).decode(t.failing_allocator, "{\"this_key_is_much_longer\\u00zz\":true}", null));
 }
+
+test "fallible construct and constructContinuation propagate wire errors and paths" {
+    const Box = struct { xs: []const u7 };
+    var mc: lib.Cursor = .{ .input = "{\"xs\":[1]}" };
+    const plan = try lib.region.measure(Box, &mc);
+    var storage: [8]u8 align(8) = undefined;
+    var segs: [4]lib.diag.Segment = undefined;
+    var diag: lib.diag.Diagnostic = .{ .storage = &segs };
+    var out: Box = undefined;
+
+    // OutOfRange at byte 7, path xs[0]
+    var bad_c: lib.Cursor = .{ .input = "{\"xs\":[128]}", .diag = &diag };
+    try t.expectError(error.OutOfRange, lib.region.construct(Box, &bad_c, &plan, storage[0..plan.total], &out));
+    try t.expectEqual(lib.diag.Reason.OutOfRange, diag.reason);
+    try t.expectEqual(7, diag.offset);
+    try t.expectEqual(2, diag.depth);
+    try t.expectEqualStrings("xs", diag.path[0].field);
+    try t.expectEqual(0, diag.path[1].index);
+
+    // TrailingData on construct
+    var trail_c: lib.Cursor = .{ .input = "{\"xs\":[1]}x", .diag = &diag };
+    try t.expectError(error.TrailingData, lib.region.construct(Box, &trail_c, &plan, storage[0..plan.total], &out));
+    try t.expectEqual(lib.diag.Reason.TrailingData, diag.reason);
+    try t.expectEqual(10, diag.offset);
+
+    // constructContinuation error propagation
+    const U = union(enum) { box: Box, empty: struct {} };
+    var cont_mc: lib.Cursor = .{ .input = ",\"xs\":[1]}" };
+    const cont_plan = try lib.region.measureContinuation(Box, &cont_mc, "type");
+    var cont_bad: lib.Cursor = .{ .input = "{\"type\":\"box\",\"xs\":[128]}", .pos = 13, .diag = &diag };
+    try t.expectError(error.OutOfRange, lib.region.constructContinuation(U, Box, &cont_bad, &cont_plan, storage[0..cont_plan.total], &out, "type"));
+    try t.expectEqual(lib.diag.Reason.OutOfRange, diag.reason);
+    try t.expectEqual(20, diag.offset);
+}
+
+test "early outer discriminator populates root-indexed ends without length mismatch" {
+    const Inner = union(enum) { x: struct { items: []const u16 }, y: struct { items: []const f64 } };
+    const U = union(enum) { a: struct { child: Inner }, b: struct { items: []bool } };
+    const input =
+        \\{"type":"a","child":{"items":[7,8],"type":"x"}}
+    ;
+    var buf: [32]u8 align(8) = undefined;
+    var arena = std.heap.FixedBufferAllocator.init(&buf);
+    var guard: Guard = .{ .backing = arena.allocator() };
+    var ends: [lib.facts.Shape(U).classes.len]usize = undefined;
+    var trace: lib.Cursor.Trace = .{ .ends = &ends };
+    lib.Cursor.Monitor.active = &trace;
+    defer lib.Cursor.Monitor.active = null;
+    const v = try lib.Codec(U).decode(guard.allocator(), input, null);
+    try t.expectEqualSlices(u16, &.{ 7, 8 }, v.a.child.x.items);
+    try t.expectEqualSlices(usize, &.{ 2, 0, 0 }, &ends);
+    try t.expectEqual(1, guard.requests);
+    try t.expectEqual(8, guard.alignment);
+}

@@ -15,7 +15,7 @@ fn exercise(comptime T: type, wire: Text, expected: ?T) !void {
     const C = h.Codec(T);
     const v = C.decode(guard.allocator(), wire, null) catch |err| {
         try t.expect(guard.requests == 0);
-        if (expected != null or err == error.OutOfMemory) return err;
+        if (expected != null or err == error.OutOfMemory or err == error.SizeOverflow) return err;
         return;
     };
     if (expected) |known| try t.expect(equal(T, known, v));

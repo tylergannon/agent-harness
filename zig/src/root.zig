@@ -71,7 +71,7 @@ pub fn Codec(comptime T: type) type {
                                     const plan = try layout.measureContinuation(f.T, &first, F.tag);
                                     const storage: []u8 = if (plan.total == 0) &.{} else try region.alignedAlloc(u8, .fromByteUnits(layout.Plan(f.T).alignment), plan.total);
                                     first.pos = resume_pos;
-                                    layout.constructContinuation(f.T, &first, &plan, storage, &@field(result, f.name), F.tag);
+                                    try layout.constructContinuation(T, f.T, &first, &plan, storage, &@field(result, f.name), F.tag);
                                     return result;
                                 }
                             }
@@ -82,7 +82,7 @@ pub fn Codec(comptime T: type) type {
                 const plan = try layout.measure(T, &c);
                 const storage: []u8 = if (plan.total == 0) &.{} else try region.alignedAlloc(u8, .fromByteUnits(layout.Plan(T).alignment), plan.total);
                 c.pos = 0;
-                layout.construct(T, &c, &plan, storage, &result);
+                try layout.construct(T, &c, &plan, storage, &result);
             }
             return result;
         }
