@@ -4,7 +4,7 @@ Install once per user on Linux or macOS. The service runs `agent --supervise-cod
 
 ## Setup
 
-Start with the current Rust `agent` installed in `~/.local/bin` and a logged-in default Codex home. Finish any existing app-server turns before switching. The service launches its own private Unix socket and uses the same native session files. Avoid concurrent writers to a single native thread.
+Start with the current Rust `agent` and a logged-in default Codex home. The service uses `~/.local/bin/agent` by default. Finish any existing app-server turns before switching. The service launches its own private Unix socket and uses the same native session files. Avoid concurrent writers to a single native thread.
 
 From this directory, point the link at the **native executable** your package manager updates. Use the stable package path, including any package-managed symlink. Avoid shell launchers and the separate `app-server daemon start` package. The example path is for Arch Linux. Use a build with Unix socket and graceful SIGHUP support, tested on 0.177.3 and 0.177.4.
 
@@ -27,26 +27,14 @@ journalctl --user -u agent-supervisor.service -n 20
 
 ### macOS
 
-Render the template with absolute paths. Adjust the service PATH for any tools outside the listed directories.
+Set up the `codex` link above using the stable path to your macOS native Codex executable. Run the installer as the logged-in user from the service directory with `python3` available. It registers the LaunchAgent at login and starts the supervisor now. Use `--agent /absolute/path/to/agent` for a different installation. The LaunchAgent's PATH includes `~/.local/bin`, Homebrew and macOS system directories.
 
 ```sh
-mkdir -p "$HOME/Library/LaunchAgents"
-job="$HOME/Library/LaunchAgents/com.tylergannon.agent-supervisor.plist"
-python3 - "$job" <<'PY'
-import pathlib, plistlib, sys
-home = str(pathlib.Path.home())
-with open("com.tylergannon.agent-supervisor.plist.in", "rb") as source:
-    job = plistlib.load(source)
-job["ProgramArguments"][0] = home + "/.local/bin/agent"
-env = job["EnvironmentVariables"]
-env["PATH"] = env["PATH"].replace("@HOME@", home)
-with open(sys.argv[1], "wb") as dest:
-    plistlib.dump(job, dest)
-PY
-plutil -lint "$job"
-launchctl bootstrap "gui/$(id -u)" "$job"
+./install-launchagent
 launchctl print "gui/$(id -u)/com.tylergannon.agent-supervisor"
 ```
+
+Running the installer again with the same configuration keeps the running job. To switch its executable path or load a new `agent` build, first finish pending turns, then run `launchctl bootout "gui/$(id -u)/com.tylergannon.agent-supervisor"` and rerun the installer. The supervisor picks up updates to the native Codex binary through its link during normal operation.
 
 ## Verify over 24 hours
 
