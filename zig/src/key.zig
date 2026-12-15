@@ -20,34 +20,49 @@ pub fn Members(comptime T: type, comptime tag: ?[]const u8) type {
     const F = Shape(T);
     const count = F.fields.len;
     const Mask = @Int(.unsigned, count + @intFromBool(tag != null));
+    const max_key_len: usize = blk: {
+        @setEvalBranchQuota(1000 + 10 * count);
+        var m: usize = if (tag) |name| name.len else 0;
+        for (F.fields) |f| m = @max(m, f.name.len);
+        break :blk m;
+    };
     return struct {
         const Self = @This();
         seen: Mask = 0,
         prediction: usize = 0,
         fn identify(self: Self, c: *Cursor) E!usize {
-            inline for (F.fields, 0..) |f, i| {
-                if (self.prediction == i and std.mem.startsWith(u8, c.input[c.pos..], f.token)) {
-                    c.pos += f.token.len;
-                    c.ws();
-                    return i;
+            @setEvalBranchQuota(1000 + 32 * count);
+            if (count > 0) {
+                switch (self.prediction) {
+                    inline 0...(count - 1) => |i| {
+                        const tok = F.fields[i].token;
+                        if (std.mem.startsWith(u8, c.input[c.pos..], tok)) {
+                            c.pos += tok.len;
+                            c.ws();
+                            return i;
+                        }
+                    },
+                    else => {},
                 }
             }
-            if (tag) |name| if (try match(c, name)) {
-                try colon(c);
-                return count;
-            };
+            const start = c.pos;
+            var scratch: [max_key_len]u8 = undefined;
+            const decoded = (try text.readKey(c, &scratch)) orelse return c.fail(error.UnknownKey, start);
+            if (tag) |name| {
+                if (Cursor.Monitor.active) |trace| trace.key_comparisons += 1;
+                if (decoded.len == name.len and std.mem.eql(u8, decoded, name)) {
+                    try colon(c);
+                    return count;
+                }
+            }
             inline for (F.fields, 0..) |f, i| {
-                if (try match(c, f.name)) {
+                if (Cursor.Monitor.active) |trace| trace.key_comparisons += 1;
+                if (decoded.len == f.name.len and std.mem.eql(u8, decoded, f.name)) {
                     try colon(c);
                     return i;
                 }
             }
-            if (c.peek() != '"') return c.fail(error.Syntax, c.pos);
-            if (count == 0 and tag == null) {
-                var copy = c.*;
-                _ = try text.measure(&copy);
-            }
-            return c.fail(error.UnknownKey, c.pos);
+            return c.fail(error.UnknownKey, start);
         }
         pub fn mark(self: *Self, c: *Cursor, id: usize, at: usize) E!void {
             if (@bitSizeOf(Mask) == 0) unreachable;

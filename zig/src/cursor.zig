@@ -63,6 +63,8 @@ pub const Trace = struct {
     choosing: usize = 0,
     premature: usize = 0,
     selections: usize = 0,
+    key_walks: usize = 0,
+    key_comparisons: usize = 0,
     ends: []usize = &.{},
     text_end: usize = 0,
 };

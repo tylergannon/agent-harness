@@ -104,3 +104,60 @@ pub fn emit(c: *Cursor, dest: []u8) E!usize {
 pub fn matches(c: *Cursor, name: []const u8) E!bool {
     return try walk(.compare, c, name) != 0;
 }
+
+/// Validate a JSON object key in a single walk.
+/// Returns a borrowed slice into `c.input` when unescaped, or a slice into `scratch`
+/// when escaped. Returns `null` if the decoded key exceeds `scratch.len` after
+/// validating the entire string through its closing quote.
+pub fn readKey(c: *Cursor, scratch: []u8) E!?[]const u8 {
+    if (Cursor.Monitor.active) |trace| trace.key_walks += 1;
+    try c.need('"');
+    const body_start = c.pos;
+    var has_escape = false;
+    var overflow = false;
+    var n: usize = 0;
+    while (!c.take('"')) {
+        const start = c.pos;
+        var esc_buf: [4]u8 = undefined;
+        const bytes: []const u8 = switch (c.peek()) {
+            0...31 => return c.fail(error.InvalidText, start),
+            '\\' => blk: {
+                if (!has_escape) {
+                    if (n <= scratch.len) {
+                        @memcpy(scratch[0..n], c.input[body_start..start]);
+                    } else {
+                        overflow = true;
+                    }
+                    has_escape = true;
+                }
+                break :blk esc_buf[0..try escape(c, &esc_buf)];
+            },
+            else => |b| blk: {
+                if (b < 128) {
+                    c.pos += 1;
+                    while (c.pos < c.input.len) switch (c.peek()) {
+                        0...31, '"', '\\', 128...255 => break,
+                        else => c.pos += 1,
+                    };
+                } else {
+                    const len = std.unicode.utf8ByteSequenceLength(b) catch return c.fail(error.InvalidText, start);
+                    if (c.input.len - start < len) return c.fail(error.InvalidText, start);
+                    c.pos += len;
+                    _ = std.unicode.utf8Decode(c.input[start..c.pos]) catch return c.fail(error.InvalidText, start);
+                }
+                break :blk c.input[start..c.pos];
+            },
+        };
+        const end = n + bytes.len;
+        if (has_escape and !overflow) {
+            if (end <= scratch.len) {
+                @memcpy(scratch[n..end], bytes);
+            } else {
+                overflow = true;
+            }
+        }
+        n = end;
+    }
+    if (overflow or n > scratch.len) return null;
+    return if (has_escape) scratch[0..n] else c.input[body_start .. body_start + n];
+}

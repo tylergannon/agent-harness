@@ -287,3 +287,31 @@ test "early fixed mixed root dispatches once without measuring or allocating" {
     try t.expectEqual(1, trace.selections);
     try t.expectEqual(1, guard.requests);
 }
+
+test "single key walk counts walks separately from comparisons and validates overlong keys" {
+    const S = struct { a: bool, b: bool, c: bool, d: bool };
+    var trace: lib.Cursor.Trace = .{};
+    lib.Cursor.Monitor.active = &trace;
+    defer lib.Cursor.Monitor.active = null;
+
+    // Ordered: 0 key walks, 0 comparisons (whole-token prediction hits every time).
+    _ = try lib.Codec(S).decode(t.failing_allocator, "{\"a\":true,\"b\":false,\"c\":true,\"d\":false}", null);
+    try t.expectEqual(0, trace.key_walks);
+    try t.expectEqual(0, trace.key_comparisons);
+
+    // Reversed: 4 key walks (1 per key), comparisons = 4 + 3 + 2 + 1 = 10.
+    trace = .{};
+    _ = try lib.Codec(S).decode(t.failing_allocator, "{\"d\":false,\"c\":true,\"b\":false,\"a\":true}", null);
+    try t.expectEqual(4, trace.key_walks);
+    try t.expectEqual(10, trace.key_comparisons);
+
+    // Overlong unknown key with valid suffix -> UnknownKey at byte 1.
+    var segs: [4]lib.diag.Segment = undefined;
+    var diag: lib.diag.Diagnostic = .{ .storage = &segs };
+    try t.expectError(error.UnknownKey, lib.Codec(S).decode(t.failing_allocator, "{\"this_key_is_much_longer_than_any_field\":true}", &diag));
+    try t.expectEqual(lib.diag.Reason.UnknownKey, diag.reason);
+    try t.expectEqual(1, diag.offset);
+
+    // Overlong unknown key with malformed suffix -> InvalidText.
+    try t.expectError(error.InvalidText, lib.Codec(S).decode(t.failing_allocator, "{\"this_key_is_much_longer\\u00zz\":true}", null));
+}
