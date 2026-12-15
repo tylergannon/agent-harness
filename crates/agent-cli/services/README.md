@@ -44,6 +44,8 @@ On either platform, inspect the private UTC log with `tail -F ~/.agent/superviso
 2. After 24 hours, follow each child PID from `started` through `busy` and `idle`. A new `busy` cancels the idle interval. After an uninterrupted minute, expect one `drain` with `reason=idle` and `idle_ms` of at least 60000. This confirms delivery of SIGHUP. A matching `reaped` with `success=true` confirms a clean exit. Binary changes and service stops have separate reasons.
 3. Check service status and investigate failures, unexpected exits or restarts, overdue idle children and drains with no matching exit. Check for ongoing work before intervening. A busy child can legitimately span the end of the window. A quiet day with no additional starts gives no further evidence of reuse.
 
+On macOS, signaling a group whose only remaining member is the exited, unreaped leader can return `EPERM`. If `event=cleanup_failed` accompanies `event=reaped success=true`, check the recorded PID as a process group ID with `ps -axo pid,pgid,state,comm` to verify whether any members remain. [macOS kernel group signal handling](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_sig.c#L1670-L1719)
+
 ## Smoke test and removal
 
 Run two app-server calls within a minute, check for one child PID, wait 61 seconds and verify only the supervisor remains. Resume the first session and check that a new PID serves the retained thread. Close while the server is warm. Close alone never starts an absent server.
