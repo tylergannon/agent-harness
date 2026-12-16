@@ -46,7 +46,7 @@ Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/b
 ### Storage and generated code
 
 - [ ] **Size the metadata array.** Derive [the cell count and one integer width](#pre-assembly-metadata-sizing-spike) from a few declarations and bounds. Show the actual array, including the zero-storage case.
-- [ ] **Share a child codec.** Use the [two parents and one Person example](#codec-and-workspace-api-experiment) to settle where the width belongs and how child calls advance the same workspace.
+- [x] **[Share a child codec](../experiments/child-codec-sharing/README.md)** (`4daff02`, `fd1b6a1`). Put the cell width on the workspace. Pass its concrete pointer through `anytype` and give each child the same view type across parents. [Decision and run commands](#static-dispatch-for-child-codecs).
 - [x] **[Grow with unfinished entries](../experiments/workspace-mechanics/README.md)** (`292c643`, `4dae567`). Keep a local index across child calls. [Two open counts](../experiments/child-codec-sharing/tests.zig#L222) survive relocation. [Three open positions](../experiments/workspace-mechanics/tests.zig#L134) survive repeated growth. Allocation failure and fixed exhaustion stop at the same operation. [Run the proofs](#workspace-tests).
 - [ ] **Reserve arrays from local lengths.** Feed the [team example](#do-we-need-aggregate-totals) hand-written counts. Reserve Alice and Bob together, then their scores. Change Bob’s count and show that Alice’s addresses stay fixed without knowing the total. Check the final byte count against a hand calculation, including padding.
 - [x] **[Handle a recursive type](../experiments/recursive-generation/README.md)** (`f8953b2`). Reuse the description of `Node`, reserve siblings together and [bound active descent](#boundary-for-recursive-values). The same typed visits work with ordinary calls or explicit frames.
@@ -123,7 +123,7 @@ On Bob with Zig 0.17.1, the proof suite ran 48 named tests plus its import root 
 
 **Assembly boundary.** Test the consumer independently with hand-authored inputs and with the real producer. In each [layout](#9-native-layout), pass the actual sealed prefix, used text slice, unchanged input, cell type and omission policy from one producer to one consumer. Only the grouped layout also receives class totals. Use the same lease throughout the call, place rows after the actual text, verify every end before commit and exercise each workspace policy. The existing fixtures leave these integration checks open.
 
-The initial combined reader must accept an explicit `comptime Cell: type` so its cell width can still be chosen manually.
+The initial combined reader must accept a concrete [workspace chosen by the caller](#static-dispatch-for-child-codecs) so the caller can set the cell width explicitly.
 
 ## 1. Combined reader
 
@@ -162,7 +162,7 @@ The unit of acceptance is one invocation on the worked report. A correct value a
 
 ### Which decisions are still proposals
 
-The combined walk, implicit context, ordered facts and one integer type for the metadata array are settled for the reference. Caller ownership and the two workspace policies apply across strategies. Both layouts use the same exclusive tail and cell convention. The choice of layout remains open for each shape. Settle the [codec and workspace API](#codec-and-workspace-api-experiment) before assembly. Initial buffer sizes and later optimizations remain open. A private callable entry is sufficient to establish the algorithm. It cannot establish public performance.
+The combined walk, implicit context, ordered facts and one integer type for the metadata array are settled for the reference. Caller ownership and the two workspace policies apply across strategies. Both layouts use the same exclusive tail and cell convention. The choice of layout remains open for each shape. Use [static dispatch for child codecs](#static-dispatch-for-child-codecs) under both workspace policies. Initial buffer sizes and later optimizations remain open. A private callable entry is sufficient to establish the algorithm. It cannot establish public performance.
 
 ## 2. Generated codec
 
@@ -229,14 +229,14 @@ Generate descriptions by type and effective rules from the outset. Keep per-path
 
 ### One declaration and three products
 
-Zig evaluates the declaration and its effective wire rules at compile time. A generated namespace provides schema emission, decoding and encoding. **The examples below show one candidate API.** They assume `u16` is sufficient and put the choice on `Codec`. The [focused experiment](#codec-and-workspace-api-experiment) will decide where that choice belongs.
+Zig evaluates the declaration and its effective wire rules at compile time. A generated namespace provides schema emission, decoding and encoding. **Keep the namespace `Codec(T)`.** The concrete workspace type selects the unsigned cell width and backing policy. These illustrative calls use the [experiment’s workspace types](../experiments/child-codec-sharing/workspace.zig#L7) with local indices (`.frame`). The public names remain open.
 
 ```zig
 const Cell = u16;
-const C = Codec(Answer, Cell);
+const C = Codec(Answer);
 try C.writeSchema(schema_writer);
 var cells: [2048]Cell = undefined;
-var work = C.Workspace.fixed(&cells);
+var work: ws.Fixed(Cell, .frame) = .{ .buffer = .{ .cells = &cells } };
 const answer = try C.decode(&results, &work, input, &diagnostic);
 try C.encode(answer_writer, answer);
 ```
@@ -248,7 +248,9 @@ For expandable scratch, supply the same decoder with a caller-owned list and an 
 ```zig
 var scratch: std.ArrayList(Cell) = .empty;
 defer scratch.deinit(scratch_allocator);
-var work = C.Workspace.expandable(&scratch, scratch_allocator);
+var work: ws.Expandable(Cell, .frame) = .{
+    .buffer = .{ .list = &scratch, .allocator = scratch_allocator },
+};
 const answer = try C.decode(&results, &work, input, &diagnostic);
 ```
 
@@ -266,24 +268,41 @@ var metadata: [analysis.peak_cells]analysis.Cell = undefined;
 
 Code inspection is sufficient to verify that the reader uses this array as its fixed workspace. If useful for tests, the generated `Codec` can expose the cell count and type as compile-time constants.
 
-### Codec and workspace API experiment
+### Static dispatch for child codecs
 
-**Decide the API with a small working example before adopting the signatures.** Suppose `Company` and `Team` both contain a `Person`. One root uses `u16` cells and the other uses `u32`. Which versions share the code for reading a person?
+**Pass the root’s concrete workspace by pointer.** The [generated visitor](../experiments/child-codec-sharing/codec.zig#L23) takes `work: anytype` and a compile-time phase. Zig infers the pointer type at each call and checks the operations used in that phase for that declaration. The instance, capacity and counts are runtime data. Use ordinary method calls with no workspace vtable or runtime policy switch.
 
-Compare two ways to express the same operation.
+| Where | What the caller passes | What the child does |
+|---|---|---|
+| Capture a list | Pointer to the active writer | Save `try work.open()` in a local `usize`, visit children with the same pointer, then `try work.resolve(slot, count)`. |
+| Construct a list | Pointer to the shared `Reader(Cell)` | Take `try work.read()` as a `usize` and claim the sibling run before descending. |
+| Visit a scalar | `void` suffices | Use no workspace methods. |
 
-- **Put the width on the codec.** Call `Codec(Person, Cell).capture` and `.construct` with the root’s active state.
-- **Put the width on the workspace.** Give `Codec(Person)` private capture and construction routines that exchange `usize` values with the workspace. Try a common interface for append, reserve, resolve and read. The workspace checks that each value fits before narrowing it and widens it on read.
+Only the [root](../experiments/child-codec-sharing/codec.zig#L86) resets the writer, seals it after all holes close and checks that construction consumed every fact. Children exchange `usize` counts with the [writer](../experiments/child-codec-sharing/workspace.zig#L63) and reader. The writer checks each count before narrowing it to `Cell`. [Both policies reject 256 in a byte](../experiments/child-codec-sharing/tests.zig#L200) with `SizeOverflow`. The [sealed reader](../experiments/child-codec-sharing/workspace.zig#L93) borrows just the finished `[]const Cell` until the call ends. Construction needs no growth or patching operations. When the chosen schedule records no facts, omit the metadata workspace.
 
-**Why `anytype` matters.** With `capture(work: anytype)`, Zig [infers the argument type at each call](https://ziglang.org/documentation/0.17.0/#Function-Parameter-Type-Inference). Passing `*Workspace(u16)` and `*Workspace(u32)` can still produce two versions of `capture`, even if both append a `usize`. Include this generic version as a control. Compare it with passing the same concrete interface type to both callers, where the workspace selects the appropriate storage operation at runtime.
+**What Zig checks.** The [small proof](../experiments/child-codec-sharing/proof.zig#L16) runs one codec with fixed `u8` and expandable `u32` cells. Both record `[2, 3, 2]` and rebuild the same two rows. In a [second test](../experiments/child-codec-sharing/proof.zig#L68), an observer with only `open` and `resolve` checks the patch order. An unrelated object with only `read` supplies the expected counts for construction. [Omit a required method](../experiments/child-codec-sharing/reject.zig) and compilation fails at the corresponding call. This is compile-time duck typing.
 
-Use a child with retained text and a variable list. Supply the child’s events directly so the example needs no JSON parser. Call it from both parents at the same width first, then change one parent’s width. Each child advances the parent’s cursors in the same workspace. Only the root starts and commits the call. With enough room, verify identical facts and results under both workspace policies. Force growth with a list count still pending and check that the count is patched correctly. Under either policy, a value too large for the chosen cell must produce `SizeOverflow`.
+**What the parents share.** Pass only the [layout cursors the child uses](../experiments/child-codec-sharing/layout.zig#L48). In the [two-parent test](../experiments/child-codec-sharing/tests.zig#L113), `Company` needs 8-byte and 2-byte buckets. `Committee` adds a 4-byte bucket. Both supply `Employee` with pointers to their 8-byte, 2-byte and text cursors. The [permissions test](../experiments/child-codec-sharing/tests.zig#L133) checks that the same view type reaches the second native cursor in one parent and the third in the other.
 
-Have the child report its [sizing requirements](#pre-assembly-metadata-sizing-spike) at compile time. The root combines the bounds and selects one width for the call. For example, after 150 retained string pairs the next list opens at index 300. A local `usize` holds that index. If all recorded values fit in `u8`, the parent can still use `u8` cells. Only the [two-ended comparison](#when-the-index-changes-the-cell-width) needs a wider cell for the index itself.
+With the same writer and child view, the [optimized probe](../experiments/child-codec-sharing/probe.zig) found one `Employee` routine per phase across the standalone root, company employees, committee chair and members. Changing the writer can specialize capture. Sealing to the same reader type preserves construction sharing across backing policies at a given width.
 
-Inspect the generated code for the small example with normal inlining. Choose the simplest working API and record how a caller chooses a width, how children share state and which code Zig shares across parents.
+| Distinct `Employee` routines on Bob | Measurement | Construction |
+|---|---:|---:|
+| Child view, one writer type | 1 | 1 |
+| Child view, all tested writers | 8 | 2 |
+| Full parent view, all tested writers | 16 | 4 |
 
-**What we already checked.** In a small standalone probe on Bob (Zig 0.17.1, x86-64, ReleaseFast with LLVM), three parent types and a direct caller referenced `Reader(Person)`. The compiler evaluated `Reader(Person)` once. All four references produced the same type and function pointer. Changing a meaningful compile-time argument could produce a distinct reader. With inlining disabled, disassembly showed four calls to one body. With normal optimization the tiny function was inlined at all four sites. This illustrates [compile-time memoization](https://ziglang.org/documentation/0.17.0/#struct) and the separate choice of machine-code placement. `Reader` was the probe’s name. The codec needs no separate public reader abstraction for this. Leave inlining to Zig by default. Measure real codec bodies before overriding it.
+The [96 entry points](../experiments/child-codec-sharing/README.md#evidence-and-controls) exercise `u16` and `u32` under both backing policies. They include the pending suffix as a control for [local indices](#8-pending-slots). With normal inlining in ReleaseFast LLVM on x86-64, workspace operations were direct or inlined. The only indirect calls were allocator operations during list growth. Leave inlining to Zig. These counts describe this object. The earlier, smaller `Reader(Person)` probe on Bob inlined all four calls under normal optimization. Neither probe measured throughput.
+
+**Scope.** The proof consumes typed events in declaration order, measures text and copies it during construction. Its [text-only record](../experiments/child-codec-sharing/tests.zig#L310) can use `void` scratch. The combined reference places retained text during capture and records length pairs. Derive scratch from the selected schedule. The [comparison of result layouts](#do-we-need-aggregate-totals) remains independent of workspace dispatch.
+
+Run from the repository root on Bob with Zig 0.17.1. The [checker](../experiments/child-codec-sharing/inspect_calls.py) verifies the expected compiler errors and inspects the optimized object with GNU nm, objdump and addr2line. The [workspace tests](#workspace-tests) include the full fixture suite in Debug and ReleaseSafe.
+
+```sh
+cd zig/experiments/child-codec-sharing
+zig test proof.zig
+python3 inspect_calls.py
+```
 
 ### Build descriptions once
 
@@ -730,31 +749,30 @@ done
 
 ### The whole call
 
-This pseudocode shows the complete combined call under both workspace policies. Generate the two layouts separately for comparison. Only the grouped version has totals or class cursors. `Cell` names the width selected for this call. Its position in the [API](#codec-and-workspace-api-experiment) is open. A successful call visits the root once for capture and once for construction. The second visit consumes the sealed products of the first. An error exits the call. The reservation helper in [§12](#12-capacity-and-recovery) handles the difference between the policies. For [composed strategies](#compose-strategies-within-one-answer), specify the work each child performs on each visit and how the parent skips completed work.
+This pseudocode shows the complete combined call under both workspace policies. Generate the two layouts separately for comparison. Only the grouped version has totals or class cursors. The [concrete writer](#static-dispatch-for-child-codecs) determines `Cell`. Keep layout totals separate from ordered facts. A successful call visits the root once for capture and once for construction. The second visit consumes the sealed products of the first. An error exits the call. The reservation helper in [§12](#12-capacity-and-recovery) handles the difference between the policies. For [composed strategies](#compose-strategies-within-one-answer), specify the work each child performs on each visit and how the parent skips completed work.
 
 ```text
-combined(comptime T, comptime Cell, comptime grouped, region, work, input):
+combined(comptime T, comptime grouped, region, work: anytype, input):
     old = region.committed_end
     tail = exclusive_unused_tail(region, old)
     reset_logical_state(work)
     on every exit: release the lease and invalidate temporary state
 
     initialize source, text sink and recording at zero
-    if grouped: zero work.totals
-    capture(T, source, tail, work)
+    if grouped: zero totals
+    capture(T, source, tail, work, &totals if grouped else void)
     require root boundaries and trailing whitespace checked
-    facts = seal(work)
+    facts = work.seal()
     text = freeze(tail[0..written])
-    if grouped: rows = place_classes_after(text, tail, work.totals)
+    if grouped: rows = place_classes_after(text, tail, totals)
     else:       rows = cursor_after(text, tail)
 
     source = fresh_cursor(input)
-    fact_pos = 0
     text_pos = 0
     if grouped: zero rows.next for every class
-    value = construct(T, source, facts, text, rows)
+    value = construct(T, source, &facts, text, rows)
     require complete root, valid trailing whitespace and all value checks complete
-    require fact_pos == facts.len and text_pos == text.len
+    require facts.left() == 0 and text_pos == text.len
     require every claimed run initialized and value fully initialized
     if grouped: require all classes exactly filled
     new_end = checked_add(old, rows.used)
@@ -870,7 +888,9 @@ Use checked multiplication by `@sizeOf(Cell)` for bytes. Account separately for 
 
 ### Select one integer type before capture
 
-Choose one unsigned `Cell` for the recorded values. The initial combined reader must support an explicit `comptime Cell: type` choice through the codec or workspace. The local index always has type `usize`. Only facts that the selected strategy records affect cell width.
+Choose one unsigned `Cell` for the root’s [concrete workspace](#static-dispatch-for-child-codecs). For automatic scratch, bound the largest value the selected schedule can record anywhere in the root or its children. Size the number of cells separately. The local index always has type `usize`.
+
+The [bounded example](../experiments/child-codec-sharing/bounds.zig#L38) combines required fields and repeated children at compile time. A company limited to two employees still needs `u9` when [one employee can have 256 permissions](../experiments/child-codec-sharing/tests.zig#L261). Conversely, [opening slot 300](../experiments/child-codec-sharing/tests.zig#L176) after 300 empty lists leaves `u8` sufficient for counts bounded by 200. The [automatic call](../experiments/child-codec-sharing/codec.zig#L109) instantiates the resulting fixed array for these bounded examples.
 
 | Stored value | Evidence for the maximum |
 |---|---|
@@ -922,7 +942,7 @@ For a multi-cell operation, check space for the whole operation before performin
 ensure(cells):
     require used <= capacity
     if cells <= capacity - used: return
-    if workspace is fixed: return error.PlanFull
+    if comptime workspace is fixed: return error.PlanFull
     minimum = checked_add(used, cells)
     check that minimum × @sizeOf(Cell) fits
     ensure list capacity for minimum cells
@@ -1199,9 +1219,10 @@ The [earlier synthesis](research/zig-json-codec.md#decoding-one-subtree) and the
 
 For historical examples, see the [declaration checks](../src/facts.zig#L86), [encoding](../src/encode.zig), [schema generation](../src/schema.zig), [diagnostics](../src/diag.zig) and [report fixture](../tests/proofs/report.zig) from the earlier codec and mini proofs.
 
-The following sources in the Agent Harness token cache illustrate individual mechanisms. The [reader experiments](#decisions-the-reader-makes) supply the evidence for the Zig decisions.
+The following sources in the Agent Harness token cache illustrate individual mechanisms. The [standalone experiments](#pending-proofs-before-the-build) supply the evidence for the Zig decisions.
 
 - Zig `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`, [lib/std/json/static.zig, lines 335–372](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335-L372), pairs names and field types in an inline loop and tracks seen fields. This supplies the [full-lookup baseline](#which-keys-must-capture-recognize).
+- The same revision’s [lib/std/json/static.zig, lines 216–231](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L216-L231) calls methods on a concrete `source: anytype`. [lib/std/json/static_test.zig, lines 291–317](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static_test.zig#L291-L317) passes a scanner and a reader through the same entry point. The [child codec](#static-dispatch-for-child-codecs) applies that pattern to the workspace.
 - The same revision’s [lib/std/json/static.zig, lines 466–490](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L466-L490) grows a list while calling the typed child parser. The [recursive reader](#boundary-for-recursive-values) uses the saved count to reserve the whole list before descent.
 - The same revision’s [lib/std/json/dynamic.zig, lines 76–123](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/dynamic.zig#L76-L123) keeps unfinished containers on an explicit stack. The experiment stores a continuation and destination for each open container and returns the application’s ordinary Zig value.
 - The same revision’s [lib/std/process/Args.zig, lines 479–506](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/process/Args.zig#L479-L506) binds slices by walking lengths. [Direct delivery](#two-ways-to-finish-in-one-pass) eliminates its staging copy.
