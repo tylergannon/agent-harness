@@ -1,8 +1,14 @@
-//! Synchronous, exclusive scratch. Only the sealed prefix survives a walk,
-//! and that view expires on the next call or when the caller frees storage.
+//! Start with visit() below. Each call remembers where to write its count.
+//! The simple trick is to save an index, which stays valid if the list moves.
+//! We keep the more complicated two-ended buffer here for comparison.
 const std = @import("std");
 
-pub const Placement = enum { frame, suffix };
+pub const Placement = enum {
+    /// Keep the index in a local variable in the call that needs it.
+    frame,
+    /// Store pending indices at the right end of the same buffer as the counts.
+    suffix,
+};
 pub const Policy = enum { fixed, expandable };
 pub const Event = union(enum) { open, close: usize, known: usize };
 pub const Failure = error{ PlanFull, SizeOverflow, OutOfMemory, BadTrace, WrongSlot };
@@ -18,7 +24,7 @@ pub const Stats = struct {
     copied_bytes: usize = 0,
     shifted_bytes: usize = 0,
     patches: usize = 0,
-    // Independent oracle, checked at the actual store, even for equal counts.
+    // Expected write positions in closing order, even for equal counts.
     targets: []const usize = &.{},
 };
 
@@ -75,8 +81,8 @@ pub fn Workspace(comptime Cell: type, comptime placement: Placement, comptime po
             const before = if (observe and old != 0) @intFromPtr(list.items.ptr) else 0;
             try list.ensureTotalCapacityPrecise(self.storage.allocator, next);
             list.items.len = next;
-            // All accesses after growth use the new slice. The old item
-            // length covered BOTH ends, including any open reservations.
+            // Let ArrayList move the data. Only the suffix version needs
+            // this extra step to slide its indices to the new right edge.
             if (n != 0) @memmove(list.items[next - n ..], list.items[old - n .. old]);
             if (observe) {
                 self.stats.growths += 1;
@@ -137,8 +143,10 @@ pub fn Workspace(comptime Cell: type, comptime placement: Placement, comptime po
             self.sample();
         }
 
-        // A trace describes the lifetime of holes, not the JSON grammar.
-        // Closing a late ordinal ends its lifetime even if fields follow.
+        // Each call already lasts until its count or union choice is known.
+        // Keep the index here and use it once. That simple rule saves us
+        // from having to track which indices still belong to which calls.
+        // For a late tag, .close means we found the tag. More fields may follow.
         fn visit(self: *Self, events: []const Event, pos: *usize) Failure!void {
             const slot = try self.open();
             while (pos.* < events.len) {
@@ -154,6 +162,8 @@ pub fn Workspace(comptime Cell: type, comptime placement: Placement, comptime po
             return error.BadTrace;
         }
 
+        /// Borrow the workspace exclusively for this walk. The returned
+        /// slice expires on the next call or when the caller frees storage.
         pub fn record(self: *Self, events: []const Event) Failure![]const Cell {
             self.used = 0;
             self.pending = 0;

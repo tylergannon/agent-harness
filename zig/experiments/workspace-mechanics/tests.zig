@@ -113,8 +113,8 @@ test "a union resolved between fields releases its index before the next list" {
     try compare(&c);
 }
 
-// The first three holes are at 0, 2 and 4. The fourth is opened after
-// closing the third. Every growth after the initial request must relocate.
+// Leave gaps between the unfinished counts and choices. Their indices
+// are 0, 2 and 4, so a reader that uses nesting depth as the index fails.
 fn nested() Case {
     var c: Case = .{};
     const outer = c.begin(5);

@@ -1,5 +1,5 @@
-//! Turn bounded fixture values into reader events. The oracle knows the
-//! semantic values up front and never reserves, pops or patches a cell.
+//! Predict the answer directly from the fixture. For example, we can read
+//! a list's length right away. The recorder only gets that length at .close.
 const fixtures = @import("fixtures");
 const types = fixtures.types;
 const Event = @import("workspace.zig").Event;
