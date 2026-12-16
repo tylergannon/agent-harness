@@ -91,7 +91,7 @@ pub fn Codec(comptime T: type) type {
             try decode_mod.measureRoot(T, input, &mctx, diagnostic);
 
             const facts = try mctx.seal();
-            const total = try mctx.buckets.total();
+            const total = try bucketsTotal(info.active_buckets, mctx.buckets);
 
             const block: []align(info.max_align) u8 = if (total == 0)
                 &.{}
@@ -99,13 +99,46 @@ pub fn Codec(comptime T: type) type {
                 result_allocator.alignedAlloc(u8, .fromByteUnits(info.max_align), total) catch return error.OutOfMemory;
             errdefer if (total != 0) result_allocator.free(block);
 
-            const cursors = try layout.BucketCursors.init(mctx.buckets, block);
+            const cursors = try initBucketCursors(info.active_buckets, mctx.buckets, block);
             var cctx: workspace.ConstructCtx(W.Cell) = .{
                 .facts = facts,
                 .name_buf = name_buf,
                 .cursors = cursors,
             };
-            return decode_mod.constructRoot(T, input, &cctx, diagnostic);
+            return decode_mod.constructRoot(T, info.active_buckets, input, &cctx, diagnostic);
+        }
+
+        fn bucketsTotal(comptime active_buckets: u7, buckets: layout.Buckets) ResourceError!usize {
+            var sum = buckets.text;
+            inline for (0..layout.bucket_count) |k| {
+                if (comptime (active_buckets & (@as(u7, 1) << @intCast(k))) != 0) {
+                    sum = std.math.add(usize, sum, buckets.bytes[k]) catch return error.SizeOverflow;
+                }
+            }
+            return sum;
+        }
+
+        fn initBucketCursors(comptime active_buckets: u7, buckets: layout.Buckets, block: []u8) ResourceError!layout.BucketCursors {
+            var cursors: layout.BucketCursors = .{};
+            var tail = block;
+            comptime var k: usize = layout.bucket_count;
+            inline while (k > 0) {
+                k -= 1;
+                if (comptime (active_buckets & (@as(u7, 1) << @intCast(k))) != 0) {
+                    const len = buckets.bytes[k];
+                    if (len != 0) {
+                        const a = @as(usize, 1) << @intCast(k);
+                        if (len > tail.len or len % a != 0 or @intFromPtr(tail.ptr) % a != 0) {
+                            return error.Inconsistent;
+                        }
+                        cursors.runs[k] = tail[0..len];
+                        tail = tail[len..];
+                    }
+                }
+            }
+            if (tail.len != buckets.text) return error.Inconsistent;
+            cursors.text = tail;
+            return cursors;
         }
 
         pub fn encode(writer: *std.Io.Writer, value: T) EncodeError!void {

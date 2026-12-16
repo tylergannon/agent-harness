@@ -147,8 +147,14 @@ pub inline fn eqlLiteral(comptime target: []const u8, got: []const u8) bool {
     return eqlComptimeBytes(target, got[0..target.len]);
 }
 
+const ws_mask_u64: u64 = (@as(u64, 1) << ' ') | (@as(u64, 1) << '\t') | (@as(u64, 1) << '\n') | (@as(u64, 1) << '\r');
+
+inline fn isWsLeSpace(ch: u8) bool {
+    return ((ws_mask_u64 >> @as(u6, @intCast(ch))) & 1) != 0;
+}
+
 inline fn isWs(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+    return ch <= ' ' and isWsLeSpace(ch);
 }
 
 const token_delim_table: [256]bool = blk: {
@@ -401,18 +407,31 @@ pub fn Cursor(comptime track_diag: bool) type {
             return diag.record(self.diag, err, offset, self.frame, extra);
         }
 
-        /// Inline fast path: single predicted compare when next byte is non-whitespace
-        /// (`ch > ' '`, credit lalinsky/json.zig 443bd1c3 src/decode.zig:L324-L337).
+        /// Inline fast path: single predicted compare on compact JSON (`ch > ' '`),
+        /// plus inline 1-byte whitespace skip (via 1-cycle bitmask test) so spaced/pretty JSON
+        /// avoids cold `noinline` calls on every token boundary
+        /// (building on lalinsky/json.zig 443bd1c3 src/decode.zig:L324-L337).
         pub inline fn skipWs(self: *Self) void {
-            if (self.pos < self.input.len and self.input[self.pos] > ' ') {
+            const src = self.input;
+            if (self.pos < src.len) {
                 @branchHint(.likely);
-                return;
+                const ch = src[self.pos];
+                if (ch > ' ') {
+                    @branchHint(.likely);
+                    return;
+                }
+                if (isWsLeSpace(ch)) {
+                    self.pos += 1;
+                    if (self.pos < src.len and src[self.pos] > ' ') {
+                        @branchHint(.likely);
+                        return;
+                    }
+                    self.skipWsLoop();
+                }
             }
-            self.skipWsSlow();
         }
 
-        noinline fn skipWsSlow(self: *Self) void {
-            @branchHint(.cold);
+        noinline fn skipWsLoop(self: *Self) void {
             const src = self.input;
             var i = self.pos;
             while (i < src.len and isWs(src[i])) : (i += 1) {}
@@ -420,37 +439,28 @@ pub fn Cursor(comptime track_diag: bool) type {
         }
 
         pub inline fn peek(self: *Self) WireError!u8 {
+            self.skipWs();
             if (self.pos < self.input.len) {
                 @branchHint(.likely);
-                const ch = self.input[self.pos];
-                if (ch > ' ') {
-                    @branchHint(.likely);
-                    return ch;
-                }
+                return self.input[self.pos];
             }
-            return self.peekSlow();
-        }
-
-        noinline fn peekSlow(self: *Self) WireError!u8 {
-            @branchHint(.cold);
-            self.skipWsSlow();
-            if (self.pos >= self.input.len) return self.fail(error.Syntax, self.pos);
-            return self.input[self.pos];
+            return self.fail(error.Syntax, self.pos);
         }
 
         pub inline fn consumeByte(self: *Self, comptime expected: u8) WireError!void {
-            if (self.pos < self.input.len and self.input[self.pos] == expected) {
+            const src = self.input;
+            if (self.pos < src.len and src[self.pos] == expected) {
                 @branchHint(.likely);
                 self.pos += 1;
                 return;
             }
-            return self.consumeByteSlow(expected);
-        }
-
-        noinline fn consumeByteSlow(self: *Self, comptime expected: u8) WireError!void {
-            @branchHint(.cold);
-            if (try self.peekSlow() != expected) return self.fail(error.Syntax, self.pos);
-            self.pos += 1;
+            self.skipWs();
+            if (self.pos < src.len and src[self.pos] == expected) {
+                @branchHint(.likely);
+                self.pos += 1;
+                return;
+            }
+            return self.fail(error.Syntax, self.pos);
         }
 
         pub inline fn takeByte(self: *Self, comptime expected: u8) bool {
@@ -478,74 +488,73 @@ pub fn Cursor(comptime track_diag: bool) type {
         /// and positions `self.pos` on the next item's first non-ws byte, or consumes `close`
         /// and returns `false` (credit lalinsky/json.zig 443bd1c3 src/decode.zig:L481-L493).
         pub inline fn nextItem(self: *Self, comptime close: u8) WireError!bool {
-            if (self.pos < self.input.len) {
-                @branchHint(.likely);
-                const ch = self.input[self.pos];
+            const src = self.input;
+            if (self.pos < src.len) {
+                const ch = src[self.pos];
                 if (ch == ',') {
                     @branchHint(.likely);
-                    const next_pos = self.pos + 1;
-                    if (next_pos < self.input.len) {
-                        const nch = self.input[next_pos];
-                        if (nch > ' ' and nch != close) {
-                            @branchHint(.likely);
-                            self.pos = next_pos;
-                            return true;
-                        }
+                    const np = self.pos + 1;
+                    if (np < src.len and src[np] > ' ' and src[np] != close) {
+                        @branchHint(.likely);
+                        self.pos = np;
+                        return true;
                     }
-                    self.pos = next_pos;
-                    const after = try self.peekSlow();
-                    if (after == close) return self.fail(error.Syntax, self.pos);
-                    return true;
+                    self.pos = np;
+                    self.skipWs();
+                    if (self.pos < src.len and src[self.pos] != close) {
+                        @branchHint(.likely);
+                        return true;
+                    }
+                    return self.fail(error.Syntax, self.pos);
                 }
                 if (ch == close) {
                     self.pos += 1;
                     return false;
                 }
-                if (ch > ' ') return self.fail(error.Syntax, self.pos);
             }
-            return self.nextItemSlow(close);
-        }
-
-        noinline fn nextItemSlow(self: *Self, comptime close: u8) WireError!bool {
-            @branchHint(.cold);
-            const ch = try self.peekSlow();
-            if (ch == ',') {
-                self.pos += 1;
-                const after = try self.peek();
-                if (after == close) return self.fail(error.Syntax, self.pos);
-                return true;
-            }
-            if (ch == close) {
-                self.pos += 1;
-                return false;
+            self.skipWs();
+            if (self.pos < src.len) {
+                const ch = src[self.pos];
+                if (ch == ',') {
+                    self.pos += 1;
+                    self.skipWs();
+                    if (self.pos < src.len and src[self.pos] != close) return true;
+                    return self.fail(error.Syntax, self.pos);
+                }
+                if (ch == close) {
+                    self.pos += 1;
+                    return false;
+                }
             }
             return self.fail(error.Syntax, self.pos);
         }
 
         /// Consumes `,` between known-remaining Pass-2 array items and rejects trailing `]`.
         pub inline fn nextArrayComma(self: *Self) WireError!void {
-            if (self.pos < self.input.len and self.input[self.pos] == ',') {
+            const src = self.input;
+            if (self.pos < src.len and src[self.pos] == ',') {
                 @branchHint(.likely);
-                const next_pos = self.pos + 1;
-                if (next_pos < self.input.len) {
-                    const nch = self.input[next_pos];
-                    if (nch > ' ' and nch != ']') {
-                        @branchHint(.likely);
-                        self.pos = next_pos;
-                        return;
-                    }
+                const np = self.pos + 1;
+                if (np < src.len and src[np] > ' ' and src[np] != ']') {
+                    @branchHint(.likely);
+                    self.pos = np;
+                    return;
                 }
-                self.pos = next_pos;
-                if (try self.peekSlow() == ']') return self.fail(error.Syntax, self.pos);
-                return;
+                self.pos = np;
+                self.skipWs();
+                if (self.pos < src.len and src[self.pos] != ']') {
+                    @branchHint(.likely);
+                    return;
+                }
+                return self.fail(error.Syntax, self.pos);
             }
-            return self.nextArrayCommaSlow();
-        }
-
-        noinline fn nextArrayCommaSlow(self: *Self) WireError!void {
-            @branchHint(.cold);
-            try self.consumeByteSlow(',');
-            if (try self.peek() == ']') return self.fail(error.Syntax, self.pos);
+            self.skipWs();
+            if (self.pos < src.len and src[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+                if (self.pos < src.len and src[self.pos] != ']') return;
+            }
+            return self.fail(error.Syntax, self.pos);
         }
 
         /// Whole-token comptime match at `self.pos` using comptime-sized word loads
@@ -572,17 +581,6 @@ pub fn Cursor(comptime track_diag: bool) type {
         }
 
         pub inline fn takeNull(self: *Self) bool {
-            if (self.pos < self.input.len) {
-                const ch = self.input[self.pos];
-                if (ch > ' ' and ch != 'n') {
-                    @branchHint(.likely);
-                    return false;
-                }
-            }
-            return self.takeNullSlow();
-        }
-
-        fn takeNullSlow(self: *Self) bool {
             self.skipWs();
             const rem = self.input[self.pos..];
             if (rem.len >= 4 and eqlComptimeBytes("null", rem[0..4]) and (rem.len == 4 or token_delim_table[rem[4]])) {
@@ -992,9 +990,8 @@ pub fn Cursor(comptime track_diag: bool) type {
         /// Fast zero-copy plain-ASCII key/enum reader using a single 16-byte SIMD scan
         /// for keys < 16 bytes, falling back to scalar scan / `decodeName`.
         pub inline fn readKey(self: *Self, name_buf: []u8) DecodeError!NameResult {
-            if (self.pos < self.input.len and self.input[self.pos] == '"') {
-                @branchHint(.likely);
-            } else if (try self.peekSlow() != '"') {
+            self.skipWs();
+            if (self.pos >= self.input.len or self.input[self.pos] != '"') {
                 return self.fail(error.Syntax, self.pos);
             }
             const open = self.pos;
@@ -1039,9 +1036,8 @@ pub fn Cursor(comptime track_diag: bool) type {
         /// common compact-JSON path. On `.too_long` leaves `self.pos` right after the closing `"`
         /// (same as `readKey` before `consumeByte(':')`).
         pub inline fn readKeyColon(self: *Self, name_buf: []u8) DecodeError!NameResult {
-            if (self.pos < self.input.len and self.input[self.pos] == '"') {
-                @branchHint(.likely);
-            } else if (try self.peekSlow() != '"') {
+            self.skipWs();
+            if (self.pos >= self.input.len or self.input[self.pos] != '"') {
                 return self.fail(error.Syntax, self.pos);
             }
             const open = self.pos;
@@ -1067,7 +1063,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                             return .{ .ok = src[start .. start + n] };
                         }
                         self.pos = after_q;
-                        try self.consumeByteSlow(':');
+                        try self.consumeByte(':');
                         return .{ .ok = src[start .. start + n] };
                     }
                     self.pos = open;

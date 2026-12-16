@@ -45,6 +45,7 @@ pub const TypeInfo = struct {
     Cell: type,
     max_name_bytes: usize,
     max_align: usize,
+    active_buckets: u7,
     is_fixed_shape: bool,
     text_only_fields: ?usize,
     defs: []const DefEntry,
@@ -499,11 +500,15 @@ pub fn analyze(comptime Root: type) TypeInfo {
 
         var max_name_bytes: usize = 0;
         var max_align: usize = 1;
+        var active_buckets: u7 = 0;
         for (g.types) |T| {
             max_name_bytes = @max(max_name_bytes, ownNameBytes(T));
             if (@typeInfo(T) == .pointer) {
                 const E = @typeInfo(T).pointer.child;
-                if (E != u8 and @sizeOf(E) > 0) max_align = @max(max_align, @alignOf(E));
+                if (E != u8 and @sizeOf(E) > 0) {
+                    max_align = @max(max_align, @alignOf(E));
+                    active_buckets |= @as(u7, 1) << @intCast(layout.bucketIndex(E));
+                }
             }
         }
 
@@ -533,6 +538,7 @@ pub fn analyze(comptime Root: type) TypeInfo {
             .Cell = root_bounds.Cell(),
             .max_name_bytes = max_name_bytes,
             .max_align = max_align,
+            .active_buckets = active_buckets,
             .is_fixed_shape = isFixedShape(Root),
             .text_only_fields = textOnlyFieldCount(Root),
             .defs = buildDefs(g.recursive_types),

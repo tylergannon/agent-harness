@@ -432,21 +432,31 @@ pub fn measureRoot(comptime T: type, input: []const u8, ctx: anytype, diagnostic
     try c.finish();
 }
 
-pub fn constructRoot(comptime T: type, input: []const u8, ctx: anytype, diagnostic: ?*diag.Diagnostic) DecodeError!T {
+pub fn constructRoot(comptime T: type, comptime active_buckets: u7, input: []const u8, ctx: anytype, diagnostic: ?*diag.Diagnostic) DecodeError!T {
     if (diagnostic) |d| {
         var c = makeCursor(true, input, d);
         var out: T = undefined;
         try decodeValue(T, false, null, &c, ctx, &out);
         try c.finish();
-        try ctx.finish();
+        try finishConstruct(active_buckets, ctx);
         return out;
     }
     var c = makeCursor(false, input, {});
     var out: T = undefined;
     try decodeValue(T, false, null, &c, ctx, &out);
     try c.finish();
-    try ctx.finish();
+    try finishConstruct(active_buckets, ctx);
     return out;
+}
+
+inline fn finishConstruct(comptime active_buckets: u7, ctx: anytype) diag.ResourceError!void {
+    if (ctx.fact_pos != ctx.facts.len) return error.Inconsistent;
+    inline for (0..7) |k| {
+        if (comptime (active_buckets & (@as(u7, 1) << @intCast(k))) != 0) {
+            if (ctx.cursors.runs[k].len != 0) return error.Inconsistent;
+        }
+    }
+    if (ctx.cursors.text.len != 0) return error.Inconsistent;
 }
 
 fn tryAdvanceTagFirst(c: anytype, comptime disc: []const u8, name_buf: []u8) bool {
