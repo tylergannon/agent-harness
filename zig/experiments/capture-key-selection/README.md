@@ -28,3 +28,13 @@ From `zig/` with Zig 0.17.1 and the [shared fixtures](../fixtures/README.md), ru
 zig test --dep fixtures -Mroot=experiments/capture-key-selection/tests.zig -Mfixtures=experiments/fixtures/root.zig
 zig test --dep fixtures -Mroot=experiments/capture-key-selection/tests.zig -Mfixtures=experiments/fixtures/root.zig -O ReleaseSafe
 ```
+
+## Which names get compared?
+
+For the literal cases in the last test, every number, boolean and null
+bypasses lookup, including beside an optional enum. Quoted values need a
+comparison against the enum key only when a text field can also occur.
+A sole enum beside a list of labels takes zero comparisons. Three lists
+with one exceptional enum list take three comparisons against its name,
+regardless of the number of elements. Each case checks the same source
+positions, facts and retained bytes against full lookup.

@@ -21,6 +21,15 @@ fn plain(comptime T: type) bool {
     };
 }
 
+fn underlying(comptime T: type) type {
+    return if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
+}
+
+fn hasText(comptime T: type) bool {
+    for (@typeInfo(T).@"struct".field_types) |C| if (underlying(C) == Text) return true;
+    return false;
+}
+
 const Effect = struct {
     offset: usize,
     value: union(enum) { count: usize, text: struct { quoted: usize, decoded: usize } },
@@ -71,11 +80,28 @@ fn visit(comptime T: type, comptime mode: Mode, s: *Scanner, l: *Log) anyerror!v
                 const raw = s.input[key_start..s.cursor];
                 if (T != void) {
                     const schema = @typeInfo(T).@"struct";
+                    const token = try s.peekNextTokenType();
+                    if (mode == .reduced) switch (token) {
+                        .number, .true, .false, .null => {
+                            try s.skipValue();
+                            continue :members;
+                        },
+                        .string => if (comptime !hasText(T)) {
+                            try s.skipValue(); // only enum names can be quoted here
+                            continue :members;
+                        },
+                        else => {},
+                    };
                     var buf: [64]u8 = undefined;
                     var key: ?Text = null;
                     inline for (schema.field_names, schema.field_types) |name, C| candidate: {
                         if (comptime mode == .reduced and plain(C)) continue;
-                        if (mode == .reduced and @typeInfo(C) == .@"enum" and try s.peekNextTokenType() != .string) break :candidate;
+                        if (mode == .reduced) switch (@typeInfo(underlying(C))) {
+                            .@"enum" => if (token != .string) break :candidate,
+                            .pointer => if (token != .array_begin) break :candidate,
+                            .@"struct" => if (token != .object_begin) break :candidate,
+                            else => {},
+                        };
                         if (key == null) {
                             var ks = Scanner.initCompleteInput(t.failing_allocator, raw);
                             defer ks.deinit();
@@ -156,4 +182,32 @@ test "skipping all key decisions would retain the enum too" {
     try t.expectEqual(8, got.effects[1].value.text.quoted);
     const blind = try capture(void, .reduced, json);
     try t.expectEqualStrings("opendonea", blind.text[0..blind.end]);
+}
+
+fn demonstrate(comptime T: type, input: Text, comparisons: usize, text: Text) !void {
+    const full = try capture(T, .full, input);
+    const got = try capture(T, .reduced, input);
+    try t.expectEqualDeep(full.effects[0..full.n], got.effects[0..got.n]);
+    try t.expectEqualStrings(text, got.text[0..got.end]);
+    try t.expectEqualStrings(full.text[0..full.end], got.text[0..got.end]);
+    try t.expectEqual(comparisons, got.comparisons);
+}
+
+test "only compare names for values needing different actions" {
+    const Mixed = struct { revision: i32, active: bool, status: ?State, title: Text };
+    try demonstrate(Mixed,
+        \\{"revision":2,"active":false,"status":null,"title":"done"}
+    , 1, "done");
+    try demonstrate(Mixed,
+        \\{"active":true,"st\u0061tus":"done","title":"open","revision":2}
+    , 2, "open");
+    try demonstrate(struct { status: ?State, labels: []const Text },
+        \\{"status":"done","labels":["A","B"]}
+    , 0, "AB");
+    try demonstrate(struct { states: []const State, names: []const Text, other: []const Text, ok: bool },
+        \\{"names":["A","B"],"states":["open","done"],"ok":true,"other":["C"]}
+    , 3, "ABC");
+    try demonstrate(struct { n: u32, ok: bool },
+        \\{"n":3,"ok":false}
+    , 0, "");
 }
