@@ -20,7 +20,18 @@ pub fn build(b: *std.Build) void {
     b.step("fuzz", "Run extended typed answers and mutations").dependOn(&b.addRunArtifact(fuzz).step);
     const check = b.step("check", "Run offline tests in Debug and ReleaseSafe");
     const proofs = b.step("proofs", "Run private reader component tests in Debug and ReleaseSafe");
+    const experiments = b.step("experiments", "Test the standalone alignment bucket experiment");
     for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
+        const memory = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("experiments/alignment-buckets/tests.zig"),
+            .target = target,
+            .optimize = mode,
+        }) });
+        const run_memory = b.addRunArtifact(memory);
+        experiments.dependOn(&run_memory.step);
+        check.dependOn(&run_memory.step);
+        if (mode == .debug) b.default_step.dependOn(&run_memory.step);
+
         inline for (.{
             .{ "tests.zig", "agent_harness", harness },
             .{ "src/unit.zig", "internal", internal },
