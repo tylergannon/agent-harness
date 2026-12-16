@@ -6,7 +6,7 @@ conversions. The test supplies zero result space. The scalar scanners
 receive a failing allocator. There is no sizing walk, plan or result
 allocation. The field loop still checks duplicates and presence.
 Moving the same tag last takes one local probe in this implementation.
-A unique field could avoid that probe for this declaration.
+Only the decoded discriminator selects the arm, even for distinct payload keys.
 
 128 seeded documents cover both tag positions for both strategies. The
 dynamic control takes a caller-supplied typed row buffer and fails on a

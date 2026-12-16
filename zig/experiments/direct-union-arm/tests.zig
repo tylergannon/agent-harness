@@ -17,6 +17,7 @@ const Trace = struct {
 };
 
 fn string(s: *Scanner, dest: []u8) !Text {
+    if (try s.peekNextTokenType() != .string) return error.ExpectedString;
     var w = std.Io.Writer.fixed(dest);
     while (true) switch (try s.next()) {
         .partial_string => |b| try w.writeAll(b),
@@ -54,6 +55,10 @@ const Cursor = struct {
     fn scalar(c: *Cursor, comptime T: type, tr: *Trace) !T {
         var s = Scanner.initCompleteInput(t.failing_allocator, c.input[c.at..]);
         defer s.deinit();
+        const kind = try s.peekNextTokenType();
+        if (T == bool) {
+            if (kind != .true and kind != .false) return error.Type;
+        } else if (kind != .number) return error.Type;
         const token = try s.next();
         c.at += s.cursor;
         tr.scalars += 1;
@@ -73,8 +78,7 @@ const Cursor = struct {
     }
 };
 
-// The late path is deliberately conservative. A distinct payload key
-// could also narrow this particular union.
+// Only the decoded tag selects the arm, regardless of member order.
 fn lateTag(input: Text, dest: []u8) !Text {
     var s = Scanner.initCompleteInput(t.allocator, input);
     defer s.deinit();
@@ -217,5 +221,18 @@ test "a selected arm still checks the entire object" {
     tr = .{};
     try t.expectError(error.DestinationFull, decode(Response,
         \\{"type":"results","items":[1]}
+    , &.{}, &tr));
+}
+
+test "direct scalar checks reject the wrong token without allocating" {
+    var tr: Trace = .{};
+    try t.expectError(error.Type, decode(Response,
+        \\{"type":"stop","x":{},"y":1,"visible":false}
+    , &.{}, &tr));
+    try t.expectEqual(1, tr.selections);
+    try t.expectEqual(0, tr.probes);
+    try t.expectEqual(0, tr.scalars);
+    try t.expectError(error.ExpectedString, decode(Response,
+        \\{"type":[]}
     , &.{}, &tr));
 }
