@@ -49,7 +49,7 @@ Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/b
 - [ ] **Share a child codec.** Use the [two parents and one Person example](#codec-and-workspace-api-experiment) to settle where the width belongs and how child calls advance the same workspace.
 - [ ] **Grow with unfinished entries.** Use a real [`std.ArrayList(Cell)`](#preserve-both-ends-of-the-arraylist). Force relocation with two entries pending, patch both correctly, then exercise allocation failure. The same short fixed buffer must return an error.
 - [ ] **Reserve arrays from local lengths.** Feed the [team example](#do-we-need-aggregate-totals) hand-written counts. Reserve Alice and Bob together, then their scores. Change Bob’s count and show that Alice’s addresses stay fixed without knowing the total. Check the final byte count against a hand calculation, including padding.
-- [ ] **Handle a recursive type.** Generate one description for [Node](#boundary-for-recursive-values), walk a small finite tree and stop cleanly at the chosen depth limit.
+- [x] **[Handle a recursive type](../experiments/recursive-generation/README.md)** (`f8953b2`). Reuse the description of `Node`, reserve siblings together and [bound active descent](#boundary-for-recursive-values). The same typed visits work with ordinary calls or explicit frames.
 
 ### Decisions the reader makes
 
@@ -287,9 +287,9 @@ Inspect the generated code for the small example with normal inlining. Choose th
 
 ### Build descriptions once
 
-Analyze the reachable graph from T. Use Zig type identity plus the effective rules that change interpretation as the description key. Put a field’s presence override and contextual description on its incoming edge. Two fields may share a child reader while one requires a key and the other allows absence. Neither the ancestry nor the current list index belongs in the specialization key.
+Start with T and describe each child by Zig type and the effective rules that change its interpretation. Keep a field’s presence override and contextual description on the field. Two fields may share a child reader while one requires a key and the other allows absence. Neither the ancestry nor the current list index belongs in the specialization key.
 
-1. Track active and completed descriptions. Represent a supported recursive edge through slice elements once and refer back to its existing description. Use that edge to rule out the acyclic reference for the affected shape. Validate supported layouts, field and variant names, wire metadata and discriminator collisions while the declaration path is available.
+1. When a slice leads back to a type currently being described, [reuse that description and stop expanding it](../experiments/recursive-generation/storage.zig#L17). Use bounded traversal for the recursive shape. A [second field of an already completed type](../experiments/recursive-generation/tests.zig#L152) can reuse it without making the parent recursive. Validate supported layouts, names, wire metadata and discriminator collisions while the declaration path is available.
 2. Record kind, accepted opening tokens, native size and alignment, element or child identities, fixed lengths, declaration order for encoding, field names and their byte lengths for [key recognition](#field-selection), required masks, tag spelling and the local map between variants and small ordinals. Distinguish a nullable value from an omittable edge.
 3. Summarize maximum structural depth where the declaration proves it, whether a destination can be completed directly, possible retained text, reachable native element classes and which scheduled events can occur. Apply the general decoder’s traversal limits to recursive values. Derive recording bounds independently of final byte requirements. A fixed native footprint alone cannot establish an empty schedule.
 4. For grouped storage only, build root-specific class indices and alignment order. Pass indices or maps to shared routines when embedding a child changes its class numbers. A root selecting a dynamic arm early must use the same mapping for sizing and filling, even if another arm would have required greater alignment.
@@ -701,9 +701,31 @@ In the acyclic family an E containing another variable list of E would create a 
 
 ### Boundary for recursive values
 
-The first usable codec decodes finite values of recursive declarations through the [bounded general-purpose strategy](#bounded-general-purpose-decoder). The combined report proof exercises an acyclic declaration. Recursive coverage is verified separately through the same generated API.
+**Use the ordinary array layout for finite recursive trees.** Record each list’s immediate count during measurement. On replay, [claim the entire run](../experiments/recursive-generation/reader.zig#L178) before visiting its first child. This keeps siblings adjacent even when their children use the same storage pool. Recounting the remaining subtree at every level can make a chain quadratic.
 
-For `Node { children: []const Node }`, represent the recursive edge once. If the root has children A and B and A has child C, claim A and B together before descending to C. An append-as-you-go traversal could lay them out as A,C,B and make the root slice wrong. A saved immediate count or a bounded pre-count can permit the full claim. Counting the whole remaining subtree again at every depth can become quadratic on a chain. A general reader must bound frames, depth, repeated work and allocation arithmetic, specify resource outcomes and test finite chains and wide sibling sets. Define how encoding terminates on recursive values and how schema emission represents recursive declarations. The supported result here is a finite tree of values. Cyclic output identity and arbitrary pointer graphs are outside that scope.
+In the [four-node test](../experiments/recursive-generation/tests.zig#L27), R has children A and B, and A has child C. Measurement visits R, A, C, B and records `[2, 1, 0, 0]`. R returns by value. The first count reserves A and B at offsets 0 and 32, so C starts at 64. The [alignment bucket layout](../experiments/recursive-generation/storage.zig#L95) places the four name bytes `RACB` at 96 for one 100-byte request on Bob. This experiment measures text first and writes it during construction. The sibling reservation rule also applies to the text-first layout in this section.
+
+**Bound simultaneous descent.** Start with ordinary typed calls and check the depth limit before entering each object or array on both visits. Returning from a child releases its frame. The [4,096 leaf siblings](../experiments/recursive-generation/tests.zig#L230) needed only four open containers, but their 4,097 list counts remained live for replay. Budget those facts separately. Use [explicit frames](../experiments/recursive-generation/reader.zig#L190) when the caller needs a known byte budget for suspended visits. Both approaches share the same field and element handling.
+
+The [chain test](../experiments/recursive-generation/tests.zig#L190) checks `DepthLimit` with both approaches and `FramesFull` when the explicit slice is one frame short. Its ceilings of 64 and 4,096 open containers are experimental. Choose a call depth that fits the target’s stack budget. The [compiled stack measurements](../experiments/recursive-generation/README.md#compiled-stack-cost) depend on the declaration and build.
+
+Account for the scanner’s nesting separately. At a typed depth limit of one, the experiment’s [string reader](../experiments/recursive-generation/reader.zig#L120) rejects `{"type":[]}` after the scanner consumes `[`. Scanner depth briefly reaches two without a second typed descent. For a strict scanner bound, [peek at the token kind](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L1092-L1103) before [consuming an opening](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L309-L338), including where a scalar is expected.
+
+**Scope of the proof.** The [2,048 seeded documents](../experiments/recursive-generation/tests.zig#L129) exercise fixed and expandable workspaces, including direct and mutual recursion. A [late numeric failure](../experiments/recursive-generation/tests.zig#L314) preserves the original offset, path and earlier answer.
+
+The [expression chain](../experiments/recursive-generation/tests.zig#L190) adds nine scanner tokens per nested call per pass, even with every tag last. The experiment [assumes distinct payload keys](../experiments/recursive-generation/storage.zig#L37), infers a choice from a key and checks the eventual tag. That shortcut limits what the test proves about repeated source work. In the codec, [only the tag selects the arm](#7-union-selection). Bound any repeated lookahead separately.
+
+The first usable codec still needs [general-purpose coverage](#when-a-conclusion-is-justified) through the public entry point, a termination rule for encoding finite trees and a schema representation for recursive declarations. Cyclic object identity and arbitrary pointer graphs remain outside the contract.
+
+Run the 12 standalone tests in each mode from the repository root on Bob with Zig 0.17.1.
+
+```sh
+cd zig
+for mode in Debug ReleaseSafe; do
+    zig test -O "$mode" --dep fixtures -Mroot=experiments/recursive-generation/tests.zig \
+        -Mfixtures=experiments/fixtures/root.zig || exit 1
+done
+```
 
 ## 10. Construction
 
@@ -837,7 +859,7 @@ Keep separate accounts for permanent text, native rows and padding, the occupied
 | One string and a list of floats | One pair and one count even if the list has a million elements. The rows still consume native storage. |
 | Variable list of named employees | One outer count and a pair per name. The recording grows with actual occurrences. No compile-time rejection of explicit recording follows. |
 | Repeated children with zero final facts | Reuse each child’s temporary state. An unbounded repetition can have bounded peak if children retain nothing. |
-| Recursive values | The type description is finite. Active depth depends on the value and is checked by the bounded general-purpose traversal. |
+| Recursive values | [Active depth](#boundary-for-recursive-values) bounds live traversal frames. A shallow tree can still require arbitrarily many recorded counts as its width grows. |
 
 ### Compose peak and final size
 
@@ -1184,6 +1206,8 @@ For historical examples, see the [declaration checks](../src/facts.zig#L86), [en
 The following sources in the Agent Harness token cache illustrate individual mechanisms. The [reader experiments](#decisions-the-reader-makes) supply the evidence for the Zig decisions.
 
 - Zig `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`, [lib/std/json/static.zig, lines 335–372](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335-L372), pairs names and field types in an inline loop and tracks seen fields. This supplies the [full-lookup baseline](#which-keys-must-capture-recognize).
+- The same revision’s [lib/std/json/static.zig, lines 466–490](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L466-L490) grows a list while calling the typed child parser. The [recursive reader](#boundary-for-recursive-values) uses the saved count to reserve the whole list before descent.
+- The same revision’s [lib/std/json/dynamic.zig, lines 76–123](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/dynamic.zig#L76-L123) keeps unfinished containers on an explicit stack. The experiment stores a continuation and destination for each open container and returns the application’s ordinary Zig value.
 - The same revision’s [lib/std/process/Args.zig, lines 479–506](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/process/Args.zig#L479-L506) binds slices by walking lengths. [Direct delivery](#two-ways-to-finish-in-one-pass) eliminates its staging copy.
 - The same revision’s [lib/std/multi_array_list.zig, lines 181–205](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/multi_array_list.zig#L181) orders native fields by alignment. Here the class layout must additionally account for an arbitrary starting address and preceding text.
 - json.zig `443bd1c303d75700f769084d82de42628db3b7eb`, [src/decode.zig, lines 1097–1140](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1097-L1140), requires a first tag and continues into the selected record. [Lines 1152–1184](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1152-L1184) illustrate tracking seen fields. Our [late-tag paths](#7-union-selection) also accept other legal orders.
