@@ -2,7 +2,7 @@
 
 **Proposed architecture for the Sprint 0017 restart** · 15 December 2026 · Zig 0.17.1 on Bob
 
-The [five reader decisions](#decisions-the-reader-makes) have executable answers as of 16 December 2026. [Selection and composition](#compose-strategies-within-one-answer) work together in a small report. The [full report with both layouts](#13-worked-report) remains a separate acceptance test.
+The [five reader decisions](#decisions-the-reader-makes) and [workspace sizing rules](#11-space-bounds) have executable answers as of 16 December 2026. [Selection and composition](#compose-strategies-within-one-answer) work together in a small report. The [full report with both layouts](#13-worked-report) remains a separate acceptance test.
 
 ## Project aims
 
@@ -45,7 +45,7 @@ Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/b
 
 ### Storage and generated code
 
-- [ ] **Size the metadata array.** Derive [the cell count and one integer width](#pre-assembly-metadata-sizing-spike) from a few declarations and bounds. Show the actual array, including the zero-storage case.
+- [x] **[Size the metadata array](../experiments/metadata-sizing/README.md)** (`3a38b1c`). Count retained facts and choose their width independently. The [codec storage contracts](../experiments/codec-storage-contracts/README.md) (`b995022`) generate the whole workspace, including zero-cell cases, and enforce byte budgets at compile time. [Decisions and run commands](#11-space-bounds).
 - [x] **[Share a child codec](../experiments/child-codec-sharing/README.md)** (`4daff02`, `fd1b6a1`). Put the cell width on the workspace. Pass its concrete pointer through `anytype` and give each child the same view type across parents. [Decision and run commands](#static-dispatch-for-child-codecs).
 - [x] **[Grow with unfinished entries](../experiments/workspace-mechanics/README.md)** (`292c643`, `4dae567`). Keep a local index across child calls. [Two open counts](../experiments/child-codec-sharing/tests.zig#L222) survive relocation. [Three open positions](../experiments/workspace-mechanics/tests.zig#L134) survive repeated growth. Allocation failure and fixed exhaustion stop at the same operation. [Run the proofs](#workspace-tests).
 - [ ] **Reserve arrays from local lengths.** Feed the [team example](#do-we-need-aggregate-totals) hand-written counts. Reserve Alice and Bob together, then their scores. Change Bob’s count and show that Alice’s addresses stay fixed without knowing the total. Check the final byte count against a hand calculation, including padding.
@@ -101,7 +101,7 @@ The remaining checks track the combined reference and the contracts it shares wi
 - [ ] [9. Native layout](#9-native-layout) — Align rows after text and reserve sibling runs before descent.
 - [ ] [Do we need aggregate totals?](#do-we-need-aggregate-totals) — Construct the same reports without totals and with grouped storage. Establish what each layout costs and when it fits.
 - [ ] [10. Construction](#10-construction) — Finish deferred checks and reconcile every cursor before commit.
-- [ ] [11. Space bounds](#11-space-bounds) — Compute peak usage and specify one integer type for the entire metadata array.
+- [ ] [11. Space bounds](#11-space-bounds) — Verify the [tested storage contracts](#codec-storage-contracts) against the combined reader’s actual length pairs, ordinals, counts, lookahead and auxiliary storage.
 - [ ] [12. Capacity and recovery](#12-capacity-and-recovery) — Carry the [tested growth and failure behavior](#workspace-tests) into the combined reader. Check cursor continuity, diagnostics and earlier answers.
 - [ ] [13. Worked report](#13-worked-report) — Demonstrate the full path on both late meanings and field orders.
 - [ ] [14. Proof and adoption](#14-proof-and-adoption) — Verify physical operations before evaluating performance.
@@ -170,8 +170,8 @@ The combined walk, implicit context, ordered facts and one integer type for the 
 
 **Make the selection decision explicit before writing a specialized loop.** A shape is the set of properties that matter to a decoding decision. Unrelated declarations can share a strategy. The same declaration can warrant different handling as a root and as an element whose final address depends on its enclosing list.
 
-1. **Analyze the declaration.** [Build descriptions once](#build-descriptions-once). Record which facts are proved by the type or enforced rules, which are predictions and which require input. Include what the parent can supply, such as a stable destination or a later construction visit.
-2. **Identify eligible algorithms.** Check each candidate’s preconditions for the root and its children. For each conditional shortcut, identify the earliest safe test and the correct continuation for every legal outcome. A hint about typical length can guide a reservation. Only an enforced bound can prove a fixed table sufficient.
+1. **Analyze the declaration.** [Build descriptions once](#build-descriptions-once). Distinguish facts proved by the type or enforced rules from facts that require input. Include what the parent can supply, such as a stable destination or a later construction visit.
+2. **Identify eligible algorithms.** Check each candidate’s preconditions for the root and its children. For each conditional shortcut, identify the earliest safe test and the correct continuation for every legal outcome. Require a declared length or enforced maximum for a fixed table.
 3. **Select and compose.** Use [evidence for this class](#decide-by-shape) to choose among eligible methods. Use the bounded general-purpose decoder wherever a specialization’s preconditions are unproved or the simpler traversal is the better choice. Check the cost of the whole combination, including the work a parent must repeat. Share generated routines for equivalent requirements.
 4. **Generate and verify.** Assign every required check to the visit that uses its result. Emit those operations and any necessary input tests. Derive scratch bounds from the resulting schedule. In tests expose the selected method, the reason for it and the operations actually executed. Check that unrelated declarations incur no extra searches or storage for an exception they cannot encounter.
 
@@ -197,7 +197,7 @@ These candidates can overlap. Choose by the requirements of the declaration and 
 
 ### Two ways to finish in one pass
 
-**String collection.** Write each string directly to stable storage and keep one decoded length. At the closing bracket, [walk those lengths](../experiments/single-pass-strings/tests.zig#L21) to fill inline descriptors or a newly reserved run of descriptors. Binding never reads the source, so it needs no quoted extents. On Bob the [length table](../experiments/single-pass-strings/tests.zig#L41) occupies 32 bytes for an exact count or enforced maximum of four. The [32-string array](../experiments/single-pass-strings/tests.zig#L177) uses 256 bytes. The example’s 32-entry stack budget is illustrative. With only a hint of four, the [growable table](../experiments/single-pass-strings/tests.zig#L185) accepts a fifth item. A parent that must replay the field still needs a way to skip it.
+**String collection.** Write each string directly to stable storage and keep one decoded length. At the closing bracket, [walk those lengths](../experiments/single-pass-strings/tests.zig#L21) to fill inline descriptors or a newly reserved run of descriptors. Binding never reads the source, so it needs no quoted extents. On Bob the [length table](../experiments/single-pass-strings/tests.zig#L41) occupies 32 bytes for an exact count or enforced maximum of four. The [32-string array](../experiments/single-pass-strings/tests.zig#L177) uses 256 bytes. The example’s 32-entry stack budget is illustrative. The [growable table](../experiments/single-pass-strings/tests.zig#L185) accepts a fifth item after starting with room for four. Initial capacity places no restriction on input. A parent that must replay the field still needs a way to skip it.
 
 **Fixed alternative.** A first tag selecting `stop` lets the [generated member loop](../experiments/direct-union-arm/tests.zig#L102) finish a `Point` with one selection and three scalar conversions. The [test](../experiments/direct-union-arm/tests.zig#L172) uses zero result capacity and a failing allocator for scalar scanning. Moving the same tag last costs one local search in this reader. The list alternative uses a caller-supplied row buffer. Only the direct first-tag path carries the allocation-free guarantee.
 
@@ -229,7 +229,7 @@ Generate descriptions by type and effective rules from the outset. Keep per-path
 
 ### One declaration and three products
 
-Zig evaluates the declaration and its effective wire rules at compile time. A generated namespace provides schema emission, decoding and encoding. **Keep the namespace `Codec(T)`.** The concrete workspace type selects the unsigned cell width and backing policy. These illustrative calls use the [experiment’s workspace types](../experiments/child-codec-sharing/workspace.zig#L7) with local indices (`.frame`). The public names remain open.
+Zig evaluates the declaration and its effective wire rules at compile time. A generated namespace provides schema emission, decoding and encoding. **Keep the namespace `Codec(T)`.** The concrete workspace type selects the unsigned cell width and backing policy. Both examples below show the metadata component of a [complete workspace](#codec-storage-contracts). The fixed example assumes a proven bound. These illustrative calls use the [experiment’s workspace types](../experiments/child-codec-sharing/workspace.zig#L7) with local indices (`.frame`). The public names remain open.
 
 ```zig
 const Cell = u16;
@@ -256,17 +256,9 @@ const answer = try C.decode(&results, &work, input, &diagnostic);
 
 Both explicit calls use the same grammar, fact schedule and text-first layout. The allocator in the second example serves workspace growth only.
 
-**Required behavior for small calls.** For a type whose metadata fits a proven small bound, an ordinary call to the generated codec takes the result region, input and optional diagnostic. The codec supplies the fixed workspace for the same reader. A zero bound needs no metadata array. A variable-length list of numbers needs one count cell regardless of how many result bytes its elements occupy. The local index belongs to the traversal frame.
+**Required behavior for small calls.** When the [entire generated workspace](#codec-storage-contracts) fits the small-call budget, the final codec supplies it automatically. The caller passes the result region, input and optional diagnostic. A zero-cell recording still requires any scanner, name and layout storage used by the selected operations. A large proven workspace can live in caller-supplied memory. If a bound is unavailable, require expandable scratch unless the author requires a fixed bound, in which case compilation fails.
 
-The initial combined reader may require explicit workspace for all calls. Automatic scratch is part of the final design. The public symbol name and the maximum size for a generated stack buffer remain open.
-
-For automatic scratch, the generated codec uses both results of the [compile-time sizing analysis](#pre-assembly-metadata-sizing-spike) directly in the array declaration. For example, if the analysis yields 200 cells of type `u16`, the reader uses a `[200]u16` array occupying 400 bytes.
-
-```zig
-var metadata: [analysis.peak_cells]analysis.Cell = undefined;
-```
-
-Code inspection is sufficient to verify that the reader uses this array as its fixed workspace. If useful for tests, the generated `Codec` can expose the cell count and type as compile-time constants.
+The initial combined reader may require explicit workspace for all calls. The public names and threshold for automatic stack placement remain open. The [working example](../experiments/codec-storage-contracts/workspace.zig#L89) instantiates the proved count N and unsigned type Cell as the array `[N]Cell`. For example, `[200]u16` accounts for 400 bytes of the workspace.
 
 ### Static dispatch for child codecs
 
@@ -306,13 +298,13 @@ python3 inspect_calls.py
 
 ### Build descriptions once
 
-Start with T and describe each child by Zig type and the effective rules that change its interpretation. Keep a field’s presence override and contextual description on the field. Two fields may share a child reader while one requires a key and the other allows absence. Neither the ancestry nor the current list index belongs in the specialization key.
+Each `Codec(T)` describes its own declaration once per effective interpretation. For [sizing](#codec-storage-contracts), read only the figures published by immediate children. Never traverse a child’s fields again to reconstruct its costs, enumerate possible answers or build a separate map of the hierarchy. Keep a field’s presence override and contextual description on the field. Two fields may share a child reader while one requires a key and the other allows absence. Neither the ancestry nor the current list index belongs in the specialization key.
 
 1. When a slice leads back to a type currently being described, [reuse that description and stop expanding it](../experiments/recursive-generation/storage.zig#L17). Use bounded traversal for the recursive shape. A [second field of an already completed type](../experiments/recursive-generation/tests.zig#L152) can reuse it without making the parent recursive. Validate supported layouts, names, wire metadata and discriminator collisions while the declaration path is available.
 2. Record kind, accepted opening tokens, native size and alignment, element or child identities, fixed lengths, declaration order for encoding, field names and their byte lengths for [key recognition](#field-selection), required masks, tag spelling and the local map between variants and small ordinals. Distinguish a nullable value from an omittable edge.
 3. Summarize maximum structural depth where the declaration proves it, whether a destination can be completed directly, possible retained text, reachable native element classes and which scheduled events can occur. Apply the general decoder’s traversal limits to recursive values. Derive recording bounds independently of final byte requirements. A fixed native footprint alone cannot establish an empty schedule.
 4. For grouped storage only, build root-specific class indices and alignment order. Pass indices or maps to shared routines when embedding a child changes its class numbers. A root selecting a dynamic arm early must use the same mapping for sizing and filling, even if another arm would have required greater alignment.
-5. Limit specialization by graph size and generated code cost. If a complete workspace bound is unknown, keep the chosen policy and check space at each operation. A declaration outside the supported language gets a compile-time error with the relevant path. These are different outcomes.
+5. Keep specialization proportional to distinct declarations and operations. If the local calculation cannot establish a complete bound, propagate that result and apply the [workspace policy](#codec-storage-contracts) before decoding. A declaration outside the supported language gets a compile-time error with the relevant path. These are different outcomes.
 
 A chain of ten binary keep/flip decisions has 1,024 potential paths. A particular answer traverses one path per occurrence. Its terminal list can contribute to a u32 class or an f64 class. The input will expose the path again. Reserving 1,024 possible destinations or generating a body for every ancestry wastes work. One parity bit can identify a terminal class in that example, yet still cannot reconstruct all intervening native union tags. The distinction is between knowing **where bytes can go** and knowing **which actual value to return**.
 
@@ -345,7 +337,7 @@ A typed visit consumes exactly one value, including its own delimiters. Its call
 
 One compile-time action parameter or small set of generated handlers can implement capture and construction with checks assigned to each, including direct placement where the schedule permits it. Structural skip has a narrower contract. Keep common grammar, Unicode, numeric and error logic shared. Specialize the operations that change, for instance the body of a tight typed list loop. Avoid a virtual dispatch for every character, and avoid generating the Cartesian product of all storage and experiment options for every T.
 
-Give graph analysis, typed visits, validated text, temporary facts and native layout distinct responsibilities. One coordinator owns the call. Only the workspace operations need to know how the backing bytes are supplied. The generated reader checks every fallible reservation, even on shapes with no finite schema-only bound.
+Give declaration validation, typed visits, validated text, temporary facts and native layout distinct responsibilities. One coordinator owns the call. Only the workspace operations need to know how the backing bytes are supplied. The generated reader checks every fallible reservation, even on shapes with no finite schema-only bound.
 
 ## 3. Ownership
 
@@ -721,7 +713,7 @@ In the acyclic family an E containing another variable list of E would create a 
 
 In the [four-node test](../experiments/recursive-generation/tests.zig#L27), R has children A and B, and A has child C. Measurement visits R, A, C, B and records `[2, 1, 0, 0]`. R returns by value. The first count reserves A and B at offsets 0 and 32, so C starts at 64. The [alignment bucket layout](../experiments/recursive-generation/storage.zig#L95) places the four name bytes `RACB` at 96 for one 100-byte request on Bob. This experiment measures text first and writes it during construction. The sibling reservation rule also applies to the text-first layout in this section.
 
-**Bound simultaneous descent.** Start with ordinary typed calls and check the depth limit before entering each object or array on both visits. Returning from a child releases its frame. The [4,096 leaf siblings](../experiments/recursive-generation/tests.zig#L230) needed only four open containers, but their 4,097 list counts remained live for replay. Budget those facts separately. Use [explicit frames](../experiments/recursive-generation/reader.zig#L190) when the caller needs a known byte budget for suspended visits. Both approaches share the same field and element handling.
+**Bound simultaneous descent.** Start with ordinary typed calls and check the depth limit before entering each object or array on both visits. Returning from a child releases its frame. The [4,096 leaf siblings](../experiments/recursive-generation/tests.zig#L230) needed only four open containers, but their 4,097 list counts remained live for replay. Budget those facts separately. The [explicit frames](../experiments/recursive-generation/reader.zig#L190) demonstrate a separately budgeted alternative if a future requirement justifies the extra machinery. A [bounded scratch claim](#codec-storage-contracts) leaves the machine stack subject to the depth policy.
 
 The [chain test](../experiments/recursive-generation/tests.zig#L190) checks `DepthLimit` with both approaches and `FramesFull` when the explicit slice is one frame short. Its ceilings of 64 and 4,096 open containers are experimental. Choose a call depth that fits the target’s stack budget. The [compiled stack measurements](../experiments/recursive-generation/README.md#compiled-stack-cost) depend on the declaration and build.
 
@@ -859,32 +851,64 @@ This argument relies on an immutable source, deterministic event rules, a correc
 
 ## 11. Space bounds
 
-**Historical mini proofs.** [Bound composition](../tests/proofs/bounds.zig#L14) accounts for final and live bytes separately. [Fixed-buffer sizing](../tests/proofs/bounds.zig#L103) tries offset widths against the resulting peak. [Bounded versus unbounded shapes](../tests/proofs/bounds.zig#L114), [middle resolution and overflow](../tests/proofs/bounds.zig#L130) and [inclusive width boundaries](../tests/proofs/bounds.zig#L140) test the arithmetic. [A 32,768-element list](../tests/proofs/contracts.zig#L201) crosses the u16 input boundary and uses a four-byte count plus one pending byte. Its native result is much larger.
+**Size the operations the selected reader performs.** The [two-pass reader](../experiments/codec-storage-contracts/codec.zig#L108) measures text, then writes it during construction. It records one count per variable list and one ordinal per tagged union. The [combined reference](#what-counts-as-the-reference) also records two lengths per retained string. Even for the same type, [finishing a header early](../experiments/mixed-strategies/tests.zig#L260) adds a source extent. Each implementation owns those costs. When the input can select different continuations, cover the most demanding legal one for each resource.
+
+### Codec storage contracts
+
+[Generate the summary alongside the visitor](../experiments/codec-storage-contracts/codec.zig#L54). At `comptime`, combine the codec’s own operations with the summaries of its immediate children. Keep a field’s item limit on that field. Two parents can use the same child under different repetition limits. In the [keep/flip test](../experiments/codec-storage-contracts/tests.zig#L71), both parents reference the same child codec and storage declaration. Ten and 32 levels compile under Zig’s default evaluation quota. The ten-level reader records exactly ten choices and one list count. It never needs 1,024 path descriptions.
+
+**Decline a difficult sizing question.** Treat variable lists, strings and recursive repetitions as unrestricted unless an enforced rule supplies the relevant bound. Use no workload frequencies, generator settings, minimum serialized sizes or inferred cardinalities from document byte budgets. Keep each figure that can be established locally. An unknown or unrepresentable maximum requires expandable storage for that resource. A valid type remains decodable under that policy.
+
+The [author’s declarations](../experiments/codec-storage-contracts/tests.zig#L8) have three distinct effects. The spellings below are those of the experiment.
+
+| Declaration in `json_schema` | Effect |
+|---|---|
+| `.fields = .{ .groups = .{ .max_items = 2 } }` | Changes the wire contract. Reject the third group before descending into it. |
+| `.scratch = .bounded` | Require a finite bound for all explicitly managed scratch. Fail at codec construction if any required component lacks a proof. |
+| `.scratch = .{ .max_bytes = 1024 }` | Additionally require the whole fixed workspace to fit the byte budget, including alignment padding. |
+| `.scratch = .expandable` | Decline fixed sizing here. Use checked growth and propagate the requirement to parents that use this storage. |
+
+With no scratch declaration, choose fixed storage where proved and expandable storage elsewhere. A scratch assertion never restricts legal input. The [compiler checks](../experiments/codec-storage-contracts/claims.zig#L15) accept a single-list workspace of 240 bytes on Bob, reject 239 bytes and identify `Report.groups` when removing its limit makes a bounded claim impossible. Validate wire rules independently of sizing. Even [a list limited to zero](../experiments/codec-storage-contracts/claims.zig#L48) must expose an unsupported presence rule on its element.
+
+A [direct self-slice](../experiments/codec-storage-contracts/codec.zig#L84) can decline sizing immediately. For indirect recursion, select expandable storage before requesting a circular summary. The [Expression wrapper](../experiments/codec-storage-contracts/tests.zig#L36) makes that choice explicitly. An unmarked indirect cycle can still produce a Zig dependency error in this experiment. Avoid solving cycles to obtain a smaller buffer. The [runtime depth limit](#boundary-for-recursive-values) remains independent of this choice.
 
 ### Account for separate resources
 
-A useful generated description reports whether a **complete** recording is bounded, its conservative peak in bytes if known, the maximum number of simultaneously unresolved locations if known and the cell type and stride used in the estimate. Expose these as compile-time information or diagnostic output before committing to public constant names. “Unbounded” here means there is no finite schema-only bound independent of document size. A particular finite input still has a finite schedule.
-
-Keep separate accounts for permanent text, native rows and padding, the occupied workspace, backing capacity, transient allocations and mandatory parsing state. Frame locals, seen masks, layout cursors, root values, skip stacks, diagnostics and initialization stores do not vanish when a type needs zero workspace bytes. A 2 KiB workspace budget is not a 2 KiB bound on the decoder stack.
-
-| Shape | What the generator can conclude |
+| Resource | How to budget it |
 |---|---|
-| Fixed numeric record | Direct completion, no scheduled facts or dynamic result. |
-| Two strings | Exactly two pairs in the recording reference, possibly direct completion with stable space. No finite schema-only text byte maximum follows. |
-| One string and a list of floats | One pair and one count even if the list has a million elements. The rows still consume native storage. |
-| Variable list of named employees | One outer count and a pair per name. The recording grows with actual occurrences. No compile-time rejection of explicit recording follows. |
-| Repeated children with zero final facts | Reuse each child’s temporary state. An unbounded repetition can have bounded peak if children retain nothing. |
-| Recursive values | [Active depth](#boundary-for-recursive-values) bounds live traversal frames. A shallow tree can still require arbitrarily many recorded counts as its width grows. |
+| Ordered metadata | Add the cells retained for replay. Choose one width for the root. |
+| Reusable decoding buffers | Take the maximum across operations that finish before the next borrow. Add any storage that must remain live concurrently. |
+| Active traversal | Keep local indices, seen masks and control state across child calls. Bound simultaneous descent. Siblings and successive passes reuse stack space. |
+| Permanent result | Account for native rows, padding and text separately. The [alignment buckets](../experiments/alignment-buckets/README.md) use measured totals for one exact backing allocation. |
+
+Expose the [known figures](../experiments/codec-storage-contracts/workspace.zig#L28) at compile time so callers can choose storage. Report the cell count bound, cell type and stride, name buffer bound, and workspace size and alignment. Mark expandable components explicitly. A list of numbers and a list of names each need one count in the two-pass experiment. In the combined reference each name also leaves a length pair, so an unrestricted list of names needs expandable metadata.
+
+**Share one name buffer per decode.** Size it for the longest decoded key, tag or enum spelling needed by any participating operation. [Match the name](../experiments/codec-storage-contracts/codec.zig#L255), retain only its index and release the bytes before reading another name or calling a child. If the bound is unknown, grow the buffer before lending it. A saved key needed after descent would require separate storage. The [escaped-name test](../experiments/codec-storage-contracts/tests.zig#L150) overwrites released bytes and rejects overlapping borrows.
+
+Charge scanner state and backing, allocation counters, layout cursors, handles and padding to the workspace. For fixed storage, check `@sizeOf(Workspace)`. For expandable storage, also report backing capacity and transient allocations during growth. Account separately for the input, result, caller’s diagnostic storage, test instrumentation, allocator overhead and native stack. A depth limit does not specify the compiled frame size.
+
+[Measured on Bob](../experiments/codec-storage-contracts/tests.zig#L333) with Zig 0.17.1, all these workspaces have eight-byte alignment. The totals include the test observer pointer.
+
+| Two-pass fixture | Fact array | Shared name buffer | Whole fixed workspace |
+|---|---:|---:|---:|
+| Person | 0 B | 10 B | 216 B |
+| Decision with a two-way union | 1 B | 8 B | 216 B |
+| Two groups, up to 255 scores each | 3 B | 6 B | 264 B |
+| Unrestricted list of enums with a 512-byte spelling | 8 B | 512 B | 752 B |
+
+The [million-element test](../experiments/codec-storage-contracts/tests.zig#L105) reused one buffer address for two million name reads across the two passes with a failing scratch allocator. Conversely, [4,096 groups with empty scores](../experiments/codec-storage-contracts/tests.zig#L241) needed 4,097 counts. Only the facts grew. The name buffer stayed at six bytes. The same test forced a growth failure, then successfully reused the workspace on the next call.
 
 ### Compose peak and final size
 
 **For the ordered facts in §5, peak occupied cells equal the final count on a successful call.** Each append adds a cell. Filling a placeholder changes a value and leaves the length alone. We can size the array without working out how many parent counts are open at the same time.
 
-Add the facts for fields that can occur together. Multiply repeated child facts by a proven element bound. For a union, include the ordinal when the schedule records it and take the largest permitted payload. A subtree that records nothing needs zero cells. Reordering fields changes the sequence but leaves its length unchanged when the same facts are recorded.
+[Compose the bounds locally](../experiments/codec-storage-contracts/workspace.zig#L38). Add coexisting fields. Take the largest alternative plus any recorded ordinal. Repeat the child’s contribution by the fixed length or enforced maximum. An empty repetition contributes zero. Reordering fields preserves the length when the same facts are recorded.
+
+For a variable list that records one count and whose element can leave at most F cells, the upper bound is `1 + n × F` for a proven maximum of n items. Without a maximum, **zero persistent cells per element still gives one cell for the entire list**. The child may borrow and release scratch on every iteration. Any positive or unknown persistent contribution instead requires expandable facts. A local list count still needs its own range check.
 
 The [two-ended comparison](#worked-nested-lifetime) also stores one index per open slot. With at most M final facts and D open slots, M + D cells suffice there. In the selected design M cells suffice. Budget the active calls or explicit frames separately.
 
-Use checked multiplication by `@sizeOf(Cell)` for bytes. Account separately for unused capacity and any overlap in the lifetimes of old and new allocations. If an optional bound cannot be represented, leave it unknown and retain runtime checks. Return `SizeOverflow` if an actual size calculation cannot be represented.
+Use checked multiplication by `@sizeOf(Cell)` for bytes. Account separately for unused capacity and any overlap in the lifetimes of old and new allocations. If [bound arithmetic overflows](../experiments/codec-storage-contracts/tests.zig#L322), apply the unknown-bound policy. Return `SizeOverflow` if an actual size calculation cannot be represented.
 
 ### Select one integer type before capture
 
@@ -894,28 +918,30 @@ The [bounded example](../experiments/child-codec-sharing/bounds.zig#L38) combine
 
 | Stored value | Evidence for the maximum |
 |---|---|
-| Quoted extent Q | Complete input byte length or an enforced bound on encoded spelling including quotes. |
-| Decoded byte length D | An enforced UTF-8 byte limit or the validated token’s source bound. |
-| List count | Enforced cardinality or a conservative input byte bound since every item consumes input. |
+| Quoted extent Q or a saved source span | Enforced maximum source bytes, including quotes for Q. Otherwise use `usize`. |
+| Decoded byte length D | Enforced UTF-8 byte limit or a bound on that token’s quoted extent. Otherwise use `usize`. |
+| List count | Enforced maximum items on that list. Otherwise use `usize`. |
 | Local union ordinal | Largest dense ordinal, k − 1 for k legal variants. |
 
-Use `@sizeOf(Cell)` to calculate storage in bytes. The integer’s bit width determines which values fit.
+[Choose the unsigned range](../experiments/codec-storage-contracts/workspace.zig#L66) using Zig’s [IntFittingRange](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/math.zig#L799-L821) with at least one bit. The [count tests](../experiments/codec-storage-contracts/tests.zig#L215) select `u8`, `u9`, `u16` and `u17` at 255, 256, 65,535 and 65,536 items. Use `@sizeOf(Cell)` for stride. A bound on groups alone leaves the scores count at `usize` unless scores also have a limit.
 
-Combine evidence from the declaration, enforced input limits and the event schedule. An input of at most 65,535 bytes bounds each Q, D and list count by 65,535. Ordinals still need their own bound. Check each fact before narrowing. In the [width boundary tests](../experiments/workspace-mechanics/tests.zig#L213), a `u8` workspace with local indices can fill slot 256 with a count of 255. A count of 256 returns `SizeOverflow` under either backing policy. Growing the list cannot widen a cell.
+Check wire limits before narrowing. Reject an [excess item](../experiments/codec-storage-contracts/tests.zig#L190) at its opening token with its index in the path. A legal count of 256 in [manually selected byte cells](../experiments/workspace-mechanics/tests.zig#L213) instead returns `SizeOverflow` with the diagnostic untouched. Growing capacity cannot widen a cell.
 
 ### Pre-assembly metadata sizing spike
 
-Demonstrate a Zig `comptime` algorithm that selects both dimensions of the homogeneous metadata array `[N]Cell`. Bound N by counting the recorded facts, including each placeholder once. Choose the unsigned width from the largest value any fact can hold. Report `N × @sizeOf(Cell)` separately as the physical size. Establish the length and width bounds independently so the analysis can report whichever it can prove.
+The [early arithmetic proofs](../tests/proofs/bounds.zig#L14) separated live and final bytes and [tested width boundaries](../tests/proofs/bounds.zig#L140). The [first experiment](../experiments/metadata-sizing/tests.zig#L24) constructs actual arrays, including zero bytes, and [checks reservations independently](../experiments/metadata-sizing/observer.zig). Retain those arithmetic controls. Retire its [minimum wire size calculation](../experiments/metadata-sizing/sizing.zig#L99) and independent walk of descendants. They duplicated wire rules and exhausted the evaluation quota on shared types. The [replacement](../experiments/codec-storage-contracts/README.md) measures and constructs values for [128 seeds on each of 19 fixture shapes](../experiments/codec-storage-contracts/tests.zig#L43). Samples challenge the bounds and never determine them.
 
-Show how the author supplies maxima and hints alongside the type declaration and how each applies at its declaration path. Distinguish array cardinality, quoted string extent in source bytes, and decoded string length in UTF-8 bytes. An enforced maximum can justify a smaller array or narrower cells. Define where the reader checks each enforced maximum and how it reports a violation at the offending input offset and path. Advisory predictions can guide initial reservation while preserving acceptance of legal input when they miss.
+On Bob with Zig 0.17.1, all 15 sizing tests and 13 contract tests passed in both Debug and ReleaseSafe. The [contract script](../experiments/codec-storage-contracts/check.sh) also accepted the exact budget and verified four expected compiler rejections by diagnostic. Reproduce both proofs from the repository root.
 
-An enforced maximum is part of the declared wire contract. Reject an excess item at its opening token with its index in the path. For a string, report the first excess source byte for a quoted extent or the start of the source character or escape that exceeds the decoded limit. Check the declared limit before narrowing the affected fact. A valid input that exceeds a manually selected cell width instead yields `SizeOverflow` with the diagnostic untouched.
+```sh
+cd zig/experiments/metadata-sizing
+for mode in Debug ReleaseSafe; do
+    zig test -O "$mode" --dep fixtures -Mroot=tests.zig -Mfixtures=../fixtures/root.zig || exit 1
+done
+../codec-storage-contracts/check.sh
+```
 
-Compose the bounds from the actual event schedule. If either dimension lacks a finite proof, report that dimension as unknown and retain explicit workspace and checked stores.
-
-For example, a single variable list of `u32` needs one count cell. Its count cannot exceed the input slice’s byte length, so `usize` is sufficient even without a declared item limit. An enforced maximum of 255 would permit `u8`. A prediction of four items supplies no such proof.
-
-Use compile-time assertions and independent schedule fixtures to cover zero cells, arrays of scalars and strings, nested arrays and tagged unions with unequal arms, an enforced maximum and one above it, and advisory misses. Cross an exact integer-width boundary with a stored length or count. Verify that a larger local index alone leaves the width unchanged. Show that every legal fixture fits the computed capacity and cell width whenever those bounds are proven. The spike should run independently of producer–consumer assembly.
+**Still to verify in the assembled reader.** Apply the same contracts to the combined reference’s length pairs, saved extents and concurrent lookahead. The fixture reader uses required fields and can infer a union arm from a distinctive key. Preserve [tag-only selection](#7-union-selection) and the [wire contract](#4-wire-contract) in the codec. Verify complete error paths, the first excess source byte for a quoted limit and the start of the character or escape exceeding a decoded limit. Exercise malformed input at the scanner depth boundary as well as valid inputs.
 
 ### Two hundred strings
 
@@ -923,14 +949,14 @@ Suppose there are 200 retained strings, each with an enforced decoded maximum of
 
 ## 12. Capacity and recovery
 
-**The workspace policy is selected before decoding.** The caller can supply either policy explicitly. The automatic form in [§2](#2-generated-codec) uses the fixed policy. For a given strategy both policies preserve the same schedule and result layout. The generator selects the [general-purpose strategy](#bounded-general-purpose-decoder) by shape, independently of the workspace policy. Running out of scratch or result space never authorizes switching decoders or retrying.
+**The workspace policy is selected before decoding.** Follow the [codec storage contract](#codec-storage-contracts). A bounded implementation can use fixed or expandable backing subject to the author’s assertion. Unknown requirements need expandable backing. The automatic small-call form in [§2](#2-generated-codec) uses fixed storage. For a given strategy both policies preserve the same schedule and result layout. The generator selects the [general-purpose strategy](#bounded-general-purpose-decoder) by shape, independently of the workspace policy. Running out of scratch or result space never authorizes switching decoders or retrying.
 
 | Workspace | When the pending operation will not fit |
 |---|---|
 | Fixed `[]Cell` | Return `PlanFull` immediately. Make no allocation and publish no result. |
 | Expandable `std.ArrayList(Cell)` | Grow with the supplied allocator and complete the pending operation once. Propagate allocation failure. |
 
-Automatic scratch uses the proven [fact count and width](#compose-peak-and-final-size). Zero recorded facts require zero metadata bytes. Without a proven small bound, use explicit workspace and check each reservation.
+Check every reservation, including those in a proven fixed workspace. The short fixed buffers in the failure tests deliberately exercise the low-level writer. Their capacities make no guarantee about a complete decode.
 
 ### One reservation operation
 
@@ -1119,8 +1145,9 @@ Use the [child capabilities](#select-strategies-at-comptime) and the parent’s 
 
 ### Experiments that must survive the roadmap
 
-The [standalone reader proofs](#decisions-the-reader-makes) establish the checked behaviors below. Preserve them as regression tests when assembling the codec. The full report, both layouts and public entry point have separate [acceptance criteria](#when-a-conclusion-is-justified).
+The [reader](#decisions-the-reader-makes) and [storage](#storage-and-generated-code) proofs establish the checked behaviors below. Preserve them as regression tests when assembling the codec. The full report, both layouts and public entry point have separate [acceptance criteria](#when-a-conclusion-is-justified).
 
+- [x] **[Enforce workspace budgets](../experiments/codec-storage-contracts/check.sh).** Retain compile failures for an unbounded child and a one-byte budget shortfall. Exercise escaped names, reuse and failed growth on the selected reader.
 - [x] **[Decode strings in one source traversal](../experiments/single-pass-strings/tests.zig#L156).** Exact and enforced counts work with long escaped strings. Binding needs only decoded lengths and stable text.
 - [x] **[Finish a fixed union alternative directly](../experiments/direct-union-arm/tests.zig#L172).** A first tag selects `stop` once and the record finishes in one pass. The tests also cover a last tag and the list alternative.
 - [x] **[Finish nested values independently](../experiments/mixed-strategies/tests.zig#L182).** The header survives replay, findings bind their messages in place and a deferred failure discards the whole answer.
@@ -1228,4 +1255,6 @@ The following sources in the Agent Harness token cache illustrate individual mec
 - The same revision’s [lib/std/process/Args.zig, lines 479–506](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/process/Args.zig#L479-L506) binds slices by walking lengths. [Direct delivery](#two-ways-to-finish-in-one-pass) eliminates its staging copy.
 - The same revision’s [lib/std/multi_array_list.zig, lines 181–205](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/multi_array_list.zig#L181) orders native fields by alignment. Here the class layout must additionally account for an arbitrary starting address and preceding text.
 - json.zig `443bd1c303d75700f769084d82de42628db3b7eb`, [src/decode.zig, lines 1097–1140](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1097-L1140), requires a first tag and continues into the selected record. [Lines 1152–1184](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1152-L1184) illustrate tracking seen fields. Our [late-tag paths](#7-union-selection) also accept other legal orders.
+- json.zig computes [maximum key and tag lengths](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1470-L1485) at compile time. Its [escaped keys](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1305-L1313) still use a temporary list. Zig’s [typed parser](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L352-L364) frees the matched name before descent. The [storage experiment](../experiments/codec-storage-contracts/workspace.zig#L186) uses that lifetime and writes [decoded fragments](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L193-L207) straight into the shared buffer.
+- Zig’s [scanner](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L309-L318) reserves one [bit per open container](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/BitStack.zig#L23-L34). Ordinary [list reservation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L456-L460) adds [growth capacity](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1550-L1554). The [fixed workspace](../experiments/codec-storage-contracts/workspace.zig#L124) requests the precise byte capacity so [64 levels fit in eight backing bytes](../experiments/codec-storage-contracts/tests.zig#L273).
 - simd-json `00a71f6a931f7f365c23d7fc8d1f84ad693304d3`, [src/stage2.rs, lines 509–578](https://github.com/simd-lite/simd-json/blob/00a71f6a931f7f365c23d7fc8d1f84ad693304d3/src/stage2.rs#L509-L578), reserves container headers and fills them at close. The [Zig workspace](#worked-nested-lifetime) applies that timing to list counts and patches an ordinal as soon as the tag arrives.
