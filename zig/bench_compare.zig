@@ -4,6 +4,15 @@ const fixtures = @import("fixtures");
 const build_options = @import("build_options");
 const lalinsky = if (build_options.has_lalinsky) @import("lalinsky") else struct {};
 
+const FixedTelemetry = struct {
+    timestamp: u64,
+    seq: u32,
+    ok: bool,
+    status: enum { ready, busy, failed },
+    lat_ms: f64,
+    scores: [4]i32,
+};
+
 const SmallAnswer = struct {
     verdict: enum { accept, revise, reject },
     confidence: f64,
@@ -112,7 +121,9 @@ fn calibrateAndRun(
     defer enc_buf.deinit();
 
     const C = if (engine == .ours) codec.Codec(T) else void;
-    var ws = if (engine == .ours) codec.ExpandableWorkspace(usize).init(gpa) else {};
+    var ws = if (engine == .ours)
+        (if (comptime C.Workspace.is_fixed) C.Workspace{} else C.Workspace.init(gpa))
+    else {};
     defer if (engine == .ours) ws.deinit();
 
     var counter = CountingAllocator{ .child = arena.allocator() };
@@ -221,6 +232,80 @@ fn compare(
     }
 }
 
+fn benchSlab1000(
+    comptime engine: Engine,
+    input: []const u8,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    w: *std.Io.Writer,
+) !void {
+    const count = 1000;
+    const C = if (engine == .ours) codec.Codec(Report) else void;
+    var ws = if (engine == .ours)
+        (if (comptime C.Workspace.is_fixed) C.Workspace{} else C.Workspace.init(gpa))
+    else {};
+    defer if (engine == .ours) ws.deinit();
+
+    var results: [count]Report = undefined;
+
+    // Count allocations & bytes on one fresh 1000-object slab (no resets between objects!)
+    var allocs: usize = 0;
+    var remaps: usize = 0;
+    var bytes_req: usize = 0;
+    {
+        var slab = std.heap.ArenaAllocator.init(gpa);
+        defer slab.deinit();
+        var counter = CountingAllocator{ .child = slab.allocator() };
+        for (&results) |*slot| {
+            slot.* = switch (engine) {
+                .ours => try C.decodeWithWorkspace(counter.allocator(), &ws, input, null),
+                .lalinsky_mod => try lalinsky.decodeFromSliceLeaky(Report, counter.allocator(), input, .{}),
+                .std_json => try std.json.parseFromSliceLeaky(Report, counter.allocator(), input, .{}),
+            };
+        }
+        std.mem.doNotOptimizeAway(&results);
+        allocs = counter.allocs;
+        remaps = counter.remaps;
+        bytes_req = counter.bytes;
+    }
+
+    // Time 30 fresh 1000-object slabs (real cold/accumulating arena workload)
+    const rounds = 30;
+    var total_ns: i96 = 0;
+    for (0..rounds) |_| {
+        var slab = std.heap.ArenaAllocator.init(gpa);
+        defer slab.deinit();
+        const t0 = std.Io.Clock.awake.now(io);
+        for (&results) |*slot| {
+            slot.* = switch (engine) {
+                .ours => try C.decodeWithWorkspace(slab.allocator(), &ws, input, null),
+                .lalinsky_mod => try lalinsky.decodeFromSliceLeaky(Report, slab.allocator(), input, .{}),
+                .std_json => try std.json.parseFromSliceLeaky(Report, slab.allocator(), input, .{}),
+            };
+        }
+        std.mem.doNotOptimizeAway(&results);
+        total_ns += @max(@as(i96, 1), t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+    }
+
+    const ns_per_slab = @as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(rounds));
+    const total_in = input.len * count;
+    const mb_s = (@as(f64, @floatFromInt(total_in)) / ns_per_slab) * (1e9 / (1024.0 * 1024.0));
+    const eng_name = switch (engine) {
+        .ours => "ours",
+        .lalinsky_mod => "lalinsky",
+        .std_json => "std.json",
+    };
+    try w.print("slab_1000\t{d}\t{s}\t{d:.1}\t{d:.1}\t0.0\t{d:.1}\t{d}\t{d}\n", .{
+        total_in,
+        eng_name,
+        ns_per_slab,
+        mb_s,
+        @as(f64, @floatFromInt(bytes_req)) / 1024.0, // KiB requested in enc_mb_s column for slab visibility
+        allocs,
+        remaps,
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -229,8 +314,22 @@ pub fn main(init: std.process.Init) !void {
     defer gen_arena.deinit();
     const ga = gen_arena.allocator();
 
+    const fixed_ex = try fixtures.emit(FixedTelemetry, ga, .{ .seed = 7 });
     const small_ex = try fixtures.emit(SmallAnswer, ga, .{ .seed = 11, .max_string_length = 48 });
     const report_ex = try fixtures.emit(Report, ga, .{ .seed = 22, .max_array_length = 12, .max_nodes = 200 });
+
+    const ascii_paras = try ga.alloc([]const u8, 24);
+    for (ascii_paras, 0..) |*p, i| {
+        p.* = if (i % 2 == 0)
+            "The quick brown fox jumps over the lazy dog while scanning clean ASCII bytes at full SIMD throughput."
+        else
+            "Structured JSON payloads in agent workflows mostly carry plain ASCII identifiers, paths, and status summaries.";
+    }
+    var ascii_out = std.Io.Writer.Allocating.init(ga);
+    try fixtures.render(EscapedProse{
+        .title = "Plain ASCII Prose Benchmark Report",
+        .paragraphs = ascii_paras,
+    }, &ascii_out.writer, .{ .seed = 29, .unicode_escapes = false });
 
     const prose_paras = try ga.alloc([]const u8, 24);
     for (prose_paras, 0..) |*p, i| {
@@ -280,11 +379,18 @@ pub fn main(init: std.process.Init) !void {
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     try w.writeAll("workload\tbytes\tengine\tdec_ns\tdec_mb_s\tenc_ns\tenc_mb_s\tallocs\tremaps\n");
+    try compare(FixedTelemetry, true, true, "fixed_struct", fixed_ex.json, gpa, io, w);
     try compare(SmallAnswer, true, true, "small_answer", small_ex.json, gpa, io, w);
     try compare(Report, true, true, "typical_report", report_ex.json, gpa, io, w);
+    try compare(EscapedProse, true, true, "ascii_prose", ascii_out.written(), gpa, io, w);
     try compare(EscapedProse, true, true, "escaped_prose", prose_out.written(), gpa, io, w);
     try compare(NumericArray, true, true, "numeric_array", num_out.written(), gpa, io, w);
     try compare(TaggedBatch, true, false, "tagged_batch_first", batch_first_ex.json, gpa, io, w);
     try compare(TaggedBatch, false, false, "tagged_batch_late", batch_late_ex.json, gpa, io, w);
+    try benchSlab1000(.ours, report_ex.json, gpa, io, w);
+    if (comptime build_options.has_lalinsky) {
+        try benchSlab1000(.lalinsky_mod, report_ex.json, gpa, io, w);
+    }
+    try benchSlab1000(.std_json, report_ex.json, gpa, io, w);
     try w.flush();
 }

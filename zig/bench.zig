@@ -39,7 +39,7 @@ fn benchWorkload(
     stdout: *std.Io.Writer,
 ) !void {
     const C = codec.Codec(T);
-    var ws = codec.ExpandableWorkspace(usize).init(gpa);
+    var ws = if (comptime C.Workspace.is_fixed) C.Workspace{} else C.Workspace.init(gpa);
     defer ws.deinit();
 
     var arena = std.heap.ArenaAllocator.init(gpa);
