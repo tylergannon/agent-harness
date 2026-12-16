@@ -3,15 +3,16 @@
 //!
 //! Each native invocation is one `agy -p PROMPT --output-format
 //! stream-json` process in its own process group. The first visible turn
-//! creates the native conversation (`--new-project`); its verified `init`
-//! identity is checkpointed on receipt and every later invocation resumes
-//! it with `--conversation`. At a terminal result, the supervisor stops
-//! the group while it owns the unreaped leader. Output drains are bounded,
-//! and a pipe still held open after that bound leaves release unconfirmed.
+//! creates a native conversation in Antigravity's default CLI project. Its
+//! verified `init` identity is checkpointed on receipt and every later
+//! invocation resumes it with `--conversation`. At a terminal result, the
+//! supervisor stops the group while it owns the unreaped leader. Output drains
+//! are bounded, and a pipe still held open after that bound leaves release
+//! unconfirmed.
 //!
 //! Full access sends a session-only `--settings` object and
 //! `--dangerously-skip-permissions` with the invocation it was given for;
-//! native arguments go only with `--new-project`. A resume without access
+//! native arguments go only on the opening invocation. A resume without access
 //! sends neither, so Antigravity keeps the conversation's permissions
 //! itself.
 //!
@@ -158,7 +159,7 @@ impl Agy {
     }
 
     /// One invocation's command line in Go's order. Native arguments go
-    /// only with `--new-project`; access settings go wherever access was
+    /// only on the opening invocation. Access settings go wherever access was
     /// given, and otherwise the conversation keeps what Antigravity holds.
     fn command(&self, inv: &Invocation<'_>) -> Command {
         use std::os::unix::process::CommandExt;
@@ -182,9 +183,7 @@ impl Agy {
             .args(["--output-format", "stream-json", "--add-dir"])
             .arg(&s.workdir);
         let opening = s.conversation_id.is_empty();
-        if opening {
-            cmd.arg("--new-project");
-        } else {
+        if !opening {
             cmd.args(["--conversation", &s.conversation_id]);
         }
         if !s.model.is_empty() {
@@ -296,6 +295,7 @@ mod tests {
         );
         for arg in [
             "--new-project",
+            "--project=existing-project",
             "-p",
             "--prompt=x",
             "--output-format",
@@ -347,7 +347,7 @@ mod tests {
             .collect()
         };
         let opening = args(&saved);
-        assert!(opening.contains(&"--new-project".into()));
+        assert!(!opening.contains(&"--conversation".into()));
         assert!(opening.contains(&"--dangerously-skip-permissions".into()));
         assert!(opening.contains(&"--log-file=x".into()));
         saved.conversation_id = "55e84b96-f5fc-44b7-9f42-3f5157e49d31".into();
