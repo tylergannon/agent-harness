@@ -1,41 +1,68 @@
-# Finish one field before its siblings
+# Finish an inline record while capturing its siblings
 
-[Both modes passed](tests.zig). For this report the root owns a stable
-inline header. Capture converts its revision once and saves the object's
-byte extent. Replay jumps that distance and leaves the initialized header
-alone. The u7 findings list contributes one count. Capture reads numeric
-spellings without converting them. Replay reserves the run after the
-text prefix and converts each element directly there.
-
-Evidence can mean one retained label or one enum. Only payload-first
-evidence probes the remaining part of that object. Replay takes the saved
-choice and checks the real tag. The label needs a quoted extent. Its
-decoded length equals the entire text prefix because there is just one
-possible retained string. This gives three cells for codes and four for
-labels, plus the unpublished root, text cursor and traversal state.
-
-192 seeded documents, each with fixed scratch and a growing ArrayList,
-cover all six orders for both arms, early and late tags, escaped keys,
-a following sibling and input and scratch reuse. Tests compare the
-header's actual source range with the jump, the probe interval and row
-addresses. Three fixed cells fail on the label example without retry.
-
-In the failing document `999` overflows u7 at `findings[2]`. The test
-checks the original byte offset and index, two tentative rows and dirty
-text. Only a fully checked root advances the committed end. Reusing
-the same tail leaves the previous answer intact under both policies.
-
-[Zig's field dispatch](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335-L372)
-supplies the name/type loop and seen checks. The separate capture and
-replay actions here are specific to the three declared children. This
-doesn't establish a general strategy selector, a destination for a
-header inside an unmeasured list, or a speed advantage.
-
-## Reproduce on Bob
-
-From `zig/` with Zig 0.17.1 and the [shared fixtures](../fixtures/README.md), run both modes.
+Run the [tests](tests.zig) from `zig/` on Bob with Zig 0.17.1.
+They use the shared [fixtures](../fixtures/README.md) and the actual
+[two-list reader](../deferred-union/reader.zig) as local Zig modules.
 
 ```sh
-zig test --dep fixtures -Mroot=experiments/mixed-strategies/tests.zig -Mfixtures=experiments/fixtures/root.zig
-zig test --dep fixtures -Mroot=experiments/mixed-strategies/tests.zig -Mfixtures=experiments/fixtures/root.zig -O ReleaseSafe
+zig test -O Debug --dep fixtures --dep reader -Mroot=experiments/mixed-strategies/tests.zig -Mfixtures=experiments/fixtures/root.zig -Mreader=experiments/deferred-union/reader.zig
+zig test -O ReleaseSafe --dep fixtures --dep reader -Mroot=experiments/mixed-strategies/tests.zig -Mfixtures=experiments/fixtures/root.zig -Mreader=experiments/deferred-union/reader.zig
 ```
+
+## One unpublished report
+
+The test wraps a three-field report and a following string in a JSON
+array. Each child consumes one value and leaves the separator to the parent.
+One root owns the result tail and commits it after both visits finish.
+
+| Child | First visit | Construction |
+|---|---|---|
+| Numeric header | Convert into the root and save the checked source extent | Jump that extent and preserve the header |
+| Findings | Count rows and write each message to its final address | Reserve adjacent rows, bind slices and convert line numbers |
+| Evidence | Read a first tag directly or look up a late tag within this object. Keep label bytes and skip code spellings | Check the saved choice against the tag, bind labels or match enum names |
+| Following string | Write its bytes and both lengths | Bind the next slice and verify the final cursors |
+
+In the literal example the header `{"revision":12}` costs one extra
+cell and saves a 15-byte visit. The control defers that record. Both
+convert the revision once, use the same result space and return the same
+value. The root has to remain live until publication. These are operation
+counts only.
+
+## What changes the work
+
+The field loop uses each child's compile-time properties and the
+availability of an inline destination. The reader emits direct code for
+fields with a destination and no variable lists or tagged unions.
+Other fields use capture and construction. The loop doesn't special-case
+the names or identities of the three fields.
+
+- Moving the same header inside a variable list postpones its conversion
+  until the row exists.
+- Replacing the findings slice with `[2]Finding` allows both records to
+  finish immediately. Their descriptors live inline. Two saved extents
+  let replay advance over the source and the already bound text. Only
+  the labels need a native array claim in this example.
+- Replacing evidence with an ordinary record eliminates its tag search.
+- Putting late evidence in a finding confines the search to that child.
+  The message following it, the line number and the outer evidence advance
+  their own cursors. The permanent prefix is `M34Z`.
+
+## Checks
+
+192 independently generated and shuffled documents cover all six field
+orders, both meanings and both positions of the evidence tag. Each runs
+with fixed cells and a growing ArrayList. The tests check actual source
+ranges, conversions, probes, text addresses, aligned runs, fact consumption
+and the committed byte count. They overwrite input and scratch before
+comparing the surviving values.
+
+An out-of-range `4294967296` at `findings[2].line` fails during
+construction at the original byte offset after the header has been
+skipped. Both policies leave the previous answer intact and reuse the
+uncommitted tail. Short metadata stops before text delivery. Invalid
+enum escaping fails during construction.
+
+The [Zig field loop at static.zig lines 335–372](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335-L372)
+supplies the name/type iteration and presence checks. This example adds
+the per-child choice and the replay handoff. The trace is sized for these
+three-field reports and their deferred numeric error.

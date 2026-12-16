@@ -1,377 +1,355 @@
 const std = @import("std");
 const f = @import("fixtures");
+const r = @import("reader");
 const t = std.testing;
 const Text = []const u8;
-const Scanner = std.json.Scanner;
 
 const Header = struct { revision: u32 };
-const Code = enum { open, done };
+const Finding = struct { line: u32, message: Text };
+const Code = enum { @"12", @"34", @"56" };
 const Evidence = union(enum) {
-    labels: struct { payload: Text },
-    codes: struct { payload: Code },
+    labels: struct { payload: []const Text },
+    codes: struct { payload: []const Code },
 };
-const Report = struct { header: Header, findings: []const u7, evidence: Evidence };
+const Report = struct { header: Header, findings: []const Finding, evidence: Evidence };
 
-const Work = struct {
-    fixed: ?[]usize = null,
-    list: std.ArrayList(usize) = .empty,
-    used: usize = 0,
-    read: usize = 0,
-
-    fn put(w: *Work, n: usize) !void {
-        if (w.fixed) |buf| {
-            if (w.used == buf.len) return error.PlanFull;
-            buf[w.used] = n;
-        } else try w.list.append(t.allocator, n);
-        w.used += 1;
-    }
-    fn take(w: *Work) !usize {
-        if (w.read == w.used) return error.InvalidPlan;
-        defer w.read += 1;
-        return (w.fixed orelse w.list.items)[w.read];
-    }
-    fn reset(w: *Work) void {
-        w.used = 0;
-        w.read = 0;
-        w.list.clearRetainingCapacity();
-    }
-};
 const Region = struct {
-    bytes: [512]u8 = undefined,
+    bytes: [8192]u8 align(8) = undefined,
     committed: usize = 0,
+    capacity: usize = 8192,
 };
-const Range = struct { start: usize, end: usize };
-const Failure = struct { offset: usize, field: Text, index: usize };
+
+// The parent can fill its inline fields now. A variable list first needs a
+// contiguous run. Its children see their destinations only in construction.
+fn immediate(comptime T: type, comptime destination: bool) bool {
+    const caps = r.Codec(T).caps;
+    return destination and !caps.lists and !caps.tags;
+}
+
+const FieldTrace = struct {
+    source: r.Range = undefined,
+    jump: ?r.Range = null,
+    early_numbers: usize = 0,
+    late_numbers: usize = 0,
+};
+
 const Trace = struct {
-    header: ?Range = null,
-    skipped: ?Range = null,
-    probe: ?Range = null,
-    header_conversions: usize = 0,
-    row_conversions: usize = 0,
-    sibling: usize = 0,
-    order: [3]u8 = undefined,
-    failure: ?Failure = null,
+    ops: r.Trace = .{},
+    fields: [3]FieldTrace = @splat(.{}),
+    order: [3]usize = undefined,
+    failure: ?struct { offset: usize, field: Text, index: ?usize, child: ?Text } = null,
+    sealed_bytes: usize = 0,
+    sealed_cells: usize = 0,
+    peak: usize = 0,
+    growths: usize = 0,
+    sibling: ?Text = null,
 };
-
-fn string(s: *Scanner, dest: []u8) !Text {
-    var w = std.Io.Writer.fixed(dest);
-    while (true) switch (try s.next()) {
-        .partial_string => |b| try w.writeAll(b),
-        inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |b| try w.writeAll(&b),
-        .string => |b| {
-            try w.writeAll(b);
-            return w.buffered();
-        },
-        else => return error.ExpectedString,
-    };
-}
-
-const Cursor = struct {
-    input: Text,
-    at: usize = 0,
-
-    fn space(c: *Cursor) void {
-        while (c.at < c.input.len and std.mem.findScalar(u8, " \r\n\t", c.input[c.at]) != null) c.at += 1;
-    }
-    fn take(c: *Cursor, b: u8) bool {
-        c.space();
-        if (c.at == c.input.len or c.input[c.at] != b) return false;
-        c.at += 1;
-        return true;
-    }
-    fn need(c: *Cursor, b: u8) !void {
-        if (!c.take(b)) return error.Syntax;
-    }
-    fn quoted(c: *Cursor, buf: []u8) !Text {
-        var s = Scanner.initCompleteInput(t.failing_allocator, c.input[c.at..]);
-        defer s.deinit();
-        const result = try string(&s, buf);
-        c.at += s.cursor;
-        return result;
-    }
-    fn key(c: *Cursor, buf: []u8) !Text {
-        const name = try c.quoted(buf);
-        try c.need(':');
-        c.space();
-        return name;
-    }
-    fn number(c: *Cursor) !Text {
-        var s = Scanner.initCompleteInput(t.failing_allocator, c.input[c.at..]);
-        defer s.deinit();
-        const token = try s.next();
-        if (token != .number) return error.Type;
-        c.at += s.cursor;
-        return token.number;
-    }
-    fn jump(c: *Cursor, extent: usize) !void {
-        if (extent > c.input.len - c.at) return error.InvalidPlan;
-        c.at += extent;
-    }
-};
-
-fn unsigned(comptime T: type, raw: Text) !T {
-    if (std.mem.eql(u8, raw, "-0")) return 0;
-    return std.fmt.parseInt(T, raw, 10);
-}
 
 const Phase = enum { capture, replay };
-const Call = struct {
-    w: *Work,
-    tail: []u8,
-    text: usize = 0,
-    rows: usize = 0,
-    tr: *Trace,
-    root: Report = undefined,
 
-    fn header(a: *Call, comptime phase: Phase, c: *Cursor) !void {
-        const start = c.at;
-        if (phase == .capture) {
-            var buf: [32]u8 = undefined;
-            try c.need('{');
-            if (!std.mem.eql(u8, try c.key(&buf), "revision")) return error.UnknownField;
-            a.tr.header_conversions += 1;
-            a.root.header = .{ .revision = try unsigned(u32, try c.number()) };
-            try c.need('}');
-            a.tr.header = .{ .start = start, .end = c.at };
-            try a.w.put(c.at - start);
-        } else {
-            try c.jump(try a.w.take());
-            a.tr.skipped = .{ .start = start, .end = c.at };
-        }
-    }
-
-    fn findings(a: *Call, comptime phase: Phase, c: *Cursor) !void {
-        try c.need('[');
-        if (phase == .capture) {
-            var count: usize = 0;
-            while (!c.take(']')) : (count += 1) {
-                if (count != 0) try c.need(',');
-                _ = try c.number();
-            }
-            // No per-item facts, so this count needs no pending index.
-            return a.w.put(count);
-        }
-        const n = try a.w.take();
-        comptime {
-            std.debug.assert(@sizeOf(u7) == 1 and @alignOf(u7) == 1);
-        }
-        if (n > a.tail.len - a.text) return error.DestinationFull;
-        const run: []u7 = @ptrCast(a.tail[a.text..][0..n]);
-        a.rows = n;
-        for (run, 0..) |*dest, i| {
-            if (i != 0) try c.need(',');
-            c.space();
-            const at = c.at;
-            const raw = try c.number();
-            a.tr.row_conversions += 1;
-            dest.* = unsigned(u7, raw) catch |err| {
-                a.tr.failure = .{ .offset = at, .field = "findings", .index = i };
-                return err;
-            };
-        }
-        try c.need(']');
-        a.root.findings = run;
-    }
-
-    fn tag(c: *Cursor) !usize {
-        var buf: [32]u8 = undefined;
-        const name = try c.quoted(&buf);
-        if (std.mem.eql(u8, name, "labels")) return 0;
-        if (std.mem.eql(u8, name, "codes")) return 1;
-        return error.UnknownTag;
-    }
-
-    fn evidence(a: *Call, comptime phase: Phase, c: *Cursor) !void {
-        var buf: [32]u8 = undefined;
-        try c.need('{');
-        const first = try c.key(&buf);
-        const early = std.mem.eql(u8, first, "type");
-        if (!early and !std.mem.eql(u8, first, "payload")) return error.UnknownField;
-        const choice = if (phase == .replay) try a.w.take() else if (early) try tag(c) else blk: {
-            // Only the ambiguous string and remaining tag in this two-key object.
-            var look = c.*;
-            var s = Scanner.initCompleteInput(t.failing_allocator, look.input[look.at..]);
-            defer s.deinit();
-            try s.skipValue();
-            look.at += s.cursor;
-            try look.need(',');
-            if (!std.mem.eql(u8, try look.key(&buf), "type")) return error.MissingTag;
-            const k = try tag(&look);
-            try look.need('}');
-            a.tr.probe = .{ .start = c.at, .end = look.at };
-            break :blk k;
-        };
-        if (phase == .capture) try a.w.put(choice);
-        if (early) {
-            if (phase == .replay and try tag(c) != choice) return error.InvalidPlan;
-            try c.need(',');
-            if (!std.mem.eql(u8, try c.key(&buf), "payload")) return error.MissingField;
-        }
-        if (phase == .capture) {
-            const start = c.at;
-            if (choice == 0) {
-                a.text = (try c.quoted(a.tail)).len;
-                try a.w.put(c.at - start);
-            } else {
-                var s = Scanner.initCompleteInput(t.failing_allocator, c.input[c.at..]);
-                defer s.deinit();
-                try s.skipValue();
-                c.at += s.cursor;
-            }
-        } else if (choice == 0) {
-            try c.jump(try a.w.take());
-            a.root.evidence = .{ .labels = .{ .payload = a.tail[0..a.text] } };
-        } else {
-            const code = std.meta.stringToEnum(Code, try c.quoted(&buf)) orelse return error.BadCode;
-            a.root.evidence = .{ .codes = .{ .payload = code } };
-        }
-        if (!early) {
-            try c.need(',');
-            if (!std.mem.eql(u8, try c.key(&buf), "type") or try tag(c) != choice) return error.InvalidTag;
-        }
-        try c.need('}');
-    }
-
-    fn walk(a: *Call, comptime phase: Phase, input: Text) !void {
-        var c = Cursor{ .input = input };
-        try c.need('[');
-        try c.need('{');
-        const s = @typeInfo(Report).@"struct";
-        var seen: [3]bool = @splat(false);
-        members: for (0..3) |i| {
-            if (i != 0) try c.need(',');
-            var buf: [32]u8 = undefined;
-            const key = try c.key(&buf);
-            inline for (s.field_names, s.field_types, 0..) |name, T, j| {
-                if (std.mem.eql(u8, key, name)) {
-                    if (seen[j]) return error.Duplicate;
-                    seen[j] = true;
-                    if (phase == .capture) a.tr.order[i] = j;
-                    if (T == Header) {
-                        try a.header(phase, &c);
-                    } else if (T == Evidence) {
-                        try a.evidence(phase, &c);
-                    } else if (T == []const u7) {
-                        try a.findings(phase, &c);
-                    } else @compileError("unsupported field");
-                    continue :members;
+// Fixture framing [report, text] gives us a following sibling that needs
+// its own pair of facts and a real interval in the same permanent pool.
+fn walk(comptime T: type, comptime early: bool, comptime phase: Phase, root: *T, input: Text, a: *r.Call, tr: *Trace) !void {
+    const fields = @typeInfo(T).@"struct";
+    var c = r.Cursor{ .input = input };
+    try c.need('[');
+    try c.need('{');
+    var seen: [3]bool = @splat(false);
+    var n: usize = 0;
+    loop: while (try c.more('}', n == 0)) : (n += 1) {
+        var buf: [96]u8 = undefined;
+        const key = try c.key(&buf);
+        inline for (fields.field_names, fields.field_types, 0..) |name, Child, i| {
+            if (std.mem.eql(u8, name, key)) {
+                if (seen[i]) return error.Duplicate;
+                seen[i] = true;
+                const field = &tr.fields[i];
+                const start = c.at;
+                const before = tr.ops.numbers;
+                const dest = &@field(root.*, name);
+                const ready = comptime early and immediate(Child, true);
+                const text = comptime r.Codec(Child).caps.text;
+                errdefer tr.failure = .{ .field = name, .offset = c.at, .index = tr.ops.last_index, .child = tr.ops.bad_field };
+                if (phase == .capture) {
+                    tr.order[n] = i;
+                    if (ready) {
+                        try a.work.ensure(if (text) 2 else 1);
+                        const begin = a.written;
+                        try a.fill(Child, &c, dest, .direct);
+                        try a.work.put(c.at - start);
+                        if (text) try a.work.put(a.written - begin);
+                    } else try a.capture(Child, &c);
+                    field.source = .{ .start = start, .end = c.at };
+                    field.early_numbers = tr.ops.numbers - before;
+                } else {
+                    if (ready) {
+                        const extent = try a.work.take();
+                        if (extent > input.len - c.at) return error.BadExtent;
+                        c.at += extent;
+                        field.jump = .{ .start = start, .end = c.at };
+                        if (text) {
+                            const bytes = try a.work.take();
+                            if (bytes > a.written - a.bound) return error.BadExtent;
+                            a.bound += bytes;
+                        }
+                    } else try a.fill(Child, &c, dest, .replay);
+                    field.late_numbers = tr.ops.numbers - before;
                 }
+                continue :loop;
             }
-            return error.UnknownField;
         }
-        try c.need('}');
-        try c.need(',');
-        c.space();
-        if (!std.mem.startsWith(u8, input[c.at..], "true")) return error.BadSibling;
-        a.tr.sibling += 1;
-        c.at += 4;
-        try c.need(']');
-        c.space();
-        if (c.at != input.len) return error.Trailing;
+        return error.UnknownField;
     }
-};
-
-fn decode(input: Text, r: *Region, w: *Work, tr: *Trace) !Report {
-    defer w.reset();
-    var a = Call{ .tail = r.bytes[r.committed..], .w = w, .tr = tr };
-    try a.walk(.capture, input);
-    try a.walk(.replay, input);
-    if (w.read != w.used) return error.InvalidPlan;
-    r.committed += a.text + a.rows;
-    return a.root;
+    if (n != fields.field_names.len) return error.MissingField;
+    try c.need(',');
+    if (phase == .capture) {
+        try a.capture(Text, &c);
+    } else {
+        var next: Text = undefined;
+        try a.fill(Text, &c, &next, .replay);
+        tr.sibling = next;
+    }
+    try c.need(']');
+    try c.finish();
 }
 
-test "all six orders, both meanings and workspace policies, then poison input" {
-    var coverage: [2][6]bool = @splat(@splat(false));
-    var early = false;
-    var late = false;
+fn decode(comptime T: type, comptime early: bool, input: Text, region: *Region, work: *r.Work, tr: *Trace) !T {
+    tr.* = .{};
+    defer work.reset();
+    var value: T = undefined;
+    var a = r.Call{ .work = work, .tail = region.bytes[region.committed..region.capacity], .tr = &tr.ops };
+    try walk(T, early, .capture, &value, input, &a, tr);
+    try a.seal();
+    tr.sealed_bytes = a.written;
+    tr.sealed_cells = work.left;
+    tr.peak = work.peak;
+    tr.growths = work.growths;
+    const writes = tr.ops.writes;
+    const probes = tr.ops.probes;
+    try walk(T, early, .replay, &value, input, &a, tr);
+    try a.finish();
+    if (writes != tr.ops.writes or probes != tr.ops.probes) return error.RepeatedWork;
+    region.committed += a.used;
+    return value;
+}
+
+fn checkText(base: usize, offset: *usize, s: Text) !void {
+    try t.expectEqual(base + offset.*, @intFromPtr(s.ptr));
+    offset.* += s.len;
+}
+
+fn checkRun(comptime E: type, base: usize, offset: *usize, run: []const E) !void {
+    if (run.len == 0) return;
+    while ((base + offset.*) % @alignOf(E) != 0) offset.* += 1;
+    try t.expectEqual(base + offset.*, @intFromPtr(run.ptr));
+    offset.* += run.len * @sizeOf(E);
+}
+
+fn checkReport(result: Report, region: *Region, start: usize, tr: Trace) !void {
+    const header = tr.fields[0];
+    try t.expectEqual(1, header.early_numbers);
+    try t.expectEqual(0, header.late_numbers);
+    try t.expectEqual(header.source, header.jump.?);
+    try t.expectEqual(0, tr.fields[1].early_numbers);
+    try t.expectEqual(result.findings.len, tr.fields[1].late_numbers);
+    const labels: []const Text = if (result.evidence == .labels) result.evidence.labels.payload else &.{};
+    const retained = labels.len + result.findings.len + 1;
+    try t.expectEqual(retained, tr.ops.writes);
+    try t.expectEqual(retained, tr.ops.bindings);
+    try t.expectEqual(4 + 2 * retained, tr.sealed_cells); // header extent, two lists, ordinal
+    try t.expectEqual(@as(usize, if (result.evidence == .codes) result.evidence.codes.payload.len else 0), tr.ops.enums);
+    const base = @intFromPtr(&region.bytes) + start;
+    var pos: usize = 0;
+    for (tr.order) |i| switch (i) {
+        1 => for (result.findings) |v| try checkText(base, &pos, v.message),
+        2 => for (labels) |label| try checkText(base, &pos, label),
+        else => {},
+    };
+    try checkText(base, &pos, tr.sibling.?);
+    try t.expectEqualStrings("Z", tr.sibling.?);
+    try t.expectEqual(tr.sealed_bytes, pos);
+    for (tr.order) |i| switch (i) {
+        1 => try checkRun(Finding, base, &pos, result.findings),
+        2 => switch (result.evidence) {
+            .labels => try checkRun(Text, base, &pos, labels),
+            .codes => |v| try checkRun(Code, base, &pos, v.payload),
+        },
+        else => {},
+    };
+    try t.expectEqual(start + pos, region.committed);
+}
+
+test "six field orders, both tags and tag positions, two workspaces, shared text and native rows" {
+    var coverage: [2][2][6]bool = @splat(@splat(@splat(false)));
     for (0..192) |seed| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
-        const value = try f.generate(Report, arena.allocator(), .{ .seed = seed, .escapes = true });
+        const value = try f.generate(Report, arena.allocator(), .{ .seed = seed, .max_array_length = 4, .escapes = true });
+        var writer = std.Io.Writer.Allocating.init(arena.allocator());
+        try writer.writer.writeByte('[');
+        try f.render(value, &writer.writer, .{ .seed = seed + 45, .unicode_escapes = seed % 2 == 0 });
+        try writer.writer.writeAll(",\"Z\"]");
+        const input = writer.written();
+        var fixed_result: Report = undefined;
+        var fixed_region = Region{ .committed = seed % 8 };
+        var growing_region = Region{ .committed = seed % 8 };
         for ([_]bool{ true, false }) |fixed| {
-            var writer = std.Io.Writer.Allocating.init(arena.allocator());
-            try writer.writer.writeByte('[');
-            try f.render(value, &writer.writer, .{ .seed = seed + 45, .unicode_escapes = seed % 2 == 0 });
-            try writer.writer.writeAll(",true]");
-            const input = writer.written();
-            var r: Region = .{};
-            var cells: [4]usize = undefined;
-            var work = Work{ .fixed = if (fixed) &cells else null };
-            defer work.list.deinit(t.allocator);
+            var cells: [32]usize = undefined;
+            var w = r.Work{ .allocator = t.allocator, .fixed = if (fixed) &cells else null };
+            defer w.deinit();
+            const region = if (fixed) &fixed_region else &growing_region;
             var tr: Trace = .{};
-            const result = try decode(input, &r, &work, &tr);
-            try t.expectEqual(1, tr.header_conversions);
-            try t.expectEqual(tr.header.?, tr.skipped.?);
-            try t.expectEqual(value.findings.len, tr.row_conversions);
-            try t.expectEqual(2, tr.sibling);
-            try t.expectEqual(!fixed, work.list.capacity != 0);
-            if (tr.probe) |p| {
-                late = true;
-                try t.expectEqual('"', input[p.start]);
-                try t.expectEqual('}', input[p.end - 1]);
-                try t.expect(p.end <= tr.header.?.start or p.start >= tr.header.?.end);
-            } else early = true;
-            const rank = tr.order[0] * 2 + @as(u8, @intFromBool(tr.order[1] > tr.order[2]));
-            coverage[@intFromBool(value.evidence == .codes)][rank] = true;
-            const len = if (value.evidence == .labels) value.evidence.labels.payload.len else 0;
-            try t.expectEqual(len + value.findings.len, r.committed);
-            try t.expectEqual(@intFromPtr(&r.bytes) + len, @intFromPtr(result.findings.ptr));
-            @memset(input, 0xa5);
+            const got = try decode(Report, true, input, region, &w, &tr);
+            try checkReport(got, region, seed % 8, tr);
+            try t.expectEqualDeep(value, got);
+            try t.expectEqual(!fixed, tr.growths != 0);
+            if (tr.ops.last_probe) |p| try t.expectEqual(tr.fields[2].source, p);
+            const rank = tr.order[0] * 2 + @as(usize, @intFromBool(tr.order[1] > tr.order[2]));
+            coverage[@intFromBool(value.evidence == .codes)][tr.ops.probes][rank] = true;
             @memset(&cells, 0);
-            work.list.clearAndFree(t.allocator);
-            try t.expectEqualDeep(value, result);
+            @memset(w.list.items, 0);
+            if (fixed) {
+                fixed_result = got;
+            } else {
+                try t.expectEqual(fixed_region.committed, growing_region.committed);
+                @memset(input, 0xa5);
+                try t.expectEqualDeep(value, got);
+                try t.expectEqualDeep(value, fixed_result);
+            }
         }
     }
-    for (coverage) |row| for (row) |ok| try t.expect(ok);
-    try t.expect(early and late);
+    for (coverage) |arm| for (arm) |row| for (row) |ok| try t.expect(ok);
 }
 
 const good =
-    \\[{"header":{"revision":12},"evidence":{"payload":"open","type":"labels"},"findings":[1,2]},true]
+    \\[{"header":{"revision":12},"evidence":{"payload":["12","34"],"type":"labels"},"findings":[{"line":1,"message":"a"},{"message":"b","line":2}]},"Z"]
 ;
 const bad =
-    \\[{"header":{"revision":87},"evidence":{"payload":"dirty","type":"labels"},"findings":[1,2, 999]},true]
+    \\[{"header":{"revision":87},"evidence":{"payload":["dirty"],"type":"labels"},"findings":[{"line":1,"message":"a"},{"line":2,"message":"b"},{"message":"c","line":4294967296}]},"Z"]
 ;
 
-test "late range failure retains absolute coordinates and rolls back everything" {
+test "only the root commits, including after a late finding rejects a number" {
     for ([_]bool{ true, false }) |fixed| {
-        var cells: [4]usize = undefined;
-        var work = Work{ .fixed = if (fixed) &cells else null };
-        defer work.list.deinit(t.allocator);
-        var region: Region = .{};
-        var first: Trace = .{};
-        const old = try decode(good, &region, &work, &first);
-        const end = region.committed;
+        var cells: [32]usize = undefined;
+        var w = r.Work{ .fixed = if (fixed) &cells else null, .allocator = t.allocator };
+        defer w.deinit();
+        var region = Region{};
         var tr: Trace = .{};
-        try t.expectError(error.Overflow, decode(bad, &region, &work, &tr));
-        try t.expectEqual(1, tr.header_conversions);
-        try t.expectEqual(tr.header.?, tr.skipped.?);
-        try t.expectEqual(3, tr.row_conversions);
-        try t.expectEqual(1, tr.sibling);
-        try t.expectEqual(std.mem.find(u8, bad, "999").?, tr.failure.?.offset);
+        const old = try decode(Report, true, good, &region, &w, &tr);
+        try checkReport(old, &region, 0, tr);
+        const end = region.committed;
+        try t.expectError(error.Overflow, decode(Report, true, bad, &region, &w, &tr));
+        try t.expectEqual(tr.fields[0].source, tr.fields[0].jump.?);
+        try t.expectEqual(1, tr.fields[0].early_numbers);
+        try t.expectEqual(4, tr.ops.numbers);
         try t.expectEqualStrings("findings", tr.failure.?.field);
-        try t.expectEqual(2, tr.failure.?.index);
+        try t.expectEqualStrings("line", tr.failure.?.child.?);
+        try t.expectEqual(2, tr.failure.?.index.?);
+        try t.expectEqual(std.mem.find(u8, bad, "4294967296").?, tr.failure.?.offset);
+        try t.expectEqualStrings("dirtyabcZ", region.bytes[end..][0..tr.sealed_bytes]);
         try t.expectEqual(end, region.committed);
-        try t.expectEqualStrings("dirty", region.bytes[end..][0..5]);
-        try t.expectEqualSlices(u8, &.{ 1, 2 }, region.bytes[end + 5 ..][0..2]);
-        try t.expectEqual(0, work.used);
-        var again: Trace = .{};
-        const next = try decode(good, &region, &work, &again);
-        try t.expectEqualDeep(old, next);
-        try t.expectEqual(12, old.header.revision);
-        try t.expectEqualStrings("open", old.evidence.labels.payload);
-        try t.expectEqualSlices(u7, &.{ 1, 2 }, old.findings);
+        try t.expectEqual(0, w.left + w.pending + w.read);
+        const again = try decode(Report, true, good, &region, &w, &tr);
+        try checkReport(again, &region, end, tr);
+        try t.expectEqualDeep(old, again);
+        try t.expectEqualStrings("12", old.evidence.labels.payload[0]);
+        try t.expectEqualStrings("b", old.findings[1].message);
     }
 }
 
-test "short fixed workspace cannot trigger a second attempt" {
-    var cells: [3]usize = undefined;
-    var work = Work{ .fixed = &cells };
-    var region: Region = .{};
+test "direct header versus deferred header costs one extent and saves replay of the record" {
+    var w = r.Work{ .allocator = t.allocator };
+    defer w.deinit();
+    var a = Region{};
+    var b = Region{};
+    var fast: Trace = .{};
+    var control: Trace = .{};
+    const first = try decode(Report, true, good, &a, &w, &fast);
+    const later = try decode(Report, false, good, &b, &w, &control);
+    try t.expectEqualDeep(first, later);
+    try t.expectEqual(a.committed, b.committed);
+    try t.expectEqual(control.sealed_cells + 1, fast.sealed_cells);
+    try t.expectEqual(1, fast.fields[0].early_numbers);
+    try t.expectEqual(0, fast.fields[0].late_numbers);
+    try t.expectEqual(0, control.fields[0].early_numbers);
+    try t.expectEqual(1, control.fields[0].late_numbers);
+    try t.expectEqual(null, control.fields[0].jump);
+    const jump = fast.fields[0].jump.?;
+    try t.expectEqualStrings("{\"revision\":12}", good[jump.start..jump.end]);
+    try t.expectEqualStrings("1234abZ", a.bytes[0..fast.sealed_bytes]);
+}
+
+test "fixed rows, delayed header destinations and an ordinary record" {
+    const Fixed = struct { header: Header, findings: [2]Finding, evidence: Evidence };
+    const Moved = struct { header: []const Header, findings: []const Finding, evidence: struct { payload: []const Text } };
+    try t.expect(comptime immediate(Header, true));
+    try t.expect(!comptime immediate(Header, false));
+    var w = r.Work{ .allocator = t.allocator };
+    defer w.deinit();
+    var region = Region{};
     var tr: Trace = .{};
-    try t.expectError(error.PlanFull, decode(good, &region, &work, &tr));
-    try t.expectEqual(1, tr.header_conversions);
-    try t.expectEqual(null, tr.skipped);
+    const fixed = try decode(Fixed, true, good, &region, &w, &tr);
+    try t.expectEqual(2, tr.fields[1].early_numbers);
+    try t.expectEqual(0, tr.fields[1].late_numbers);
+    try t.expectEqual(tr.fields[1].source, tr.fields[1].jump.?);
+    try t.expectEqual(1, tr.ops.claims); // label descriptors only
+    try t.expectEqual(3, tr.ops.bindings); // labels and following sibling
+    try t.expectEqualStrings("a", fixed.findings[0].message);
+    try t.expectEqual(@intFromPtr(&region.bytes) + 4, @intFromPtr(fixed.findings[0].message.ptr));
+    try t.expectEqualStrings("Z", tr.sibling.?);
+    const moved = try decode(Moved, true,
+        \\[{"header":[{"revision":12}],"evidence":{"payload":["12","34"]},"findings":[{"message":"ab","line":1}]},"Z"]
+    , &region, &w, &tr);
+    try t.expectEqual(0, tr.fields[0].early_numbers);
+    try t.expectEqual(1, tr.fields[0].late_numbers);
+    try t.expectEqual(null, tr.fields[0].jump);
+    try t.expectEqual(12, moved.header[0].revision);
+    try t.expectEqual(0, tr.ops.probes);
+    try t.expectEqualStrings("34", moved.evidence.payload[1]);
+    try t.expectEqualStrings("ab", moved.findings[0].message);
+    try t.expectEqualStrings("Z", tr.sibling.?);
+}
+
+test "a nested exception searches only its own object and resumes in the same row" {
+    const Row = struct { line: u32, message: Text, detail: Evidence };
+    const Nested = struct { header: Header, findings: []const Row, evidence: Evidence };
+    const head = "[{\"header\":{\"revision\":2},\"findings\":[{\"detail\":";
+    const child = "{\"payload\":[\"12\"],\"type\":\"codes\"}";
+    const rest = ",\"message\":\"M\",\"line\":3}],\"evidence\":{\"type\":\"labels\",\"payload\":[\"34\"]}},\"Z\"]";
+    var w = r.Work{ .allocator = t.allocator };
+    defer w.deinit();
+    var region = Region{};
+    var tr: Trace = .{};
+    const got = try decode(Nested, true, head ++ child ++ rest, &region, &w, &tr);
+    try t.expectEqual(1, tr.ops.probes);
+    try t.expectEqual(r.Range{ .start = head.len, .end = head.len + child.len }, tr.ops.last_probe.?);
+    try t.expectEqualStrings("M34Z", region.bytes[0..tr.sealed_bytes]);
+    try t.expectEqual(1, tr.fields[0].early_numbers);
+    try t.expectEqual(1, tr.fields[1].late_numbers);
+    try t.expectEqual(3, got.findings[0].line);
+    try t.expectEqual(Code.@"12", got.findings[0].detail.codes.payload[0]);
+    try t.expectEqualStrings("34", got.evidence.labels.payload[0]);
+}
+
+test "reserve facts before delivery, distinguish result exhaustion and reject bad enum escapes on replay" {
+    var cells: [5]usize = undefined;
+    var w = r.Work{ .fixed = &cells, .allocator = t.allocator };
+    defer w.deinit();
+    var region = Region{};
+    @memset(&region.bytes, 0xcc);
+    var tr: Trace = .{};
+    try t.expectError(error.PlanFull, decode(Report, true, good, &region, &w, &tr));
+    try t.expectEqual(0xcc, region.bytes[0]);
+    try t.expectEqual(1, tr.ops.numbers);
+    try t.expectEqual(0, w.left + w.pending + w.read);
+    w.fixed = null;
+    region.capacity = 1;
+    try t.expectError(error.DestinationFull, decode(Report, true, good, &region, &w, &tr));
+    region.capacity = region.bytes.len;
+    try t.expectError(error.SyntaxError, decode(Report, true,
+        \\[{"header":{"revision":1},"evidence":{"payload":["\uDC00"],"type":"codes"},"findings":[]},"Z"]
+    , &region, &w, &tr));
+    try t.expectEqual(1, tr.ops.enums);
+    try t.expectEqual(1, tr.sealed_bytes);
     try t.expectEqual(0, region.committed);
 }
