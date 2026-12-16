@@ -1,10 +1,11 @@
 # Sharing generated child codecs
 
-**A parent can choose the width, scratch policy and alignment buckets while
-sharing one Employee routine per pass.** On Bob the optimized calls from
-Company, Committee and a direct Employee root reached the same two addresses.
-The cost visible in this probe is three borrowed cursor pointers and one
-indirect call per workspace operation. Throughput remains unmeasured.
+**Use static dispatch.** Keep `Codec(T)` independent of the metadata width.
+The root passes its concrete workspace by pointer. A child specializes on the
+operations it needs for that visit. Company, Committee and a standalone
+Employee share the same Employee machine code for a given writer and child
+view. Construction shares code even across different writers of the same
+cell width.
 
 Run here on Bob with Zig 0.17.1.
 
@@ -24,12 +25,32 @@ directly to the final block. Only the root resets scratch, requests result
 storage and checks the final cursors. The test harness keeps the aligned
 base alongside the ordinary result so it can check addresses and free it.
 
-- [Workspace](workspace.zig) exchanges `usize` values through three operations.
-  Open reserves a hole in preorder. Resolve patches it after visiting children.
-  Read widens a sealed fact. The concrete storage checks narrowing, grows the
-  caller's ArrayList when allowed, and moves any pending suffix. A traversal
-  frame holds the opening index or a dummy token for the suffix strategy.
-  No pointer into cell storage survives a child call.
+The following two calls instantiate the same [visitor](codec.zig) for
+different phases. The workspace instance and input are runtime values.
+
+```zig
+try visit(.measure, source, writer, v, limits, {});
+var reader = try writer.seal();
+// Allocate the result block using the measured layout.
+try visit(.construct, source, &reader, v, limits, &value);
+```
+
+- [Fixed and Expandable](workspace.zig) select different buffer types at
+  compile time. One borrows a slice and returns `PlanFull` on exhaustion.
+  The other borrows an ArrayList and allocator and can grow. Both reuse
+  the same generic reservation logic. For example, the root can supply
+  `ws.Fixed(u16, .frame)` or `ws.Expandable(u32, .frame)`. Automatic
+  scratch uses the fixed type with the calculated width and capacity.
+- Measurement takes `work: anytype`. A list calls `open()` before its
+  children and `resolve(slot, count)` afterwards. Both numbers are
+  `usize`. The writer checks narrowing and moves any pending suffix.
+  A traversal frame holds the opening index or a dummy token for the
+  suffix strategy. No pointer into cell storage survives a child call.
+- The root calls `seal()` after all holes close. It returns a
+  `Reader(Cell)` containing only a `[]const Cell` over the finished
+  prefix. Construction calls `read()` to widen each fact to `usize`.
+  The reader has no growth policy, pending strategy or write methods.
+  This borrow ends before the writer is reset or its buffer released.
 - [View](layout.zig) borrows pointers to the parent's stable cursors. A
   compile-time alignment mask selects them at each edge. Company has buckets
   8 and 2. Committee adds 4 between them. Employee receives the cursors for
@@ -69,38 +90,60 @@ unions, recursive types and general sizing to their own experiments.
 seeds each of Employee, Company and Committee. A handwritten oracle checks
 the ordered counts, total bytes, every nonempty slice address and the final
 value across both widths, both pending strategies, both backing policies
-and all three modes. Separate tests force relocation with two counts open,
+and both alignment modes. Separate tests force relocation with two counts open,
 fixed exhaustion, allocation failure, narrowing failure and reuse.
 
-[The probe](probe.zig) exports 72 entry points with runtime inputs.
+The measurement-only observer in the tests has just two counters and
+implements `open` and `resolve`. The unmodified Report visit accepts it
+and resolves slots 1, 2, 0 with counts 3, 2, 2. It has no cell array,
+reader or root lifecycle operations. This exercises compile-time duck
+typing independently of the two writers' shared implementation.
+
+[The probe](probe.zig) exports 96 entry points with runtime inputs.
 [The checker](inspect_calls.py) follows direct calls in the ReleaseFast LLVM
 object using GNU nm and objdump on x86-64 Linux. It checks both Committee
 call sites, the chair and a member, with normal inlining enabled.
 
-| Types passed to Employee | Distinct measurement bodies | Distinct construction bodies |
-| --- | ---: | ---: |
-| Workspace and projected child view | 1 | 1 |
-| Concrete storage and projected child view | 4 | 2 |
-| Workspace and full parent view | 2 | 2 |
+| Alignment view | Measurement bodies | Bytes | Construction bodies | Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Projected to Employee | 8 | 5,910 | 2 | 2,075 |
+| Full parent layout | 16 | 11,820 | 4 | 4,150 |
 
-The concrete control splits measurement by width and pending strategy.
-Construction splits only by width. The full view splits both visits by
-alignment set. Counts are per mode. LLVM also merged some identical bodies
-across modes. In the shared body Employee's three lists produce six indirect
-calls during measurement and three during construction. Storage adapters
-remain width-specific. These observations concern the emitted object.
-They establish neither compiler evaluation counts nor a speed advantage.
-If another optimizer inlines a visit or changes merging, inspect the new
-disassembly before interpreting a checker failure as a semantic change.
+These totals cover the distinct Employee visit symbols for each row on
+Bob. They exclude callees, wrappers, padding and other types. Count each
+row separately, since an optimizer may merge identical functions across
+experiments. They do not measure throughput or compiler evaluation counts.
+
+- With projection, two widths × two pending strategies × two backing
+  policies give eight measurement bodies. A program using just fixed
+  `u16` with frame indices across the three roots needs only one of
+  those combinations. The reader varies only by width.
+- Passing the full parent layout adds a second alignment set. This
+  doubles the distinct bodies even though the Employee fields are unchanged.
+- The checker uses GNU addr2line to trace every indirect call or jump.
+  All 12 sites in this object are in ArrayList growth through the caller's
+  `std.mem.Allocator` (remap, allocate and free in four expandable writers).
+  Workspace operations are direct or inlined. The probe covers the two
+  visits and sealing, excluding root result allocation.
+
+The earlier probe at `baf3e6b` used a function table to get one Employee
+body per pass across *all* widths. That added six indirect calls during
+measurement and three during construction per Employee. The earlier
+concrete control also kept a runtime choice of fixed or expandable
+storage. This version removes both mechanisms and accepts specialization
+where the actual work differs. If a compiler changes inlining or merging,
+inspect the new disassembly before interpreting a checker failure.
 
 ## Precedents
 
 Zig commit `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe` in the token cache,
-under `repos/04ebca0d38e26b4fb430d808/` at that revision, supplies three examples.
+under `repos/04ebca0d38e26b4fb430d808/` at that revision, supplies these examples.
 
-- [lib/std/Random.zig lines 31–62](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/Random.zig#L31)
-  pairs an opaque state pointer with a generated typed adapter. Here the
-  adapter implements the three workspace operations.
+- [lib/std/json/static.zig lines 101–118 and 216–231](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L216)
+  passes a concrete token source through `anytype` and calls its methods.
+  [lib/std/json/static_test.zig lines 291–317](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static_test.zig#L291)
+  exercises that entry point with both a scanner and a reader. Here the
+  type inferred at each call is a pointer to the writer or reader.
 - [lib/std/json/static.zig lines 335–361](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335)
   iterates field names and types together. The typed fixture already identifies each field.
 - [lib/std/array_list.zig lines 1352–1380](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1352)

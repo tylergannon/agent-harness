@@ -16,11 +16,11 @@ const report = f.Report{ .groups = &.{
 
 test "shared report has three facts, five live cells and 92 result bytes" {
     var cells: [5]u16 = undefined;
-    var w = ws.Storage(u16, .suffix){ .backing = .{ .fixed = &cells } };
-    const r = try Codec(f.Report).run(.shared, &report, limits, t.allocator, &w);
+    var w = ws.Fixed(u16, .suffix){ .buffer = .{ .cells = &cells } };
+    const r = try Codec(f.Report).run(.projected, &report, limits, t.allocator, &w);
     defer t.allocator.free(r.block);
     try t.expectEqualDeep(report, r.value);
-    try t.expectEqualSlices(u16, &.{ 2, 3, 2 }, w.facts());
+    try t.expectEqualSlices(u16, &.{ 2, 3, 2 }, (try w.seal()).remaining);
     try t.expectEqual(5, r.peak);
     try t.expectEqual(92, r.block.len);
     try t.expectEqualStrings("AliceBob", r.block[84..]);
@@ -97,14 +97,14 @@ fn compare(comptime T: type, value: T, comptime Cell: type, comptime mode: codec
     var cells: [32]Cell = undefined;
     var list: std.ArrayList(Cell) = .empty;
     defer list.deinit(t.allocator);
-    var fixed: ws.Storage(Cell, placement) = .{ .backing = .{ .fixed = &cells } };
-    var growing: ws.Storage(Cell, placement) = .{ .backing = .{ .expandable = .{ .list = &list, .allocator = t.allocator } } };
-    for ([_]*ws.Storage(Cell, placement){ &fixed, &growing }) |w| {
+    var fixed: ws.Fixed(Cell, placement) = .{ .buffer = .{ .cells = &cells } };
+    var growing: ws.Expandable(Cell, placement) = .{ .buffer = .{ .list = &list, .allocator = t.allocator } };
+    inline for (.{ &fixed, &growing }) |w| {
         const r = try Codec(T).run(mode, &value, limits, t.allocator, w);
         defer t.allocator.free(r.block);
         try oracle.verify(value, r);
-        try t.expectEqual(oracle.used, w.pos);
-        for (w.facts(), oracle.facts[0..oracle.used]) |actual, expected|
+        try t.expectEqual(oracle.used, w.used);
+        for ((try w.seal()).remaining, oracle.facts[0..oracle.used]) |actual, expected|
             try t.expectEqual(expected, @as(usize, actual));
     }
 }
@@ -122,7 +122,7 @@ test "same employee as root, chair and list element across widths, layouts and p
             defer t.allocator.free(auto.block);
             try oracle.verify(value, auto);
             inline for (.{ u16, u32 }) |Cell| {
-                inline for (.{ codec.Mode.shared, .concrete_storage, .parent_layout }) |mode|
+                inline for (.{ codec.Mode.projected, .parent_layout }) |mode|
                     inline for (.{ ws.Pending.frame, .suffix }) |placement|
                         try compare(T, value, Cell, mode, placement, &oracle);
             }
@@ -192,8 +192,8 @@ test "a u8 child opens slot 300 in a u9 parent" {
     try t.expectEqualDeep(source.last, framed.value.last);
     try t.expectEqual(303, framed.peak);
     var cells: [304]u8 = undefined;
-    var w = ws.Storage(u8, .suffix){ .backing = .{ .fixed = &cells } };
-    try t.expectError(error.SizeOverflow, Codec(Parent).run(.shared, &source, cap, t.allocator, &w));
+    var w = ws.Fixed(u8, .suffix){ .buffer = .{ .cells = &cells } };
+    try t.expectError(error.SizeOverflow, Codec(Parent).run(.projected, &source, cap, t.allocator, &w));
     try t.expectEqual(256, w.used);
 }
 
@@ -205,12 +205,12 @@ test "a wide child count fails before narrowing with either backing policy" {
     var cells: [4]u8 = undefined;
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(t.allocator);
-    var fixed: ws.Storage(u8, .suffix) = .{ .backing = .{ .fixed = &cells } };
-    var growing: ws.Storage(u8, .suffix) = .{ .backing = .{ .expandable = .{ .list = &list, .allocator = t.allocator } } };
-    for ([_]*ws.Storage(u8, .suffix){ &fixed, &growing }) |w| {
-        try t.expectError(error.SizeOverflow, Codec(f.Employee).run(.shared, &value, cap, t.allocator, w));
-        try t.expectEqualSlices(u8, &.{ 2, 2, 0 }, w.facts());
-        const ok = try Codec(f.Employee).run(.shared, &employee, cap, t.allocator, w);
+    var fixed: ws.Fixed(u8, .suffix) = .{ .buffer = .{ .cells = &cells } };
+    var growing: ws.Expandable(u8, .suffix) = .{ .buffer = .{ .list = &list, .allocator = t.allocator } };
+    inline for (.{ &fixed, &growing }) |w| {
+        try t.expectError(error.SizeOverflow, Codec(f.Employee).run(.projected, &value, cap, t.allocator, w));
+        try t.expectError(error.Inconsistent, w.seal());
+        const ok = try Codec(f.Employee).run(.projected, &employee, cap, t.allocator, w);
         defer t.allocator.free(ok.block);
         try t.expectEqualDeep(employee, ok.value);
     }
@@ -225,8 +225,8 @@ test "child growth relocates two parent slots, preserves ordering and recovers a
     inline for (.{ ws.Pending.suffix, .frame }) |placement| {
         const initial = if (placement == .suffix) 4 else 2;
         var short: [initial]u16 = undefined;
-        var fixed: ws.Storage(u16, placement) = .{ .backing = .{ .fixed = &short } };
-        try t.expectError(error.PlanFull, Codec(Root).run(.shared, &input, limits, t.allocator, &fixed));
+        var fixed: ws.Fixed(u16, placement) = .{ .buffer = .{ .cells = &short } };
+        try t.expectError(error.PlanFull, Codec(Root).run(.projected, &input, limits, t.allocator, &fixed));
         try t.expectEqual(2, fixed.pending);
 
         var fail = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0, .fail_index = 1 });
@@ -235,14 +235,14 @@ test "child growth relocates two parent slots, preserves ordering and recovers a
         defer list.deinit(a);
         try list.ensureTotalCapacityPrecise(a, initial);
         list.items.len = initial;
-        var w: ws.Storage(u16, placement) = .{ .backing = .{ .expandable = .{ .list = &list, .allocator = a } } };
-        try t.expectError(error.OutOfMemory, Codec(Root).run(.shared, &input, limits, t.allocator, &w));
+        var w: ws.Expandable(u16, placement) = .{ .buffer = .{ .list = &list, .allocator = a } };
+        try t.expectError(error.OutOfMemory, Codec(Root).run(.projected, &input, limits, t.allocator, &w));
         try t.expectEqual(2, w.pending);
         fail.fail_index = std.math.maxInt(usize);
-        const r = try Codec(Root).run(.shared, &input, limits, t.allocator, &w);
+        const r = try Codec(Root).run(.projected, &input, limits, t.allocator, &w);
         defer t.allocator.free(r.block);
         try t.expectEqual(2, w.moved_with_pending);
-        try t.expectEqualSlices(u16, &.{ 1, 2, 2, 2, 2, 2, 2, 2, 1 }, w.facts());
+        try t.expectEqualSlices(u16, &.{ 1, 2, 2, 2, 2, 2, 2, 2, 1 }, (try w.seal()).remaining);
         @memset(list.items, 0xffff);
         try t.expectEqualDeep(input, r.value);
     }
@@ -276,5 +276,53 @@ test "a nested count alone widens a root with at most two employees" {
         staff[0].permissions = &permissions;
         try t.expectError(error.LimitExceeded, Codec(f.Company).automatic(placement, &company, cap, t.allocator));
         try t.expectEqual(256, r.value.employees[0].permissions.len);
+    }
+}
+
+test "a measurement-only observer can replace the writer without storing any cells" {
+    // Verify the order of closes instead of patching an array. No Cell,
+    // buffer, read, reset or seal. The child only uses open and resolve.
+    const Observer = struct {
+        opened: usize = 0,
+        closed: usize = 0,
+
+        pub fn open(o: *@This()) ws.Error!usize {
+            defer o.opened += 1;
+            return o.opened;
+        }
+
+        pub fn resolve(o: *@This(), slot: usize, count: usize) ws.Error!void {
+            const slots = [_]usize{ 1, 2, 0 };
+            const counts = [_]usize{ 3, 2, 2 };
+            if (o.closed == slots.len or slots[o.closed] != slot or counts[o.closed] != count)
+                return error.Inconsistent;
+            o.closed += 1;
+        }
+    };
+
+    var observer: Observer = .{};
+    var l: layout.Layout(f.Report) = .{};
+    try Codec(f.Report).visit(.measure, &report, &observer, l.view(true), limits, {});
+    try t.expectEqual(3, observer.opened);
+    try t.expectEqual(3, observer.closed);
+    try t.expectEqual(8, l.text.bytes);
+}
+
+test "different writers seal to one reader type per width" {
+    var cells: [1]u8 = undefined;
+    var fixed: ws.Fixed(u8, .frame) = .{ .buffer = .{ .cells = &cells } };
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(t.allocator);
+    var growing: ws.Expandable(u8, .suffix) = .{ .buffer = .{ .list = &list, .allocator = t.allocator } };
+    try t.expect(@TypeOf(fixed) != @TypeOf(growing));
+    inline for (.{ &fixed, &growing }) |writer| {
+        const slot = try writer.open();
+        try t.expectError(error.Inconsistent, writer.seal());
+        try t.expectError(error.SizeOverflow, writer.resolve(slot, 256));
+        try writer.resolve(slot, 255);
+        var reader = try writer.seal();
+        try t.expect(@TypeOf(reader) == ws.Reader(u8));
+        try t.expectEqual(@as(usize, 255), try reader.read());
+        try t.expectError(error.Inconsistent, reader.read());
     }
 }

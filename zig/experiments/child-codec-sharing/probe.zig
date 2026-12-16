@@ -5,17 +5,16 @@ const layout = @import("layout.zig");
 const codec = @import("codec.zig");
 const limits = @import("bounds.zig").Limits{ .items = 1000, .text_bytes = 1024 };
 
-fn Probe(comptime T: type, comptime Cell: type, comptime mode: codec.Mode, comptime placement: ws.Pending) type {
+fn Probe(comptime T: type, comptime Writer: type, comptime mode: codec.Mode) type {
     return struct {
-        fn measure(in: *const T, storage: *ws.Storage(Cell, placement), l: *layout.Layout(T)) callconv(.c) bool {
-            const work = if (mode == .concrete_storage) storage else storage.interface();
-            codec.Codec(T).visit(.measure, in, work, l.view(mode != .parent_layout), limits, {}) catch return false;
+        fn measure(in: *const T, writer: *Writer, l: *layout.Layout(T)) callconv(.c) bool {
+            codec.Codec(T).visit(.measure, in, writer, l.view(mode == .projected), limits, {}) catch return false;
             return true;
         }
-        fn construct(in: *const T, storage: *ws.Storage(Cell, placement), l: *layout.Layout(T), out: *T) callconv(.c) bool {
-            const work = if (mode == .concrete_storage) storage else storage.interface();
-            codec.Codec(T).visit(.construct, in, work, l.view(mode != .parent_layout), limits, out) catch return false;
-            return true;
+        fn construct(in: *const T, writer: *const Writer, l: *layout.Layout(T), out: *T) callconv(.c) bool {
+            var reader = writer.seal() catch return false;
+            codec.Codec(T).visit(.construct, in, &reader, l.view(mode == .projected), limits, out) catch return false;
+            return reader.remaining.len == 0;
         }
     };
 }
@@ -23,12 +22,14 @@ fn Probe(comptime T: type, comptime Cell: type, comptime mode: codec.Mode, compt
 comptime {
     for (.{ f.Company, f.Committee, f.Employee }, .{ "company", "committee", "employee" }) |T, name| {
         for (.{ u16, u32 }) |Cell| {
-            for (.{ codec.Mode.shared, .concrete_storage, .parent_layout }) |mode| {
+            for (.{ codec.Mode.projected, .parent_layout }) |mode| {
                 for (.{ ws.Pending.frame, .suffix }) |placement| {
-                    const P = Probe(T, Cell, mode, placement);
-                    const stem = @tagName(mode) ++ "_" ++ name ++ "_" ++ @typeName(Cell) ++ "_" ++ @tagName(placement);
-                    @export(&P.measure, .{ .name = stem ++ "_measure" });
-                    @export(&P.construct, .{ .name = stem ++ "_construct" });
+                    for (.{ ws.Fixed(Cell, placement), ws.Expandable(Cell, placement) }, .{ "fixed", "expandable" }) |Writer, policy| {
+                        const P = Probe(T, Writer, mode);
+                        const stem = @tagName(mode) ++ "_" ++ name ++ "_" ++ @typeName(Cell) ++ "_" ++ @tagName(placement) ++ "_" ++ policy;
+                        @export(&P.measure, .{ .name = stem ++ "_measure" });
+                        @export(&P.construct, .{ .name = stem ++ "_construct" });
+                    }
                 }
             }
         }

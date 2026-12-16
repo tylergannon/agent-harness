@@ -8,7 +8,7 @@ const Limits = sizing.Limits;
 const Phase = enum { measure, construct };
 
 // Controls change only the types passed to the very same generated visit.
-pub const Mode = enum { shared, concrete_storage, parent_layout };
+pub const Mode = enum { projected, parent_layout };
 
 pub fn Codec(comptime T: type) type {
     const Layout = layout.Layout(T);
@@ -84,21 +84,20 @@ pub fn Codec(comptime T: type) type {
             source: *const T,
             limits: Limits,
             allocator: std.mem.Allocator,
-            storage: anytype,
+            writer: anytype,
         ) Error!Result {
-            storage.* = .{ .backing = storage.backing };
-            const work = if (mode == .concrete_storage) storage else storage.interface();
+            writer.reset();
             var l: Layout = .{};
-            const v = l.view(mode != .parent_layout);
-            try visit(.measure, source, work, v, limits, {});
-            if (storage.pending != 0) return error.Inconsistent;
+            const v = l.view(mode == .projected);
+            try visit(.measure, source, writer, v, limits, {});
+            var reader = try writer.seal();
             const block = try l.allocate(allocator);
             errdefer allocator.free(block);
             var value: T = undefined;
-            try visit(.construct, source, work, v, limits, &value);
-            if (storage.pos != storage.used) return error.Inconsistent;
+            try visit(.construct, source, &reader, v, limits, &value);
+            if (reader.remaining.len != 0) return error.Inconsistent;
             try l.finish();
-            return .{ .value = value, .block = block, .peak = storage.peak, .sealed = storage.used };
+            return .{ .value = value, .block = block, .peak = writer.peak, .sealed = writer.used };
         }
 
         // Only for the small, bounded fixture declarations used in this proof.
@@ -106,8 +105,8 @@ pub fn Codec(comptime T: type) type {
             const b = comptime sizing.requirements(T, limits);
             const Cell = b.cell(placement);
             var cells: [if (placement == .suffix) b.peak else b.sealed]Cell = undefined;
-            var storage: ws.Storage(Cell, placement) = .{ .backing = .{ .fixed = &cells } };
-            return run(.shared, source, limits, allocator, &storage);
+            var writer: ws.Fixed(Cell, placement) = .{ .buffer = .{ .cells = &cells } };
+            return run(.projected, source, limits, allocator, &writer);
         }
     };
 }

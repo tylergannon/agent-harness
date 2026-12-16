@@ -1,101 +1,75 @@
-//! A root owns the concrete storage. Its children borrow one interface for
-//! both visits. No pointer into movable cells crosses an operation.
+//! One concrete writer per root call. Only the sealed prefix crosses into
+//! construction. No pointer into movable cells survives a child visit.
 const std = @import("std");
 pub const Error = error{ SizeOverflow, PlanFull, OutOfMemory, Inconsistent, LimitExceeded };
-
 pub const Pending = enum { frame, suffix };
 
-pub const Workspace = struct {
-    ptr: *anyopaque,
-    ops: *const Operations,
+pub fn Fixed(comptime Cell: type, comptime placement: Pending) type {
+    return Writer(Cell, placement, struct {
+        cells: []Cell,
 
-    const Operations = struct {
-        open: *const fn (*anyopaque) Error!usize,
-        resolve: *const fn (*anyopaque, usize, usize) Error!void,
-        read: *const fn (*anyopaque) Error!usize,
-    };
+        fn span(b: @This()) []Cell {
+            return b.cells;
+        }
 
-    pub fn open(w: Workspace) Error!usize {
-        return w.ops.open(w.ptr);
-    }
-    pub fn resolve(w: Workspace, slot: usize, count: usize) Error!void {
-        return w.ops.resolve(w.ptr, slot, count);
-    }
-    pub fn read(w: Workspace) Error!usize {
-        return w.ops.read(w.ptr);
-    }
-};
+        fn grow(_: @This(), _: usize, _: usize) Error!bool {
+            return error.PlanFull;
+        }
+    });
+}
 
-pub fn Storage(comptime Cell: type, comptime placement: Pending) type {
+pub fn Expandable(comptime Cell: type, comptime placement: Pending) type {
+    return Writer(Cell, placement, struct {
+        list: *std.ArrayList(Cell),
+        allocator: std.mem.Allocator,
+
+        fn span(b: @This()) []Cell {
+            return b.list.items;
+        }
+
+        // Both ends are inside items. Reacquire after growth, then move
+        // live indices to the new right edge, even after in-place growth.
+        fn grow(b: @This(), need: usize, held: usize) Error!bool {
+            const old = b.span().len;
+            const max = std.math.maxInt(usize) / @sizeOf(Cell);
+            if (need > max) return error.SizeOverflow;
+            const next = @max(need, @min(old *| 2, max));
+            const before = @intFromPtr(b.span().ptr);
+            try b.list.ensureTotalCapacityPrecise(b.allocator, next);
+            b.list.items.len = next;
+            const buf = b.span();
+            if (held != 0) @memmove(buf[next - held ..], buf[old - held .. old]);
+            return @intFromPtr(buf.ptr) != before;
+        }
+    });
+}
+
+fn Writer(comptime Cell: type, comptime placement: Pending, comptime Buffer: type) type {
     const suffix = placement == .suffix;
-    const List = std.ArrayList(Cell);
     return struct {
         const Self = @This();
-        backing: union(enum) {
-            fixed: []Cell,
-            expandable: struct { list: *List, allocator: std.mem.Allocator },
-        },
+        buffer: Buffer,
         used: usize = 0,
         pending: usize = 0,
-        pos: usize = 0,
         peak: usize = 0,
         moved_with_pending: usize = 0,
 
-        pub fn interface(self: *Self) Workspace {
-            const Adapter = struct {
-                fn cast(ptr: *anyopaque) *Self {
-                    return @ptrCast(@alignCast(ptr));
-                }
-                fn open(ptr: *anyopaque) Error!usize {
-                    return cast(ptr).open();
-                }
-                fn resolve(ptr: *anyopaque, slot: usize, n: usize) Error!void {
-                    return cast(ptr).resolve(slot, n);
-                }
-                fn read(ptr: *anyopaque) Error!usize {
-                    return cast(ptr).read();
-                }
-            };
-            return .{ .ptr = self, .ops = &.{ .open = Adapter.open, .resolve = Adapter.resolve, .read = Adapter.read } };
+        pub fn reset(w: *Self) void {
+            w.* = .{ .buffer = w.buffer };
         }
 
-        fn span(w: *Self) []Cell {
-            return switch (w.backing) {
-                .fixed => |buf| buf,
-                .expandable => |e| e.list.items,
-            };
-        }
-
-        pub fn facts(w: *Self) []const Cell {
-            return w.span()[0..w.used];
-        }
-
-        // The visitor carries a usize token. A suffix workspace stores
-        // the actual index itself and returns a dummy token.
+        // A frame keeps the returned index. A suffix writer keeps it
+        // itself and ignores the token on resolve.
         pub fn open(w: *Self) Error!usize {
             const index = w.used;
             const saved = if (suffix) std.math.cast(Cell, index) orelse return error.SizeOverflow else {};
             const held = if (suffix) w.pending else 0;
-            const old = w.span().len;
+            // used + held already fits in the current buffer.
             const need = std.math.add(usize, w.used + held, if (suffix) 2 else 1) catch return error.SizeOverflow;
-            if (need > old) {
-                const e = switch (w.backing) {
-                    .fixed => return error.PlanFull,
-                    .expandable => |e| e,
-                };
-                const max = std.math.maxInt(usize) / @sizeOf(Cell);
-                if (need > max) return error.SizeOverflow;
-                const next = @max(need, @min(old *| 2, max));
-                const before = @intFromPtr(e.list.items.ptr);
-                try e.list.ensureTotalCapacityPrecise(e.allocator, next);
-                e.list.items.len = next;
-                const buf = e.list.items;
-                if (suffix) @memmove(buf[next - held ..], buf[old - held .. old]);
-                if (@intFromPtr(buf.ptr) != before)
-                    w.moved_with_pending = @max(w.moved_with_pending, w.pending);
-            }
-            const buf = w.span();
-            buf[w.used] = 0;
+            if (need > w.buffer.span().len and try w.buffer.grow(need, held))
+                w.moved_with_pending = @max(w.moved_with_pending, w.pending);
+            const buf = w.buffer.span();
+            buf[index] = 0;
             w.used += 1;
             w.pending += 1;
             if (suffix) buf[buf.len - w.pending] = saved;
@@ -105,17 +79,31 @@ pub fn Storage(comptime Cell: type, comptime placement: Pending) type {
 
         pub fn resolve(w: *Self, slot: usize, count: usize) Error!void {
             if (w.pending == 0) return error.Inconsistent;
-            const buf = w.span();
+            const buf = w.buffer.span();
             const index = if (suffix) buf[buf.len - w.pending] else slot;
             if (index >= w.used) return error.Inconsistent;
             buf[index] = std.math.cast(Cell, count) orelse return error.SizeOverflow;
             w.pending -= 1;
         }
 
-        pub fn read(w: *Self) Error!usize {
-            if (w.pending != 0 or w.pos == w.used) return error.Inconsistent;
-            defer w.pos += 1;
-            return w.facts()[w.pos];
+        pub fn seal(w: *const Self) Error!Reader(Cell) {
+            if (w.pending != 0) return error.Inconsistent;
+            return .{ .remaining = w.buffer.span()[0..w.used] };
+        }
+    };
+}
+
+// Construction cannot grow scratch or patch a count. The slice lives
+// until the root reuses or releases the writer's buffer.
+pub fn Reader(comptime Cell: type) type {
+    return struct {
+        remaining: []const Cell,
+
+        pub fn read(r: *@This()) Error!usize {
+            if (r.remaining.len == 0) return error.Inconsistent;
+            const n = r.remaining[0];
+            r.remaining = r.remaining[1..];
+            return n;
         }
     };
 }
