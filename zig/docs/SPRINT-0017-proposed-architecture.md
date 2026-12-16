@@ -2,7 +2,7 @@
 
 **Proposed architecture for the Sprint 0017 restart** · 15 December 2026 · Zig 0.17.1 on Bob
 
-The [five reader decisions](#decisions-the-reader-makes) and [workspace sizing rules](#11-space-bounds) have executable answers as of 16 December 2026. [Selection and composition](#compose-strategies-within-one-answer) work together in a small report. The [full report with both layouts](#13-worked-report) remains a separate acceptance test.
+The [four SIMD scans](#scanning-blocks-of-json-with-simd), [five reader decisions](#decisions-the-reader-makes) and [workspace sizing rules](#11-space-bounds) have executable answers as of 16 December 2026. [Selection and composition](#compose-strategies-within-one-answer) work together in a small report. The [full report with both layouts](#13-worked-report) remains a separate acceptance test.
 
 ## Project aims
 
@@ -36,12 +36,23 @@ The reader still needs to navigate safely. It checks structure, recognizes the k
 
 ### Scanning blocks of JSON with SIMD
 
-Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage1/json_escape_scanner.h#L50), [string boundaries](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage1/json_string_scanner.h#L62) and [copy loop](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage2/stringparsing.h#L143). Establish which regions we can process a block at a time and where ordinary scalar code takes over. Compare the answers against a simple scalar example on unpadded input, including a short final block.
+The [four experiments](../experiments/simd-scanning/README.md) (`894f577`) process 16 bytes at a time on Bob. **Callers need no input or output padding.** Each scan starts at the opening delimiter and returns the position just past the closing delimiter. A block may include the next field within the supplied slice. Its bytes never affect the result or advance the cursor. For a short final block, the [structural scans](../experiments/simd-scanning/common.zig#L7) fill unused lanes locally with spaces. String delivery finishes the tail with scalar code.
 
-- [ ] **Count a numeric array.** Find commas and the closing bracket in parallel. Check empty and multi-block lists, stop before the next field and leave number conversion for construction.
-- [ ] **Find the end of an escaped string.** Distinguish an escaped quote from the closing quote when an odd or even run of backslashes crosses a block boundary.
-- [ ] **Count a nested array.** Count only separators at the current depth. In `["a,b", [1,2], "]"]` the answer is three. Consume the structural information as each block arrives.
-- [ ] **Write a string directly into its final space.** Copy plain runs, validate UTF-8, handle escapes and resume block copying. Check both lengths, a split Unicode escape, malformed input, exact fit and one byte short. The destination has no spare padding.
+- [x] **[Count a numeric array](../experiments/simd-scanning/numeric_array.zig#L6).** Check for an empty list after whitespace. Otherwise count one plus the commas before the first `]` using `@popCount`. A flat numeric list needs no conversion during capture. The [malformed example](../experiments/simd-scanning/numeric_array.zig#L37) also counts two entries in `[01,1e+]`. Construction must check separators, spelling and range before committing.
+- [x] **[Find the end of an escaped string](../experiments/simd-scanning/string_boundary.zig#L6).** Carry one bit indicating whether the first byte of the next block is escaped. Mask escaped quotes and take the first remaining quote. The [scalar comparison](../experiments/simd-scanning/string_boundary.zig#L18) checks all 65,536 backslash masks with both incoming states and verifies the outgoing bit. This suffices to skip an enum spelling until [construction validates it](#when-to-validate-a-value).
+- [x] **[Count a nested array](../experiments/simd-scanning/nested_array.zig#L21).** Carry the inside-string bit as well. [Prefix XOR over unescaped quotes](../experiments/simd-scanning/nested_array.zig#L11) hides quoted punctuation. Consume each block’s remaining delimiters in order and count only commas at the array’s own depth. `["a,b", [1,2], "]"]` has three items. The [test stack](../experiments/simd-scanning/nested_array.zig#L73) accepts 64 open containers including the root and rejects the 65th. Charge the actual stack to the [codec’s scanner budget](#codec-storage-contracts).
+- [x] **[Write a string directly into its final space](../experiments/simd-scanning/string_delivery.zig#L50).** Check the destination before each store. Copy plain ASCII up to the first quote, backslash, control or non-ASCII byte. End at a quote, reject a raw control, or handle one escape or UTF-8 scalar and resume. The [tests](../experiments/simd-scanning/string_delivery.zig#L104) verify both lengths, guard bytes, exact fit, short destinations, malformed input and resumed full-block stores after a split surrogate pair.
+
+The [independent checks](../experiments/simd-scanning/scalar.zig) compare array counts and ends with Zig’s [`Scanner.skipValue`](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L252-L289), locate quotes byte by byte and decode strings with `std.json`. All 11 tests passed in each mode. ReleaseSafe emitted packed byte comparisons in all four routines. Run from the repository root.
+
+```sh
+cd zig/experiments/simd-scanning
+for mode in Debug ReleaseSafe; do
+    for proof in numeric_array string_boundary nested_array string_delivery; do
+        zig test -O "$mode" "$proof.zig" || exit 1
+    done
+done
+```
 
 ### Storage and generated code
 
@@ -95,7 +106,7 @@ The remaining checks track the combined reference and the contracts it shares wi
 - [ ] [3. Ownership](#3-ownership) — Keep input, movable scratch and stable result bytes separate.
 - [ ] [4. Wire contract](#4-wire-contract) — Check declaration support, validation, numeric meaning and error locations.
 - [ ] [5. Ordered facts](#5-ordered-facts) — Use context to interpret lengths, counts and local union choices.
-- [ ] [6. Permanent text](#6-permanent-text) — Decode each retained body once and bind it in place.
+- [ ] [6. Permanent text](#6-permanent-text) — Verify that the combined report binds every slice to the bytes written by [direct delivery](#produce-both-units-in-one-operation) during capture.
 - [ ] [7. Union selection](#7-union-selection) — Apply the [demonstrated tag rules](#what-the-two-lists-can-defer) to both layouts of the combined report.
 - [ ] [8. Pending slots](#8-pending-slots) — Verify the [local indices](#worked-nested-lifetime) and actual patch addresses in the combined report.
 - [ ] [9. Native layout](#9-native-layout) — Align rows after text and reserve sibling runs before descent.
@@ -433,6 +444,8 @@ For example, in `struct { status: Status, message: []const u8 }`, the declaratio
 
 Check delimiters, bounds, presence and any limits needed for safe counting, reservation or copying at the point of use. In a quoted token, an escaped quote cannot close the token. When skipping a scalar, leave the following separator for the parent and let construction read the original spelling from the immutable input. Finding the end of a token leaves its deferred checks outstanding. For example, a reader can count three elements in `[1,2,999]` without converting a number. When filling a list of `u7`, it must reject `999` at byte 5 with index 2 in the path. The whole answer stays unpublished.
 
+**Use a [block counter](#scanning-blocks-of-json-with-simd) when capture needs only the list length and end.** A list of numbers qualifies when construction owns the remaining checks. Counting the outer list in `[[1,2],[3]]` gives two, but the combined reference also owes construction the two child counts. Its [ordered facts](#define-the-sequence-independently) are `[2,2,1]`. Keep the typed child visits whenever they must deliver text, record facts or enforce a limit at a particular source position.
+
 ### Field selection
 
 **Start with full field identification on both passes. Do not predict field order.** Generate one matcher per distinct set of legal names and use it for every member in the baseline. A union can act on a discriminator as soon as the reader encounters it.
@@ -517,6 +530,8 @@ Omit a fact only when the consumer can decide to omit it **before** trying to re
 **Mini proofs.** [Sink.capture](../tests/proofs/text.zig#L54) reserves the pair before touching the body and checks each plain or escaped delivery against the tail. [Frozen.bind](../tests/proofs/text.zig#L86) uses the recorded lengths to check the source boundaries and slice the frozen pool. The [boundary test](../tests/proofs/text.zig#L100) poisons the encoded interior between quotes to distinguish jumping from revalidation, then compares every destination address. This is deliberate fault isolation in the test. Real calls still require immutable input. See also [malformed strings](../tests/proofs/text.zig#L135), [short buffers](../tests/proofs/text.zig#L146) and [200 × 100 bytes](../tests/proofs/text.zig#L166).
 
 ### Produce both units in one operation
+
+The [tested loop](../experiments/simd-scanning/string_delivery.zig#L50) finds the safe prefix before writing. A full 16-byte store requires 16 plain ASCII bytes and at least 16 free destination bytes. With fewer plain bytes, write only that prefix, even when the destination has room for more. The [split surrogate test](../experiments/simd-scanning/string_delivery.zig#L155) overwrites the source after return and checks the retained bytes. A failed write can leave a prefix in the [uncommitted tail](#obtain-a-permanent-address-before-writing).
 
 At the opening quote save absolute source position I₀ and the next free text offset T₀. Establish room for the pair in scratch, growing it if allowed. Use a validating text walker that emits to a checked result sink. For a plain run, validate and copy the run once. At an escape, consume the complete spelling and emit the corresponding UTF-8 bytes. A high surrogate needs the following low surrogate before scalar emission. Check remaining source and destination lengths before each load or store, including the final partial block.
 
@@ -1219,7 +1234,7 @@ For an external baseline, reuse one suitable typed case and [the Zig timing loop
 
 Use tests to check the number of source visits, final text addresses, numeric conversions and workspace behavior. A longer numeric list still needs one count cell and one local index. Nested late tags can cause repeated scans of the same bytes. Inspect those visits when choosing between local lookahead and a sequential pass.
 
-Additional SIMD work on [field selection](#field-selection) waits until a profile identifies key matching as the largest source of latency. The [pre-build examples](#pending-proofs-before-the-build) cover scanning and copying.
+The [four block scans](#scanning-blocks-of-json-with-simd) establish correctness on the tested inputs. Use the [basic benchmark](#basic-benchmark) to decide when they improve complete decodes. Additional SIMD work on [field selection](#field-selection) waits until a profile identifies key matching as the largest source of latency.
 
 Possible refinements include storing one length for plain strings, omitting first tags or redundant counts, and keeping only expensive late choices. Check correctness with the existing fixtures. Workspace pressure never selects a variant.
 
@@ -1257,4 +1272,6 @@ The following sources in the Agent Harness token cache illustrate individual mec
 - json.zig `443bd1c303d75700f769084d82de42628db3b7eb`, [src/decode.zig, lines 1097–1140](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1097-L1140), requires a first tag and continues into the selected record. [Lines 1152–1184](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1152-L1184) illustrate tracking seen fields. Our [late-tag paths](#7-union-selection) also accept other legal orders.
 - json.zig computes [maximum key and tag lengths](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1470-L1485) at compile time. Its [escaped keys](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1305-L1313) still use a temporary list. Zig’s [typed parser](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L352-L364) frees the matched name before descent. The [storage experiment](../experiments/codec-storage-contracts/workspace.zig#L186) uses that lifetime and writes [decoded fragments](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L193-L207) straight into the shared buffer.
 - Zig’s [scanner](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/Scanner.zig#L309-L318) reserves one [bit per open container](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/BitStack.zig#L23-L34). Ordinary [list reservation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L456-L460) adds [growth capacity](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1550-L1554). The [fixed workspace](../experiments/codec-storage-contracts/workspace.zig#L124) requests the precise byte capacity so [64 levels fit in eight backing bytes](../experiments/codec-storage-contracts/tests.zig#L273).
+- simdjson `0fd234a586ab04fd64b4e3e275503268df5dd194` computes [escaped bytes across blocks](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage1/json_escape_scanner.h#L50-L142) and [string boundaries](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage1/json_string_scanner.h#L62-L85). The [Zig escape scan](../experiments/simd-scanning/common.zig#L36) applies the same parity rule to a 16-bit mask.
+- simdjson’s [copy loop](https://github.com/simdjson/simdjson/blob/0fd234a586ab04fd64b4e3e275503268df5dd194/src/generic/stage2/stringparsing.h#L143-L200) assumes validated UTF-8 and spare output padding. [json.zig’s bounded scan](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L762-L789) finds the first stop byte with `@ctz`. [Direct delivery](#produce-both-units-in-one-operation) also stops at high bytes to validate each multibyte scalar before copying it.
 - simd-json `00a71f6a931f7f365c23d7fc8d1f84ad693304d3`, [src/stage2.rs, lines 509–578](https://github.com/simd-lite/simd-json/blob/00a71f6a931f7f365c23d7fc8d1f84ad693304d3/src/stage2.rs#L509-L578), reserves container headers and fills them at close. The [Zig workspace](#worked-nested-lifetime) applies that timing to list counts and patches an ordinal as soon as the tag arrives.
