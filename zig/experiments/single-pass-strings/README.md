@@ -31,3 +31,14 @@ From `zig/` with Zig 0.17.1 and the [shared fixtures](../fixtures/README.md), ru
 zig test --dep fixtures -Mroot=experiments/single-pass-strings/tests.zig -Mfixtures=experiments/fixtures/root.zig
 zig test --dep fixtures -Mroot=experiments/single-pass-strings/tests.zig -Mfixtures=experiments/fixtures/root.zig -O ReleaseSafe
 ```
+
+## Selecting the table
+
+This example uses a 32-entry stack budget. Exact [4] and [32] arrays
+take 32 and 256 bytes of length storage on Bob. An enforced maximum of
+four takes 32 bytes. With just a prediction of four, or no bound at all,
+the same loop appends lengths to a temporary ArrayList and accepts a fifth
+item. Only the fallback uses the test allocator. In both cases binding
+has access to the permanent text and decoded lengths alone. The budget
+is illustrative. The experiment covers a standalone collection whose
+descriptors can be placed at its close.

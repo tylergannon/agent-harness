@@ -28,6 +28,7 @@ fn bind(rows: []Text, text: Text, lengths: []const usize) void {
 }
 
 const Trace = struct {
+    dynamic_entries: usize = 0,
     visits: usize = 0,
     last_end: usize = 0,
     bytes: usize = 0,
@@ -35,15 +36,22 @@ const Trace = struct {
     excess_at: ?usize = null,
 };
 
-fn Reader(comptime T: type, comptime maximum: ?usize) type {
+const Rules = struct { maximum: ?usize = null, hint: usize = 0 };
+
+fn Reader(comptime T: type, comptime rules: Rules) type {
     const exact = @typeInfo(T) == .array;
-    const n = if (exact) @typeInfo(T).array.len else maximum orelse @compileError("need enforced count");
+    const limit: ?usize = if (exact) @typeInfo(T).array.len else rules.maximum;
+    const n = limit orelse 0;
+    const small = limit != null and n <= 32; // size chosen for this demonstration
     if (T != [n]Text and T != []const Text) @compileError("expected string array or slice");
     return struct {
-        const Table = [n]usize;
+        const Table = [if (small) n else 0]usize;
 
         fn decode(json: Text, tail: []u8, trace: *Trace) !T {
             var lengths: Table = undefined;
+            var dynamic: std.ArrayList(usize) = .empty;
+            defer if (!small) dynamic.deinit(t.allocator);
+            if (!small) try dynamic.ensureTotalCapacityPrecise(t.allocator, @min(32, rules.hint));
             var stack: [1]u8 = undefined;
             var scratch = std.heap.FixedBufferAllocator.init(&stack);
             var s = Scanner.initCompleteInput(scratch.allocator(), json);
@@ -54,7 +62,7 @@ fn Reader(comptime T: type, comptime maximum: ?usize) type {
             var count: usize = 0;
             var end: usize = 0;
             while (try s.peekNextTokenType() != .array_end) : (count += 1) {
-                if (count == n) {
+                if (limit != null and count == n) {
                     trace.excess_at = s.cursor;
                     return error.TooMany;
                 }
@@ -65,26 +73,32 @@ fn Reader(comptime T: type, comptime maximum: ?usize) type {
                     else => return err,
                 };
                 trace.last_end = s.cursor;
-                lengths[count] = body.len;
+                if (small) {
+                    if (n > 0) lengths[count] = body.len;
+                } else {
+                    try dynamic.append(t.allocator, body.len);
+                    trace.dynamic_entries += 1;
+                }
                 end += body.len;
             }
             _ = try s.next();
             if (try s.next() != .end_of_document) return error.Trailing;
             trace.bytes = end;
+            const sizes = if (small) lengths[0..count] else dynamic.items;
             if (exact) {
                 if (count != n) return error.TooFew;
                 var rows: T = undefined;
-                bind(&rows, tail[0..end], &lengths);
+                bind(&rows, tail[0..end], sizes);
                 trace.used = end;
                 return rows;
             }
             if (count == 0) return &.{};
             const addr = @intFromPtr(tail.ptr) + end;
             const pad = (0 -% addr) % @alignOf(Text);
-            const size = count * @sizeOf(Text); // bounded by the stack table
+            const size = try std.math.mul(usize, count, @sizeOf(Text));
             if (pad > tail.len - end or size > tail.len - end - pad) return error.DestinationFull;
             const rows = std.mem.bytesAsSlice(Text, @as([]align(@alignOf(Text)) u8, @alignCast(tail[end + pad ..][0..size])));
-            bind(rows, tail[0..end], lengths[0..count]);
+            bind(rows, tail[0..end], sizes);
             trace.used = end + pad + size;
             return rows;
         }
@@ -97,11 +111,12 @@ fn verify(comptime T: type, value: T, seed: usize) !void {
     try f.render(value, &w, .{ .seed = seed, .unicode_escapes = seed % 2 == 0 });
     var storage: [16384]u8 align(8) = undefined;
     const tail = storage[seed % 8 ..];
-    const R = Reader(T, 4);
-    try t.expectEqual(4 * @sizeOf(usize), @sizeOf(R.Table));
+    const R = Reader(T, .{ .maximum = 4 });
+    try t.expectEqual((if (T == []const Text) 4 else @typeInfo(T).array.len) * @sizeOf(usize), @sizeOf(R.Table));
     var tr: Trace = .{};
     const rows = try R.decode(w.buffered(), tail, &tr);
     try t.expectEqual(value.len, tr.visits);
+    try t.expectEqual(0, tr.dynamic_entries);
     var pos: usize = 0;
     for (value, rows) |want, got| {
         try t.expectEqual(@intFromPtr(tail.ptr) + pos, @intFromPtr(got.ptr));
@@ -151,10 +166,35 @@ test "long escaped strings at the limit and empty text need no source extents" {
 test "bounds and arity are enforced before publication" {
     var dest: [64]u8 = undefined;
     var tr: Trace = .{};
-    try t.expectError(error.TooMany, Reader([]const Text, 1).decode("[\"a\", \"b\"]", &dest, &tr));
+    try t.expectError(error.TooMany, Reader([]const Text, .{ .maximum = 1 }).decode("[\"a\", \"b\"]", &dest, &tr));
     try t.expectEqual(6, tr.excess_at.?);
     try t.expectEqual(1, tr.visits);
     tr = .{};
-    try t.expectError(error.TooFew, Reader([1]Text, null).decode("[]", &dest, &tr));
-    try t.expectError(error.SyntaxError, Reader([]const Text, 2).decode("[\"\\uDC00\"]", &dest, &tr));
+    try t.expectError(error.TooFew, Reader([1]Text, .{}).decode("[]", &dest, &tr));
+    try t.expectError(error.SyntaxError, Reader([]const Text, .{ .maximum = 2 }).decode("[\"\\uDC00\"]", &dest, &tr));
+}
+
+test "exact count determines the table independently of any prediction" {
+    try verify([32]Text, @splat("😃\n"), 4);
+    try verify([0]Text, .{}, 1);
+    var tr: Trace = .{};
+    const empty = try Reader([]const Text, .{ .maximum = 0 }).decode("[]", &.{}, &tr);
+    try t.expectEqual(0, empty.len);
+}
+
+test "a hint can miss and an unbounded list has no fixed table" {
+    inline for (.{ Rules{ .hint = 4 }, Rules{} }) |rules| {
+        const R = Reader([]const Text, rules);
+        try t.expectEqual(0, @sizeOf(R.Table));
+        var region: [256]u8 align(8) = undefined;
+        var tr: Trace = .{};
+        const value = try R.decode(
+            \\["A","B","C","D","\u0045"]
+        , &region, &tr);
+        try t.expectEqual(5, tr.visits);
+        try t.expectEqual(5, tr.dynamic_entries);
+        try t.expectEqualStrings("ABCDE", region[0..5]);
+        try t.expectEqualStrings("E", value[4]);
+        try t.expectEqual(@intFromPtr(&region) + 4, @intFromPtr(value[4].ptr));
+    }
 }
