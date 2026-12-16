@@ -1,46 +1,110 @@
-//! Agent Harness for Zig.
 const std = @import("std");
-const facts = @import("facts.zig");
-const layout = @import("region.zig");
-const node = @import("node.zig");
-const Cursor = @import("cursor.zig");
-const d = @import("diag.zig");
-pub const Diagnostic = d.Diagnostic;
-pub const Segment = d.Segment;
-pub const Reason = d.Reason;
-const encoder = @import("encode.zig");
-pub const EncodeError = encoder.Error;
-pub const DecodeError = d.WireError || error{OutOfMemory};
+const diag = @import("diag.zig");
+const meta = @import("meta.zig");
+const layout = @import("layout.zig");
+const workspace = @import("workspace.zig");
+const decode_mod = @import("decode.zig");
+const encode_mod = @import("encode.zig");
+const schema_mod = @import("schema.zig");
 
-/// Generate the reader, encoder and schema for a closed, finite answer type.
+pub const max_depth: usize = diag.max_depth;
+pub const default_stack_threshold: usize = 4096;
+
+pub const WireError = diag.WireError;
+pub const Reason = diag.Reason;
+pub const ResourceError = diag.ResourceError;
+pub const DecodeError = diag.DecodeError;
+pub const EncodeError = diag.EncodeError;
+pub const Segment = diag.Segment;
+pub const Diagnostic = diag.Diagnostic;
+pub const SchemaOptions = meta.SchemaOptions;
+pub const FixedWorkspace = workspace.FixedWorkspace;
+pub const ExpandableWorkspace = workspace.ExpandableWorkspace;
+
 pub fn Codec(comptime T: type) type {
-    facts.validate(T);
+    // Eagerly validates T, its reachable graph, json_schema, and any .bounded / .max_bytes claims.
+    const info = comptime meta.analyze(T);
+
     return struct {
-        /// Emit one value. The caller owns flushing and any partial prefix.
-        pub fn encode(w: *std.Io.Writer, value: T) EncodeError!void {
-            return encoder.write(T, w, &value);
-        }
+        pub const Workspace = workspace.Workspace(info.bounds, info.max_name_bytes);
 
-        /// Project the same wire rules into a closed JSON Schema.
-        pub fn writeSchema(w: *std.Io.Writer) std.Io.Writer.Error!void {
-            return @import("schema.zig").write(T, w);
-        }
-
-        /// Decode one complete immutable answer. Retained slices live until
-        /// the region is reset. Only wire errors write the optional diagnostic.
-        pub fn decode(region: std.mem.Allocator, input: []const u8, diag: ?*Diagnostic) DecodeError!T {
-            var c: Cursor = .{ .input = input, .diag = diag };
-            var result: T = undefined;
-            if (facts.Shape(T).mode == .place_now) {
-                try node.read(T, .decode, &c, {}, 0, &result);
-                try c.finish();
-            } else {
-                const plan = try layout.measure(T, &c);
-                const storage: []u8 = if (plan.total == 0) &.{} else try region.alignedAlloc(u8, .fromByteUnits(layout.Plan(T).alignment), plan.total);
-                c.pos = 0;
-                layout.construct(T, &c, &plan, storage, &result);
+        /// Automatic fixed stack workspace for small bounded types.
+        /// Checked lazily inside decode() so Codec(RecursiveType) still compiles for
+        /// decodeWithWorkspace / encode / writeSchema.
+        pub fn decode(
+            result_allocator: std.mem.Allocator,
+            input: []const u8,
+            diagnostic: ?*Diagnostic,
+        ) DecodeError!T {
+            comptime {
+                if (!Workspace.is_fixed) {
+                    @compileError(@typeName(T) ++ " requires an expandable workspace; use decodeWithWorkspace");
+                }
+                if (@sizeOf(Workspace) > default_stack_threshold) {
+                    @compileError(std.fmt.comptimePrint(
+                        "{s} workspace is {d} bytes (exceeds default_stack_threshold {d}); use decodeWithWorkspace",
+                        .{ @typeName(T), @sizeOf(Workspace), default_stack_threshold },
+                    ));
+                }
             }
-            return result;
+
+            if (comptime info.is_fixed_shape) {
+                var name_buf: [info.max_name_bytes]u8 = undefined;
+                return decode_mod.decodeFixedRoot(T, input, &name_buf, diagnostic);
+            }
+
+            var ws: Workspace = .{};
+            return decodeWithWorkspace(result_allocator, &ws, input, diagnostic);
+        }
+
+        /// Caller-supplied workspace (reusable across calls).
+        /// Accepts *Codec(T).Workspace, *FixedWorkspace(Cell), or *ExpandableWorkspace(Cell).
+        pub fn decodeWithWorkspace(
+            result_allocator: std.mem.Allocator,
+            ws: anytype,
+            input: []const u8,
+            diagnostic: ?*Diagnostic,
+        ) DecodeError!T {
+            const W = comptime workspace.validateWorkspacePtr(@TypeOf(ws), info.bounds.largest_value);
+            const name_buf = try ws.borrowNames(info.max_name_bytes);
+
+            if (comptime info.is_fixed_shape) {
+                return decode_mod.decodeFixedRoot(T, input, name_buf, diagnostic);
+            }
+
+            if (comptime @typeInfo(T) == .@"union") {
+                if (try decode_mod.tryDecodeFixedUnionRoot(T, input, name_buf, diagnostic)) |val| {
+                    return val;
+                }
+            }
+
+            var mctx = ws.makeMeasureCtx(name_buf, workspace.probeBudget(input.len));
+            try decode_mod.measureRoot(T, input, &mctx, diagnostic);
+
+            const facts = try mctx.seal();
+            const total = try mctx.buckets.total();
+
+            const block: []align(info.max_align) u8 = if (total == 0)
+                &.{}
+            else
+                result_allocator.alignedAlloc(u8, .fromByteUnits(info.max_align), total) catch return error.OutOfMemory;
+            errdefer if (total != 0) result_allocator.free(block);
+
+            const cursors = try layout.BucketCursors.init(mctx.buckets, block);
+            var cctx: workspace.ConstructCtx(W.Cell) = .{
+                .facts = facts,
+                .name_buf = name_buf,
+                .cursors = cursors,
+            };
+            return decode_mod.constructRoot(T, input, &cctx, diagnostic);
+        }
+
+        pub fn encode(writer: *std.Io.Writer, value: T) EncodeError!void {
+            return encode_mod.encode(T, writer, value);
+        }
+
+        pub fn writeSchema(writer: *std.Io.Writer, options: SchemaOptions) std.Io.Writer.Error!void {
+            return schema_mod.writeSchema(T, info, writer, options);
         }
     };
 }

@@ -5,6 +5,10 @@
 
 Zig, Go, and Rust. Keep product decisions, provider behavior, protocols, research, and reusable fixtures in one place. Keep language-specific architecture, dependencies, tests, and build instructions with their implementation. Any language may lead on a feature and there is no immediate requirement to implement it on the other languages.
 
+## Keep designs simple
+
+Prefer simple, local decisions throughout the project. **If you find yourself proposing graph algorithms, fixed-point calculations, dependency resolution machinery or combinatorial analysis, stop and reconsider the problem itself.** Look for a way to make the difficult question unnecessary. When a conservative answer or a simple fallback preserves the caller's guarantees, use it.
+
 ## Feature decisions
 
 - **Never automatically implement a feature in all three languages.** A request for one implementation authorizes work in that language only. A feature landing elsewhere is a reason to consider it, never an instruction to port it.
