@@ -28,7 +28,7 @@ The reader still needs to navigate safely. It checks structure, recognizes the k
 
 **The first usable codec includes the [bounded general-purpose decoder](#bounded-general-purpose-decoder).** It covers every shape in the declared support contract, including finite recursive values within explicit limits. Generate specialized strategies for the shapes they suit and use the general-purpose strategy for the rest through the same API. The acyclic combined reader is a separate proof of one strategy.
 
-**Clean-sheet implementation.** Generate one reader from the declared type, composing the selected strategies within it. The reader supports a fixed buffer and an expandable `std.ArrayList(Cell)`. The final generated codec supplies fixed scratch for eligible small calls. `Cell` is the unsigned integer type used throughout the metadata workspace. If the next reservation cannot fit in the fixed buffer, the call returns a runtime error. An expandable workspace grows and continues at the same operation, or returns an allocation error. Neither policy restarts decoding, switches algorithms or changes the result layout. The [workspace contract](#12-capacity-and-recovery) applies throughout this document.
+**Clean-sheet implementation.** Generate one reader from the declared type, composing the selected strategies within it. Record facts in a fixed buffer or an expandable `std.ArrayList(Cell)`. Each call remembers its own [unfinished counts and choices](#8-pending-slots) by index. The unsigned integer `Cell` only has to hold the facts that construction reads. The final generated codec supplies fixed scratch for eligible small calls. A short fixed buffer returns an error. An expandable workspace grows and continues at the same operation, or returns an allocation error. Neither policy restarts decoding, switches algorithms or changes the result layout. The [workspace contract](#12-capacity-and-recovery) applies throughout this document.
 
 ## Pending proofs before the build
 
@@ -47,7 +47,7 @@ Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/b
 
 - [ ] **Size the metadata array.** Derive [the cell count and one integer width](#pre-assembly-metadata-sizing-spike) from a few declarations and bounds. Show the actual array, including the zero-storage case.
 - [ ] **Share a child codec.** Use the [two parents and one Person example](#codec-and-workspace-api-experiment) to settle where the width belongs and how child calls advance the same workspace.
-- [ ] **Grow with unfinished entries.** Use a real [`std.ArrayList(Cell)`](#preserve-both-ends-of-the-arraylist). Force relocation with two entries pending, patch both correctly, then exercise allocation failure. The same short fixed buffer must return an error.
+- [x] **[Grow with unfinished entries](../experiments/workspace-mechanics/README.md)** (`292c643`, `4dae567`). Keep a local index across child calls. [Two open counts](../experiments/child-codec-sharing/tests.zig#L222) survive relocation. [Three open positions](../experiments/workspace-mechanics/tests.zig#L134) survive repeated growth. Allocation failure and fixed exhaustion stop at the same operation. [Run the proofs](#workspace-tests).
 - [ ] **Reserve arrays from local lengths.** Feed the [team example](#do-we-need-aggregate-totals) hand-written counts. Reserve Alice and Bob together, then their scores. Change Bob’s count and show that Alice’s addresses stay fixed without knowing the total. Check the final byte count against a hand calculation, including padding.
 - [x] **[Handle a recursive type](../experiments/recursive-generation/README.md)** (`f8953b2`). Reuse the description of `Node`, reserve siblings together and [bound active descent](#boundary-for-recursive-values). The same typed visits work with ordinary calls or explicit frames.
 
@@ -97,12 +97,12 @@ The remaining checks track the combined reference and the contracts it shares wi
 - [ ] [5. Ordered facts](#5-ordered-facts) — Use context to interpret lengths, counts and local union choices.
 - [ ] [6. Permanent text](#6-permanent-text) — Decode each retained body once and bind it in place.
 - [ ] [7. Union selection](#7-union-selection) — Apply the [demonstrated tag rules](#what-the-two-lists-can-defer) to both layouts of the combined report.
-- [ ] [8. Pending slots](#8-pending-slots) — Verify the [demonstrated index lifetimes](#worked-nested-lifetime) through growth and failure in the combined call.
+- [ ] [8. Pending slots](#8-pending-slots) — Verify the [local indices](#worked-nested-lifetime) and actual patch addresses in the combined report.
 - [ ] [9. Native layout](#9-native-layout) — Align rows after text and reserve sibling runs before descent.
 - [ ] [Do we need aggregate totals?](#do-we-need-aggregate-totals) — Construct the same reports without totals and with grouped storage. Establish what each layout costs and when it fits.
 - [ ] [10. Construction](#10-construction) — Finish deferred checks and reconcile every cursor before commit.
 - [ ] [11. Space bounds](#11-space-bounds) — Compute peak usage and specify one integer type for the entire metadata array.
-- [ ] [12. Capacity and recovery](#12-capacity-and-recovery) — Return an error on fixed-buffer exhaustion or grow the ArrayList and continue from the same cursor.
+- [ ] [12. Capacity and recovery](#12-capacity-and-recovery) — Carry the [tested growth and failure behavior](#workspace-tests) into the combined reader. Check cursor continuity, diagnostics and earlier answers.
 - [ ] [13. Worked report](#13-worked-report) — Demonstrate the full path on both late meanings and field orders.
 - [ ] [14. Proof and adoption](#14-proof-and-adoption) — Verify physical operations before evaluating performance.
 
@@ -254,7 +254,7 @@ const answer = try C.decode(&results, &work, input, &diagnostic);
 
 Both explicit calls use the same grammar, fact schedule and text-first layout. The allocator in the second example serves workspace growth only.
 
-**Required behavior for small calls.** For a type whose peak scratch fits a proven small bound, an ordinary call to the generated codec takes the result region, input and optional diagnostic. The codec supplies the fixed workspace for the same reader. When the bound is zero, the codec uses no scratch storage. The scratch bound is independent of the size of the result. For example, a variable-length list of fixed-width numbers can need only a count and its pending index in scratch, even though the list can occupy arbitrarily many result bytes.
+**Required behavior for small calls.** For a type whose metadata fits a proven small bound, an ordinary call to the generated codec takes the result region, input and optional diagnostic. The codec supplies the fixed workspace for the same reader. A zero bound needs no metadata array. A variable-length list of numbers needs one count cell regardless of how many result bytes its elements occupy. The local index belongs to the traversal frame.
 
 The initial combined reader may require explicit workspace for all calls. Automatic scratch is part of the final design. The public symbol name and the maximum size for a generated stack buffer remain open.
 
@@ -279,7 +279,7 @@ Compare two ways to express the same operation.
 
 Use a child with retained text and a variable list. Supply the child’s events directly so the example needs no JSON parser. Call it from both parents at the same width first, then change one parent’s width. Each child advances the parent’s cursors in the same workspace. Only the root starts and commits the call. With enough room, verify identical facts and results under both workspace policies. Force growth with a list count still pending and check that the count is patched correctly. Under either policy, a value too large for the chosen cell must produce `SizeOverflow`.
 
-Have the child report its [sizing requirements](#pre-assembly-metadata-sizing-spike) at compile time. For example, after 150 retained strings the next list reserves index 300. Even if the child alone fits in `u8`, that index needs at least nine bits. The root combines the bounds and selects one width for the call.
+Have the child report its [sizing requirements](#pre-assembly-metadata-sizing-spike) at compile time. The root combines the bounds and selects one width for the call. For example, after 150 retained string pairs the next list opens at index 300. A local `usize` holds that index. If all recorded values fit in `u8`, the parent can still use `u8` cells. Only the [two-ended comparison](#when-the-index-changes-the-cell-width) needs a wider cell for the index itself.
 
 Inspect the generated code for the small example with normal inlining. Choose the simplest working API and record how a caller chooses a width, how children share state and which code Zig shares across parents.
 
@@ -544,7 +544,7 @@ In the all-tags reference, append a first tag’s ordinal directly. The [one-cel
 
 ### What the two lists can defer
 
-**When capture can proceed without the tag, reserve the ordinal before the first payload child.** Push its cell index on the [pending list](../experiments/deferred-union/work.zig#L53). Append child facts in wire order. Patch the ordinal and pop the index as soon as the tag arrives. The [middle-tag example](../experiments/deferred-union/tests.zig#L73) releases the slot before opening another list. The following sibling binds its own string from the next pair.
+**When capture can proceed without the tag, reserve the ordinal before the first payload child.** Save its [index in the current call](#8-pending-slots) and append child facts in wire order. As soon as the tag arrives, write the ordinal at that index and continue. The [middle-tag example](../experiments/deferred-union/tests.zig#L73) demonstrates the timing using a [separate stack of indices](../experiments/deferred-union/work.zig#L53). The following sibling binds its own string from the next pair.
 
 The [compile-time rule](../experiments/deferred-union/reader.zig#L61) chooses the first applicable row for the acyclic, per-list reader. This selects a capture loop. Only the discriminator selects the arm.
 
@@ -561,7 +561,7 @@ The [compile-time rule](../experiments/deferred-union/reader.zig#L61) chooses th
 
 ### When capture needs the tag before it can continue
 
-The two lists preserve the order of facts. The first quoted element below also needs a decision about permanent storage.
+Saving the ordinal’s position preserves the order of facts. The first quoted element below also needs a decision about permanent storage.
 
 ```json
 {"payload":["12","34"],"type":"labels"}
@@ -584,33 +584,32 @@ The probe reads the tag and locates the object end. The selected reader complete
 
 ## 8. Pending slots
 
-**Mini proofs.** [Work.open](../tests/proofs/workspace.zig#L152) initializes a hole, pushes its byte offset and returns a verification handle tied to the workspace and call. [Work.resolve](../tests/proofs/workspace.zig#L164) loads the actual offset and checks its owner before writing. [The nested JSON witness](../tests/proofs/contracts.zig#L184) has three simultaneous pending locations. [Every capacity through 64](../tests/proofs/workspace.zig#L197) tests the corresponding operations directly. [Crossing, redirected and stale handles](../tests/proofs/workspace.zig#L225) illustrate invalid reservations.
-
-Reject crossed, redirected or stale reservations before patching a slot.
+**Save the index in the function reading the array or union.** The function stays active until it knows the count or the tag. A local `usize` lasts exactly as long as needed. For an [explicit traversal frame](../experiments/recursive-generation/reader.zig#L37), put the same index in that frame. In either case the metadata buffer grows in one direction.
 
 ### Store the answer where construction will need it
 
-The size of a list becomes known at its closing bracket. Its count is needed at the opening bracket during construction. The producer already knows where that count belongs before reading the first child. Reserve exactly that location. Save its **cell index**, then append child facts directly in their final order. Resolve the parent by writing back to that index. No fact has to move when a parent closes.
+For `[[1,2,3],[4,5]]`, construction needs the outer length first. Capture learns it last.
 
-```text
-0                       L                    R                     C
-[ completed facts, holes ][ free interval     ][ top ... oldest     ]
-          grows →                                    ← grows
+| First pass | Recorded counts | Action |
+|---|---|---|
+| Open outer array | `[?]` | Remember index 0. |
+| Open first child | `[?, ?]` | The child remembers index 1. |
+| Close first child | `[?, 3]` | Write 3 at index 1 and return. |
+| Open second child | `[?, 3, ?]` | The next child remembers index 2. |
+| Close second child | `[?, 3, 2]` | Write 2 at index 2 and return. |
+| Close outer array | `[2, 3, 2]` | Write 2 at index 0. |
 
-occupied = L + (C − R)        available = R − L        0 ≤ L ≤ R ≤ C
-```
+Each `?` occupies one initialized cell. The [shared report](../experiments/workspace-mechanics/tests.zig#L57) checks these exact writes in order, including the two equal counts. The [generated child example](../experiments/child-codec-sharing/proof.zig) reads the counts in opening order to rebuild the rows.
 
-Use one homogeneous array of the selected unsigned type `Cell`. The left side holds the ordered facts and the right side holds pending cell indices in the same type. Start with L = 0 and R = C. L, R and C count cells in the fixed slice or current ArrayList item slice as defined in [§12](#12-capacity-and-recovery). An unresolved fact takes one prefix cell and one pending cell. The active frame knows what it is closing.
+The [recorder](../experiments/workspace-mechanics/workspace.zig#L150) uses three simple rules.
 
-| Operation | Preconditions and effect |
-|---|---|
-| Append known value | Check that the fact fits `Cell` and ensure space for one cell. Write at L and advance L by one. Reserve both cells before delivering a retained string. |
-| Open unresolved value | Check that L fits `Cell` and ensure space for two cells before changing either cursor. Initialize the hole at L and push its index at R − 1. Advance L, move R back by one and increment the outstanding count. |
-| Resolve | Verify an active reservation, the suffix extent, that the value fits `Cell` and that the target index lies within the prefix. Check that the index belongs to this frame in instrumented builds. Patch the slot and pop exactly one index. |
-| Seal | Require root capture complete, zero outstanding reservations, R = C and every prefix entry resolved. Expose only [0,L) as a read-only `[]const Cell` to the consumer. |
-| Abort | Invalidate all frame handles and tentative facts together. No subsequent observer or write can use an abandoned slot. |
+1. **Open.** Save the current number of recorded cells, then append a zero placeholder. Zero is also a legal answer. Control flow tells us which values are unfinished.
+2. **Fill once.** After the child calls, check that the count or ordinal fits `Cell`. Get the current slice and write at the saved index. The buffer may have moved. An index still works where a saved pointer could dangle.
+3. **Finish or unwind.** Each successful call fills its own slot before returning. At the root, expose only the completed prefix as `[]const Cell`. On error unwind the calls and discard the recording. [Start the next call at zero](../experiments/workspace-mechanics/workspace.zig#L167).
 
-Initialize each reserved cell so copying the occupied cells during growth is well-defined. Zero is a legal count and choice. The pending protocol tracks open slots. Cells left behind after a pop are dead. Every check precedes the operation it protects. Each operation takes constant work when space is available.
+Keep the index private to the call. A bare integer cannot distinguish two uses of the same position. Passing it between calls or resolving it twice breaks the contract. Keeping it local avoids the need for a registry of active handles. Verification builds [check the actual patch index](../experiments/workspace-mechanics/workspace.zig#L123) against independently expected positions.
+
+Zig’s own parser uses the same trick. It [saves the function declaration index, parses the body and fills the node](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/zig/Parse.zig#L667-L678). Its [reserve and set helpers](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/zig/Parse.zig#L83-L92) work with node indices. Here a failed capture can discard all its facts together.
 
 ### Worked nested lifetime
 
@@ -620,27 +619,25 @@ Assume a report variant with ordinal 2 and a warning variant with ordinal 1. Bot
 {"children":[{"message":"hello","type":"warning"}],"type":"report"}
 ```
 
-The pending locations are zero-based cell indices. Each question mark occupies a real slot. The first item in the suffix is the top.
+Each pending position below is a zero-based index, innermost first. The last two columns count metadata cells only. The **suffix** experiment stores the same indices at the right edge of the buffer as a second stack.
 
-| Event | Prefix | Pending locations | Live cells |
-|---|---|---|---:|
-| Enter enclosing union | ? | 0 | 2 |
-| Open children | ? ? | 1 0 | 4 |
-| Enter child union | ? ? ? | 2 1 0 | 6 |
-| Deliver hello and record Q,D | ? ? ? 7 5 | 2 1 0 | 8 |
-| Read warning | ? ? 1 7 5 | 1 0 | 7 |
-| Close list | ? 1 1 7 5 | 0 | 6 |
-| Read report | 2 1 1 7 5 | empty | 5 |
+| Event | Recorded facts | Pending positions | Local indices | Suffix |
+|---|---|---|---:|---:|
+| Enter enclosing union | ? | 0 | 1 | 2 |
+| Open children | ? ? | 1 0 | 2 | 4 |
+| Enter child union | ? ? ? | 2 1 0 | 3 | 6 |
+| Deliver hello and record Q,D | ? ? ? 7 5 | 2 1 0 | 5 | 8 |
+| Read warning | ? ? 1 7 5 | 1 0 | 5 | 7 |
+| Close list | ? 1 1 7 5 | 0 | 5 | 6 |
+| Read report | 2 1 1 7 5 | empty | 5 | 5 |
 
-The [executable trace](../experiments/deferred-union/demo.zig#L10) prints the workspace after every operation. The [fixed and expandable tests](../experiments/deferred-union/tests.zig#L39) confirm five sealed cells and eight at peak. Seven fixed cells return `PlanFull` before writing `hello`. Starting the list at seven grows it before the pair and preserves all three indices. Multiply cell counts by `@sizeOf(Cell)` for bytes. The [frame-local comparison](../experiments/workspace-mechanics/README.md) also shows how an active caller can remember its own index.
+The [executable trace](../experiments/deferred-union/demo.zig#L10) and [JSON tests](../experiments/deferred-union/tests.zig#L39) use the suffix. They measured eight cells at peak and five at seal. Seven fixed cells fail before writing `hello`. A list starting at seven grows before writing the pair. The local column predicts the same schedule with indices kept in the three active calls. The [workspace experiment](../experiments/workspace-mechanics/cases.zig#L54) compares both placements on counts and choices. It leaves string pairs to the combined reader.
 
-### Why the stack works and when it fails
+### When the index changes the cell width
 
-At entry, assume the prefix is the required preorder up to holes for unresolved ancestors. Appending a known value extends it by exactly the next fact. Opening a parent fixes the next position before any child and leaves all older positions intact. By induction each returning child has settled its own holes. The parent’s location is now on top. Resolution changes a value without changing order, length or another owner’s slot. At root return no ancestor remains. This proves the position argument **assuming the selected schedule is correct**.
+The [1,000-list test](../experiments/workspace-mechanics/tests.zig#L199) records counts from 0 through 100. Only one count is unfinished at a time. Local indices let the 1,000 counts fit in 1,000 bytes of `u7` cells on Bob. The suffix must also store index 999. That widens every cell to `u10`, so the peak is 1,001 cells or 2,002 bytes.
 
-The required property is nested lifetimes of unresolved facts. A list closes after its children. A discriminator at this level cannot appear midway through a nested child’s token. A middle tag can resolve immediately between children, before the object closes. Later children may open their own reservations. The parser must still check the rest of the object.
-
-Opening A, opening B, resolving A and then resolving B violates the property. Two unrelated unknowns in the same frame can do this. So can returning from a child while leaving its slot unresolved. Use explicit frame-held offsets, independent stacks or a different traversal in such cases. A frame-held offset also provides a simple comparison for ordinary nested cases. Its space cost moves to live frames. It does not disappear.
+Keep the simpler local variable. It avoids a second stack, shifting indices on growth and widening the buffer for positions. Charge local indices to traversal storage. The [optimized probes](../experiments/workspace-mechanics/README.md#optimized-code) show why source-level variable sizes alone cannot predict the compiled stack cost.
 
 ## 9. Native layout
 
@@ -792,13 +789,13 @@ retained string                              retained string
 
 list of E                                    list of E
     enter_array()                                enter_array()
-    open_count_slot()                            n = take_count()
+    slot = open_count_slot()                     n = take_count()
     n = 0                                        run = rows.claim(E, n)
     while another_element():                     for j in 0 .. n:
         capture(E, index=n)                          require_element(j)
         n = checked_add(n, 1)                        fill(E, run[j])
     require_close()                              require_close()
-    resolve_count(n)                             destination = initialized_run(run)
+    resolve_count(slot, n)                       destination = initialized_run(run)
     if grouped: checked_add_to_total(class(E), n)
 
 tagged object U                              tagged object U
@@ -807,9 +804,9 @@ tagged object U                              tagged object U
         append_ordinal(k)                        read_members_in_order():
         capture_remaining(U, k, tag_seen)            if member is tag:
     else if can_defer_capture(U, schedule):              require_once_and_equal(k)
-        open_ordinal_slot()                          else:
+        slot = open_ordinal_slot()                   else:
         visit_payload_with_chosen_loop()                 fill_selected_member(k)
-        at tag: resolve_ordinal(read_tag())      require_tag_and_selected_fields()
+        at tag: resolve(slot, read_tag())        require_tag_and_selected_fields()
         continue_through_close()
     else:
         k, end = probe_without_effects(U)
@@ -863,26 +860,17 @@ Keep separate accounts for permanent text, native rows and padding, the occupied
 
 ### Compose peak and final size
 
-Let F be the final prefix cells contributed by a subtree and H its additional peak in cells, starting with no unresolved local fact. Count holes immediately. For an actual trace H is the maximum of L plus C minus R over operations, measured relative to entry. The caller adds any live ancestor cells. The formulas assume completely nested reservations.
+**For the ordered facts in §5, peak occupied cells equal the final count on a successful call.** Each append adds a cell. Filling a placeholder changes a value and leaves the length alone. We can size the array without working out how many parent counts are open at the same time.
 
-```text
-empty                                          (0, 0)
-known value                                    (1, 1)
-A then B                                       (Fa + Fb, max(Ha, Fa + Hb))
-hold slot and index through child X            (1 + Fx, 2 + Hx)
-n repetitions of X, n > 0                      (n × Fx, (n − 1) × Fx + Hx)
-zero repetitions                               (0, 0)
-```
+Add the facts for fields that can occur together. Multiply repeated child facts by a proven element bound. For a union, include the ordinal when the schedule records it and take the largest permitted payload. A subtree that records nothing needs zero cells. Reordering fields changes the sequence but leaves its length unchanged when the same facts are recorded.
 
-The second child begins with the first child’s final prefix still live. A pending location remains live across its child but disappears at resolution. A middle tag can therefore have a lower peak than an end tag. Split its payload into before and after parts to compute the actual peak, or conservatively hold the location throughout.
+The [two-ended comparison](#worked-nested-lifetime) also stores one index per open slot. With at most M final facts and D open slots, M + D cells suffice there. In the selected design M cells suffice. Budget the active calls or explicit frames separately.
 
-For a union, take the maximum final size and maximum peak across its declared arms, including each arm’s overhead. For freely reordered children with bounds Fᵢ and Hᵢ, a safe bound is the sum of Fᵢ plus the largest nonnegative Hᵢ − Fᵢ. At the high point only one child is active. All completed children contribute at most their final bounds. The active child costs at most its peak. This avoids enumerating permutations. An upper bound may combine maxima that never occur together. Distinguish a proof of sufficiency from a claim of minimality.
-
-For M final cells and at most D pending indices, M + D cells suffice. Convert that bound to bytes using checked multiplication by `@sizeOf(Cell)`. Charge auxiliary storage separately. Record backing capacity and transient allocations separately from live occupancy. If an optional peak proof cannot be represented, report an unknown bound and retain runtime checks under the selected policy. Return `SizeOverflow` if an actual size calculation cannot be represented.
+Use checked multiplication by `@sizeOf(Cell)` for bytes. Account separately for unused capacity and any overlap in the lifetimes of old and new allocations. If an optional bound cannot be represented, leave it unknown and retain runtime checks. Return `SizeOverflow` if an actual size calculation cannot be represented.
 
 ### Select one integer type before capture
 
-Store lengths, counts, union ordinals and pending indices in one array. The initial combined reader must support an explicit `comptime Cell: type` choice through the codec or workspace. Choose an unsigned Zig integer type that fits the largest value the array needs to store. For example, use `u17` if the values are below 130,000. The separate spike below demonstrates automatic sizing.
+Choose one unsigned `Cell` for the recorded values. The initial combined reader must support an explicit `comptime Cell: type` choice through the codec or workspace. The local index always has type `usize`. Only facts that the selected strategy records affect cell width.
 
 | Stored value | Evidence for the maximum |
 |---|---|
@@ -890,29 +878,28 @@ Store lengths, counts, union ordinals and pending indices in one array. The init
 | Decoded byte length D | An enforced UTF-8 byte limit or the validated token’s source bound. |
 | List count | Enforced cardinality or a conservative input byte bound since every item consumes input. |
 | Local union ordinal | Largest dense ordinal, k − 1 for k legal variants. |
-| Pending index | Highest prefix cell index that can be reserved over the whole call, including after growth. |
 
 Use `@sizeOf(Cell)` to calculate storage in bytes. The integer’s bit width determines which values fit.
 
-Combine evidence from the declaration, enforced input limits and the event schedule. An input of at most 65,535 bytes bounds each Q, D and list count by 65,535. Ordinals and pending indices still need their own bounds. For fixed storage the highest usable index is a conservative bound when the schedule gives none tighter. For expandable storage the index bound must apply through every growth. Check that each fact or index fits the chosen type before storing it. Return `SizeOverflow` if it does not fit. Use checked native arithmetic for cursor, allocation and result-layout calculations.
+Combine evidence from the declaration, enforced input limits and the event schedule. An input of at most 65,535 bytes bounds each Q, D and list count by 65,535. Ordinals still need their own bound. Check each fact before narrowing. In the [width boundary tests](../experiments/workspace-mechanics/tests.zig#L213), a `u8` workspace with local indices can fill slot 256 with a count of 255. A count of 256 returns `SizeOverflow` under either backing policy. Growing the list cannot widen a cell.
 
 ### Pre-assembly metadata sizing spike
 
-Demonstrate a Zig `comptime` algorithm that takes the declared type and its sizing rules and selects both dimensions of the homogeneous metadata array `[N]Cell`. `N` is a proven peak in cells, including the retained prefix, holes and simultaneously live pending indices. Select the unsigned `Cell` width from the largest value the schedule can store, including the highest pending index. Report `N × @sizeOf(Cell)` separately as the physical size. Establish the length and width bounds independently so the analysis can report whichever it can prove.
+Demonstrate a Zig `comptime` algorithm that selects both dimensions of the homogeneous metadata array `[N]Cell`. Bound N by counting the recorded facts, including each placeholder once. Choose the unsigned width from the largest value any fact can hold. Report `N × @sizeOf(Cell)` separately as the physical size. Establish the length and width bounds independently so the analysis can report whichever it can prove.
 
 Show how the author supplies maxima and hints alongside the type declaration and how each applies at its declaration path. Distinguish array cardinality, quoted string extent in source bytes, and decoded string length in UTF-8 bytes. An enforced maximum can justify a smaller array or narrower cells. Define where the reader checks each enforced maximum and how it reports a violation at the offending input offset and path. Advisory predictions can guide initial reservation while preserving acceptance of legal input when they miss.
 
 An enforced maximum is part of the declared wire contract. Reject an excess item at its opening token with its index in the path. For a string, report the first excess source byte for a quoted extent or the start of the source character or escape that exceeds the decoded limit. Check the declared limit before narrowing the affected fact. A valid input that exceeds a manually selected cell width instead yields `SizeOverflow` with the diagnostic untouched.
 
-Compose the bounds from the actual event schedule. A subtree that emits no metadata contributes zero cells. Account for co-present record fields, repeated elements of fixed or bounded arrays, and the maximum over mutually exclusive union arms after adding each arm’s applicable ordinal and pending costs. Demonstrate nested combinations so repetition multiplies the facts that persist while temporary cells are charged at their peak. Without a finite proof for either dimension, report that dimension as unknown and retain the explicit workspace and checked stores.
+Compose the bounds from the actual event schedule. If either dimension lacks a finite proof, report that dimension as unknown and retain explicit workspace and checked stores.
 
-For example, a single variable list of `u32` needs two cells at peak in the reference. Even without a declared item limit, its count cannot exceed the byte length of the input slice, which fits `usize`. Its only pending index is zero. That proves a safe width. The final codec can supply automatic scratch if those two cells fit its small-buffer budget. A prediction of four items supplies no such width proof.
+For example, a single variable list of `u32` needs one count cell. Its count cannot exceed the input slice’s byte length, so `usize` is sufficient even without a declared item limit. An enforced maximum of 255 would permit `u8`. A prediction of four items supplies no such proof.
 
-Use compile-time assertions and independent schedule fixtures to cover zero cells, arrays of scalars and strings, nested arrays and tagged unions with unequal arms, an enforced maximum and one above it, and advisory misses. Cross an exact integer-width boundary with a stored length or count and with a pending index. Show that every legal fixture fits the computed capacity and cell width whenever those bounds are proven. The spike should run independently of producer–consumer assembly.
+Use compile-time assertions and independent schedule fixtures to cover zero cells, arrays of scalars and strings, nested arrays and tagged unions with unequal arms, an enforced maximum and one above it, and advisory misses. Cross an exact integer-width boundary with a stored length or count. Verify that a larger local index alone leaves the width unchanged. Show that every legal fixture fits the computed capacity and cell width whenever those bounds are proven. The spike should run independently of producer–consumer assembly.
 
 ### Two hundred strings
 
-Suppose there are 200 retained strings, each with an enforced decoded maximum of 100 bytes. The text can occupy 20,000 bytes. Each string contributes a quoted extent and a decoded length. The length cells occupy `400 × @sizeOf(Cell)` bytes. Include any enclosing count or live pending index when computing total peak. A variable list of slices also needs 200 native 16-byte descriptors on Bob, adding 3,200 permanent bytes.
+Suppose there are 200 retained strings, each with an enforced decoded maximum of 100 bytes. The text can occupy 20,000 bytes. The combined reference records 400 length cells plus one count for an enclosing variable list. The [alignment bucket experiment](../experiments/alignment-buckets/strings.zig#L85) writes text on the second visit, so it keeps just the list count and separate aggregate byte totals. In both cases the 200 native slice descriptors occupy another 3,200 permanent bytes on Bob.
 
 ## 12. Capacity and recovery
 
@@ -920,58 +907,66 @@ Suppose there are 200 retained strings, each with an enforced decoded maximum of
 
 | Workspace | When the pending operation will not fit |
 |---|---|
-| Fixed `[]Cell` | Return a runtime workspace-full error immediately. Make no allocation and publish no result. |
-| Expandable `std.ArrayList(Cell)` | Grow the backing storage with its allocator. Preserve both occupied ends and complete the pending operation once. If growth fails, return an allocation error. |
+| Fixed `[]Cell` | Return `PlanFull` immediately. Make no allocation and publish no result. |
+| Expandable `std.ArrayList(Cell)` | Grow with the supplied allocator and complete the pending operation once. Propagate allocation failure. |
 
-The small-call preference and request for bounds and widths affect sizing. Size automatic scratch to the proven peak occupancy in cells for the selected cell type, including both recorded facts and outstanding pending indices. A zero peak uses zero workspace bytes. Calls without a proven small bound use explicit workspace and checked reservations throughout the same walk. Pre-reserving an expandable list changes the frequency of allocation.
+Automatic scratch uses the proven [fact count and width](#compose-peak-and-final-size). Zero recorded facts require zero metadata bytes. Without a proven small bound, use explicit workspace and check each reservation.
 
 ### One reservation operation
 
-Let C be the usable cell span, L the end of the prefix and R the beginning of the pending suffix. Reserve all cells for one operation together, including both halves of a pair or both the hole and its pending index. Do this before performing the effects that depend on that reservation.
+The [recursive reader’s `open`](../experiments/recursive-generation/storage.zig#L68) shows the single-cell case. Remember `items.len`, append a zero with `append` or `appendBounded` and return that index. [At list close](../experiments/recursive-generation/reader.zig#L230) the saved index identifies the count in the current slice.
+
+For a multi-cell operation, check space for the whole operation before performing any dependent writes. In particular, the combined reference needs room for both lengths before delivering a string.
 
 ```text
 ensure(cells):
-    require 0 <= L <= R <= C
-    if cells <= R - L: return
+    require used <= capacity
+    if cells <= capacity - used: return
     if workspace is fixed: return error.PlanFull
-    pending = C - R
-    minimum = checked_add(checked_add(L, pending), cells)
-    grow_list_preserving_both_ends(minimum)
-    require cells <= R - L
+    minimum = checked_add(used, cells)
+    check that minimum × @sizeOf(Cell) fits
+    ensure list capacity for minimum cells
 ```
 
-The grammar continues at the instruction following `ensure`. The source position, lexical state, seen fields, selected branches, any class totals, text end and all open frames are unchanged. A potentially relocating operation must finish before deriving any destination pointer into scratch. A saved cell index is relative to the left edge and survives growth.
+After growth, continue at the same operation with the same input position, lexical state, seen fields, selected arms, totals, text end and active calls. Obtain the writable slice after the reservation succeeds. Keep all recorded cells within the list’s item slice. Zig’s [resize documentation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1241-L1247) warns that pointers may become invalid. [The capacity implementation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1355-L1381) can copy only `items` when it replaces the backing allocation.
 
-### Preserve both ends of the ArrayList
+### Workspace tests
 
-One concrete implementation uses the list’s item slice as the workspace span. Set C to `items.len`, with any spare allocation beyond that length unavailable until the slice is extended. Only the occupied prefix and suffix contain meaningful cells. A list holding only the prefix in its item slice could lose the pending suffix during reallocation. Zig’s [ArrayList capacity implementation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1355) may copy only the items. Its [resize operation](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/array_list.zig#L1244) can invalidate element pointers.
+The [workspace experiment](../experiments/workspace-mechanics/README.md) deliberately controls growth so both versions can be compared. Its [growth helper](../experiments/workspace-mechanics/workspace.zig#L73) reuses spare capacity before doubling the usable span with [checked limits](../experiments/workspace-mechanics/workspace.zig#L27). The chosen local-index design needs no extra move. The comparison keeps the suffix inside `items` and [moves three pending indices by one cell](../experiments/workspace-mechanics/tests.zig#L184) when the old and new ranges overlap.
 
-1. Save L, R, old C and the pending cell count s. Compute a representable new span of at least the checked minimum. Geometric growth is optional. Handle zero capacity and overflow of a proposed doubling.
-2. If the list already owns enough capacity, extend its item slice, reacquire the slice and move the suffix from [R,old C) to [new C − s,new C) with an overlap-safe move. Leave the prefix in place.
-3. Otherwise one simple strategy is to prepare a larger ArrayList using the same allocator. Copy [0,L) and the occupied suffix into their final positions. Install the new list only after preparation succeeds, then release the old backing. If allocation fails, clean up temporary storage and propagate the error. The caller retains ownership of a coherent list.
-4. Set C to the new usable span and R to C − s. Preserve L, stack order, saved indices and unresolved depth. No pointer into the previous allocation may survive. The stable result tail never moves.
+- [Forced relocation and failure](../experiments/workspace-mechanics/tests.zig#L134) disables [allocator remapping](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/testing/FailingAllocator.zig#L102-L111). The test observes a change of address with three slots open, checks the exact patch positions, fails each allocation in turn and reuses the same list after overwriting its cells. An equally short fixed slice stops at the same event.
+- [Generated child visits](../experiments/child-codec-sharing/tests.zig#L222) force growth with two counts pending, verify the sealed counts and check the constructed value after overwriting scratch.
+- [Shared fixture traces](../experiments/workspace-mechanics/tests.zig#L82) exercise both index placements with both backing policies. The [capacity sweep](../experiments/workspace-mechanics/tests.zig#L23) checks every shorter fixed span for peaks up to 32 cells, exact fit and one extra cell.
 
-For example, with C = 8 and L = R = 6, two cells on the right are live. An append of two cells needs a span of at least ten cells. An eight-cell fixed buffer fails. A list grown to exactly ten cells puts the suffix at [8,10) and leaves [6,8) for the append. If the usable span grows to 16 cells, the suffix goes to [14,16). With separate exact allocations of eight and ten cells, the transient backing is `18 × @sizeOf(Cell)` bytes. Account for the actual growth strategy and any retained capacity.
+Run from the repository root on Bob with Zig 0.17.1.
+
+```sh
+cd zig
+for mode in Debug ReleaseSafe; do
+    for proof in workspace-mechanics child-codec-sharing deferred-union; do
+        zig test -O "$mode" --dep fixtures -Mroot="experiments/$proof/tests.zig" \
+            -Mfixtures=experiments/fixtures/root.zig || exit 1
+    done
+done
+```
 
 ### Failure and reuse
 
-Error names below illustrate distinct outcomes. A failure ends the current call. Invalidate all pending handles, tentative facts, partial values and layout cursors. Release the result lease without changing K. Earlier answers remain valid. Only an actual wire rejection may write the optional diagnostic or its backing storage.
+A failure ends the call. Unwind the active calls or clear the explicit frame stack. Discard tentative facts, partial values and layout cursors. In the combined reference, release the result lease without changing K. Earlier answers remain valid. Only an actual wire rejection may write the optional diagnostic or its backing storage.
 
 | Condition | Outcome |
 |---|---|
 | Fixed workspace has too little space | Return `PlanFull`. The shortfall describes this operation. Later operations could require more. |
 | ArrayList cannot allocate | Propagate an allocation error such as `OutOfMemory`. Release any temporary replacement. |
 | Result text or native rows do not fit | Return `DestinationFull` under either policy. Keep the text-first layout. |
-| Actual metadata value, pending index or size cannot be represented | Return `SizeOverflow` before an invalid store, allocation, pointer or slice. |
+| Actual metadata value or size cannot be represented | Return `SizeOverflow` before an invalid store, allocation, pointer or slice. |
 | General decoder reaches an implementation limit on active depth or traversal work | Return the defined resource error before exceeding the limit. Declared wire limits follow the wire rejection rules. |
 | Wire rejection | During capture or construction, report the reason at its absolute offset and path as described in [§4](#4-wire-contract). |
 | Internal disagreement | Return an invariant failure and retain the trace in verification builds. |
 
 If space runs out before the reader performs a deferred check, return the resource error even when the skipped token would later fail that check. Do not continue scanning to find a different error. A subsequent independent call starts with fresh logical state and may reuse the fixed slice or retained ArrayList capacity. The caller releases the list after its final use. Returned values never refer into that list.
 
-**Mini proofs and remaining verification.** [The two-ended buffer](../tests/proofs/workspace.zig#L152), [growth with live offsets](../tests/proofs/workspace.zig#L243) and [injected allocation failures](../tests/proofs/workspace.zig#L260) establish individual mechanics. The old [transaction wrapper](../tests/proofs/recovery.zig#L39) illustrates a discarded retry scheme.
-
-Verify the new reader with an actual ArrayList, including overlapping suffix movement, allocation relocation and allocation failure. Check that resource failures leave the diagnostic and its backing storage untouched and that each call enters the root only once per scheduled traversal.
+**Remaining integration checks.** The standalone recorder counts events. The [combined report](#change-only-order-and-capacity) must also show that each scheduled traversal enters the root once, growth preserves the live reader state and resource failures leave the diagnostic and its backing storage untouched. Verify earlier answers after both successful and failed calls.
 
 ## 13. Worked report
 
@@ -1010,7 +1005,7 @@ Use these exact UTF-8 bytes, excluding any surrounding newline. Change only `"la
 
 ### Walk the producer
 
-The left positions below are zero-based cell indices in the sealed sequence. A count or late tag’s ordinal may be filled later than the following lengths. The right-hand stack is transient.
+The positions below are zero-based cell indices in the sealed sequence. A call can record child lengths before filling the count or ordinal at its saved index.
 
 | Input event, opening byte | Cells for labels | Cells for codes | Capture action |
 |---|---|---|---|
@@ -1070,18 +1065,19 @@ For codes, the two enums leave the cursor six bytes short of the next aligned Fi
 
 ### Change only order and capacity
 
-Return to the original input and aligned base. Move the title immediately before findings, keeping revision last. Both final sequences replace their last five cells `[1,4,2,4,2]` with `[4,2,1,4,2]`. The final pair is now emitted while the findings count is still open. The same number of final facts needs one additional live location at peak.
+Return to the original input and aligned base. Move the title immediately before findings, keeping revision last. Both final sequences replace their last five cells `[1,4,2,4,2]` with `[4,2,1,4,2]`. The final pair is now emitted while the findings count is still open. This tests whether the saved local index survives growth without changing the peak cell count.
 
 | Observation | Labels | Codes |
 |---|---:|---:|
 | New text order | `abcd1234ghef` | `abcdghef` |
 | Title offset / findings message offset | 8 / 10 | 4 / 6 |
-| Sealed cells / peak cells | 17 / 18 | 13 / 14 |
-| Fixed capacity one cell short | 17 cells | 13 cells |
+| Sealed cells / peak cells with local indices | 17 / 17 | 13 / 13 |
+| Fixed capacity one cell short | 16 cells | 12 cells |
+| Peak cells in the two-ended comparison | 18 | 14 |
 | Required result bytes, grouped | 96 | 58 |
 | Required result bytes, per list | 96 | 64 |
 
-The largest source document is 209 bytes and the highest pending slot index is at most 16. The reordered cases peak at 18 and 14 cells. For example, with two-byte cells that is 36 and 28 bytes. With sufficient result space, test at the exact fixed peak and at every smaller cell capacity. At 17 cells for labels and 13 for codes, the reordered cases must return `PlanFull` with the findings count still pending. Start the expandable list at those same capacities. Observe growth at the last pair, then verify that the original pending index is used to patch the count and the title is delivered only once. Force that allocation to fail and require an allocation error.
+With two-byte cells the local-index version needs 34 or 26 metadata bytes. With sufficient result space, test at the exact fixed peak and every smaller capacity. At 16 cells for labels or 12 for codes, the reordered case has one cell free when the final pair needs two. Return `PlanFull` before delivering the findings message. Start the expandable list with the same usable capacity. Observe growth at the pair, verify the count is patched at index 14 or 10 respectively and check that the title was delivered only once. Force that allocation to fail and require an allocation error.
 
 Next provide sufficient scratch and shorten only the result tail. Require `DestinationFull` one byte short under both workspace policies. For labels that means 95 bytes in either layout. For codes use 57 bytes grouped and 63 bytes per list. Require success at each exact fit. On every failure check K, earlier answers and untouched diagnostic storage. Repeat from an unaligned K with expected sizes computed from the actual starting address.
 
@@ -1090,10 +1086,10 @@ For this family let N be total Finding rows, L the number of retained labels, an
 ```text
 sealed cells = 3 + 2 × (N + L + 2) + U
 sealed bytes = sealed cells × @sizeOf(Cell)
-peak bytes   = peak live cells × @sizeOf(Cell)
+peak occupied metadata bytes with local indices = sealed bytes
 ```
 
-Only one location can be outstanding in this particular schedule. The two Finding lists have no child list or union. The common note contains only a string. The evidence decision precedes its list. Final size plus one location suffices in any field order here. The reordered pair attains it. The nested witness in §8 needs three. N and L describe actual input or enforced bounds. Never pass the known answers from a generator to a timed reader as free preflight information.
+Only one count or choice can be pending at a time in this schedule. The two Finding lists have no child list or union. The common note contains only a string. The evidence decision precedes its list. Reordering therefore adds one cell at peak only in the two-ended comparison. The [nested example](#worked-nested-lifetime) has three simultaneous indices. N and L describe actual input or enforced bounds. Never pass known answers from a generator to a timed reader as free preflight information.
 
 ## 14. Proof and adoption
 
@@ -1137,8 +1133,8 @@ Generate expected values independently of the production grammar. Render them us
 The testing build needs observations at the following places.
 
 1. **Entry and workspace.** Capture the type, schedule, cell type and stride, layout, key lookup policy, chosen workspace, initial usable span and result base. Count every growth and root entry. Successful report calls must complete one capture and one construction. A workspace failure ends capture immediately.
-2. **Physical production.** Record full field ancestry, all list indices, selected variant, absolute opening offset, fact kind, value, omission reason, physical cell index and text interval. Track which owner reserved each hole. Record the real location loaded by a pop and the actual store address.
-3. **Seal.** Capture the current text address and bytes, initialized fact prefix, live suffix size and observed peak in cells and bytes. Verify totals in the grouped version and their absence in the per-list version. Assert that all retained text is already present and that earlier answers are intact.
+2. **Physical production.** Record full field ancestry, all list indices, selected variant, absolute opening offset, fact kind, value, omission reason, physical cell index and text interval. For each unfinished count or choice, compare the index saved at opening with the actual patch index and store address in the current buffer.
+3. **Seal.** Capture the current text address and bytes, initialized fact prefix, outstanding slot count and observed peak in cells and bytes. Verify totals in the grouped version and their absence in the per-list version. Assert that all retained text is already present and that earlier answers are intact.
 4. **Consumption.** Observe the actual slot read, input boundaries, run claim, alignment padding and destination interval of every slice. Compare by occurrence with the independent expectation. Record the number of body visits and writes, including ordinary copies as well as unescapes. Trace numeric conversions and enum matches by occurrence and pass, including direct completions.
 5. **Exit.** Check exact ends, committed bytes, branch identities, diagnostic state and the original answers. Overwrite input, poison scratch, reuse the workspace on a different document and re-encode all still-live values.
 
@@ -1146,7 +1142,7 @@ A late ordinal can be physically patched after its child facts were written. Com
 
 ### Make plausible mistakes detectable
 
-Redirect a real pop to another valid in-range slot. Swap two equal-valued reads. Bind equal-length strings to each other’s intervals. Drop one omission, shift an index during migration, consume an extra fact after a fixed child, or permit a write after abort. Verify the injected path ran and the independent observer identified the first wrong operation. Editing a copy of a successful trace tests the comparison function alone. It cannot show that the observer saw the physical error.
+Redirect a patch to another valid in-range slot. The [suffix test](../experiments/workspace-mechanics/tests.zig#L240) does this before a real write. Swap two equal-valued reads. Bind equal-length strings to each other’s intervals. Drop one omission, alter a saved index across growth, consume an extra fact after a fixed child, or permit a write after abort. Verify the injected path ran and the independent observer identified the first wrong operation. Editing a copy of a successful trace tests the comparison function alone.
 
 | Test family | Required cases and distinguishing observation |
 |---|---|
@@ -1156,7 +1152,7 @@ Redirect a real pop to another valid in-range slot. Swap two equal-valued reads.
 | Validation timing | Check the [worked report](#lay-out-the-result-and-replay-it) conversion counts and the `99` mutation. Use a plain enum beside text in both orders, escaped equivalents and an unknown name. Verify zero probes for ordinary enums and tag-first evidence. |
 | Strings and presence | Absent, null, empty, repeated equal values, equal lengths with different values, 200 × 100 bytes, dense escapes, Unicode boundary cases, malformed endings and no input padding. |
 | Layout and arithmetic | All eight starting alignment residues on Bob for the worked report, alternatives with different alignments, empty and zero-sized runs, reversed siblings, 12 versus 11 bytes, 96 versus 95, 58 versus 57, 64 versus 63, the reversed padding advantage, one short and exact fit, and checked size arithmetic without huge allocations. |
-| Workspace failure and reuse | Fixed exhaustion with open holes, zero initial list capacity, growth with live indices, overlapping moves, relocation and allocation failure at each growth. Poison before reuse. Verify earlier answers, a late invalid number and trailing junk with enough space. |
+| Workspace failure and reuse | Fixed exhaustion with unfinished counts, zero initial list capacity, growth with live indices, relocation and allocation failure at each growth. Poison before reuse. Verify earlier answers, a late invalid number and trailing junk with enough space. |
 | Diagnostics | Check the [duplicate key and out-of-range score](#preserve-failure-identity) with full and truncated paths. Exercise malformed overlong keys. Force a deferred range error, malformed number and invalid escape in an enum during construction. Check original offsets, paths, rollback and reuse under both policies. |
 | Scale | Independently vary graph width, depth, repeated alternatives, list cardinality and text length. Keep the keep/flip regression, large ordinary valid arrays and a malformed deep opening sequence that must stop safely. |
 
@@ -1174,7 +1170,7 @@ For an external baseline, reuse one suitable typed case and [the Zig timing loop
 
 ### Costs and optional refinements
 
-Use tests to check the number of source visits, final text addresses, numeric conversions and workspace behavior. For example, a longer list of numbers still needs just one count and its pending index. Nested late tags can cause repeated scans of the same bytes. Inspect those visits when choosing between local lookahead and a sequential pass.
+Use tests to check the number of source visits, final text addresses, numeric conversions and workspace behavior. A longer numeric list still needs one count cell and one local index. Nested late tags can cause repeated scans of the same bytes. Inspect those visits when choosing between local lookahead and a sequential pass.
 
 Additional SIMD work on [field selection](#field-selection) waits until a profile identifies key matching as the largest source of latency. The [pre-build examples](#pending-proofs-before-the-build) cover scanning and copying.
 
