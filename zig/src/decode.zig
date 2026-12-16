@@ -1,4 +1,13 @@
-//! Pass-1 measurement, unified fixed/pass-2 value decoding, and bounded union probing.
+//! Pass-1 measurement, unified fixed/pass-2 value decoding, 1-pass text-only fast path,
+//! and bounded union probing.
+//!
+//! Attributions:
+//! - Predictive `next_field` whole-token key matching (`"\"field\":"`) and combined
+//!   `firstItem`/`nextItem` container loops adapted from `lalinsky/json.zig` (`443bd1c3`,
+//!   `src/decode.zig:L473-L493`, `L1170-L1196`).
+//! - Comptime `Cursor(track_diag)` specialization + leaf `diag.Frame` elision eliminates
+//!   diagnostic pointer and frame-linking overhead when `diagnostic == null` and on all
+//!   happy-path leaf values.
 const std = @import("std");
 const diag = @import("diag.zig");
 const meta = @import("meta.zig");
@@ -9,8 +18,95 @@ const number = @import("number.zig");
 const Cursor = cursor.Cursor;
 const DecodeError = diag.DecodeError;
 
+fn escapedJsonBody(comptime name: []const u8) []const u8 {
+    return comptime blk: {
+        var out: []const u8 = "";
+        for (name) |ch| {
+            out = out ++ switch (ch) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                0x00...0x07, 0x0b, 0x0e...0x1f => std.fmt.comptimePrint("\\u{x:0>4}", .{ch}),
+                else => &[_]u8{ch},
+            };
+        }
+        break :blk out;
+    };
+}
+
+fn comptimeFieldToken(comptime name: []const u8) []const u8 {
+    return comptime "\"" ++ escapedJsonBody(name) ++ "\":";
+}
+
+fn comptimeStringToken(comptime name: []const u8) []const u8 {
+    return comptime "\"" ++ escapedJsonBody(name) ++ "\"";
+}
+
+fn nameLenRange(comptime names: []const [:0]const u8) struct { min: usize, max: usize } {
+    var min_len: usize = std.math.maxInt(usize);
+    var max_len: usize = 0;
+    for (names) |n| {
+        if (n.len < min_len) min_len = n.len;
+        if (n.len > max_len) max_len = n.len;
+    }
+    return .{ .min = min_len, .max = max_len };
+}
+
+fn indicesWithLen(comptime names: []const [:0]const u8, comptime target_len: usize) []const usize {
+    var count: usize = 0;
+    for (names) |n| {
+        if (n.len == target_len) count += 1;
+    }
+    var buf: [count]usize = undefined;
+    var k: usize = 0;
+    for (names, 0..) |n, i| {
+        if (n.len == target_len) {
+            buf[k] = i;
+            k += 1;
+        }
+    }
+    const frozen = buf;
+    return &frozen;
+}
+
+/// Attaches a leaf segment (`field` or `index`) on the cold `WireError` path without
+/// pushing/popping a `diag.Frame` on the happy path. Leaves `ResourceError` untouched.
+fn attachLeafDiag(c: anytype, err: DecodeError, seg: diag.Segment) DecodeError {
+    @branchHint(.cold);
+    const C = @TypeOf(c.*);
+    if (comptime !C.tracks_diag) return err;
+    return switch (err) {
+        error.OutOfMemory,
+        error.PlanFull,
+        error.DepthLimit,
+        error.ProbeLimit,
+        error.SizeOverflow,
+        error.Inconsistent,
+        => err,
+        else => |we| c.failAt(we, c.diag.offset, seg),
+    };
+}
+
+inline fn makeCursor(comptime track_diag: bool, input: []const u8, d: if (track_diag) *diag.Diagnostic else void) Cursor(track_diag) {
+    if (comptime track_diag) {
+        return .{ .input = input, .diag = d };
+    }
+    return .{ .input = input };
+}
+
 pub fn decodeFixedRoot(comptime T: type, input: []const u8, name_buf: []u8, diagnostic: ?*diag.Diagnostic) DecodeError!T {
-    var c: Cursor = .{ .input = input, .diag = diagnostic };
+    if (diagnostic) |d| {
+        return decodeFixedRootImpl(T, true, input, name_buf, d);
+    }
+    return decodeFixedRootImpl(T, false, input, name_buf, {});
+}
+
+fn decodeFixedRootImpl(comptime T: type, comptime track_diag: bool, input: []const u8, name_buf: []u8, d: if (track_diag) *diag.Diagnostic else void) DecodeError!T {
+    var c = makeCursor(track_diag, input, d);
     var ctx: workspace.ConstructCtx(u8) = .{
         .facts = &.{},
         .name_buf = name_buf,
@@ -28,40 +124,324 @@ pub fn decodeFixedRoot(comptime T: type, input: []const u8, name_buf: []u8, diag
 pub fn tryDecodeFixedUnionRoot(comptime T: type, input: []const u8, name_buf: []u8, diagnostic: ?*diag.Diagnostic) DecodeError!?T {
     const u = @typeInfo(T).@"union";
     const um = comptime meta.unionMeta(T);
-    var look: Cursor = .{ .input = input, .diag = null };
+    var look: Cursor(false) = .{ .input = input };
     if (!look.takeByte('{')) return null;
-    if (!tryAdvanceTagFirst(&look, um.discriminator, name_buf)) return null;
-    const tag_res = look.readKey(name_buf) catch return null;
-    if (tag_res != .ok) return null;
 
-    inline for (u.field_names, u.field_types) |arm_name, Arm| {
-        if (cursor.eqlLiteral(arm_name, tag_res.ok)) {
+    var matched_k: ?usize = null;
+    look.skipWs();
+    if (look.tryToken(comptime comptimeFieldToken(um.discriminator))) {
+        look.skipWs();
+        inline for (u.field_names, 0..) |arm_name, k| {
+            if (look.tryToken(comptime comptimeStringToken(arm_name))) {
+                matched_k = k;
+                break;
+            }
+        }
+        if (matched_k == null) {
+            const tag_res = look.readKey(name_buf) catch return null;
+            if (tag_res != .ok) return null;
+            inline for (u.field_names, 0..) |arm_name, k| {
+                if (cursor.eqlLiteral(arm_name, tag_res.ok)) {
+                    matched_k = k;
+                    break;
+                }
+            }
+        }
+    } else {
+        if (!tryAdvanceTagFirst(&look, um.discriminator, name_buf)) return null;
+        const tag_res = look.readKey(name_buf) catch return null;
+        if (tag_res != .ok) return null;
+        inline for (u.field_names, 0..) |arm_name, k| {
+            if (cursor.eqlLiteral(arm_name, tag_res.ok)) {
+                matched_k = k;
+                break;
+            }
+        }
+    }
+
+    const k = matched_k orelse return null;
+    inline for (u.field_names, u.field_types, 0..) |arm_name, Arm, arm_i| {
+        if (k == arm_i) {
             if (comptime !meta.isFixedShape(Arm)) return null;
-            look.diag = diagnostic;
-            var ctx: workspace.ConstructCtx(u8) = .{
-                .facts = &.{},
-                .name_buf = name_buf,
-                .cursors = .{},
-                .depth = 1,
-                .probe_remaining = workspace.probeBudget(input.len),
-            };
-            var arm_val: Arm = undefined;
-            try decodeStructBody(Arm, true, um.discriminator, arm_name, true, &look, &ctx, &arm_val);
-            try look.finish();
-            return @unionInit(T, arm_name, arm_val);
+            if (diagnostic) |d| {
+                return try finishFixedUnionArm(T, Arm, arm_name, um.discriminator, true, input, look.pos, name_buf, d);
+            }
+            return try finishFixedUnionArm(T, Arm, arm_name, um.discriminator, false, input, look.pos, name_buf, {});
         }
     }
     return null;
 }
 
+fn finishFixedUnionArm(
+    comptime T: type,
+    comptime Arm: type,
+    comptime arm_name: []const u8,
+    comptime disc: []const u8,
+    comptime track_diag: bool,
+    input: []const u8,
+    pos: usize,
+    name_buf: []u8,
+    d: if (track_diag) *diag.Diagnostic else void,
+) DecodeError!T {
+    var c = makeCursor(track_diag, input, d);
+    c.pos = pos;
+    var ctx: workspace.ConstructCtx(u8) = .{
+        .facts = &.{},
+        .name_buf = name_buf,
+        .cursors = .{},
+        .depth = 1,
+        .probe_remaining = workspace.probeBudget(input.len),
+    };
+    var arm_val: Arm = undefined;
+    try decodeStructBody(Arm, true, disc, arm_name, true, &c, &ctx, &arm_val);
+    try c.finish();
+    return @unionInit(T, arm_name, arm_val);
+}
+
+/// 1-pass exact-allocation fast path for structs with 1..=8 retained text fields
+/// (`[]const u8`/`[]u8`/`?[]const u8`/`?[]u8`) and fixed-shape remaining fields.
+/// Parses scalars/enums directly into `out`, validates & records string spans on stack,
+/// verifies `finish()` before allocating, then performs 0 allocs (if total text == 0) or
+/// 1 exact aligned allocation and copies/unescapes only the recorded spans.
+pub fn decodeTextOnlyRoot(
+    comptime T: type,
+    result_allocator: std.mem.Allocator,
+    input: []const u8,
+    name_buf: []u8,
+    diagnostic: ?*diag.Diagnostic,
+) DecodeError!T {
+    if (diagnostic) |d| {
+        return decodeTextOnlyRootImpl(T, true, result_allocator, input, name_buf, d);
+    }
+    return decodeTextOnlyRootImpl(T, false, result_allocator, input, name_buf, {});
+}
+
+fn decodeTextOnlyRootImpl(
+    comptime T: type,
+    comptime track_diag: bool,
+    result_allocator: std.mem.Allocator,
+    input: []const u8,
+    name_buf: []u8,
+    d: if (track_diag) *diag.Diagnostic else void,
+) DecodeError!T {
+    comptime @setEvalBranchQuota(500_000);
+    const sm = comptime meta.structMeta(T);
+    const s = @typeInfo(T).@"struct";
+    const text_count = comptime meta.textOnlyFieldCount(T).?;
+    const text_slots: [s.field_names.len]?usize = comptime blk: {
+        var slots: [s.field_names.len]?usize = @splat(null);
+        var next_slot: usize = 0;
+        for (s.field_types, 0..) |F, i| {
+            if (meta.isText(F) or meta.isOptionalText(F)) {
+                slots[i] = next_slot;
+                next_slot += 1;
+            }
+        }
+        break :blk slots;
+    };
+
+    const bit_count = s.field_names.len;
+    const Mask = if (bit_count == 0) u0 else @Int(.unsigned, bit_count);
+    const Shift = if (bit_count == 0) u0 else std.math.Log2Int(Mask);
+
+    var c = makeCursor(track_diag, input, d);
+    var ctx: workspace.ConstructCtx(u8) = .{
+        .facts = &.{},
+        .name_buf = name_buf,
+        .cursors = .{},
+        .depth = 1,
+        .probe_remaining = workspace.probeBudget(input.len),
+    };
+    var out: T = undefined;
+    var spans: [text_count]cursor.TextSpan = @splat(.{});
+    var total_text: usize = 0;
+    var seen: Mask = 0;
+    var next_field: usize = 0;
+
+    try c.consumeByte('{');
+    var more = try c.firstItem('}');
+    members: while (more) : (more = try c.nextItem('}')) {
+        const key_start = c.pos;
+
+        if (comptime s.field_names.len <= 32) {
+            if (next_field < s.field_names.len) {
+                switch (next_field) {
+                    inline 0...(s.field_names.len - 1) => |idx| {
+                        const fname = s.field_names[idx];
+                        if (c.tryToken(comptime comptimeFieldToken(fname))) {
+                            const bit = @as(Mask, 1) << @as(Shift, idx);
+                            if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                            seen |= bit;
+                            next_field = idx + 1;
+                            try decodeTextOnlyField(T, idx, text_slots[idx], &c, &ctx, &out, &spans, &total_text);
+                            continue :members;
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+
+            const key_res = try c.readKeyColon(ctx.name_buf);
+            if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+            const key = key_res.ok;
+
+            const range = comptime nameLenRange(s.field_names);
+            if (key.len >= range.min and key.len <= range.max) {
+                switch (key.len) {
+                    inline range.min...range.max => |len| {
+                        const matching = comptime indicesWithLen(s.field_names, len);
+                        if (comptime matching.len > 0) {
+                            inline for (matching) |idx| {
+                                const fname = s.field_names[idx];
+                                if (cursor.eqlComptimeBytes(fname, key[0..len])) {
+                                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                    seen |= bit;
+                                    // Disable further speculative tryToken on shuffled objects (avoids repeated mispredicts).
+                                    next_field = s.field_names.len;
+                                    try decodeTextOnlyField(T, idx, text_slots[idx], &c, &ctx, &out, &spans, &total_text);
+                                    continue :members;
+                                }
+                            }
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+            return c.fail(error.UnknownKey, key_start);
+        } else {
+            const matched_idx: usize = blk: {
+                if (next_field < s.field_names.len) {
+                    switch (next_field) {
+                        inline 0...(s.field_names.len - 1) => |idx| {
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                        },
+                        else => unreachable,
+                    }
+                }
+                const key_res = try c.readKeyColon(ctx.name_buf);
+                if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+                const key = key_res.ok;
+                const range = comptime nameLenRange(s.field_names);
+                if (key.len >= range.min and key.len <= range.max) {
+                    switch (key.len) {
+                        inline range.min...range.max => |len| {
+                            const matching = comptime indicesWithLen(s.field_names, len);
+                            if (comptime matching.len > 0) {
+                                inline for (matching) |idx| {
+                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
+                                }
+                            }
+                        },
+                        else => unreachable,
+                    }
+                }
+                return c.fail(error.UnknownKey, key_start);
+            };
+            switch (matched_idx) {
+                inline 0...(s.field_names.len - 1) => |idx| {
+                    const fname = s.field_names[idx];
+                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                    seen |= bit;
+                    next_field = idx + 1;
+                    try decodeTextOnlyField(T, idx, text_slots[idx], &c, &ctx, &out, &spans, &total_text);
+                },
+                else => unreachable,
+            }
+        }
+    }
+
+    const close_pos = c.pos - 1;
+    try checkRequired(sm, Mask, Shift, seen, close_pos, &c);
+    inline for (sm.fields, 0..) |fm, i| {
+        if (comptime !fm.required) {
+            if (seen & (@as(Mask, 1) << @as(Shift, i)) == 0) @field(out, fm.name) = null;
+        }
+    }
+    try c.finish();
+
+    if (total_text == 0) {
+        inline for (s.field_names, 0..) |fname, i| {
+            if (comptime text_slots[i]) |slot_idx| {
+                if (spans[slot_idx].present) {
+                    @field(out, fname) = @as([]u8, &.{});
+                }
+            }
+        }
+        return out;
+    }
+
+    const block = result_allocator.alignedAlloc(u8, .fromByteUnits(1), total_text) catch return error.OutOfMemory;
+    var off: usize = 0;
+    inline for (s.field_names, 0..) |fname, i| {
+        if (comptime text_slots[i]) |slot_idx| {
+            const sp = spans[slot_idx];
+            if (sp.present) {
+                const dst = block[off..][0..sp.decoded_len];
+                off += sp.decoded_len;
+                if (!sp.has_escapes) {
+                    @memcpy(dst, input[sp.start..sp.end]);
+                } else {
+                    cursor.unescapeValidated(input[sp.start..sp.end], dst);
+                }
+                @field(out, fname) = dst;
+            }
+        }
+    }
+    return out;
+}
+
+inline fn decodeTextOnlyField(
+    comptime S: type,
+    comptime idx: usize,
+    comptime slot_opt: ?usize,
+    c: anytype,
+    ctx: anytype,
+    out: *S,
+    spans: anytype,
+    total_text: *usize,
+) DecodeError!void {
+    const s = @typeInfo(S).@"struct";
+    const fname = s.field_names[idx];
+    const F = s.field_types[idx];
+    if (comptime slot_opt) |slot_idx| {
+        if (comptime meta.isOptionalText(F)) {
+            if (c.takeNull()) {
+                @field(out.*, fname) = null;
+                return;
+            }
+        }
+        const sp = c.scanTextSpan() catch |err| return attachLeafDiag(c, err, .{ .field = fname });
+        total_text.* = std.math.add(usize, total_text.*, sp.decoded_len) catch return error.SizeOverflow;
+        spans.*[slot_idx] = sp;
+    } else {
+        try decodeFieldValue(F, true, null, fname, c, ctx, &@field(out.*, fname));
+    }
+}
+
 pub fn measureRoot(comptime T: type, input: []const u8, ctx: anytype, diagnostic: ?*diag.Diagnostic) DecodeError!void {
-    var c: Cursor = .{ .input = input, .diag = diagnostic };
+    if (diagnostic) |d| {
+        var c = makeCursor(true, input, d);
+        try measure(T, null, &c, ctx);
+        try c.finish();
+        return;
+    }
+    var c = makeCursor(false, input, {});
     try measure(T, null, &c, ctx);
     try c.finish();
 }
 
 pub fn constructRoot(comptime T: type, input: []const u8, ctx: anytype, diagnostic: ?*diag.Diagnostic) DecodeError!T {
-    var c: Cursor = .{ .input = input, .diag = diagnostic };
+    if (diagnostic) |d| {
+        var c = makeCursor(true, input, d);
+        var out: T = undefined;
+        try decodeValue(T, false, null, &c, ctx, &out);
+        try c.finish();
+        try ctx.finish();
+        return out;
+    }
+    var c = makeCursor(false, input, {});
     var out: T = undefined;
     try decodeValue(T, false, null, &c, ctx, &out);
     try c.finish();
@@ -69,9 +449,8 @@ pub fn constructRoot(comptime T: type, input: []const u8, ctx: anytype, diagnost
     return out;
 }
 
-fn tryAdvanceTagFirst(c: *Cursor, comptime disc: []const u8, name_buf: []u8) bool {
-    var look = c.*;
-    look.diag = null;
+fn tryAdvanceTagFirst(c: anytype, comptime disc: []const u8, name_buf: []u8) bool {
+    var look: Cursor(false) = .{ .input = c.input, .pos = c.pos };
     const key_res = look.readKey(name_buf) catch return false;
     if (key_res == .ok and cursor.eqlLiteral(disc, key_res.ok) and look.takeByte(':')) {
         c.pos = look.pos;
@@ -80,24 +459,34 @@ fn tryAdvanceTagFirst(c: *Cursor, comptime disc: []const u8, name_buf: []u8) boo
     return false;
 }
 
-fn readUnionTag(comptime U: type, comptime disc: []const u8, c: *Cursor, name_buf: []u8) DecodeError!usize {
-    var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = disc } };
-    c.frame = &f;
-    defer c.frame = f.parent;
-    _ = try c.peek();
+fn readUnionTag(comptime U: type, comptime disc: []const u8, c: anytype, name_buf: []u8) DecodeError!usize {
+    const u = @typeInfo(U).@"union";
+    _ = c.peek() catch |err| return attachLeafDiag(c, err, .{ .field = disc });
     const tag_start = c.pos;
-    const tag_res = try c.readKey(name_buf);
-    if (tag_res != .ok) return c.fail(error.UnknownTag, tag_start);
-    inline for (@typeInfo(U).@"union".field_names, 0..) |name, k| {
-        if (cursor.eqlLiteral(name, tag_res.ok)) return k;
+    const tag_res = c.readKey(name_buf) catch |err| return attachLeafDiag(c, err, .{ .field = disc });
+    if (tag_res != .ok) return c.failAt(error.UnknownTag, tag_start, .{ .field = disc });
+    const key = tag_res.ok;
+    const range = comptime nameLenRange(u.field_names);
+    if (key.len >= range.min and key.len <= range.max) {
+        switch (key.len) {
+            inline range.min...range.max => |len| {
+                const matching = comptime indicesWithLen(u.field_names, len);
+                if (comptime matching.len > 0) {
+                    inline for (matching) |k| {
+                        if (cursor.eqlComptimeBytes(u.field_names[k], key[0..len])) return k;
+                    }
+                }
+            },
+            else => unreachable,
+        }
     }
-    return c.fail(error.UnknownTag, tag_start);
+    return c.failAt(error.UnknownTag, tag_start, .{ .field = disc });
 }
 
 /// Bounded local union discriminator probe (starts right after `{`).
 /// Enforces full top-level `,`/`:` punctuation, `max_depth - ctx.depth`, and `probe_budget`,
 /// stopping immediately upon finding the first valid discriminator.
-fn probeUnion(comptime U: type, c: *Cursor, ctx: anytype) DecodeError!usize {
+fn probeUnion(comptime U: type, c: anytype, ctx: anytype) DecodeError!usize {
     const um = comptime meta.unionMeta(U);
     const remaining_depth = diag.max_depth - ctx.depth;
     var look = c.*;
@@ -124,7 +513,18 @@ fn probeUnion(comptime U: type, c: *Cursor, ctx: anytype) DecodeError!usize {
     }
 }
 
-fn selectUnionArm(comptime U: type, comptime disc: []const u8, c: *Cursor, ctx: anytype, after_brace: usize) DecodeError!struct { k: usize, tag_first: bool } {
+fn selectUnionArm(comptime U: type, comptime disc: []const u8, c: anytype, ctx: anytype, after_brace: usize) DecodeError!struct { k: usize, tag_first: bool } {
+    const u = @typeInfo(U).@"union";
+    c.skipWs();
+    if (c.tryToken(comptime comptimeFieldToken(disc))) {
+        c.skipWs();
+        inline for (u.field_names, 0..) |arm_name, k| {
+            if (c.tryToken(comptime comptimeStringToken(arm_name))) {
+                return .{ .k = k, .tag_first = true };
+            }
+        }
+        return .{ .k = try readUnionTag(U, disc, c, ctx.name_buf), .tag_first = true };
+    }
     if (tryAdvanceTagFirst(c, disc, ctx.name_buf)) {
         return .{ .k = try readUnionTag(U, disc, c, ctx.name_buf), .tag_first = true };
     }
@@ -134,7 +534,35 @@ fn selectUnionArm(comptime U: type, comptime disc: []const u8, c: *Cursor, ctx: 
     return .{ .k = found, .tag_first = false };
 }
 
-fn measure(comptime T: type, comptime max_items: ?usize, c: *Cursor, ctx: anytype) DecodeError!void {
+inline fn measureFieldValue(comptime F: type, comptime max_items: ?usize, comptime fname: []const u8, c: anytype, ctx: anytype) DecodeError!void {
+    const C = @TypeOf(c.*);
+    if (comptime !C.tracks_diag) {
+        return measure(F, max_items, c, ctx);
+    }
+    if (comptime meta.isLeaf(F)) {
+        return measure(F, max_items, c, ctx) catch |err| attachLeafDiag(c, err, .{ .field = fname });
+    }
+    var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = fname } };
+    c.frame = &f;
+    defer c.frame = f.parent;
+    return measure(F, max_items, c, ctx);
+}
+
+inline fn measureIndexValue(comptime E: type, idx: usize, c: anytype, ctx: anytype) DecodeError!void {
+    const C = @TypeOf(c.*);
+    if (comptime !C.tracks_diag) {
+        return measure(E, null, c, ctx);
+    }
+    if (comptime meta.isLeaf(E)) {
+        return measure(E, null, c, ctx) catch |err| attachLeafDiag(c, err, .{ .index = idx });
+    }
+    var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = idx } };
+    c.frame = &f;
+    defer c.frame = f.parent;
+    return measure(E, null, c, ctx);
+}
+
+fn measure(comptime T: type, comptime max_items: ?usize, c: anytype, ctx: anytype) DecodeError!void {
     switch (@typeInfo(T)) {
         .bool, .int, .float => try c.skipScalarToken(),
         .@"enum" => try c.stringBoundary(),
@@ -158,21 +586,41 @@ fn measure(comptime T: type, comptime max_items: ?usize, c: *Cursor, ctx: anytyp
                 try ctx.buckets.add(E, n);
                 return;
             }
+            if (comptime meta.isText(E)) {
+                try c.consumeByte('[');
+                const slot = try ctx.open();
+                var n: usize = 0;
+                var text_sum: usize = 0;
+                var more = try c.firstItem(']');
+                while (more) : ({
+                    n += 1;
+                    more = try c.nextItem(']');
+                }) {
+                    if (comptime max_items != null) {
+                        if (n >= max_items.?) return c.failAt(error.MaxItemsExceeded, c.pos, .{ .index = n });
+                    }
+                    const slen = c.measureString() catch |err| return attachLeafDiag(c, err, .{ .index = n });
+                    text_sum = std.math.add(usize, text_sum, slen) catch return error.SizeOverflow;
+                }
+                try ctx.patch(slot, n);
+                try ctx.buckets.add(E, n);
+                try ctx.buckets.addText(text_sum);
+                return;
+            }
             try c.consumeByte('[');
             ctx.depth += 1;
             defer ctx.depth -= 1;
             const slot = try ctx.open();
             var n: usize = 0;
-            while (!c.takeByte(']')) : (n += 1) {
-                if (n != 0) try c.consumeByte(',');
-                if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+            var more = try c.firstItem(']');
+            while (more) : ({
+                n += 1;
+                more = try c.nextItem(']');
+            }) {
                 if (comptime max_items != null) {
                     if (n >= max_items.?) return c.failAt(error.MaxItemsExceeded, c.pos, .{ .index = n });
                 }
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = n } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try measure(E, null, c, ctx);
+                try measureIndexValue(E, n, c, ctx);
             }
             try ctx.patch(slot, n);
             try ctx.buckets.add(E, n);
@@ -180,17 +628,41 @@ fn measure(comptime T: type, comptime max_items: ?usize, c: *Cursor, ctx: anytyp
         .array => |a| {
             if (ctx.depth >= diag.max_depth) return error.DepthLimit;
             try c.consumeByte('[');
+            if (comptime a.len > 0 and meta.isFlatScalar(a.child)) {
+                if (try c.peek() == ']') return c.fail(error.InvalidLength, c.pos);
+                for (0..a.len) |i| {
+                    if (i != 0) {
+                        const sep = try c.peek();
+                        if (sep == ']') return c.fail(error.InvalidLength, c.pos);
+                        if (sep != ',') return c.fail(error.Syntax, c.pos);
+                        c.pos += 1;
+                        if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+                    }
+                    c.skipScalarToken() catch |err| return attachLeafDiag(c, err, .{ .index = i });
+                }
+                const end_ch = try c.peek();
+                if (end_ch == ']') {
+                    @branchHint(.likely);
+                    c.pos += 1;
+                    return;
+                }
+                if (end_ch == ',') {
+                    c.pos += 1;
+                    if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+                    return c.failAt(error.InvalidLength, c.pos, .{ .index = a.len });
+                }
+                return c.fail(error.Syntax, c.pos);
+            }
             ctx.depth += 1;
             defer ctx.depth -= 1;
             var n: usize = 0;
-            while (!c.takeByte(']')) : (n += 1) {
-                if (n != 0) try c.consumeByte(',');
-                if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+            var more = try c.firstItem(']');
+            while (more) : ({
+                n += 1;
+                more = try c.nextItem(']');
+            }) {
                 if (n >= a.len) return c.failAt(error.InvalidLength, c.pos, .{ .index = n });
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = n } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try measure(a.child, null, c, ctx);
+                try measureIndexValue(a.child, n, c, ctx);
             }
             if (n != a.len) return c.fail(error.InvalidLength, c.pos - 1);
         },
@@ -221,7 +693,7 @@ fn measure(comptime T: type, comptime max_items: ?usize, c: *Cursor, ctx: anytyp
     }
 }
 
-fn checkRequired(comptime sm: meta.StructMeta, comptime Mask: type, comptime Shift: type, seen: Mask, close_pos: usize, c: *const Cursor) DecodeError!void {
+fn checkRequired(comptime sm: meta.StructMeta, comptime Mask: type, comptime Shift: type, seen: Mask, close_pos: usize, c: anytype) DecodeError!void {
     const req_mask: Mask = comptime blk: {
         var m: Mask = 0;
         for (sm.fields, 0..) |fm, i| if (fm.required) {
@@ -230,6 +702,7 @@ fn checkRequired(comptime sm: meta.StructMeta, comptime Mask: type, comptime Shi
         break :blk m;
     };
     if ((seen & req_mask) != req_mask) {
+        @branchHint(.cold);
         inline for (sm.fields, 0..) |fm, i| {
             if (comptime fm.required) {
                 if (seen & (@as(Mask, 1) << @as(Shift, i)) == 0) {
@@ -240,8 +713,8 @@ fn checkRequired(comptime sm: meta.StructMeta, comptime Mask: type, comptime Shi
     }
 }
 
-fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_already_seen: bool, c: *Cursor, ctx: anytype) DecodeError!void {
-    comptime @setEvalBranchQuota(200_000);
+fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_already_seen: bool, c: anytype, ctx: anytype) DecodeError!void {
+    comptime @setEvalBranchQuota(500_000);
     const sm = comptime meta.structMeta(S);
     const s = @typeInfo(S).@"struct";
     const has_tag = disc_key != null;
@@ -253,42 +726,135 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
     if (comptime has_tag) {
         if (tag_already_seen) seen |= @as(Mask, 1) << @as(Shift, s.field_names.len);
     }
-    var need_comma = tag_already_seen;
+    var next_field: usize = 0;
+    var more = if (tag_already_seen) try c.nextItem('}') else try c.firstItem('}');
 
-    members: while (!c.takeByte('}')) {
-        if (need_comma) try c.consumeByte(',');
-        need_comma = true;
-        _ = try c.peek();
+    members: while (more) : (more = try c.nextItem('}')) {
         const key_start = c.pos;
-        const key_res = try c.readKey(ctx.name_buf);
-        if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
-        try c.consumeByte(':');
 
-        if (comptime has_tag) {
-            if (cursor.eqlLiteral(disc_key.?, key_res.ok)) {
-                const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
-                if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
-                seen |= tag_bit;
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = disc_key.? } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try c.stringBoundary();
-                continue :members;
+        if (comptime s.field_names.len > 0 and s.field_names.len <= 32) {
+            // Predictive field-order dispatch (credit lalinsky/json.zig 443bd1c3 src/decode.zig:L1170-L1196).
+            if (next_field < s.field_names.len) {
+                switch (next_field) {
+                    inline 0...(s.field_names.len - 1) => |idx| {
+                        const fname = s.field_names[idx];
+                        if (c.tryToken(comptime comptimeFieldToken(fname))) {
+                            const bit = @as(Mask, 1) << @as(Shift, idx);
+                            if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                            seen |= bit;
+                            next_field = idx + 1;
+                            try measureFieldValue(s.field_types[idx], sm.fields[idx].max_items, fname, c, ctx);
+                            continue :members;
+                        }
+                    },
+                    else => unreachable,
+                }
             }
-        }
-        inline for (s.field_names, s.field_types, 0..) |fname, F, i| {
-            if (cursor.eqlLiteral(fname, key_res.ok)) {
-                const bit = @as(Mask, 1) << @as(Shift, i);
-                if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
-                seen |= bit;
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = fname } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try measure(F, sm.fields[i].max_items, c, ctx);
-                continue :members;
+
+            const key_res = try c.readKeyColon(ctx.name_buf);
+            if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+            const key = key_res.ok;
+
+            if (comptime has_tag) {
+                if (cursor.eqlLiteral(disc_key.?, key)) {
+                    const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                    if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                    seen |= tag_bit;
+                    c.stringBoundary() catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                    continue :members;
+                }
             }
+
+            const range = comptime nameLenRange(s.field_names);
+            if (key.len >= range.min and key.len <= range.max) {
+                switch (key.len) {
+                    inline range.min...range.max => |len| {
+                        const matching = comptime indicesWithLen(s.field_names, len);
+                        if (comptime matching.len > 0) {
+                            inline for (matching) |idx| {
+                                const fname = s.field_names[idx];
+                                if (cursor.eqlComptimeBytes(fname, key[0..len])) {
+                                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                    seen |= bit;
+                                    next_field = s.field_names.len;
+                                    try measureFieldValue(s.field_types[idx], sm.fields[idx].max_items, fname, c, ctx);
+                                    continue :members;
+                                }
+                            }
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+            return c.fail(error.UnknownKey, key_start);
+        } else if (comptime s.field_names.len > 32) {
+            const matched_idx: usize = blk: {
+                if (next_field < s.field_names.len) {
+                    switch (next_field) {
+                        inline 0...(s.field_names.len - 1) => |idx| {
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                        },
+                        else => unreachable,
+                    }
+                }
+                const key_res = try c.readKeyColon(ctx.name_buf);
+                if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+                const key = key_res.ok;
+
+                if (comptime has_tag) {
+                    if (cursor.eqlLiteral(disc_key.?, key)) {
+                        const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                        if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                        seen |= tag_bit;
+                        c.stringBoundary() catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                        continue :members;
+                    }
+                }
+
+                const range = comptime nameLenRange(s.field_names);
+                if (key.len >= range.min and key.len <= range.max) {
+                    switch (key.len) {
+                        inline range.min...range.max => |len| {
+                            const matching = comptime indicesWithLen(s.field_names, len);
+                            if (comptime matching.len > 0) {
+                                inline for (matching) |idx| {
+                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
+                                }
+                            }
+                        },
+                        else => unreachable,
+                    }
+                }
+                return c.fail(error.UnknownKey, key_start);
+            };
+            switch (matched_idx) {
+                inline 0...(s.field_names.len - 1) => |idx| {
+                    const fname = s.field_names[idx];
+                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                    seen |= bit;
+                    next_field = idx + 1;
+                    try measureFieldValue(s.field_types[idx], sm.fields[idx].max_items, fname, c, ctx);
+                },
+                else => unreachable,
+            }
+        } else {
+            // Empty struct (possibly union arm with discriminator only)
+            const key_res = try c.readKey(ctx.name_buf);
+            if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+            try c.consumeByte(':');
+            if (comptime has_tag) {
+                if (cursor.eqlLiteral(disc_key.?, key_res.ok)) {
+                    const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                    if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                    seen |= tag_bit;
+                    c.stringBoundary() catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                    continue :members;
+                }
+            }
+            return c.fail(error.UnknownKey, key_start);
         }
-        return c.fail(error.UnknownKey, key_start);
     }
 
     const close_pos = c.pos - 1;
@@ -300,26 +866,107 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
     if (comptime bit_count > 0) try checkRequired(sm, Mask, Shift, seen, close_pos, c);
 }
 
-fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: ?usize, c: *Cursor, ctx: anytype, out: *T) DecodeError!void {
+/// Clean scalar decoding hook: uses fused `number.scanInt` / `number.scanFloat` when available,
+/// falling back to `readRawNumber` + `number.parseInt` / `number.parseFloat`.
+inline fn decodeScalar(comptime T: type, c: anytype, out: *T) DecodeError!void {
     switch (@typeInfo(T)) {
         .bool => out.* = try c.readBool(),
         .int => {
-            const tok = try c.readRawNumber();
-            out.* = number.parseInt(T, tok.raw) catch |err| return c.fail(err, tok.start);
+            if (comptime @hasDecl(number, "scanInt")) {
+                _ = try c.peek();
+                const start = c.pos;
+                const r = number.scanInt(T, c.input[start..]) catch |err| return c.fail(err, start);
+                c.pos = start + r.len;
+                out.* = r.value;
+            } else {
+                const tok = try c.readRawNumber();
+                out.* = number.parseInt(T, tok.raw) catch |err| return c.fail(err, tok.start);
+            }
         },
         .float => {
-            const tok = try c.readRawNumber();
-            out.* = number.parseFloat(T, tok.raw) catch |err| return c.fail(err, tok.start);
+            if (comptime @hasDecl(number, "scanFloat")) {
+                _ = try c.peek();
+                const start = c.pos;
+                const r = number.scanFloat(T, c.input[start..]) catch |err| return c.fail(err, start);
+                c.pos = start + r.len;
+                out.* = r.value;
+            } else {
+                const tok = try c.readRawNumber();
+                out.* = number.parseFloat(T, tok.raw) catch |err| return c.fail(err, tok.start);
+            }
         },
+        else => @compileError("decodeScalar requires bool, int, or float"),
+    }
+}
+
+inline fn decodeFieldValue(
+    comptime F: type,
+    comptime fixed_only: bool,
+    comptime max_items: ?usize,
+    comptime fname: []const u8,
+    c: anytype,
+    ctx: anytype,
+    out: *F,
+) DecodeError!void {
+    const C = @TypeOf(c.*);
+    if (comptime !C.tracks_diag) {
+        return decodeValue(F, fixed_only, max_items, c, ctx, out);
+    }
+    if (comptime meta.isLeaf(F)) {
+        return decodeValue(F, fixed_only, max_items, c, ctx, out) catch |err| attachLeafDiag(c, err, .{ .field = fname });
+    }
+    var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = fname } };
+    c.frame = &f;
+    defer c.frame = f.parent;
+    return decodeValue(F, fixed_only, max_items, c, ctx, out);
+}
+
+inline fn decodeIndexValue(
+    comptime E: type,
+    comptime fixed_only: bool,
+    idx: usize,
+    c: anytype,
+    ctx: anytype,
+    out: *E,
+) DecodeError!void {
+    const C = @TypeOf(c.*);
+    if (comptime !C.tracks_diag) {
+        return decodeValue(E, fixed_only, null, c, ctx, out);
+    }
+    if (comptime meta.isLeaf(E)) {
+        return decodeValue(E, fixed_only, null, c, ctx, out) catch |err| attachLeafDiag(c, err, .{ .index = idx });
+    }
+    var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = idx } };
+    c.frame = &f;
+    defer c.frame = f.parent;
+    return decodeValue(E, fixed_only, null, c, ctx, out);
+}
+
+fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: ?usize, c: anytype, ctx: anytype, out: *T) DecodeError!void {
+    switch (@typeInfo(T)) {
+        .bool, .int, .float => try decodeScalar(T, c, out),
         .@"enum" => |e| {
             _ = try c.peek();
             const start = c.pos;
             const res = try c.readKey(ctx.name_buf);
             if (res != .ok) return c.fail(error.UnknownEnum, start);
-            inline for (e.field_names) |ename| {
-                if (cursor.eqlLiteral(ename, res.ok)) {
-                    out.* = @field(T, ename);
-                    return;
+            const key = res.ok;
+            const range = comptime nameLenRange(e.field_names);
+            if (key.len >= range.min and key.len <= range.max) {
+                switch (key.len) {
+                    inline range.min...range.max => |len| {
+                        const matching = comptime indicesWithLen(e.field_names, len);
+                        if (comptime matching.len > 0) {
+                            inline for (matching) |idx| {
+                                const ename = e.field_names[idx];
+                                if (cursor.eqlComptimeBytes(ename, key[0..len])) {
+                                    out.* = @field(T, ename);
+                                    return;
+                                }
+                            }
+                        }
+                    },
+                    else => unreachable,
                 }
             }
             return c.fail(error.UnknownEnum, start);
@@ -342,37 +989,90 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
                 return;
             }
             if (ctx.depth >= diag.max_depth) return error.DepthLimit;
+            const E = p.child;
             try c.consumeByte('[');
+            const rows = try ctx.cursors.claim(E, try ctx.readFact());
+            if (rows.len == 0) {
+                try c.consumeByte(']');
+                out.* = rows;
+                return;
+            }
+            if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+
+            if (comptime meta.isText(E)) {
+                // Tight Pass-2 string-slice loop (`[]const []const u8` / `[][]u8`):
+                // keeps the text cursor in a local register across all elements.
+                var text = ctx.cursors.text;
+                for (rows, 0..) |*slot, i| {
+                    if (i != 0) try c.nextArrayComma();
+                    const decoded = c.deliverString(text) catch |err| return attachLeafDiag(c, err, .{ .index = i });
+                    text = text[decoded.len..];
+                    slot.* = decoded;
+                }
+                ctx.cursors.text = text;
+                try c.consumeByte(']');
+                out.* = rows;
+                return;
+            }
+
+            if (comptime meta.isFlatScalar(E)) {
+                // Tight Pass-2 flat scalar slice loop (`[]f64`, `[]f32`, `[]int`, `[]bool`).
+                for (rows, 0..) |*slot, i| {
+                    if (i != 0) try c.nextArrayComma();
+                    decodeScalar(E, c, slot) catch |err| return attachLeafDiag(c, err, .{ .index = i });
+                }
+                try c.consumeByte(']');
+                out.* = rows;
+                return;
+            }
+
             ctx.depth += 1;
             defer ctx.depth -= 1;
-            const rows = try ctx.cursors.claim(p.child, try ctx.readFact());
-            var i: usize = 0;
-            while (!c.takeByte(']')) : (i += 1) {
-                if (i != 0) try c.consumeByte(',');
-                if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
-                if (i >= rows.len) return c.failAt(error.Syntax, c.pos, .{ .index = i });
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = i } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try decodeValue(p.child, false, null, c, ctx, &rows[i]);
+            for (rows, 0..) |*slot, i| {
+                if (i != 0) try c.nextArrayComma();
+                try decodeIndexValue(E, false, i, c, ctx, slot);
             }
-            if (i != rows.len) return c.fail(error.Syntax, c.pos - 1);
+            try c.consumeByte(']');
             out.* = rows;
         },
         .array => |a| {
             if (ctx.depth >= diag.max_depth) return error.DepthLimit;
             try c.consumeByte('[');
+            if (comptime a.len > 0 and meta.isFlatScalar(a.child)) {
+                if (try c.peek() == ']') return c.fail(error.InvalidLength, c.pos);
+                for (0..a.len) |i| {
+                    if (i != 0) {
+                        const sep = try c.peek();
+                        if (sep == ']') return c.fail(error.InvalidLength, c.pos);
+                        if (sep != ',') return c.fail(error.Syntax, c.pos);
+                        c.pos += 1;
+                        if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+                    }
+                    decodeScalar(a.child, c, &out.*[i]) catch |err| return attachLeafDiag(c, err, .{ .index = i });
+                }
+                const end_ch = try c.peek();
+                if (end_ch == ']') {
+                    @branchHint(.likely);
+                    c.pos += 1;
+                    return;
+                }
+                if (end_ch == ',') {
+                    c.pos += 1;
+                    if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+                    return c.failAt(error.InvalidLength, c.pos, .{ .index = a.len });
+                }
+                return c.fail(error.Syntax, c.pos);
+            }
             ctx.depth += 1;
             defer ctx.depth -= 1;
             var i: usize = 0;
-            while (!c.takeByte(']')) : (i += 1) {
-                if (i != 0) try c.consumeByte(',');
-                if (try c.peek() == ']') return c.fail(error.Syntax, c.pos);
+            var more = try c.firstItem(']');
+            while (more) : ({
+                i += 1;
+                more = try c.nextItem(']');
+            }) {
                 if (i >= a.len) return c.failAt(error.InvalidLength, c.pos, .{ .index = i });
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = i } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try decodeValue(a.child, fixed_only, null, c, ctx, &out.*[i]);
+                try decodeIndexValue(a.child, fixed_only, i, c, ctx, &out.*[i]);
             }
             if (i != a.len) return c.fail(error.InvalidLength, c.pos - 1);
         },
@@ -397,7 +1097,15 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
             inline for (u.field_names, u.field_types, 0..) |arm_name, Arm, arm_i| {
                 if (sel.k == arm_i) {
                     out.* = @unionInit(T, arm_name, undefined);
-                    try decodeStructBody(Arm, fixed_only, um.discriminator, arm_name, sel.tag_first, c, ctx, &@field(out.*, arm_name));
+                    var tag_seen = sel.tag_first;
+                    if (comptime !fixed_only) {
+                        c.skipWs();
+                        const full_tag = comptime comptimeFieldToken(um.discriminator) ++ comptimeStringToken(arm_name);
+                        if (c.tryToken(full_tag)) {
+                            tag_seen = true;
+                        }
+                    }
+                    try decodeStructBody(Arm, fixed_only, um.discriminator, arm_name, tag_seen, c, ctx, &@field(out.*, arm_name));
                     return;
                 }
             }
@@ -413,11 +1121,11 @@ fn decodeStructBody(
     comptime disc_key: ?[]const u8,
     comptime expected_tag: ?[]const u8,
     tag_already_seen: bool,
-    c: *Cursor,
+    c: anytype,
     ctx: anytype,
     out: *S,
 ) DecodeError!void {
-    comptime @setEvalBranchQuota(200_000);
+    comptime @setEvalBranchQuota(500_000);
     const sm = comptime meta.structMeta(S);
     const s = @typeInfo(S).@"struct";
     const has_tag = disc_key != null;
@@ -429,43 +1137,136 @@ fn decodeStructBody(
     if (comptime has_tag) {
         if (tag_already_seen) seen |= @as(Mask, 1) << @as(Shift, s.field_names.len);
     }
-    var need_comma = tag_already_seen;
+    var next_field: usize = 0;
+    var more = if (tag_already_seen) try c.nextItem('}') else try c.firstItem('}');
 
-    members: while (!c.takeByte('}')) {
-        if (need_comma) try c.consumeByte(',');
-        need_comma = true;
-        _ = try c.peek();
+    members: while (more) : (more = try c.nextItem('}')) {
         const key_start = c.pos;
-        const key_res = try c.readKey(ctx.name_buf);
-        if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
-        try c.consumeByte(':');
 
-        if (comptime has_tag) {
-            if (cursor.eqlLiteral(disc_key.?, key_res.ok)) {
-                const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
-                if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
-                seen |= tag_bit;
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = disc_key.? } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                const tag_res = try c.readKey(ctx.name_buf);
-                if (tag_res != .ok or !cursor.eqlLiteral(expected_tag.?, tag_res.ok)) return error.Inconsistent;
-                continue :members;
+        if (comptime s.field_names.len > 0 and s.field_names.len <= 32) {
+            if (next_field < s.field_names.len) {
+                switch (next_field) {
+                    inline 0...(s.field_names.len - 1) => |idx| {
+                        const fname = s.field_names[idx];
+                        if (c.tryToken(comptime comptimeFieldToken(fname))) {
+                            const bit = @as(Mask, 1) << @as(Shift, idx);
+                            if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                            seen |= bit;
+                            next_field = idx + 1;
+                            try decodeFieldValue(s.field_types[idx], fixed_only, sm.fields[idx].max_items, fname, c, ctx, &@field(out.*, fname));
+                            continue :members;
+                        }
+                    },
+                    else => unreachable,
+                }
             }
-        }
-        inline for (s.field_names, s.field_types, 0..) |fname, F, i| {
-            if (cursor.eqlLiteral(fname, key_res.ok)) {
-                const bit = @as(Mask, 1) << @as(Shift, i);
-                if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
-                seen |= bit;
-                var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .field = fname } };
-                c.frame = &f;
-                defer c.frame = f.parent;
-                try decodeValue(F, fixed_only, sm.fields[i].max_items, c, ctx, &@field(out.*, fname));
-                continue :members;
+
+            const key_res = try c.readKeyColon(ctx.name_buf);
+            if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+            const key = key_res.ok;
+
+            if (comptime has_tag) {
+                if (cursor.eqlLiteral(disc_key.?, key)) {
+                    const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                    if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                    seen |= tag_bit;
+                    const tag_res = c.readKey(ctx.name_buf) catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                    if (tag_res != .ok or !cursor.eqlLiteral(expected_tag.?, tag_res.ok)) return error.Inconsistent;
+                    continue :members;
+                }
             }
+
+            const range = comptime nameLenRange(s.field_names);
+            if (key.len >= range.min and key.len <= range.max) {
+                switch (key.len) {
+                    inline range.min...range.max => |len| {
+                        const matching = comptime indicesWithLen(s.field_names, len);
+                        if (comptime matching.len > 0) {
+                            inline for (matching) |idx| {
+                                const fname = s.field_names[idx];
+                                if (cursor.eqlComptimeBytes(fname, key[0..len])) {
+                                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                    seen |= bit;
+                                    next_field = s.field_names.len;
+                                    try decodeFieldValue(s.field_types[idx], fixed_only, sm.fields[idx].max_items, fname, c, ctx, &@field(out.*, fname));
+                                    continue :members;
+                                }
+                            }
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+            return c.fail(error.UnknownKey, key_start);
+        } else if (comptime s.field_names.len > 32) {
+            const matched_idx: usize = blk: {
+                if (next_field < s.field_names.len) {
+                    switch (next_field) {
+                        inline 0...(s.field_names.len - 1) => |idx| {
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                        },
+                        else => unreachable,
+                    }
+                }
+                const key_res = try c.readKeyColon(ctx.name_buf);
+                if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+                const key = key_res.ok;
+
+                if (comptime has_tag) {
+                    if (cursor.eqlLiteral(disc_key.?, key)) {
+                        const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                        if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                        seen |= tag_bit;
+                        const tag_res = c.readKey(ctx.name_buf) catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                        if (tag_res != .ok or !cursor.eqlLiteral(expected_tag.?, tag_res.ok)) return error.Inconsistent;
+                        continue :members;
+                    }
+                }
+
+                const range = comptime nameLenRange(s.field_names);
+                if (key.len >= range.min and key.len <= range.max) {
+                    switch (key.len) {
+                        inline range.min...range.max => |len| {
+                            const matching = comptime indicesWithLen(s.field_names, len);
+                            if (comptime matching.len > 0) {
+                                inline for (matching) |idx| {
+                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
+                                }
+                            }
+                        },
+                        else => unreachable,
+                    }
+                }
+                return c.fail(error.UnknownKey, key_start);
+            };
+            switch (matched_idx) {
+                inline 0...(s.field_names.len - 1) => |idx| {
+                    const fname = s.field_names[idx];
+                    const bit = @as(Mask, 1) << @as(Shift, idx);
+                    if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                    seen |= bit;
+                    next_field = idx + 1;
+                    try decodeFieldValue(s.field_types[idx], fixed_only, sm.fields[idx].max_items, fname, c, ctx, &@field(out.*, fname));
+                },
+                else => unreachable,
+            }
+        } else {
+            const key_res = try c.readKey(ctx.name_buf);
+            if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
+            try c.consumeByte(':');
+            if (comptime has_tag) {
+                if (cursor.eqlLiteral(disc_key.?, key_res.ok)) {
+                    const tag_bit = @as(Mask, 1) << @as(Shift, s.field_names.len);
+                    if (seen & tag_bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = disc_key.? });
+                    seen |= tag_bit;
+                    const tag_res = c.readKey(ctx.name_buf) catch |err| return attachLeafDiag(c, err, .{ .field = disc_key.? });
+                    if (tag_res != .ok or !cursor.eqlLiteral(expected_tag.?, tag_res.ok)) return error.Inconsistent;
+                    continue :members;
+                }
+            }
+            return c.fail(error.UnknownKey, key_start);
         }
-        return c.fail(error.UnknownKey, key_start);
     }
 
     const close_pos = c.pos - 1;

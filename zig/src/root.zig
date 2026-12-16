@@ -53,6 +53,11 @@ pub fn Codec(comptime T: type) type {
                 return decode_mod.decodeFixedRoot(T, input, &name_buf, diagnostic);
             }
 
+            if (comptime info.text_only_fields != null) {
+                var name_buf: [info.max_name_bytes]u8 = undefined;
+                return decode_mod.decodeTextOnlyRoot(T, result_allocator, input, &name_buf, diagnostic);
+            }
+
             var ws: Workspace = .{};
             return decodeWithWorkspace(result_allocator, &ws, input, diagnostic);
         }
@@ -70,6 +75,10 @@ pub fn Codec(comptime T: type) type {
 
             if (comptime info.is_fixed_shape) {
                 return decode_mod.decodeFixedRoot(T, input, name_buf, diagnostic);
+            }
+
+            if (comptime info.text_only_fields != null) {
+                return decode_mod.decodeTextOnlyRoot(T, result_allocator, input, name_buf, diagnostic);
             }
 
             if (comptime @typeInfo(T) == .@"union") {
