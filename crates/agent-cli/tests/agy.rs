@@ -223,7 +223,7 @@ fn fresh_resume_schema_and_close() {
             &work
         ]
     );
-    assert_eq!(args[6], "--new-project");
+    assert!(call["conversation"].is_null());
     assert!(args.contains(&"--dangerously-skip-permissions".to_owned()));
     assert_eq!(call["plan"], false);
     let env: Vec<&str> = call["env"]
@@ -253,7 +253,6 @@ fn fresh_resume_schema_and_close() {
     assert_eq!(call["conversation"], conversation);
     assert_eq!(call["cwd"], work);
     let args = argv(call);
-    assert!(!args.contains(&"--new-project".to_owned()));
     assert!(!args.contains(&"--settings".to_owned()));
     assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
     assert!(args.contains(&"--json-schema".to_owned()));
@@ -275,7 +274,6 @@ fn fresh_resume_schema_and_close() {
     let call = &lab.calls()[2];
     assert_eq!(call["conversation"], conversation);
     let args = argv(call);
-    assert!(!args.contains(&"--new-project".to_owned()));
     assert!(args.contains(&"--settings".to_owned()));
     assert!(args.contains(&"--dangerously-skip-permissions".to_owned()));
     assert!(lab.session(&id).get("Access").is_none());
@@ -566,8 +564,7 @@ fn a_steer_file_interrupts_and_resumes_the_same_conversation() {
     assert!(wait_gone(tool));
     let calls = lab.calls();
     assert_eq!(calls.len(), 2);
-    let first = argv(&calls[0]);
-    assert!(first.contains(&"--new-project".to_owned()));
+    assert!(calls[0]["conversation"].is_null());
     assert_eq!(calls[1]["prompt"], "apply steering witness");
     assert!(calls[1]["conversation"].is_string());
     assert!(lab.events().iter().any(|e| e["type"] == "agy.steer"));

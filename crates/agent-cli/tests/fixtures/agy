@@ -92,7 +92,7 @@ assert "PLANTED_SECRET" not in os.environ, "planted credential"
 assert not any(v.startswith("planted-ambient") for v in os.environ.values()), "ambient auth"
 
 resume = arg("--conversation")
-assert ("--new-project" in sys.argv) != (resume is not None)
+assert not any(a.split("=", 1)[0] in ("--new-project", "--project") for a in sys.argv)
 settings = json.loads(arg("--settings")) if arg("--settings") else None
 agent = arg("--agent")
 tools = None
