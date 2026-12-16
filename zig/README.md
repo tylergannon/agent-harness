@@ -4,25 +4,22 @@
 
 ## Typed JSON answers
 
-Use `agent_harness.Codec(T)` for one complete answer. Its [public API](src/root.zig) has three operations. This example uses a result allocator `region`, input bytes and two `*std.Io.Writer` sinks.
+Use `codec.Codec(T)` for one complete answer. Its [public API](src/root.zig) has four operations (`decode`, `decodeWithWorkspace`, `encode`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
 
 ```zig
+const codec = @import("codec");
 const Answer = struct { ok: bool, note: ?[]const u8 };
-const C = @import("agent_harness").Codec(Answer);
-try C.writeSchema(schema_writer);
-const answer = try C.decode(region, input, null);
+const C = codec.Codec(Answer);
+try C.writeSchema(schema_writer, .{});
+const answer = try C.decode(result_allocator, input, null);
 try C.encode(answer_writer, answer);
 ```
 
-Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `var d: agent_harness.Diagnostic = .{ .storage = &segments };` with a writable array of `agent_harness.Segment` and pass `&d`. Only a wire error writes the reason, absolute byte offset, path prefix and full depth. Success and `error.OutOfMemory` leave both the diagnostic and the array untouched.
+Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `var d: codec.Diagnostic = .{ .storage = &segments };` with a writable array of `codec.Segment` and pass `&d`. Only a `WireError` writes the reason, 0-based byte offset, path prefix, and full depth. Success and all `ResourceError`s (`OutOfMemory`, `PlanFull`, `DepthLimit`, `ProbeLimit`, `SizeOverflow`, `Inconsistent`) leave both the diagnostic and its storage slice untouched.
 
-The input stays immutable until decode returns. Retained text and lists live in the caller’s region. Release the region as a unit after the last use of every copy of the answer. A fixed buffer works through `std.heap.FixedBufferAllocator`. Fixed shapes and zero-byte results request no storage. The current implementation validates a dynamic result before one exact aligned request for its nonempty storage.
+The input stays immutable until decode returns. Returned slices live in a single exact aligned block from `result_allocator` (zero allocations for fixed shapes and zero-byte results; `errdefer` reclaims the single block on pass-2 wire errors, which also rewinds `ArenaAllocator` and `FixedBufferAllocator`).
 
-Objects are closed. A nullable field like `note` above still needs its key. Add `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` inside the struct to accept absence and omit null on output. See [wire rules](docs/codec-architecture.md#wire-rules), [examples](tests/static/answers.zig) and [implementation evidence](docs/codec-evidence.md). Framing and provider-specific schema restrictions belong to the adapter.
-
-The [Sprint 0017 restart proposal](docs/SPRINT-0017-proposed-architecture.md) describes the planned reader and the [standalone proofs to complete before the build](docs/SPRINT-0017-proposed-architecture.md#pending-proofs-before-the-build).
-
-The [alignment bucket experiment](experiments/alignment-buckets/README.md) measures retained text on the first pass and writes it on the second. Run `zig build experiments` from this directory to check the single-allocation layout in Debug and ReleaseSafe.
+Objects are closed. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the full design and [performance-notes.md](docs/performance-notes.md) for benchmark baselines and next optimization steps.
 
 ## Development on Bob
 
@@ -31,11 +28,10 @@ Use Bob’s native `x86_64-linux` environment for Zig development, including edi
 Run these recipes from the repository root. Each checks the active compiler against the pin.
 
 - `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
-- `just zig-check` runs public and internal tests in Debug and ReleaseSafe and checks the expected errors for invalid declarations.
-- `just zig-fuzz` runs longer batches of independent answers and mutations in ReleaseSafe.
-- `just zig-bench` times five prepared workloads in ReleaseSafe. The table includes result storage and reset, with a separate sizing pass for dynamic workloads.
-
-To run just the private reader component tests, use `cd zig && zig build proofs --summary all`. The [test root](proofs.zig) imports reusable [components and unit tests](tests/proofs). The [report fixtures](tests/proofs/report.zig) check capture and construction independently against literal expectations. They make no claim about a combined call or its performance. The watch and check recipes include these tests. They add no public codec entry.
+- `just zig-check` runs all codec suites (unit/contract, compile-fail, fuzz, adversarial) plus fixture tests in both `Debug` and `ReleaseSafe`.
+- `just zig-fuzz` runs the randomized stability and adversarial suites in `ReleaseSafe`.
+- `just zig-bench` times five prepared workloads in `ReleaseFast`.
+- `just zig-bench-compare` runs the head-to-head `ReleaseFast` benchmark against `lalinsky/json.zig` (auto-discovered from the local token cache or `LALINSKY_JSON_ZIG`) and `std.json`.
 
 These checks need no external checkout, credentials or network.
 

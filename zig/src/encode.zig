@@ -1,75 +1,116 @@
+//! Declaration-order JSON encoder with strict UTF-8, finiteness, and depth checks.
 const std = @import("std");
-const W = std.Io.Writer;
-const facts = @import("facts.zig");
-const Shape = facts.Shape;
-pub const Error = W.Error || error{ InvalidText, NonFinite };
+const diag = @import("diag.zig");
+const meta = @import("meta.zig");
 
-fn string(w: *W, s: []const u8) Error!void {
+const EncodeError = diag.EncodeError;
+
+pub fn encode(comptime T: type, writer: *std.Io.Writer, value: T) EncodeError!void {
+    try encodeValue(T, writer, value, 0);
+}
+
+pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) EncodeError!void {
     if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidText;
-    try w.writeByte('"');
+    try writeValidatedJsonString(writer, s);
+}
+
+pub fn writeValidatedJsonString(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('"');
     var start: usize = 0;
-    for (s, 0..) |b, i| {
-        if (b >= 32 and b != '"' and b != '\\') continue;
-        try w.writeAll(s[start..i]);
-        const hex = "0123456789abcdef";
-        switch (b) {
-            '"', '\\' => try w.writeAll(&.{ '\\', b }),
-            else => try w.writeAll(&.{ '\\', 'u', '0', '0', hex[b >> 4], hex[b & 15] }),
-        }
-        start = i + 1;
-    }
-    try w.writeAll(s[start..]);
-    try w.writeByte('"');
-}
-
-fn fields(comptime T: type, w: *W, v: *const T, tagged: bool) Error!void {
-    var comma = tagged;
-    inline for (Shape(T).fields) |f| {
-        const p = &@field(v, f.name);
-        if (f.required or p.* != null) {
-            if (comma) try w.writeAll("," ++ f.token) else try w.writeAll(f.token);
-            comma = true;
-            try write(f.T, w, p);
+    for (s, 0..) |ch, i| {
+        const esc: ?[]const u8 = switch (ch) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => null,
+        };
+        if (esc) |seq| {
+            if (i > start) try writer.writeAll(s[start..i]);
+            try writer.writeAll(seq);
+            start = i + 1;
+        } else if (ch < 0x20) {
+            if (i > start) try writer.writeAll(s[start..i]);
+            const hex = "0123456789abcdef";
+            try writer.writeAll(&[_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0f] });
+            start = i + 1;
         }
     }
-    try w.writeByte('}');
+    if (start < s.len) try writer.writeAll(s[start..]);
+    try writer.writeByte('"');
 }
 
-pub fn write(comptime T: type, w: *W, v: *const T) Error!void {
-    const F = Shape(T);
-    switch (F.kind) {
-        .boolean => try w.writeAll(if (v.*) "true" else "false"),
-        .integer => try w.print("{d}", .{v.*}),
+fn encodeStructFields(comptime S: type, writer: *std.Io.Writer, value: S, depth: usize, first_in: bool) EncodeError!void {
+    comptime @setEvalBranchQuota(200_000);
+    const sm = comptime meta.structMeta(S);
+    const s = @typeInfo(S).@"struct";
+    var first = first_in;
+    inline for (s.field_names, s.field_types, 0..) |fname, F, i| {
+        const fval = @field(value, fname);
+        const emit = if (comptime !sm.fields[i].required) fval != null else true;
+        if (emit) {
+            if (!first) try writer.writeByte(',');
+            first = false;
+            try writeValidatedJsonString(writer, fname);
+            try writer.writeByte(':');
+            try encodeValue(F, writer, fval, depth);
+        }
+    }
+}
+
+fn encodeValue(comptime T: type, writer: *std.Io.Writer, value: T, depth: usize) EncodeError!void {
+    switch (@typeInfo(T)) {
+        .bool => try writer.writeAll(if (value) "true" else "false"),
+        .int => try writer.print("{d}", .{value}),
         .float => {
-            if (!std.math.isFinite(v.*)) return error.NonFinite;
-            if (v.* == 0) {
-                const bits: @Int(.unsigned, @bitSizeOf(T)) = @bitCast(v.*);
-                try w.writeAll(if (bits == 0) "0" else "-0");
-            } else try w.print("{e}", .{v.*});
+            if (!std.math.isFinite(value)) return error.NonFinite;
+            const a = @abs(value);
+            if (a == 0.0 or (a >= 1e-4 and a < 1e15)) try writer.print("{d}", .{value}) else try writer.print("{e}", .{value});
         },
-        .text => try string(w, v.*),
-        .enumeration => inline for (F.names) |name| {
-            if (v.* == @field(T, name)) return w.writeAll(comptime facts.quoted(name));
-        },
-        .optional => if (v.*) |*p| try write(F.child, w, p) else try w.writeAll("null"),
-        .array, .list => {
-            try w.writeByte('[');
-            const items = if (F.kind == .array) v else v.*;
-            for (items, 0..) |*item, i| {
-                if (i != 0) try w.writeByte(',');
-                try write(F.child, w, item);
+        .@"enum" => try writeValidatedJsonString(writer, @tagName(value)),
+        .optional => |o| if (value) |v| try encodeValue(o.child, writer, v, depth) else try writer.writeAll("null"),
+        .pointer => |p| {
+            if (comptime meta.isText(T)) return writeJsonString(writer, value);
+            if (depth >= diag.max_depth) return error.DepthLimit;
+            try writer.writeByte('[');
+            for (value, 0..) |item, i| {
+                if (i != 0) try writer.writeByte(',');
+                try encodeValue(p.child, writer, item, depth + 1);
             }
-            try w.writeByte(']');
+            try writer.writeByte(']');
         },
-        .record => {
-            try w.writeByte('{');
-            try fields(T, w, v, false);
-        },
-        .tagged => inline for (F.fields) |f| {
-            if (v.* == @field(F.Tag, f.name)) {
-                try w.writeAll(comptime "{" ++ facts.quoted(F.tag) ++ ":" ++ facts.quoted(f.name));
-                return fields(f.T, w, &@field(v, f.name), true);
+        .array => |a| {
+            if (depth >= diag.max_depth) return error.DepthLimit;
+            try writer.writeByte('[');
+            for (value, 0..) |item, i| {
+                if (i != 0) try writer.writeByte(',');
+                try encodeValue(a.child, writer, item, depth + 1);
             }
+            try writer.writeByte(']');
         },
+        .@"struct" => {
+            if (depth >= diag.max_depth) return error.DepthLimit;
+            try writer.writeByte('{');
+            try encodeStructFields(T, writer, value, depth + 1, true);
+            try writer.writeByte('}');
+        },
+        .@"union" => {
+            if (depth >= diag.max_depth) return error.DepthLimit;
+            const um = comptime meta.unionMeta(T);
+            try writer.writeByte('{');
+            try writeValidatedJsonString(writer, um.discriminator);
+            try writer.writeByte(':');
+            switch (value) {
+                inline else => |payload, tag| {
+                    try writeValidatedJsonString(writer, @tagName(tag));
+                    try encodeStructFields(@TypeOf(payload), writer, payload, depth + 1, false);
+                },
+            }
+            try writer.writeByte('}');
+        },
+        else => unreachable,
     }
 }

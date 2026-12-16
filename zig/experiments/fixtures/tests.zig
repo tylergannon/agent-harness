@@ -112,3 +112,91 @@ test "recursion stops at either limit, UTF-8 stays whole under byte caps" {
     }
     try t.expect(reached);
 }
+
+test "sprint18 catalog declarations emit valid reproducible JSON" {
+    inline for (types.sprint18) |T| {
+        for (0..4) |seed| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const opts = f.Options{
+                .seed = seed,
+                .max_depth = 3,
+                .max_nodes = 40,
+                .escapes = seed & 1 != 0,
+                .unicode_escapes = seed & 2 != 0,
+                .edge_values = true,
+                .negative_zero = seed & 1 != 0,
+                .scientific_floats = seed & 2 != 0,
+                .tag_position = switch (seed % 4) {
+                    0 => .random,
+                    1 => .first,
+                    2 => .middle,
+                    else => .last,
+                },
+            };
+            const a = try f.emit(T, arena.allocator(), opts);
+            const b = try f.emit(T, arena.allocator(), opts);
+            try t.expectEqualStrings(a.json, b.json);
+            try t.expect(try std.json.validate(t.allocator, a.json));
+        }
+    }
+}
+
+test "json_schema max_items, custom discriminator, omittable nullables, and tag_position" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var saw_omitted = false;
+    var saw_explicit_null = false;
+    for (0..40) |seed| {
+        _ = arena.reset(.retain_capacity);
+        const rec = try f.emit(types.SchemaRecord, arena.allocator(), .{ .seed = seed, .max_array_length = 12 });
+        try t.expect(rec.value.tags.len <= 3);
+        if (rec.value.opt_scores) |s| try t.expect(s.len <= 2);
+        try t.expectEqual(@as(usize, 0), rec.value.empty_only.len);
+        // required_opt must always appear in JSON even when null
+        try t.expect(std.mem.find(u8, rec.json, "\"required_opt\"") != null);
+        if (rec.value.omittable == null) {
+            if (std.mem.find(u8, rec.json, "\"omittable\"") == null) {
+                saw_omitted = true;
+            } else {
+                saw_explicit_null = true;
+            }
+        }
+    }
+    try t.expect(saw_omitted and saw_explicit_null);
+
+    // Custom discriminator and explicit tag_position (.first / .middle / .last)
+    const ct = types.CustomTagged{ .alpha = .{ .count = 42, .label = "hi" } };
+    for ([_]f.TagPosition{ .first, .middle, .last }) |pos| {
+        var buf: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try f.render(ct, &w, .{ .seed = 7, .tag_position = pos });
+        const wire = w.buffered();
+        try t.expect(try std.json.validate(t.allocator, wire));
+        const disc_pos = std.mem.find(u8, wire, "\"kind\":\"alpha\"").?;
+        const count_pos = std.mem.find(u8, wire, "\"count\"").?;
+        const label_pos = std.mem.find(u8, wire, "\"label\"").?;
+        const min_p = @min(count_pos, label_pos);
+        const max_p = @max(count_pos, label_pos);
+        switch (pos) {
+            .first => try t.expect(disc_pos < min_p),
+            .middle => try t.expect(disc_pos > min_p and disc_pos < max_p),
+            .last => try t.expect(disc_pos > max_p),
+            .random => unreachable,
+        }
+    }
+}
+
+test "mutable slices and negative zero integer rendering" {
+    const MutSample = struct { text: []u8, nums: []i8 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var val = try f.generate(MutSample, arena.allocator(), .{ .seed = 9, .max_array_length = 4 });
+    val.nums = try arena.allocator().dupe(i8, &.{ 0, -128, 127 });
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try f.render(val, &w, .{ .seed = 9, .negative_zero = true });
+    const wire = w.buffered();
+    try t.expect(try std.json.validate(t.allocator, wire));
+    try t.expect(std.mem.find(u8, wire, "-0") != null);
+}

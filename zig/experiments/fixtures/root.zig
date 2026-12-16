@@ -5,6 +5,8 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 pub const types = @import("types.zig");
 
+pub const TagPosition = enum { random, first, middle, last };
+
 pub const Options = struct {
     seed: u64 = 17,
     max_array_length: usize = 8,
@@ -16,7 +18,52 @@ pub const Options = struct {
     escapes: bool = false,
     /// Spell Unicode as UTF-16 escapes. Also exercise escaped ASCII keys.
     unicode_escapes: bool = false,
+    /// Sample extreme finite int/float edge values (minInt, maxInt, subnormals, -0.0).
+    edge_values: bool = false,
+    /// Render integer zero as `-0` on the wire when true.
+    negative_zero: bool = false,
+    /// Render floats in scientific notation (`{e}`) when true.
+    scientific_floats: bool = false,
+    /// Control where the union discriminator appears in rendered JSON objects.
+    tag_position: TagPosition = .random,
 };
+
+fn unionDiscriminator(comptime U: type) Text {
+    if (@hasDecl(U, "json_schema")) {
+        const js = U.json_schema;
+        if (@hasField(@TypeOf(js), "discriminator")) return js.discriminator;
+    }
+    return "type";
+}
+
+fn fieldMaxItems(comptime S: type, comptime field_name: Text) ?usize {
+    if (@hasDecl(S, "json_schema")) {
+        const js = S.json_schema;
+        if (@hasField(@TypeOf(js), "fields")) {
+            const fields = js.fields;
+            if (@hasField(@TypeOf(fields), field_name)) {
+                const fd = @field(fields, field_name);
+                if (@hasField(@TypeOf(fd), "max_items")) return fd.max_items;
+            }
+        }
+    }
+    return null;
+}
+
+fn fieldRequired(comptime S: type, comptime field_name: Text) bool {
+    const default_req = if (@hasDecl(S, "json_schema") and @hasField(@TypeOf(S.json_schema), "require_nullable_fields"))
+        S.json_schema.require_nullable_fields
+    else
+        true;
+    if (@hasDecl(S, "json_schema") and @hasField(@TypeOf(S.json_schema), "fields")) {
+        const fields = S.json_schema.fields;
+        if (@hasField(@TypeOf(fields), field_name)) {
+            const fd = @field(fields, field_name);
+            if (@hasField(@TypeOf(fd), "required")) return fd.required;
+        }
+    }
+    return default_req;
+}
 
 pub fn Fixture(comptime T: type) type {
     return struct { value: T, json: Text };
@@ -38,7 +85,7 @@ pub fn generate(comptime T: type, arena: Allocator, options: Options) !T {
         .options = options,
         .left = options.max_nodes - 1,
     };
-    return g.make(T, "", options.max_depth);
+    return g.make(T, "", options.max_depth, null);
 }
 
 const Generator = struct {
@@ -72,41 +119,88 @@ const Generator = struct {
         return std.mem.concat(g.arena, u8, &.{ word[0..n], special });
     }
 
-    fn make(g: *Generator, comptime T: type, field: Text, depth: usize) Allocator.Error!T {
+    fn makeInt(g: *Generator, comptime T: type) T {
+        if (g.options.edge_values and g.rng.uintLessThan(u8, 4) == 0) {
+            const min_v: T = std.math.minInt(T);
+            const max_v: T = std.math.maxInt(T);
+            const one: T = if (max_v >= 1) 1 else 0;
+            const neg_one: T = if (min_v < 0) -1 else 0;
+            const edges = [_]T{ min_v, max_v, 0, one, neg_one };
+            return edges[g.rng.uintLessThan(usize, edges.len)];
+        }
+        return g.rng.int(T);
+    }
+
+    fn makeFloat(g: *Generator, comptime T: type) T {
+        if (g.options.edge_values and g.rng.uintLessThan(u8, 3) == 0) {
+            const edges = [_]T{
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                std.math.floatTrueMin(T),
+                -std.math.floatTrueMin(T),
+                std.math.floatMin(T),
+                -std.math.floatMin(T),
+                1e-20,
+                -1e-20,
+                1e20,
+                -1e20,
+                std.math.floatMax(T) * 0.25,
+                -std.math.floatMax(T) * 0.25,
+            };
+            return edges[g.rng.uintLessThan(usize, edges.len)];
+        }
+        return g.rng.float(T) * 2000 - 1000;
+    }
+
+    fn make(g: *Generator, comptime T: type, field: Text, depth: usize, max_items_limit: ?usize) Allocator.Error!T {
+        @setEvalBranchQuota(100_000);
         switch (@typeInfo(T)) {
             .bool => return g.rng.boolean(),
-            .int => return g.rng.int(T),
-            .float => return g.rng.float(T) * 2000 - 1000,
+            .int => return g.makeInt(T),
+            .float => return g.makeFloat(T),
             .@"enum" => return g.rng.enumValue(T),
-            .optional => |o| return if (g.rng.boolean()) try g.make(o.child, field, depth) else null,
+            .optional => |o| return if (g.rng.boolean()) try g.make(o.child, field, depth, max_items_limit) else null,
             .@"struct" => |s| {
                 var v: T = undefined;
-                inline for (s.field_names, s.field_types) |name, Child|
-                    @field(v, name) = try g.make(Child, name, depth);
+                inline for (s.field_names, s.field_types) |name, Child| {
+                    const lim = comptime fieldMaxItems(T, name);
+                    @field(v, name) = try g.make(Child, name, depth, lim);
+                }
                 return v;
             },
             .@"union" => |u| {
                 switch (g.rng.enumValue(u.tag_type.?)) {
                     inline else => |tag| {
                         const name = @tagName(tag);
-                        return @unionInit(T, name, try g.make(@FieldType(T, name), name, depth));
+                        return @unionInit(T, name, try g.make(@FieldType(T, name), name, depth, null));
                     },
                 }
             },
             .array => |a| {
                 var items: T = undefined;
-                for (&items) |*item| item.* = try g.make(a.child, field, depth);
+                for (&items) |*item| item.* = try g.make(a.child, field, depth, null);
                 return items;
             },
             .pointer => |p| {
-                if (T != []const p.child)
-                    @compileError("fixtures expect ordinary const slices");
-                if (p.child == u8) return g.text(field);
-                if (depth == 0 or g.left == 0) return &.{};
-                const n = g.rng.uintAtMost(usize, @min(g.left, g.options.max_array_length));
+                if (T != []const p.child and T != []p.child)
+                    @compileError("fixtures expect ordinary slices");
+                if (p.child == u8) {
+                    const s = try g.text(field);
+                    if (T == []const u8) return s;
+                    return try g.arena.dupe(u8, s);
+                }
+                const cap0 = @min(g.left, g.options.max_array_length);
+                const cap = if (max_items_limit) |m| @min(cap0, m) else cap0;
+                if (depth == 0 or cap == 0) {
+                    if (T == []const p.child) return &.{};
+                    return try g.arena.alloc(p.child, 0);
+                }
+                const n = g.rng.uintAtMost(usize, cap);
                 g.left -= n; // Reserve all siblings before descending.
                 const items = try g.arena.alloc(p.child, n);
-                for (items) |*item| item.* = try g.make(p.child, field, depth - 1);
+                for (items) |*item| item.* = try g.make(p.child, field, depth - 1, null);
                 return items;
             },
             else => @compileError("unsupported fixture type " ++ @typeName(T)),
@@ -117,7 +211,14 @@ const Generator = struct {
 /// A separate stream lets callers vary field order without regenerating the value.
 pub fn render(value: anytype, writer: *Writer, options: Options) Writer.Error!void {
     var prng = std.Random.DefaultPrng.init(options.seed);
-    const r = Renderer{ .w = writer, .rng = prng.random(), .unicode = options.unicode_escapes };
+    const r = Renderer{
+        .w = writer,
+        .rng = prng.random(),
+        .unicode = options.unicode_escapes,
+        .negative_zero = options.negative_zero,
+        .scientific_floats = options.scientific_floats,
+        .tag_position = options.tag_position,
+    };
     try r.write(value);
 }
 
@@ -125,6 +226,9 @@ const Renderer = struct {
     w: *Writer,
     rng: std.Random,
     unicode: bool,
+    negative_zero: bool,
+    scientific_floats: bool,
+    tag_position: TagPosition,
 
     fn space(r: Renderer) Writer.Error!void {
         try r.w.writeAll(([_]Text{ "", " ", "\n", "\t" })[r.rng.uintLessThan(usize, 4)]);
@@ -139,45 +243,86 @@ const Renderer = struct {
         try r.w.writeByte('"');
     }
 
-    fn object(r: Renderer, v: anytype, comptime tag: ?Text) Writer.Error!void {
-        const names = @typeInfo(@TypeOf(v)).@"struct".field_names;
-        var order: [names.len + @intFromBool(tag != null)]usize = undefined;
+    fn object(r: Renderer, v: anytype, comptime disc_key: ?Text, comptime tag: ?Text) Writer.Error!void {
+        @setEvalBranchQuota(100_000);
+        const S = @TypeOf(v);
+        const names = @typeInfo(S).@"struct".field_names;
+        const total = names.len + @intFromBool(tag != null);
+        var order: [total]usize = undefined;
         for (&order, 0..) |*slot, i| slot.* = i;
-        r.rng.shuffle(usize, &order);
+        if (tag != null) {
+            switch (r.tag_position) {
+                .random => r.rng.shuffle(usize, &order),
+                .first => {
+                    order[0] = names.len;
+                    for (order[1..], 0..) |*slot, i| slot.* = i;
+                    r.rng.shuffle(usize, order[1..]);
+                },
+                .last => {
+                    r.rng.shuffle(usize, order[0..names.len]);
+                    order[names.len] = names.len;
+                },
+                .middle => {
+                    r.rng.shuffle(usize, order[0..names.len]);
+                    const mid = total / 2;
+                    var j: usize = names.len;
+                    while (j > mid) : (j -= 1) order[j] = order[j - 1];
+                    order[mid] = names.len;
+                },
+            }
+        } else {
+            r.rng.shuffle(usize, &order);
+        }
         try r.w.writeByte('{');
-        for (order, 0..) |slot, i| {
-            if (i != 0) try r.w.writeByte(',');
-            try r.space();
+        var wrote_any = false;
+        for (order) |slot| {
             if (tag) |name| {
                 if (slot == names.len) {
-                    try r.quoted("type");
+                    if (wrote_any) try r.w.writeByte(',');
+                    wrote_any = true;
+                    try r.space();
+                    try r.quoted(disc_key.?);
                     try r.w.writeByte(':');
                     try r.quoted(name);
                     continue;
                 }
             }
-            inline for (names, 0..) |name, index| {
-                if (slot == index) {
-                    try r.quoted(name);
-                    try r.w.writeByte(':');
-                    try r.space();
-                    try r.write(@field(v, name));
-                }
-            }
+            if (names.len > 0) switch (slot) {
+                inline 0...names.len - 1 => |index| {
+                    const name = names[index];
+                    const FieldType = @FieldType(S, name);
+                    const omittable = comptime (@typeInfo(FieldType) == .optional and !fieldRequired(S, name));
+                    const omit = if (omittable) (@field(v, name) == null and r.rng.boolean()) else false;
+                    if (!omit) {
+                        if (wrote_any) try r.w.writeByte(',');
+                        wrote_any = true;
+                        try r.space();
+                        try r.quoted(name);
+                        try r.w.writeByte(':');
+                        try r.space();
+                        try r.write(@field(v, name));
+                    }
+                },
+                else => unreachable,
+            };
         }
         try r.w.writeByte('}');
     }
 
     fn write(r: Renderer, v: anytype) Writer.Error!void {
-        switch (@typeInfo(@TypeOf(v))) {
-            .@"struct" => try r.object(v, null),
-            .@"union" => switch (v) {
-                inline else => |payload, tag| try r.object(payload, @tagName(tag)),
+        const T = @TypeOf(v);
+        switch (@typeInfo(T)) {
+            .@"struct" => try r.object(v, null, null),
+            .@"union" => {
+                const disc = comptime unionDiscriminator(T);
+                switch (v) {
+                    inline else => |payload, tag| try r.object(payload, disc, @tagName(tag)),
+                }
             },
             .optional => if (v) |child| try r.write(child) else try r.w.writeAll("null"),
             .@"enum" => try r.quoted(@tagName(v)),
             .array, .pointer => {
-                if (@TypeOf(v) == Text) return r.quoted(v);
+                if (T == []const u8 or T == []u8) return r.quoted(v);
                 try r.w.writeByte('[');
                 for (v, 0..) |item, i| {
                     if (i != 0) try r.w.writeByte(',');
@@ -186,9 +331,22 @@ const Renderer = struct {
                 }
                 try r.w.writeByte(']');
             },
-            .int, .float => try r.w.print("{d}", .{v}),
+            .int => {
+                if (r.negative_zero and v == 0) {
+                    try r.w.writeAll("-0");
+                } else {
+                    try r.w.print("{d}", .{v});
+                }
+            },
+            .float => {
+                if (r.scientific_floats) {
+                    try r.w.print("{e}", .{v});
+                } else {
+                    try r.w.print("{d}", .{v});
+                }
+            },
             .bool => try r.w.writeAll(if (v) "true" else "false"),
-            else => @compileError("unsupported fixture type " ++ @typeName(@TypeOf(v))),
+            else => @compileError("unsupported fixture type " ++ @typeName(T)),
         }
     }
 };
