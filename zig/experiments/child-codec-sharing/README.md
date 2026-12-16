@@ -1,13 +1,53 @@
-# Sharing generated child codecs
+# Compile-time duck typing in a generated Zig codec
 
-**Use static dispatch.** Keep `Codec(T)` independent of the metadata width.
-The root passes its concrete workspace by pointer. A child specializes on the
-operations it needs for that visit. Company, Committee and a standalone
-Employee share the same Employee machine code for a given writer and child
-view. Construction shares code even across different writers of the same
-cell width.
+**One child definition can work with unrelated workspace types.** The
+parent passes a concrete pointer to `Codec(T).visit`. Zig infers its type
+from `work: anytype` and checks the operations reached for that declaration
+and phase. The type is known at compile time. Counts, capacities, buffers
+and cursor positions are runtime data.
 
-Run here on Bob with Zig 0.17.1.
+## Run the small proof
+
+On Bob with Zig 0.17.1, run this from the experiment directory.
+
+```sh
+zig test proof.zig
+```
+
+[proof.zig](proof.zig) uses the actual [generated visitor](codec.zig).
+The example input is two rows, `[[10, 20, 30], [40, 50]]`. Both calls
+below produce counts `[2, 3, 2]` and reconstruct the original rows.
+
+```zig
+const C = Codec(Rows);
+const a = try C.run(&rows, limits, t.allocator, &fixed);   // Fixed(u8, .frame)
+defer t.allocator.free(a.block);
+const b = try C.run(&rows, limits, t.allocator, &growing); // Expandable(u32, .frame)
+defer t.allocator.free(b.block);
+```
+
+Those writers share implementation code. To test whether that matters,
+the second test supplies two unrelated objects directly to the same
+visitor. Neither declares a common interface.
+
+```zig
+try C.visit(.measure, &rows, &observer, view, limits, {});
+// Allocate the result from the measured layout.
+try C.visit(.construct, &rows, &replay, view, limits, &result);
+```
+
+| Specialization | Methods Zig requires on the workspace | Evidence |
+| --- | --- | --- |
+| Measure rows | `open`, `resolve` | Observer stores two counters and checks patches in closing order, slots 1, 2, 0 with counts 3, 2, 2. |
+| Construct rows | `read` | Replay supplies independently specified counts in opening order, 2, 3, 2. |
+| Visit a scalar in either phase | None | Both workspace and layout arguments are `void`. |
+
+**Try the boundary.** [reject.zig](reject.zig) deliberately omits
+`resolve` during measurement and passes the observer to construction,
+where it lacks `read`. The checker below verifies both compiler errors
+at the calls in the visitor. An unrelated compilation failure fails the check.
+
+## Run the full experiment
 
 ```sh
 zig test --dep fixtures -Mroot=tests.zig -Mfixtures=../fixtures/root.zig
@@ -15,25 +55,19 @@ zig test -O ReleaseSafe --dep fixtures -Mroot=tests.zig -Mfixtures=../fixtures/r
 python3 inspect_calls.py
 ```
 
-## What the child receives
+The suite includes the small proof, then exercises the shared fixture
+types. The checker also inspects the optimized machine code. Static
+dispatch and sharing one machine-code body are separate claims.
 
-[Codec(T)](codec.zig) takes typed fixture values as events in declaration
-order. Both visits descend through the same fields. The first measures text,
-sums native bytes by alignment and records list counts. The second reads a
-count, claims the entire sibling run, fills the elements and writes text
-directly to the final block. Only the root resets scratch, requests result
-storage and checks the final cursors. The test harness keeps the aligned
-base alongside the ordinary result so it can check addresses and free it.
+## What the parent owns
 
-The following two calls instantiate the same [visitor](codec.zig) for
-different phases. The workspace instance and input are runtime values.
-
-```zig
-try visit(.measure, source, writer, v, limits, {});
-var reader = try writer.seal();
-// Allocate the result block using the measured layout.
-try visit(.construct, source, &reader, v, limits, &value);
-```
+[Codec(T)](codec.zig) consumes typed values in declaration order. Measurement
+sums native bytes by alignment and counts text bytes. Construction claims
+each entire sibling run before filling its elements and writes text into
+the final block. The root alone resets scratch, seals counts, requests
+result storage and verifies the final cursors. For a declaration without
+non-text lists the automatic path passes `void` as scratch. Text still
+needs result space.
 
 - [Fixed and Expandable](workspace.zig) select different buffer types at
   compile time. One borrows a slice and returns `PlanFull` on exhaustion.
@@ -93,11 +127,9 @@ value across both widths, both pending strategies, both backing policies
 and both alignment modes. Separate tests force relocation with two counts open,
 fixed exhaustion, allocation failure, narrowing failure and reuse.
 
-The measurement-only observer in the tests has just two counters and
-implements `open` and `resolve`. The unmodified Report visit accepts it
-and resolves slots 1, 2, 0 with counts 3, 2, 2. It has no cell array,
-reader or root lifecycle operations. This exercises compile-time duck
-typing independently of the two writers' shared implementation.
+The same Observer checks the Alice and Bob report, which has the same
+list counts as the two rows. A text-only record uses void scratch and
+retains its own text after the original input is overwritten.
 
 [The probe](probe.zig) exports 96 entry points with runtime inputs.
 [The checker](inspect_calls.py) follows direct calls in the ReleaseFast LLVM
@@ -126,13 +158,12 @@ experiments. They do not measure throughput or compiler evaluation counts.
   Workspace operations are direct or inlined. The probe covers the two
   visits and sealing, excluding root result allocation.
 
-The earlier probe at `baf3e6b` used a function table to get one Employee
-body per pass across *all* widths. That added six indirect calls during
-measurement and three during construction per Employee. The earlier
-concrete control also kept a runtime choice of fixed or expandable
-storage. This version removes both mechanisms and accepts specialization
-where the actual work differs. If a compiler changes inlining or merging,
-inspect the new disassembly before interpreting a checker failure.
+With a given writer and projected view, both parents and the standalone
+Employee reach the same Employee routine. Changing the writer can change
+the emitted measurement routine. Sealing to `Reader(Cell)` removes the
+backing and pending policies from construction. A different compiler may
+inline or merge routines differently. Inspect the disassembly if the
+target counts change.
 
 ## Precedents
 

@@ -7,11 +7,9 @@ const Error = ws.Error;
 const Limits = sizing.Limits;
 const Phase = enum { measure, construct };
 
-// Controls change only the types passed to the very same generated visit.
-pub const Mode = enum { projected, parent_layout };
-
 pub fn Codec(comptime T: type) type {
     const Layout = layout.Layout(T);
+    const has_lists = layout.mask(T) != 0;
     return struct {
         pub const Result = struct {
             value: T,
@@ -20,6 +18,8 @@ pub fn Codec(comptime T: type) type {
             sealed: usize,
         };
 
+        // The caller passes a concrete pointer. Zig checks only the
+        // operations reached for this type and phase.
         pub fn visit(
             comptime phase: Phase,
             source: *const T,
@@ -77,36 +77,42 @@ pub fn Codec(comptime T: type) type {
             }
         }
 
-        // The root owns the concrete workspace for one call. Children never
-        // start a new one, rebase the fact sequence or allocate a result.
-        pub fn run(
-            comptime mode: Mode,
+        // Only the root resets scratch, seals the facts and allocates.
+        pub fn run(source: *const T, limits: Limits, allocator: std.mem.Allocator, writer: anytype) Error!Result {
+            return runWithLayout(true, source, limits, allocator, writer);
+        }
+
+        // The comparison test can pass the full parent view instead.
+        pub fn runWithLayout(
+            comptime project: bool,
             source: *const T,
             limits: Limits,
             allocator: std.mem.Allocator,
             writer: anytype,
         ) Error!Result {
-            writer.reset();
             var l: Layout = .{};
-            const v = l.view(mode == .projected);
+            const v = l.view(project);
+            if (has_lists) writer.reset();
             try visit(.measure, source, writer, v, limits, {});
-            var reader = try writer.seal();
+            var reader = if (has_lists) try writer.seal() else {};
+            const sealed = if (has_lists) reader.left() else 0;
             const block = try l.allocate(allocator);
             errdefer allocator.free(block);
             var value: T = undefined;
             try visit(.construct, source, &reader, v, limits, &value);
-            if (reader.remaining.len != 0) return error.Inconsistent;
+            if (has_lists and reader.left() != 0) return error.Inconsistent;
             try l.finish();
-            return .{ .value = value, .block = block, .peak = writer.peak, .sealed = writer.used };
+            return .{ .value = value, .block = block, .peak = if (has_lists) writer.peakCells() else 0, .sealed = sealed };
         }
 
         // Only for the small, bounded fixture declarations used in this proof.
         pub fn automatic(comptime placement: ws.Pending, source: *const T, comptime limits: Limits, allocator: std.mem.Allocator) Error!Result {
+            if (!has_lists) return run(source, limits, allocator, {});
             const b = comptime sizing.requirements(T, limits);
             const Cell = b.cell(placement);
             var cells: [if (placement == .suffix) b.peak else b.sealed]Cell = undefined;
             var writer: ws.Fixed(Cell, placement) = .{ .buffer = .{ .cells = &cells } };
-            return run(.projected, source, limits, allocator, &writer);
+            return run(source, limits, allocator, &writer);
         }
     };
 }

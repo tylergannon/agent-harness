@@ -6,12 +6,30 @@ import re
 import subprocess
 import tempfile
 
+# Verify that a missing operation fails at the actual call in the visitor.
+here = pathlib.Path(__file__).parent
+bad = subprocess.run(
+    ["zig", "test", "reject.zig", "-fno-emit-bin", "-freference-trace=0"],
+    cwd=here, capture_output=True, text=True,
+)
+errors = [line for line in bad.stderr.splitlines() if "error:" in line]
+expected = {"resolve": "Incomplete", "read": "Observer"}
+seen = set()
+for line in errors:
+    match = re.search(r"codec.zig:\d+:\d+: error: no field or member function named '([a-z]+)' in '([^']+)'", line)
+    if not match or expected.get(match[1]) != match[2].split(".")[-1]:
+        raise SystemExit(bad.stderr)
+    seen.add(match[1])
+if not bad.returncode or seen != expected.keys():
+    raise SystemExit(f"Expected missing resolve and read diagnostics, got {bad.stderr}")
+print("Zig rejected both incomplete workspaces at the expected calls.")
+
 with tempfile.TemporaryDirectory() as folder:
     obj = pathlib.Path(folder) / "probe.o"
     subprocess.run([
         "zig", "build-obj", "-OReleaseFast", "-fllvm", "--dep", "fixtures",
         "-Mroot=probe.zig", "-Mfixtures=../fixtures/root.zig", f"-femit-bin={obj}",
-    ], cwd=pathlib.Path(__file__).parent, check=True)
+    ], cwd=here, check=True)
     symbols = subprocess.check_output(["nm", "-S", "--defined-only", obj], text=True)
     assembly = subprocess.check_output(
         ["objdump", "-drw", "--no-show-raw-insn", obj], text=True

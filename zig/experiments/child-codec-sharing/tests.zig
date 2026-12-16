@@ -17,7 +17,7 @@ const report = f.Report{ .groups = &.{
 test "shared report has three facts, five live cells and 92 result bytes" {
     var cells: [5]u16 = undefined;
     var w = ws.Fixed(u16, .suffix){ .buffer = .{ .cells = &cells } };
-    const r = try Codec(f.Report).run(.projected, &report, limits, t.allocator, &w);
+    const r = try Codec(f.Report).run(&report, limits, t.allocator, &w);
     defer t.allocator.free(r.block);
     try t.expectEqualDeep(report, r.value);
     try t.expectEqualSlices(u16, &.{ 2, 3, 2 }, (try w.seal()).remaining);
@@ -93,19 +93,20 @@ const Oracle = struct {
     }
 };
 
-fn compare(comptime T: type, value: T, comptime Cell: type, comptime mode: codec.Mode, comptime placement: ws.Pending, oracle: *const Oracle) !void {
+fn compare(comptime T: type, value: T, comptime Cell: type, comptime placement: ws.Pending, oracle: *const Oracle) !void {
     var cells: [32]Cell = undefined;
     var list: std.ArrayList(Cell) = .empty;
     defer list.deinit(t.allocator);
     var fixed: ws.Fixed(Cell, placement) = .{ .buffer = .{ .cells = &cells } };
     var growing: ws.Expandable(Cell, placement) = .{ .buffer = .{ .list = &list, .allocator = t.allocator } };
     inline for (.{ &fixed, &growing }) |w| {
-        const r = try Codec(T).run(mode, &value, limits, t.allocator, w);
-        defer t.allocator.free(r.block);
-        try oracle.verify(value, r);
-        try t.expectEqual(oracle.used, w.used);
-        for ((try w.seal()).remaining, oracle.facts[0..oracle.used]) |actual, expected|
-            try t.expectEqual(expected, @as(usize, actual));
+        inline for (.{ true, false }) |project| {
+            const r = try Codec(T).runWithLayout(project, &value, limits, t.allocator, w);
+            defer t.allocator.free(r.block);
+            try oracle.verify(value, r);
+            for ((try w.seal()).remaining, oracle.facts[0..oracle.used]) |actual, expected|
+                try t.expectEqual(expected, @as(usize, actual));
+        }
     }
 }
 
@@ -122,9 +123,8 @@ test "same employee as root, chair and list element across widths, layouts and p
             defer t.allocator.free(auto.block);
             try oracle.verify(value, auto);
             inline for (.{ u16, u32 }) |Cell| {
-                inline for (.{ codec.Mode.projected, .parent_layout }) |mode|
-                    inline for (.{ ws.Pending.frame, .suffix }) |placement|
-                        try compare(T, value, Cell, mode, placement, &oracle);
+                inline for (.{ ws.Pending.frame, .suffix }) |placement|
+                    try compare(T, value, Cell, placement, &oracle);
             }
         }
     }
@@ -193,7 +193,7 @@ test "a u8 child opens slot 300 in a u9 parent" {
     try t.expectEqual(303, framed.peak);
     var cells: [304]u8 = undefined;
     var w = ws.Fixed(u8, .suffix){ .buffer = .{ .cells = &cells } };
-    try t.expectError(error.SizeOverflow, Codec(Parent).run(.projected, &source, cap, t.allocator, &w));
+    try t.expectError(error.SizeOverflow, Codec(Parent).run(&source, cap, t.allocator, &w));
     try t.expectEqual(256, w.used);
 }
 
@@ -208,9 +208,9 @@ test "a wide child count fails before narrowing with either backing policy" {
     var fixed: ws.Fixed(u8, .suffix) = .{ .buffer = .{ .cells = &cells } };
     var growing: ws.Expandable(u8, .suffix) = .{ .buffer = .{ .list = &list, .allocator = t.allocator } };
     inline for (.{ &fixed, &growing }) |w| {
-        try t.expectError(error.SizeOverflow, Codec(f.Employee).run(.projected, &value, cap, t.allocator, w));
+        try t.expectError(error.SizeOverflow, Codec(f.Employee).run(&value, cap, t.allocator, w));
         try t.expectError(error.Inconsistent, w.seal());
-        const ok = try Codec(f.Employee).run(.projected, &employee, cap, t.allocator, w);
+        const ok = try Codec(f.Employee).run(&employee, cap, t.allocator, w);
         defer t.allocator.free(ok.block);
         try t.expectEqualDeep(employee, ok.value);
     }
@@ -226,7 +226,7 @@ test "child growth relocates two parent slots, preserves ordering and recovers a
         const initial = if (placement == .suffix) 4 else 2;
         var short: [initial]u16 = undefined;
         var fixed: ws.Fixed(u16, placement) = .{ .buffer = .{ .cells = &short } };
-        try t.expectError(error.PlanFull, Codec(Root).run(.projected, &input, limits, t.allocator, &fixed));
+        try t.expectError(error.PlanFull, Codec(Root).run(&input, limits, t.allocator, &fixed));
         try t.expectEqual(2, fixed.pending);
 
         var fail = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0, .fail_index = 1 });
@@ -236,10 +236,10 @@ test "child growth relocates two parent slots, preserves ordering and recovers a
         try list.ensureTotalCapacityPrecise(a, initial);
         list.items.len = initial;
         var w: ws.Expandable(u16, placement) = .{ .buffer = .{ .list = &list, .allocator = a } };
-        try t.expectError(error.OutOfMemory, Codec(Root).run(.projected, &input, limits, t.allocator, &w));
+        try t.expectError(error.OutOfMemory, Codec(Root).run(&input, limits, t.allocator, &w));
         try t.expectEqual(2, w.pending);
         fail.fail_index = std.math.maxInt(usize);
-        const r = try Codec(Root).run(.projected, &input, limits, t.allocator, &w);
+        const r = try Codec(Root).run(&input, limits, t.allocator, &w);
         defer t.allocator.free(r.block);
         try t.expectEqual(2, w.moved_with_pending);
         try t.expectEqualSlices(u16, &.{ 1, 2, 2, 2, 2, 2, 2, 2, 1 }, (try w.seal()).remaining);
@@ -279,35 +279,6 @@ test "a nested count alone widens a root with at most two employees" {
     }
 }
 
-test "a measurement-only observer can replace the writer without storing any cells" {
-    // Verify the order of closes instead of patching an array. No Cell,
-    // buffer, read, reset or seal. The child only uses open and resolve.
-    const Observer = struct {
-        opened: usize = 0,
-        closed: usize = 0,
-
-        pub fn open(o: *@This()) ws.Error!usize {
-            defer o.opened += 1;
-            return o.opened;
-        }
-
-        pub fn resolve(o: *@This(), slot: usize, count: usize) ws.Error!void {
-            const slots = [_]usize{ 1, 2, 0 };
-            const counts = [_]usize{ 3, 2, 2 };
-            if (o.closed == slots.len or slots[o.closed] != slot or counts[o.closed] != count)
-                return error.Inconsistent;
-            o.closed += 1;
-        }
-    };
-
-    var observer: Observer = .{};
-    var l: layout.Layout(f.Report) = .{};
-    try Codec(f.Report).visit(.measure, &report, &observer, l.view(true), limits, {});
-    try t.expectEqual(3, observer.opened);
-    try t.expectEqual(3, observer.closed);
-    try t.expectEqual(8, l.text.bytes);
-}
-
 test "different writers seal to one reader type per width" {
     var cells: [1]u8 = undefined;
     var fixed: ws.Fixed(u8, .frame) = .{ .buffer = .{ .cells = &cells } };
@@ -325,4 +296,26 @@ test "different writers seal to one reader type per width" {
         try t.expectEqual(@as(usize, 255), try reader.read());
         try t.expectError(error.Inconsistent, reader.read());
     }
+}
+
+test "the standalone observer checks the same nested count order in Report" {
+    var observer: @import("proof.zig").Observer = .{};
+    var l: layout.Layout(f.Report) = .{};
+    try Codec(f.Report).visit(.measure, &report, &observer, l.view(true), limits, {});
+    try t.expectEqual(3, observer.opened);
+    try t.expectEqual(3, observer.closed);
+    try t.expectEqual(8, l.text.bytes);
+}
+
+test "a record with text can allocate its result with void scratch" {
+    const Label = struct { name: []const u8 };
+    var input = "Alice".*;
+    const label = Label{ .name = &input };
+    const result = try Codec(Label).run(&label, limits, t.allocator, {});
+    defer t.allocator.free(result.block);
+    @memset(&input, 0);
+    try t.expectEqualStrings("Alice", result.value.name);
+    try t.expectEqual(5, result.block.len);
+    try t.expectEqual(0, result.peak);
+    try t.expectEqual(0, result.sealed);
 }

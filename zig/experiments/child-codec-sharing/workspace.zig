@@ -86,6 +86,10 @@ fn Writer(comptime Cell: type, comptime placement: Pending, comptime Buffer: typ
             w.pending -= 1;
         }
 
+        pub fn peakCells(w: *const Self) usize {
+            return w.peak;
+        }
+
         pub fn seal(w: *const Self) Error!Reader(Cell) {
             if (w.pending != 0) return error.Inconsistent;
             return .{ .remaining = w.buffer.span()[0..w.used] };
@@ -98,6 +102,10 @@ fn Writer(comptime Cell: type, comptime placement: Pending, comptime Buffer: typ
 pub fn Reader(comptime Cell: type) type {
     return struct {
         remaining: []const Cell,
+
+        pub fn left(r: *const @This()) usize {
+            return r.remaining.len;
+        }
 
         pub fn read(r: *@This()) Error!usize {
             if (r.remaining.len == 0) return error.Inconsistent;
