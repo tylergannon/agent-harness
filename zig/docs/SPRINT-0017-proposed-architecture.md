@@ -2,7 +2,7 @@
 
 **Proposed architecture for the Sprint 0017 restart** · 15 December 2026 · Zig 0.17.1 on Bob
 
-The [mini proofs](#running-the-mini-proofs) exercise individual mechanisms. The checklist still tracks the combined reader.
+The [five reader decisions](#decisions-the-reader-makes) have executable answers as of 16 December 2026. [Selection and composition](#compose-strategies-within-one-answer) work together in a small report. The [full report with both layouts](#13-worked-report) remains a separate acceptance test.
 
 ## Project aims
 
@@ -18,7 +18,7 @@ The reader still needs to navigate safely. It checks structure, recognizes the k
 
 **A counterexample on a supported input identifies where a specialization stops applying.** Define the affected class, what the compiler can detect and which decisions need input evidence. Route that class to the bounded general-purpose decoder when needed. Keep the specialization eligible for the classes where it meets the caller’s guarantees.
 
-For example, the compiler can see that two alternatives interpret the same JSON strings as retained labels or enum names. Only the input reveals whether the tag comes before the strings. Generate code that proceeds immediately when the tag comes first and can look ahead within that object when the meaning is still uncertain. The surrounding report can keep its ordinary decoding strategy.
+**Only the decoded discriminator selects a union arm.** Never infer or narrow the choice from payload keys, values, shapes or field order. Do not generate maps of possible arms or track candidates as fields arrive. A saved ordinal must come from the tag itself.
 
 **The number of passes is a design choice for each shape.** A fixed record can finish in one pass. The [combined reader](#1-combined-reader) must demonstrate first-pass text placement and metadata capture together, then construct the [worked report](#13-worked-report) in a second pass. Other shapes may justify a local rewind, a third pass or a bounded general-purpose decoder. Every strategy must honor the same [wire contract](#4-wire-contract) and [ownership rules](#3-ownership).
 
@@ -32,7 +32,7 @@ For example, the compiler can see that two alternatives interpret the same JSON 
 
 ## Pending proofs before the build
 
-**Before building the codec, settle these questions with small Zig examples committed to `zig/tests/proofs/`.** Each example must run on its own with `zig test` on Bob using the pinned compiler. Use the standard library and local test helpers. Keep the application and examples independent of each other. A hand-written sequence of lengths, a few bytes of JSON or a single Zig type often suffices.
+**Settle each question with a small Zig example before building the codec.** The [standalone experiments](../experiments/) use the standard library and local helpers, including [shared fixtures](../experiments/fixtures/README.md). Run each with `zig test` on Bob using the pinned compiler, independently of the application. The [historical mini proofs](#running-the-mini-proofs) remain in `zig/tests/proofs/`.
 
 ### Scanning blocks of JSON with SIMD
 
@@ -53,11 +53,26 @@ Start from simdjson’s [escape handling](https://github.com/simdjson/simdjson/b
 
 ### Decisions the reader makes
 
-- [ ] **Recognize just the necessary keys.** Show which strings to keep when all are text, then when one field is an enum. Include an escaped spelling of that key. Compare with [full lookup](#which-keys-must-capture-recognize).
-- [ ] **Narrow a union as fields arrive.** Use three alternatives. Let one key rule out one alternative and another key settle the choice. Verify the eventual tag, reject a contradiction and show when [lookahead](#7-union-selection) is still necessary.
-- [ ] **Finish a small list of strings in one pass.** Use a stack table for an exact count and a small maximum. Bind the slices without rereading the input.
-- [ ] **Finish a fixed union alternative immediately.** Put the tag first and select a fixed record. Finish in one pass even though another tag would select a variable list.
-- [ ] **Finish one field ahead of its siblings.** Convert a header once and skip it on the next visit. Reject a bad number in a later list at its original position and discard the whole result.
+- [x] **[Recognize just the necessary keys](../experiments/capture-key-selection/README.md)** (`a3d33de`). Skip name lookup when the opening token determines the action. In a record mixing text and an enum, distinguish the enum key among quoted values.
+- [x] **[Defer a union choice with two lists](../experiments/deferred-union/README.md)** (`6c9e63f`). Reserve before the first child, save the index and patch from the decoded tag. [The payload rules](#what-the-two-lists-can-defer) determine when capture can keep going.
+- [x] **[Finish a small list of strings in one pass](../experiments/single-pass-strings/README.md)** (`3f4166b`). When the collection can finish at its close, bind slices from decoded lengths alone. An exact count or enforced maximum can bound the stack table.
+- [x] **[Finish a fixed union alternative immediately](../experiments/direct-union-arm/README.md)** (`b156693`). A first tag selecting a flat numeric and boolean record permits direct construction without a sizing walk, metadata or result allocation.
+- [x] **[Finish one field ahead of its siblings](../experiments/mixed-strategies/README.md)** (`60bb832`). Save a completed header’s extent, deliver messages before their rows exist and keep the entire answer unpublished until the last check succeeds.
+
+All 27 tests passed in each mode on Bob with Zig 0.17.1. Run from the repository root. The last command prints the [nested trace](#worked-nested-lifetime).
+
+```sh
+cd zig
+for mode in Debug ReleaseSafe; do
+    for proof in capture-key-selection deferred-union single-pass-strings direct-union-arm; do
+        zig test -O "$mode" --dep fixtures -Mroot="experiments/$proof/tests.zig" \
+            -Mfixtures=experiments/fixtures/root.zig || exit 1
+    done
+    zig test -O "$mode" --dep fixtures --dep reader -Mroot=experiments/mixed-strategies/tests.zig \
+        -Mfixtures=experiments/fixtures/root.zig -Mreader=experiments/deferred-union/reader.zig || exit 1
+done
+zig run experiments/deferred-union/demo.zig
+```
 
 **Check off each claim with a link to the committed example, its run command and a sentence saying what the build can rely on.** Reuse an existing standalone proof wherever it already demonstrates the claim. One example may answer several questions. If a technique only works on some shapes, show the boundary and the working approach for the other cases. If it fails, keep the small reproducer and demonstrate the replacement. Start the build once every item has a working answer. These are pass/fail tests only. Keep timers out of the proofs.
 
@@ -66,12 +81,12 @@ The [worked report](#13-worked-report) connects the pieces during the build. Its
 ## Architecture checklist
 
 - [ ] [General-purpose coverage](#bounded-general-purpose-decoder) — Ship the bounded decoder in the first usable codec and verify finite recursive values and complex shapes through its normal entry point.
-- [ ] [Strategy selection](#select-strategies-at-comptime) — For each target shape, explain the applicable algorithms, the choice and the evidence that would change it.
-- [ ] [First-pass requirements](#which-keys-must-capture-recognize) — Derive which fields each child reader must distinguish during capture.
-- [ ] [Composition](#compose-strategies-within-one-answer) — Show how different choices cooperate in one answer, including when a later field fails.
-- [ ] [Validation timing](#when-to-validate-a-value) — Identify which visit checks each value. Verify one conversion per number and correct rejection of invalid input discovered during construction.
-- [ ] [Decisions by shape](#decide-by-shape) — Record where each method wins, loses or needs more evidence.
-- [ ] [Experiments that must survive the roadmap](#experiments-that-must-survive-the-roadmap) — Evaluate each proposal and link the evidence for each decision.
+- [x] [Strategy selection](#select-strategies-at-comptime) — Child properties and destination availability select the demonstrated paths at compile time. The input supplies the tag and its position.
+- [x] [First-pass requirements](#which-keys-must-capture-recognize) — The per-list examples derive which names affect capture. [Equivalence under both layouts](#experiments-that-must-survive-the-roadmap) remains open.
+- [x] [Composition](#compose-strategies-within-one-answer) — The mixed report exercises direct and deferred children, a following sibling and failure under both workspace policies.
+- [ ] [Validation timing](#when-to-validate-a-value) — Repeat the [observed conversion and rejection checks](#compose-strategies-within-one-answer) on the [full report](#lay-out-the-result-and-replay-it), including the deferred enum failure.
+- [x] [Decisions by shape](#decide-by-shape) — The five cases identify which shortcuts apply and which operations they save. Speed comparisons remain open.
+- [ ] [Experiments that must survive the roadmap](#experiments-that-must-survive-the-roadmap) — Carry these checks into the assembled codec and complete the two-layout comparison.
 
 The remaining checks track the combined reference and the contracts it shares with other strategies.
 
@@ -81,8 +96,8 @@ The remaining checks track the combined reference and the contracts it shares wi
 - [ ] [4. Wire contract](#4-wire-contract) — Check declaration support, validation, numeric meaning and error locations.
 - [ ] [5. Ordered facts](#5-ordered-facts) — Use context to interpret lengths, counts and local union choices.
 - [ ] [6. Permanent text](#6-permanent-text) — Decode each retained body once and bind it in place.
-- [ ] [7. Union selection](#7-union-selection) — Resolve conflicting interpretations before writing and verify the actual tag.
-- [ ] [8. Pending slots](#8-pending-slots) — Reserve on the left, stack indices on the right and patch in place.
+- [ ] [7. Union selection](#7-union-selection) — Apply the [demonstrated tag rules](#what-the-two-lists-can-defer) to both layouts of the combined report.
+- [ ] [8. Pending slots](#8-pending-slots) — Verify the [demonstrated index lifetimes](#worked-nested-lifetime) through growth and failure in the combined call.
 - [ ] [9. Native layout](#9-native-layout) — Align rows after text and reserve sibling runs before descent.
 - [ ] [Do we need aggregate totals?](#do-we-need-aggregate-totals) — Construct the same reports without totals and with grouped storage. Establish what each layout costs and when it fits.
 - [ ] [10. Construction](#10-construction) — Finish deferred checks and reconcile every cursor before commit.
@@ -160,7 +175,11 @@ The combined walk, implicit context, ordered facts and one integer type for the 
 3. **Select and compose.** Use [evidence for this class](#decide-by-shape) to choose among eligible methods. Use the bounded general-purpose decoder wherever a specialization’s preconditions are unproved or the simpler traversal is the better choice. Check the cost of the whole combination, including the work a parent must repeat. Share generated routines for equivalent requirements.
 4. **Generate and verify.** Assign every required check to the visit that uses its result. Emit those operations and any necessary input tests. Derive scratch bounds from the resulting schedule. In tests expose the selected method, the reason for it and the operations actually executed. Check that unrelated declarations incur no extra searches or storage for an exception they cannot encounter.
 
-For example, `comptime` can prove that a union allows both a fixed `stop` record and a variable list. It can generate a direct path for a first tag selecting `stop`. The input supplies the actual choice. The generated reader must also accept a legal tag at the end. Both continuations are chosen in advance. [Workspace exhaustion](#12-capacity-and-recovery) never selects a continuation.
+**Each child advertises what a parent may do without entering the child’s typed reader.** The [declaration `Codec(T).caps`](../experiments/deferred-union/reader.zig#L29) records whether the subtree contains retained text, enums, tagged unions, fixed arrays or variable lists. A record combines the flags of its immediate children. Optionals carry the child’s flags through. A parent may apply one simple operation across a region only when it works for every child in that region. Where a key or shared payload type identifies a child reader, delegate to it and keep the simpler operations for its siblings.
+
+For example, [changing one employee field](../experiments/deferred-union/tests.zig#L229) from text to an enum leaves the JSON unchanged. With text, the enclosing result copies `Xopen` while waiting for the tag. With the enum, the department contains both text and enum names. Capture searches locally for a late tag and writes only `X`. Construction matches `open`. The adjacent publication still qualifies for simple capture when read on its own.
+
+Generate these choices with `comptime` branches. The [optimized capture example](../experiments/deferred-union/README.md#inspect-the-generated-code) for the shared `Result` declaration on Bob emitted one recursive loop with the string action compiled in. It retained the four tag spellings and needed no runtime strategy dispatch. The input still determines the actual tag and when it arrives. [Workspace exhaustion](#12-capacity-and-recovery) never selects a continuation.
 
 ### Candidate algorithms and where they apply
 
@@ -172,9 +191,15 @@ These candidates can overlap. Choose by the requirements of the declaration and 
 | One pass with a small length table | Known or enforced small string count, stable space for text and a way to finish the containing values | Write text as encountered. Store lengths in a compiler-sized table and bind slices from it. Text bytes still need capacity checks. |
 | Combined capture and construction | Lists need sizing while text can reach its final home on the first walk | Record lengths and choices. Reserve arrays in encounter order or accumulate totals and group them by type. |
 | Totals and replay | Input plus aggregate storage totals suffice to recover each destination, possibly by local counting | Spend less scratch on individual occurrences. Charge recounting and repeated searches. Convert each number when filling its destination. |
-| Local union handling | Alternatives share effects, have distinguishing keys or can require incompatible work | Patch a reserved choice, narrow by observed keys or look ahead and rewind within one object. Verify the actual tag. |
+| Local union handling | The declared discriminator names the arm. | Read a first tag directly. For a late tag, patch the reserved slot when it arrives or look ahead locally for the tag before processing the payload. |
 | Additional pass | An extra traversal of a known region can resolve uncertainty or avoid repeated overlapping probes | Revisit the bounded region and charge the extra reads. |
 | Bounded general-purpose decoding | Any shape within the declared support contract, including recursive and highly complex shapes | Use a straightforward traversal with checked resource limits. Favor this for complex shapes such as large ASTs. |
+
+### Two ways to finish in one pass
+
+**String collection.** Write each string directly to stable storage and keep one decoded length. At the closing bracket, [walk those lengths](../experiments/single-pass-strings/tests.zig#L21) to fill inline descriptors or a newly reserved run of descriptors. Binding never reads the source, so it needs no quoted extents. On Bob the [length table](../experiments/single-pass-strings/tests.zig#L41) occupies 32 bytes for an exact count or enforced maximum of four. The [32-string array](../experiments/single-pass-strings/tests.zig#L177) uses 256 bytes. The example’s 32-entry stack budget is illustrative. With only a hint of four, the [growable table](../experiments/single-pass-strings/tests.zig#L185) accepts a fifth item. A parent that must replay the field still needs a way to skip it.
+
+**Fixed alternative.** A first tag selecting `stop` lets the [generated member loop](../experiments/direct-union-arm/tests.zig#L102) finish a `Point` with one selection and three scalar conversions. The [test](../experiments/direct-union-arm/tests.zig#L172) uses zero result capacity and a failing allocator for scalar scanning. Moving the same tag last costs one local search in this reader. The list alternative uses a caller-supplied row buffer. Only the direct first-tag path carries the allocation-free guarantee.
 
 ### Bounded general-purpose decoder
 
@@ -184,15 +209,19 @@ The general-purpose decoder shares the wire validation, absolute diagnostics and
 
 ### Compose strategies within one answer
 
-Consider a report with a fixed numeric header, a variable list of findings and evidence whose quoted values can mean labels or codes. One candidate composition works as follows.
+The [mixed report](../experiments/mixed-strategies/tests.zig#L24) uses one unpublished root and a shared text prefix. For each root field the generator checks at compile time whether the destination is available and the child has neither variable lists nor tagged unions. Eligible fields can finish now. Other fields use [capture and replay](../experiments/deferred-union/reader.zig#L163).
 
-1. **Header.** Parse the numbers once into the unpublished root when its fields have stable destinations. Save the validated source extent if the parent needs to skip the header during replay. Preserve those fields during later initialization. Charge the saved extent and live root. Compare with skipping the header during capture and converting it once during construction.
-2. **Findings.** The final row addresses depend on the list length. Place text, record lengths and count rows as in the combined reader. During construction reserve the whole run, then bind the strings to their rows. A fixed field inside a row may have to wait for that row.
-3. **Evidence.** Restrict any necessary lookahead to the evidence object. Feed its resolved choice, text and child facts into the enclosing schedule at that occurrence. Resume at the following sibling. A later invalid field discards the entire candidate answer, including the header.
+| Field | Capture | Construction |
+|---|---|---|
+| Numeric header | Validate and fill the inline record. Save its source extent. | Jump that extent and preserve the completed fields. |
+| Variable list of findings | Count rows, deliver messages to permanent storage and record both lengths. | Claim the entire run, bind each message and convert each line number once. |
+| Evidence | Read a first tag directly or look ahead only within this object. Record the choice and list count. Deliver labels and skip enum spellings. | Verify the tag and fill the selected array. Resume at the next sibling. |
+
+The [deferred-header control](../experiments/mixed-strategies/tests.zig#L260) converts the same revision once during construction. Early completion keeps the root live and spends one extra cell to skip a 15-byte record on replay. Moving the header [inside a variable list](../experiments/mixed-strategies/tests.zig#L282) delays conversion until the row exists. Changing the findings to `[2]Finding` makes both rows available immediately. Capture completes them and saves two extents so replay can advance past both their source and their already bound text.
 
 Generate both sides of each handoff together. Specify who consumes the source value, which facts and text intervals advance on each visit, who owns each destination and which work remains for the parent. Visit siblings in input order even when the header comes last. A child resolves its own pending slots before returning, leaves the parent’s separator untouched and reports failures with the original path and byte offset. Only the root commits storage. When the parent cannot supply these conditions, select a compatible method for the enclosing region.
 
-Test all six orders of the three fields, a following sibling, a late error and both workspace policies. Observe the number of header conversions, the source range of every probe, the row destinations and the final cursors.
+The [192 shuffled reports](../experiments/mixed-strategies/tests.zig#L182) cover all six field orders, both evidence meanings and first and last tags. Each runs with fixed and growing scratch. Tests check the following string’s address, aligned row runs, actual jumps and final cursors. A [late overflow](../experiments/mixed-strategies/tests.zig#L231) at `findings[2].line` reports the original byte offset, leaves the previous answer intact and permits reuse of the tail. A [nested exception](../experiments/mixed-strategies/tests.zig#L313) confines the search to one child inside a finding.
 
 **Mini proofs.** [Graph(T)](../tests/proofs/bounds.zig#L48) collects distinct element types and summarizes outstanding depth independently of list positions. [Ten keep/flip levels](../tests/proofs/bounds.zig#L160) retain two native classes and ten choices. [Visit(T, phase)](../tests/proofs/visit.zig#L47) reuses the old codec’s declaration validator, key matcher, scalar grammar and bounded probe. The [declaration test](../tests/proofs/contracts.zig#L91) follows one type through presence rules, reordered input, encoding and schema emission. Those dependencies belong to the proof.
 
@@ -272,11 +301,13 @@ A chain of ten binary keep/flip decisions has 1,024 potential paths. A particula
 
 **For each reachable type, determine at compile time which fields require different work on the first pass.** A parent can recognize one key and then hand an entire list to a simpler child reader. Different Zig types can share capture code even when construction must treat them differently.
 
-At a value boundary, consider all fields still possible given the enclosing declaration and the input seen so far. Would they copy the same text, emit the same facts, apply the same necessary checks and advance through children the same way? Include tag names, ordinal mappings, fixed versus variable arrays and any storage accounting the selected layout requires. Repeat this analysis for children. If uncertain, keep full lookup at that point.
+Make this decision locally within a known record. If the declaration gives no simple shortcut, use full field lookup. A field name can identify which union reader to call. Only that union’s discriminator selects its arm.
 
-- **No name lookup.** In a record with two retained strings and a number, capture can tell which values to copy by their opening tokens. It still distinguishes keys from values and finds boundaries safely.
-- **Selective lookup.** Add an enum field named `status`. Capture can recognize just that key among the quoted values. The other string fields still share an action.
-- **Full lookup.** Use the field matcher wherever a different field could require a different action and no simpler distinction suffices.
+- **No name lookup.** During deferred capture, numbers, booleans and null need no key comparison. If every quoted value is text, retain each one. A lone enum beside a list of labels also needs no comparison. The opening quote and bracket distinguish their actions.
+- **Selective lookup.** Beside text, compare a quoted value’s key with `status`, including `"st\u0061tus"`. For three lists with one exceptional enum list, compare the list keys with its name once per list. The [literal examples](../experiments/capture-key-selection/tests.zig#L196) count these comparisons.
+- **Full lookup.** Use the field matcher where the simpler rules do not apply. Construction still checks field identity, duplicates and presence for deferred objects.
+
+Across [320 valid documents](../experiments/capture-key-selection/tests.zig#L158), full and reduced lookup produced identical source offsets, counts, lengths and text. The four ordinary declarations needed zero field comparisons. `Ticket` needed three per document, all against one name. Skipping identification still requires navigating the key token safely.
 
 For example, two lists of different numeric types both emit one count each. With per-list reservation, construction can use the key to determine element size and alignment. Grouping by type can require capture to identify that same key to credit the correct total. Derive first-pass requirements for the chosen layout, independently of the information construction needs.
 
@@ -290,8 +321,8 @@ A typed visit consumes exactly one value, including its own delimiters. Its call
 |---|---|
 | Settled meaning and final destination | Validate and place directly. A fixed scalar root needs no plan. |
 | Settled meaning, missing row destination | Deliver independent text now and establish the count or enclosing extent needed to place the row. |
-| Unsettled meaning, available storage | Write only a representation that every remaining interpretation consumes identically. Otherwise leave the bytes alone. |
-| Unsettled meaning and no destination | Find decisive evidence within a bounded range before committing effects. The input already preserves the value. |
+| Tag pending, work independent of the tag | Leave the ordinal open. Continue counting or recording facts that can already be written. |
+| Tag pending, work requires the arm | Read the tag within this object before doing that work. |
 
 One compile-time action parameter or small set of generated handlers can implement capture and construction with checks assigned to each, including direct placement where the schedule permits it. Structural skip has a narrower contract. Keep common grammar, Unicode, numeric and error logic shared. Specialize the operations that change, for instance the body of a tight typed list loop. Avoid a virtual dispatch for every character, and avoid generating the Cartesian product of all storage and experiment options for every T.
 
@@ -370,7 +401,7 @@ Accept every legal ordering and spelling under both workspace policies.
 | Presence | A nullable field still requires a key by default. Honor struct policy and field overrides. Only an omittable nullable field can equate absence to null. A native initializer does not make a required wire key optional. |
 | Strings | Validate raw UTF-8, JSON escapes and paired surrogates. Reject raw control bytes, isolated surrogates, overlong encodings and truncation. Count decoded bytes, including embedded zero. |
 | Arrays | Supported u8 slices represent text. Other supported slices represent variable lists. Fixed arrays, including byte arrays, require exactly their declared number of elements. |
-| Enums and unions | Enum names are strings. A tagged union is a closed flattened object with exactly one required discriminator, default key `type`, and a selected struct payload. Verify actual decoded tag identity even if the branch was inferred earlier. |
+| Enums and unions | Enum names are strings. A tagged union is a closed flattened object with one required discriminator (default key `type`) and a struct payload. Select solely by the decoded tag. On replay verify any saved ordinal against the tag. |
 | Integers | Parse the author’s signed or unsigned 1–64 bit type, including odd widths. Check sign and magnitude before multiply/add. Handle signed minimum explicitly. Accept minus zero. Reject unsigned negative nonzero, overflow, strings, fractions and exponents. |
 | Floating point | Enforce JSON spelling before direct conversion to f32 or f64. Preserve signed zero, destination rounding and subnormals. Allow rounding to zero. Reject nonfinite results. A generic f64 intermediate can destroy integer precision or change f32 rounding. |
 
@@ -378,7 +409,7 @@ The support contract includes finite values of recursively declared types throug
 
 ### When to validate a value
 
-The generator knows the declaration at compile time. For a union it also knows which fields have the same meaning in every remaining alternative. Check a value against its type when that interpretation is settled and the reader is ready to use it. Assign any deferred checks to the code that builds the value. Every successful path must complete them before the root commits.
+The generator knows the declaration at compile time. For a union, wait for its tag before performing any arm-specific checks. Check a value against its type when that interpretation is settled and the reader is ready to use it. Assign any deferred checks to the code that builds the value. Every successful path must complete them before the root commits.
 
 | In the combined reader | Capture | Construction |
 |---|---|---|
@@ -401,7 +432,7 @@ Check delimiters, bounds, presence and any limits needed for safe counting, rese
 
 Parse whitespace and the colon separately. Use the field index for presence and dispatch. Reject unknown names and catch duplicates before a second assignment, including when one spelling uses escapes.
 
-The [first-pass experiment](#experiments-that-must-survive-the-roadmap) may omit some lookups during capture. Construction still identifies every field, checks any deferred name, presence and duplicate rules, and rejects malformed input before commit. An escaped spelling of a key such as `"st\u0061tus"` must trigger the same capture action as `"status"`. Preserve safe bounds and diagnostic locations even when a declaration-based shortcut encounters invalid input.
+The [per-list capture example](#which-keys-must-capture-recognize) omits lookups where all matching tokens need the same action. Construction still identifies every field, checks any deferred name, presence and duplicate rules, and rejects malformed input before commit. An escaped spelling of a key such as `"st\u0061tus"` must trigger the same capture action as `"status"`. Preserve safe bounds and diagnostic locations even when a declaration-based shortcut encounters invalid input.
 
 ### Encode and describe the same type
 
@@ -420,7 +451,7 @@ With sufficient workspace, check these cases under both policies.
 - For `struct { a: ?bool }`, the second key in `{"a":null,"\u0061":false}` repeats `a`. Report the duplicate at its opening quote, byte 10.
 - For an `add` payload with `scores: []const u7`, use one leading space followed by `{"events":[{"scores":[2,999],"type":"add"}]}`. The first digit of `999` is at byte 25. Report a range error there with depth four and path `events[0].scores[1]`.
 
-Keep speculative diagnostics local. A failed candidate comparison leaves the cursor at the original key. For a late incompatible union, the bounded probe determines whether a unique branch can be selected. If selection fails, report the decisive structural or discriminator error at its original location. Otherwise the selected typed visit owns payload errors. Keep the enclosing path and absolute offsets throughout. Use the same precedence for both workspaces. Never run another root validation to produce a diagnostic or search past a resource failure for a later wire error.
+Keep speculative diagnostics local. A failed field-name comparison leaves the cursor at the original key. A bounded probe must find exactly one valid discriminator in this object. If selection fails, report the decisive structural or discriminator error at its original location. Otherwise the selected typed visit owns payload errors. Keep the enclosing path and absolute offsets throughout. Use the same precedence for both workspaces. Never run another root validation to produce a diagnostic or search past a resource failure for a later wire error.
 
 A deferred check can discover invalid input during construction, after text and earlier rows have been written. Return the same wire error, original offset and path that the check would have produced at the source token. Discard the candidate answer and leave the committed end unchanged. Reserve internal errors for disagreements in the reader’s own bookkeeping, such as a saved ordinal that contradicts a verified tag.
 
@@ -468,7 +499,7 @@ An empty string contributes `[2,0]`, an empty variable list contributes `[0]`, a
 
 A branch ordinal is local to a particular generated union. Assign dense declaration indices starting at zero, independently of a native enum’s underlying numeric representation. Validate the map in both directions. The same ordinal can be reused by unrelated unions. The sequence is private to one call and never crosses a schema revision.
 
-Omit a fact only when the consumer can decide to omit it **before** trying to read it. Both visits can recognize that the first decoded member is the discriminator, even with escapes. A producer’s private observation that a later key happened to disambiguate an object is unavailable at its entry on replay. Such an optimization requires a marker, a deterministic repeatable rule or a different schedule. Arbitrary omissions are particularly dangerous because unrelated neighboring numbers may be plausible values for one another.
+Omit a fact only when the consumer can decide to omit it **before** trying to read it. Both visits can recognize that the first decoded member is the discriminator, even with escapes. Under the first-tag omission rule, always record a non-first tag’s ordinal. Arbitrary omissions are particularly dangerous because unrelated neighboring numbers may be plausible values for one another.
 
 ## 6. Permanent text
 
@@ -505,34 +536,32 @@ Each retained byte in a successful call is delivered once into the address later
 
 ## 7. Union selection
 
-**Separate the decision made by the generator from the decision made on a particular input.** At `comptime`, compare the effects of each possible interpretation of the same field. Can the reader perform the same checks needed now, keep the same bytes, emit the same facts and charge the same storage while several alternatives remain possible? If so, it can keep going. An unambiguous key can settle the interpretation before the tag. Otherwise generate a way to resolve the uncertainty before the first operation that depends on it.
+**Only the tag selects the arm.** Read the discriminator at this object’s depth, wherever it occurs. A missing, duplicate, unknown or wrongly typed tag is an error, even if a payload key occurs in only one arm. Validate the payload against the arm the tag names. Never try another arm on failure.
 
-At runtime the input determines whether the reader ever reaches that point. A tag encountered first can make a potentially difficult object cheap. For the combined reference, the table below specifies how to capture a choice in each case. **Construction always receives the choice at object entry.** Tag position affects the work needed to produce that choice. Construction verifies the actual tag where it occurs.
+In the all-tags reference, append a first tag’s ordinal directly. The [one-cell example](../experiments/deferred-union/tests.zig#L300) needs no pending index. For a late tag, use the declaration rules below. Construction reads the saved ordinal at object entry and checks the tag in place without a second search.
 
-**Mini proofs.** [The union handler](../tests/proofs/visit.zig#L202) uses exact payload type identity as a sufficient common-protocol test. It patches inside the member loop and bounds a selected incompatible traversal by the probe end. [Nested escaped lookalikes](../tests/proofs/contracts.zig#L43), [invalid tags and deep openings](../tests/proofs/contracts.zig#L61) and [incorrect saved ordinals](../tests/proofs/contracts.zig#L164) exercise distinct failure points. A key mask can narrow candidates, but the actual tag still has to agree. See the independent [exact numeric prefix](../tests/proofs/options.zig#L112) for a deliberately restricted alternative.
+**Mini proofs.** [The union handler](../tests/proofs/visit.zig#L202) visits the same declared payload type before a late tag. It patches inside the member loop and bounds a selected incompatible traversal by the probe end. [Nested escaped lookalikes](../tests/proofs/contracts.zig#L43), [invalid tags and deep openings](../tests/proofs/contracts.zig#L61) and [incorrect saved ordinals](../tests/proofs/contracts.zig#L164) exercise distinct failure points.
 
-### Choose the earliest safe action
+### What the two lists can defer
 
-A tagged object contains one discriminator and the fields of one payload in the same braces. The discriminator may occur anywhere. Initialize a frame with the opening offset, applicable tag key, seen state and any pending location. Decide which of the following cases applies **before** committing branch-dependent effects.
+**When capture can proceed without the tag, reserve the ordinal before the first payload child.** Push its cell index on the [pending list](../experiments/deferred-union/work.zig#L53). Append child facts in wire order. Patch the ordinal and pop the index as soon as the tag arrives. The [middle-tag example](../experiments/deferred-union/tests.zig#L73) releases the slot before opening another list. The following sibling binds its own string from the next pair.
 
-| Situation | Capture | Construction |
+The [compile-time rule](../experiments/deferred-union/reader.zig#L61) chooses the first applicable row for the acyclic, per-list reader. This selects a capture loop. Only the discriminator selects the arm.
+
+| What the declaration guarantees | Operation before a late tag | Evidence |
 |---|---|---|
-| Tag first | Decode and map it, append its local ordinal in the reference, mark the tag seen and continue after its value. | Read the ordinal, verify the actual first tag and continue in the selected payload. |
-| Non-first tag, identical payload protocol | Reserve the ordinal. Visit common fields, patch immediately at the tag and finish the object. | Select at entry, read members in order and compare the actual tag at its position. |
-| Non-first tag, incompatible protocols | Probe this object without effects. Append the known ordinal before processing its payload from the original position. | Consume the saved choice at entry. No second search. Check the actual tag and finish at the same close. |
-| Evidence narrows possible meanings | Only exploit a unique interpretation or a proven common prefix. Preserve all prior obligations. | Use the selected schedule and insist on one agreeing tag even when the payload seems conclusive. |
+| All arms use the same declared payload type | Visit that type directly. It can delegate to another union reader. | [Nested notes](../experiments/deferred-union/tests.zig#L39) deliver `hello` with three pending slots. |
+| Retained text is present, with no nested tags or enum names | Count arrays, copy string values and skip ordinary scalars. Below the union, skip key identities. | [160 shuffled results](../experiments/deferred-union/tests.zig#L181) include publications and departments with different nested layouts. None needed a search. |
+| No nested tags and no retained text | Count arrays and skip scalars, including [quoted enum names](../experiments/deferred-union/tests.zig#L281). | [Numeric lists](../experiments/deferred-union/tests.zig#L95) wait for the tag before conversion. |
+| No rule above applies | Read the tag with a [bounded local lookup](../experiments/deferred-union/reader.zig#L96) before processing the payload. | [Labels and codes](../experiments/deferred-union/tests.zig#L128) use the same quoted prefix. |
 
-The first reference can conservatively classify the whole non-first object using identical effective payload rules versus incompatible rules. It need not discover the maximal shared prefix. The fourth row describes a safe extension. Never require a first tag for valid input.
+**One extra count admits fixed arrays.** The [generic loop](../experiments/deferred-union/reader.zig#L138) records a count for every array. [Replay](../experiments/deferred-union/reader.zig#L285) consumes the extra count and checks fixed arity. Use this convention only when both visits agree. The [combined reference sequence](#define-the-sequence-independently) omits fixed counts, so its generic loop requires variable arrays throughout the region. Otherwise use typed capture or local lookup.
 
-### Common fields require a stronger proof than common size
+**A count can precede numeric interpretation.** The integer case preserves `9007199254740993` exactly and rejects `1e0`. The floating case rounds that integer and preserves the sign of `-0`. Both count without converting during capture. For grouped storage, crediting a count to its class when the tag arrives remains untested. Use a local lookup if the total needs the tag sooner.
 
-For `info` and `warning` with the same message body, either meaning delivers the same UTF-8 at the same place and emits the same pair. Acquire an ordinal slot before the message. When the tag appears, fill that slot and keep reading. If more fields follow, their events occur after the patch. A missing, repeated or unknown discriminator remains an error.
+### When capture needs the tag before it can continue
 
-To generalize this case, check wire names, presence and null rules, allowed spellings, validation, lossless conversion, retained bytes and order, any required class totals, nested choices, number and kind of events, the common cell type and omission rules. Defer variant-specific checks or effects until selection. Equal native stride, a common key name or equal serialized length is insufficient. Even identical child events can be unsafe if a parent changes their meaning.
-
-For a late numeric choice between lists of u64 and f64, `9007199254740993` must remain exact for the integer branch. A float can round it to 9007199254740992. The lexeme `1e0` excludes an integer interpretation even though its numeric value is one. Minus zero needs its sign preserved for floats. Capture counts the elements without converting them. Once the tag has selected the element type and layout has supplied the destination, construction converts each number directly to that type. A bounded exact-integer prefix, split index and negative-zero evidence are [possible later optimizations](research/zig-json-codec.md#10-compress-the-unresolved-numeric-meaning). A generic numeric temporary would lose information.
-
-### Incompatible payloads require a decision before effects
+The two lists preserve the order of facts. The first quoted element below also needs a decision about permanent storage.
 
 ```json
 {"payload":["12","34"],"type":"labels"}
@@ -540,16 +569,18 @@ For a late numeric choice between lists of u64 and f64, `9007199254740993` must 
 
 In the [worked report](#13-worked-report), changing only the tag to `codes` changes what `"12"` and `"34"` mean. Both are valid enum names and both are valid labels. Their spelling cannot decide which representation to use. The labels arm needs four permanent text bytes, two slice descriptors and two length pairs. The codes arm needs two enum elements. A reserved ordinal fixes the order of the facts but cannot tell capture which bytes to keep.
 
-**Only the unresolved choice requires extra inspection here.** With the tag first, capture already knows what to do. With the tag last, the reference looks ahead inside this object, then resumes capture at its opening. Never copy an undecided string into the text pool on the assumption that it will be kept. For labels it validates and copies the strings. For codes it counts the elements and leaves enum matching to construction. The surrounding document still takes two passes. If every remaining arm treats a field as an enum and the storage decisions agree, capture can skip the spelling before it knows which enum to use.
+With the tag first, capture already knows what to do. With the tag last, the first string forces a decision. Copying it would keep unwanted bytes for codes. Skipping it would miss first-visit delivery for labels. Read the tag locally, then resume capture at the object opening. For labels, validate and copy the strings. For codes, count the elements and leave enum matching to construction.
 
-This example identifies a class the generator can detect. Test the same object with the tag first, then move the tag past the payload. The reference should perform zero and one local searches respectively during capture and zero searches during construction. For a type with many nested ambiguities, compare a separate pass that locates the decisive tags or a bounded general reader against repeatedly scanning overlapping regions. Keep the ordinary siblings on their selected strategy whenever the handoff permits it.
+The [two tag positions](../experiments/deferred-union/tests.zig#L128) produced zero local searches for a first tag, one for a last tag and none during construction. The search stops at the evidence object’s closing brace. The [rejection cases](../experiments/deferred-union/tests.zig#L157) include a missing tag and a tag naming an arm that rejects the supplied field. This limit concerns immediate placement. The [alignment bucket example](../experiments/alignment-buckets/report.zig#L130) can wait by postponing delivery until construction.
+
+Use the following bounded lookup when eligibility is uncertain. Do not generate a field-by-field comparison of union arms. The [standalone reader](../experiments/deferred-union/reader.zig#L96) uses the default `type` key, 96-byte name buffers and a depth limit of 32 for structural scans. The combined reader must derive its bounds from the supported declaration and enforced limits.
 
 1. Copy the cursor at the object opening. Bound it by the enclosing value’s permitted range. Track matching delimiters and string escapes. Compare decoded keys at this object’s depth only. A tag-looking substring and a tag in a child object do not select the parent.
-2. Find the discriminator, reject invalid identity and check uniqueness through the matching brace. Record selection and exclusive end locally. Use a checked depth bound derived from the permitted shape. Do no typed candidate construction, scratch emission, result writing, main seen-bit mutation or published diagnostic update.
+2. Find the discriminator, reject invalid identity and check uniqueness through the matching brace. Record selection and exclusive end locally. Use a checked depth bound derived from the permitted shape. Leave the payload, scratch, result, main seen bits and published diagnostic untouched.
 3. Return to the original opening. Append the selected local ordinal. Capture the selected payload in a bounded cursor with original absolute coordinates. Check field names, duplicates, required masks, tag agreement and exact close. Apply the [validation schedule](#when-to-validate-a-value) to each payload value. Resume the outer cursor at the exclusive end, leaving the following separator to its parent.
 4. In construction select from the saved ordinal, initialize the native union before taking its payload address, and compare the real tag in place. Reject ordinal range or agreement failures. A second tag search would repeat precisely the work the ordinal is meant to save.
 
-A probe proves enough structure to locate a decision. The selected reader completes all payload checks across capture and construction. A distinct key or a value shape can sometimes eliminate candidates earlier. Intersect feasible sets only with evidence that is sound for every remaining interpretation. Do not try every variant into speculative result arrays. Deferring an early field and appending its facts after later siblings breaks preorder unless the reader restores the exact original schedule. The bounded side-effect-free probe is the reference for that reason.
+The probe reads the tag and locates the object end. The selected reader completes all payload checks. Keep the original order of facts, including those of any siblings that follow this object.
 
 ## 8. Pending slots
 
@@ -583,7 +614,7 @@ Initialize each reserved cell so copying the occupied cells during growth is wel
 
 ### Worked nested lifetime
 
-Assume a report variant with ordinal 2 and a warning variant with ordinal 1. Both tags arrive last and the applicable alternatives share their child schedules.
+Assume a report variant with ordinal 2 and a warning variant with ordinal 1. Both tags arrive last. At each level the arms use the same declared payload type.
 
 ```json
 {"children":[{"message":"hello","type":"warning"}],"type":"report"}
@@ -601,7 +632,7 @@ The pending locations are zero-based cell indices. Each question mark occupies a
 | Close list | ? 1 1 7 5 | 0 | 6 |
 | Read report | 2 1 1 7 5 | empty | 5 |
 
-The final sequence occupies five cells and the peak is eight cells. Multiply those counts by the cell stride to get bytes. A seven-cell fixed buffer must fail with `PlanFull`. A list starting with seven cells must grow before recording the pair, preserving all three locations. The original illustration had one length, so its four final cells peaked at seven. A change to the encoding changes the budget.
+The [executable trace](../experiments/deferred-union/demo.zig#L10) prints the workspace after every operation. The [fixed and expandable tests](../experiments/deferred-union/tests.zig#L39) confirm five sealed cells and eight at peak. Seven fixed cells return `PlanFull` before writing `hello`. Starting the list at seven grows it before the pair and preserves all three indices. Multiply cell counts by `@sizeOf(Cell)` for bytes. The [frame-local comparison](../experiments/workspace-mechanics/README.md) also shows how an active caller can remember its own index.
 
 ### Why the stack works and when it fails
 
@@ -753,9 +784,9 @@ tagged object U                              tagged object U
         k = read_first_tag(U)                    initialize_variant(destination, k)
         append_ordinal(k)                        read_members_in_order():
         capture_remaining(U, k, tag_seen)            if member is tag:
-    else if common_protocol(U):                          require_once_and_equal(k)
+    else if can_defer_capture(U, schedule):              require_once_and_equal(k)
         open_ordinal_slot()                          else:
-        capture_common_members_in_order()               fill_selected_member(k)
+        visit_payload_with_chosen_loop()                 fill_selected_member(k)
         at tag: resolve_ordinal(read_tag())      require_tag_and_selected_fields()
         continue_through_close()
     else:
@@ -765,7 +796,7 @@ tagged object U                              tagged object U
     require_tag_and_selected_fields()
 ```
 
-In the common case, “at tag” is a handler **inside** the member loop. It runs at the actual tag position and returns to that loop. In the incompatible case the selected traversal consumes the real tag again and verifies the probe. The array helpers distinguish a legal empty array from a missing item after a comma. The construction loop cannot advance past an early close or accept another element after exhausting its count.
+The [late-tag rules](#what-the-two-lists-can-defer) select the loop at compile time. A shared payload uses its typed visit. Use the generic loop only if it emits exactly the facts and any class totals the chosen layout requires. In either loop, “at tag” runs **inside** the member loop and returns to it. After a local tag lookup, the selected traversal consumes the real tag again and verifies the probe. The array helpers distinguish a legal empty array from a missing item after a comma. The construction loop cannot advance past an early close or accept another element after exhausting its count.
 
 For deterministic first-tag omission, change both union entries together. The producer leaves out the ordinal on the first branch. The consumer first tests the first decoded key without side effects. On a hit it obtains the choice from the tag itself and continues with the tag marked seen. On a miss it consumes an ordinal before any payload event. A tag appearing second still needs the ordinal under that convention.
 
@@ -781,7 +812,7 @@ For deterministic first-tag omission, change both union entries together. The pr
 
 For each record, decode the next key and select the actual native field. For each deferred scalar, check and convert it directly into its destination. When a composed strategy already finished a field, skip its verified extent and preserve the value. For a union read its local ordinal before the first payload child. For text attach the next slice. For a list claim first and descend. A missing omittable field receives null. The root must finish with every required field and tag present exactly once.
 
-A structural subreader stops at its own exclusive end. The outer reader resumes at the following separator. For per-list placement the checked byte cursor gives the final extent. For grouped placement require each class cursor to reach its total, including zero-sized runs. No remaining facts, live pending slots, unwritten elements, extra source, unbound text or unresolved candidate is allowed. If a previously checked boundary disagrees with its saved fact, abort with an internal error and preserve the committed end and diagnostic. Invalid input found by a deferred check follows the wire rejection rules.
+A structural subreader stops at its own exclusive end. The outer reader resumes at the following separator. For per-list placement the checked byte cursor gives the final extent. For grouped placement require each class cursor to reach its total, including zero-sized runs. Reject leftover facts, live pending slots, unwritten elements, extra source, unbound text or an unresolved tag. If a previously checked boundary disagrees with its saved fact, abort with an internal error and preserve the committed end and diagnostic. Invalid input found by a deferred check follows the wire rejection rules.
 
 ### Why replay agrees
 
@@ -797,7 +828,7 @@ This argument relies on an immutable source, deterministic event rules, a correc
 
 A useful generated description reports whether a **complete** recording is bounded, its conservative peak in bytes if known, the maximum number of simultaneously unresolved locations if known and the cell type and stride used in the estimate. Expose these as compile-time information or diagnostic output before committing to public constant names. “Unbounded” here means there is no finite schema-only bound independent of document size. A particular finite input still has a finite schedule.
 
-Keep separate accounts for permanent text, native rows and padding, the occupied workspace, backing capacity, transient allocations and mandatory parsing state. Frame locals, seen masks, candidate sets, layout cursors, root values, skip stacks, diagnostics and initialization stores do not vanish when a type needs zero workspace bytes. A 2 KiB workspace budget is not a 2 KiB bound on the decoder stack.
+Keep separate accounts for permanent text, native rows and padding, the occupied workspace, backing capacity, transient allocations and mandatory parsing state. Frame locals, seen masks, layout cursors, root values, skip stacks, diagnostics and initialization stores do not vanish when a type needs zero workspace bytes. A 2 KiB workspace budget is not a 2 KiB bound on the decoder stack.
 
 | Shape | What the generator can conclude |
 |---|---|
@@ -823,7 +854,7 @@ zero repetitions                               (0, 0)
 
 The second child begins with the first child’s final prefix still live. A pending location remains live across its child but disappears at resolution. A middle tag can therefore have a lower peak than an end tag. Split its payload into before and after parts to compute the actual peak, or conservatively hold the location throughout.
 
-For alternatives take separate maxima over feasible choices after adding their own overheads. For freely reordered children with bounds Fᵢ and Hᵢ, a safe bound is the sum of Fᵢ plus the largest nonnegative Hᵢ − Fᵢ. At the high point only one child is active. All completed children contribute at most their final bounds. The active child costs at most its peak. This avoids enumerating permutations. An upper bound may combine maxima that never occur together. Distinguish a proof of sufficiency from a claim of minimality.
+For a union, take the maximum final size and maximum peak across its declared arms, including each arm’s overhead. For freely reordered children with bounds Fᵢ and Hᵢ, a safe bound is the sum of Fᵢ plus the largest nonnegative Hᵢ − Fᵢ. At the high point only one child is active. All completed children contribute at most their final bounds. The active child costs at most its peak. This avoids enumerating permutations. An upper bound may combine maxima that never occur together. Distinguish a proof of sufficiency from a claim of minimality.
 
 For M final cells and at most D pending indices, M + D cells suffice. Convert that bound to bytes using checked multiplication by `@sizeOf(Cell)`. Charge auxiliary storage separately. Record backing capacity and transient allocations separately from live occupancy. If an optional peak proof cannot be represented, report an unknown bound and retain runtime checks under the selected policy. Return `SizeOverflow` if an actual size calculation cannot be represented.
 
@@ -957,13 +988,13 @@ Use these exact UTF-8 bytes, excluding any surrounding newline. Change only `"la
 
 ### Walk the producer
 
-The left positions below are zero-based cell indices in the sealed sequence. A count or common ordinal may be filled later than the following lengths. The right-hand stack is transient.
+The left positions below are zero-based cell indices in the sealed sequence. A count or late tag’s ordinal may be filled later than the following lengths. The right-hand stack is transient.
 
 | Input event, opening byte | Cells for labels | Cells for codes | Capture action |
 |---|---|---|---|
 | Recommendations list 19, message 40 | 0–2 → 1,4,2 | 0–2 → 1,4,2 | Open count, skip the number `7`, write ab at [0,2), close count at one. |
 | Note 54, message 65 | 3–5 → 1,9,2 | 3–5 → 1,9,2 | Reserve ordinal, decode the escape into cd at [2,4), patch warning = 1. |
-| Evidence 104 | 6 → 0 | 6 → 1 | A single side-effect-free structural probe decides the schedule. |
+| Evidence 104 | 6 → 0 | 6 → 1 | One local probe reads the evidence tag without writing output. |
 | Payload 115, elements 116 and 121 | 7–11 → 2,4,2,4,2 | 7 → 2 | Count two in either case. Labels deliver 12 and 34 at [4,6) and [6,8). Codes skip both quoted tokens. |
 | Findings 155 or 154, message 167 or 166 | 12–14 → 1,4,2 | 8–10 → 1,4,2 | Write ef at [8,10) or [4,6), skip the number `8`, patch count. |
 | Title 191 or 190, revision following | 15–16 → 4,2 | 11–12 → 4,2 | Write gh at [10,12) or [6,8). Skip revision `1`. Consume the final brace. |
@@ -1046,18 +1077,18 @@ Only one location can be outstanding in this particular schedule. The two Findin
 
 ### Decide by shape
 
-State which method the generator chooses and why it works. For example, the declaration tells us the possible union alternatives. Only the input tells us whether the tag comes first. Test both orders. All performance comparisons use the same [basic benchmark](#basic-benchmark).
+Use the [child capabilities](#select-strategies-at-comptime) and the parent’s actual destination to choose the simplest eligible operation. Keep an exception local when the child can finish its own work and advance the shared cursors. The [mixed report](#compose-strategies-within-one-answer) demonstrates that choice under both workspace policies. Use the [basic benchmark](#basic-benchmark) to measure the effect on end-to-end performance.
 
 ### Experiments that must survive the roadmap
 
-The [standalone proofs](#pending-proofs-before-the-build) settle feasibility. Keep these separate checks for the generated reader on the roadmap across sprints. The combined report and composition milestones can finish independently.
+The [standalone reader proofs](#decisions-the-reader-makes) establish the checked behaviors below. Preserve them as regression tests when assembling the codec. The full report, both layouts and public entry point have separate [acceptance criteria](#when-a-conclusion-is-justified).
 
-- [ ] **Decode strings in one source traversal.** Test both an exact string count and a small enforced maximum. Size a stack table of decoded lengths at `comptime`, write the text into stable result storage and bind the slices from the table. Trace source visits to verify that the reader finishes without revisiting the JSON. Include long escaped strings at the maximum count.
-- [ ] **Finish a fixed union alternative directly.** Use a union with a fixed `stop` record and a variable-length list alternative. When the first tag selects `stop`, verify one selection, one source traversal, zero sizing passes and zero result allocations. Test the same value with the tag last and exercise the list alternative.
-- [ ] **Finish nested values independently.** Run the [mixed report example](#compose-strategies-within-one-answer). Verify that the header is converted once while the findings still require a second visit. Trace how replay skips the completed header and check that a later error discards the entire answer.
+- [x] **[Decode strings in one source traversal](../experiments/single-pass-strings/tests.zig#L156).** Exact and enforced counts work with long escaped strings. Binding needs only decoded lengths and stable text.
+- [x] **[Finish a fixed union alternative directly](../experiments/direct-union-arm/tests.zig#L172).** A first tag selects `stop` once and the record finishes in one pass. The tests also cover a last tag and the list alternative.
+- [x] **[Finish nested values independently](../experiments/mixed-strategies/tests.zig#L182).** The header survives replay, findings bind their messages in place and a deferred failure discards the whole answer.
 - [ ] **Eliminate unnecessary first-pass key identification.** Start with full lookup on both walks. For each layout, compare [full, selective and no field lookup](#which-keys-must-capture-recognize) in eligible subtrees while holding construction fixed. Include large lists beneath one exceptional key, sibling arrays of different types, text beside enums, optional and reordered fields, escaped names, late tags and unions with different discriminator names or ordinal mappings. Verify identical facts, text and results on valid inputs. Check rejection, diagnostic locations and rollback on malformed, unknown, duplicate and missing keys with sufficient space. Show which fields actually needed a lookup in each example.
 
-Check each item when the generated code demonstrates the behavior or a concrete counterexample establishes its limits. Link the test and state the [decision for that shape](#decide-by-shape).
+The [key comparison](#which-keys-must-capture-recognize) already establishes equal capture effects on valid per-list fixtures. The open check above covers construction, failure identity and the extra information required by grouped storage.
 
 ### Challenge the need for totals
 
@@ -1099,7 +1130,7 @@ Redirect a real pop to another valid in-range slot. Swap two equal-valued reads.
 |---|---|
 | Declarations | Generate all three operations for the [ordinary struct](#which-declarations-qualify). Add a callback inside a nested record and verify a compile-time error naming its field path. |
 | Ordering | Empty, unary and many-child containers, first/middle/last tags, nested pending lifetimes, interrupted visits and following siblings. Verify peak at exact capacity and every shorter capacity for small witnesses. |
-| Meaning | Common and incompatible choices, unique keys, nested tags with different names, escaped first discriminator, missing, duplicate, contradictory, unknown or wrong-type tags. No speculative survivor bytes. |
+| Meaning | First, middle and late tags, including escaped spellings and nested tags with different names. A distinctive payload key must never select an arm. Reject missing, duplicate, unknown or wrongly typed tags and payloads invalid for the selected arm. |
 | Validation timing | Check the [worked report](#lay-out-the-result-and-replay-it) conversion counts and the `99` mutation. Use a plain enum beside text in both orders, escaped equivalents and an unknown name. Verify zero probes for ordinary enums and tag-first evidence. |
 | Strings and presence | Absent, null, empty, repeated equal values, equal lengths with different values, 200 × 100 bytes, dense escapes, Unicode boundary cases, malformed endings and no input padding. |
 | Layout and arithmetic | All eight starting alignment residues on Bob for the worked report, alternatives with different alignments, empty and zero-sized runs, reversed siblings, 12 versus 11 bytes, 96 versus 95, 58 versus 57, 64 versus 63, the reversed padding advantage, one short and exact fit, and checked size arithmetic without huge allocations. |
@@ -1140,7 +1171,7 @@ A bounded window can stage short lists of already settled descriptors if the tex
 - **Worth adopting for a shape** requires a [reason for the choice](#decide-by-shape) and a correct result through the caller’s interface. Support speed claims with the [basic benchmark](#basic-benchmark).
 - **Impossible under stated conditions** requires a contradiction among the guarantees for a named class of shapes. State precisely which assumptions the proof needs. For example, §3 identifies a limitation of a generic allocator under a particular timing requirement. A stable destination changes that premise. A claim about the entire architecture must show why every permitted strategy or composition would encounter the same contradiction. Testing both workspace policies for one algorithm establishes no such result.
 
-Report these conclusions separately. Each combined invocation must construct the report from its own permanent text and ordered facts. Only grouped placement uses class totals. A successful experiment still leaves the selection and composition milestone to prove.
+Report these conclusions separately. The [mixed report](#compose-strategies-within-one-answer) meets the selection and composition criterion for the tested declarations. The [combined reference](#1-combined-reader) must still construct the full report from its own text and ordered facts in each invocation. Only grouped placement uses class totals.
 
 ---
 
@@ -1150,9 +1181,10 @@ The [earlier synthesis](research/zig-json-codec.md#decoding-one-subtree) and the
 
 For historical examples, see the [declaration checks](../src/facts.zig#L86), [encoding](../src/encode.zig), [schema generation](../src/schema.zig), [diagnostics](../src/diag.zig) and [report fixture](../tests/proofs/report.zig) from the earlier codec and mini proofs.
 
-Worked examples in the Agent Harness token cache support individual mechanisms.
+The following sources in the Agent Harness token cache illustrate individual mechanisms. The [reader experiments](#decisions-the-reader-makes) supply the evidence for the Zig decisions.
 
-- Zig `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`, [lib/std/process/Args.zig, lines 479–506](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/process/Args.zig#L479), binds argument slices by walking lengths. It stages and copies content. Here the stable destination removes that extra content copy.
+- Zig `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`, [lib/std/json/static.zig, lines 335–372](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/json/static.zig#L335-L372), pairs names and field types in an inline loop and tracks seen fields. This supplies the [full-lookup baseline](#which-keys-must-capture-recognize).
+- The same revision’s [lib/std/process/Args.zig, lines 479–506](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/process/Args.zig#L479-L506) binds slices by walking lengths. [Direct delivery](#two-ways-to-finish-in-one-pass) eliminates its staging copy.
 - The same revision’s [lib/std/multi_array_list.zig, lines 181–205](https://codeberg.org/ziglang/zig/src/commit/be248cc1fdc3cc654f9ec8ba68514bcb93b204fe/lib/std/multi_array_list.zig#L181) orders native fields by alignment. Here the class layout must additionally account for an arbitrary starting address and preceding text.
-- json.zig `443bd1c303d75700f769084d82de42628db3b7eb`, [src/decode.zig, lines 1152–1184](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1152), illustrates tracking seen fields. Use the [order-independent matcher](#field-selection) for recognition.
-- simd-json `00a71f6a931f7f365c23d7fc8d1f84ad693304d3`, [src/stage2.rs, lines 509–578](https://github.com/simd-lite/simd-json/blob/00a71f6a931f7f365c23d7fc8d1f84ad693304d3/src/stage2.rs#L509), reserves container headers and fills them at close. The Zig design uses the same timing insight for a typed sequence of selected facts. It needs its own proof of ordering, memory use and tag agreement.
+- json.zig `443bd1c303d75700f769084d82de42628db3b7eb`, [src/decode.zig, lines 1097–1140](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1097-L1140), requires a first tag and continues into the selected record. [Lines 1152–1184](https://github.com/lalinsky/json.zig/blob/443bd1c303d75700f769084d82de42628db3b7eb/src/decode.zig#L1152-L1184) illustrate tracking seen fields. Our [late-tag paths](#7-union-selection) also accept other legal orders.
+- simd-json `00a71f6a931f7f365c23d7fc8d1f84ad693304d3`, [src/stage2.rs, lines 509–578](https://github.com/simd-lite/simd-json/blob/00a71f6a931f7f365c23d7fc8d1f84ad693304d3/src/stage2.rs#L509-L578), reserves container headers and fills them at close. The [Zig workspace](#worked-nested-lifetime) applies that timing to list counts and patches an ordinal as soon as the tag arrives.
