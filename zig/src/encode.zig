@@ -31,6 +31,10 @@ const WriterError = std.Io.Writer.Error;
 
 const has_avx2 = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+const has_ssse3 = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
+const has_neon = builtin.cpu.arch == .aarch64 and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon);
 const vec_len: usize = if (has_avx2) 32 else 16;
 
 pub fn encode(comptime T: type, noalias writer: *std.Io.Writer, value: T) EncodeError!void {
@@ -359,33 +363,34 @@ inline fn vpshufb32(table: @Vector(32, u8), idx: @Vector(32, u8)) @Vector(32, u8
     );
 }
 
-inline fn klStepAvx2(prev: @Vector(32, u8), cur: @Vector(32, u8)) @Vector(32, u8) {
+inline fn pshufb16(table: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+    if (comptime has_ssse3) {
+        return asm ("pshufb %[idx], %[ret]"
+            : [ret] "=x" (-> @Vector(16, u8)),
+            : [tbl] "0" (table),
+              [idx] "x" (idx),
+        );
+    } else if (comptime has_neon) {
+        return asm ("tbl %[ret].16b, {%[tbl].16b}, %[idx].16b"
+            : [ret] "=w" (-> @Vector(16, u8)),
+            : [tbl] "w" (table),
+              [idx] "w" (idx),
+        );
+    } else {
+        unreachable;
+    }
+}
+
+inline fn klStepAvx2Prevs(
+    prev1: @Vector(32, u8),
+    prev2: @Vector(32, u8),
+    prev3: @Vector(32, u8),
+    cur: @Vector(32, u8),
+) @Vector(32, u8) {
     const V32 = @Vector(32, u8);
     const tbl_b1_hi: V32 = kl_b1_hi_16 ++ kl_b1_hi_16;
     const tbl_b1_lo: V32 = kl_b1_lo_16 ++ kl_b1_lo_16;
     const tbl_b2_hi: V32 = kl_b2_hi_16 ++ kl_b2_hi_16;
-
-    const prev1 = @shuffle(u8, prev, cur, blk: {
-        var m: [32]i32 = undefined;
-        m[0] = 31;
-        for (1..32) |j| m[j] = ~@as(i32, @intCast(j - 1));
-        break :blk m;
-    });
-    const prev2 = @shuffle(u8, prev, cur, blk: {
-        var m: [32]i32 = undefined;
-        m[0] = 30;
-        m[1] = 31;
-        for (2..32) |j| m[j] = ~@as(i32, @intCast(j - 2));
-        break :blk m;
-    });
-    const prev3 = @shuffle(u8, prev, cur, blk: {
-        var m: [32]i32 = undefined;
-        m[0] = 29;
-        m[1] = 30;
-        m[2] = 31;
-        for (3..32) |j| m[j] = ~@as(i32, @intCast(j - 3));
-        break :blk m;
-    });
 
     const shift4: @Vector(32, u3) = @splat(4);
     const lo_mask: V32 = @splat(0x0f);
@@ -399,47 +404,193 @@ inline fn klStepAvx2(prev: @Vector(32, u8), cur: @Vector(32, u8)) @Vector(32, u8
     return special ^ must23;
 }
 
+inline fn klStep16LookupPrevs(
+    prev1: @Vector(16, u8),
+    prev2: @Vector(16, u8),
+    prev3: @Vector(16, u8),
+    cur: @Vector(16, u8),
+) @Vector(16, u8) {
+    const V16 = @Vector(16, u8);
+    const tbl_b1_hi: V16 = kl_b1_hi_16;
+    const tbl_b1_lo: V16 = kl_b1_lo_16;
+    const tbl_b2_hi: V16 = kl_b2_hi_16;
+
+    const shift4: @Vector(16, u3) = @splat(4);
+    const lo_mask: V16 = @splat(0x0f);
+    const b1_hi = pshufb16(tbl_b1_hi, prev1 >> shift4);
+    const b1_lo = pshufb16(tbl_b1_lo, prev1 & lo_mask);
+    const b2_hi = pshufb16(tbl_b2_hi, cur >> shift4);
+    const special = b1_hi & b1_lo & b2_hi;
+
+    const is_3_4 = (prev2 -| @as(V16, @splat(0xdf))) | (prev3 -| @as(V16, @splat(0xef)));
+    const must23: V16 = @select(u8, is_3_4 > @as(V16, @splat(0)), @as(V16, @splat(kl_two_conts)), @as(V16, @splat(0)));
+    return special ^ must23;
+}
+
+/// Pure portable 16-byte SIMD RFC 3629 UTF-8 step (SSE2-friendly: uses only
+/// saturating unsigned sub, signed byte compare, equality, and bitwise ops —
+/// zero `pshufb` / SSSE3 required).
+inline fn klStep16PortablePrevs(
+    prev1: @Vector(16, u8),
+    prev2: @Vector(16, u8),
+    prev3: @Vector(16, u8),
+    cur: @Vector(16, u8),
+) @Vector(16, u8) {
+    const V16 = @Vector(16, u8);
+    const I16 = @Vector(16, i8);
+    const zero: V16 = @splat(0);
+    const cur_s: I16 = @bitCast(cur);
+
+    // Rule 1: Forbidden byte values 0xC0, 0xC1, and 0xF5..0xFF.
+    const bad_c0c1 = (cur & @as(V16, @splat(0xfe))) == @as(V16, @splat(0xc0));
+    const bad_f5ff_u8 = cur -| @as(V16, @splat(0xf4));
+
+    // Rule 2: Exact continuation position check (too short, too long, stray
+    // continuation, two continuations, and overlapping lead bytes).
+    const expected_cont_u8 = (prev1 -| @as(V16, @splat(0xbf))) |
+        (prev2 -| @as(V16, @splat(0xdf))) |
+        (prev3 -| @as(V16, @splat(0xef)));
+    const expected_zero = expected_cont_u8 == zero;
+    const is_cont = cur_s < @as(I16, @splat(-64));
+    const cont_err = expected_zero == is_cont;
+
+    // Rule 3: Special 2nd-byte range bounds for E0 (overlong 3B), ED (surrogates),
+    // F0 (overlong 4B), and F4 (> U+10FFFF). Signed i8 maps 0x80..0x8F -> -128..-113,
+    // 0x90..0x9F -> -112..-97, 0xA0..0xBF -> -96..-65.
+    const cur_lt_a0 = cur_s < @as(I16, @splat(-96));
+    const cur_ge_a0 = cur_s >= @as(I16, @splat(-96));
+    const cur_lt_90 = cur_s < @as(I16, @splat(-112));
+    const cur_ge_90 = cur_s >= @as(I16, @splat(-112));
+    const special_err =
+        ((prev1 == @as(V16, @splat(0xe0))) & cur_lt_a0) |
+        ((prev1 == @as(V16, @splat(0xed))) & cur_ge_a0) |
+        ((prev1 == @as(V16, @splat(0xf0))) & cur_lt_90) |
+        ((prev1 == @as(V16, @splat(0xf4))) & cur_ge_90);
+
+    const bool_err = bad_c0c1 | cont_err | special_err;
+    const err_mask: V16 = @select(u8, bool_err, @as(V16, @splat(0xff)), zero);
+    return err_mask | bad_f5ff_u8;
+}
+
+inline fn klStepPrevs(
+    prev1: @Vector(vec_len, u8),
+    prev2: @Vector(vec_len, u8),
+    prev3: @Vector(vec_len, u8),
+    cur: @Vector(vec_len, u8),
+) @Vector(vec_len, u8) {
+    if (comptime has_avx2) return klStepAvx2Prevs(prev1, prev2, prev3, cur);
+    if (comptime has_ssse3 or has_neon) return klStep16LookupPrevs(prev1, prev2, prev3, cur);
+    return klStep16PortablePrevs(prev1, prev2, prev3, cur);
+}
+
+inline fn klStepFirst(cur: @Vector(vec_len, u8)) @Vector(vec_len, u8) {
+    const V = @Vector(vec_len, u8);
+    const zero: V = @splat(0);
+    const prev1 = @shuffle(u8, zero, cur, blk: {
+        var m: [vec_len]i32 = undefined;
+        m[0] = 0;
+        for (1..vec_len) |j| m[j] = ~@as(i32, @intCast(j - 1));
+        break :blk m;
+    });
+    const prev2 = @shuffle(u8, zero, cur, blk: {
+        var m: [vec_len]i32 = undefined;
+        m[0] = 0;
+        m[1] = 0;
+        for (2..vec_len) |j| m[j] = ~@as(i32, @intCast(j - 2));
+        break :blk m;
+    });
+    const prev3 = @shuffle(u8, zero, cur, blk: {
+        var m: [vec_len]i32 = undefined;
+        m[0] = 0;
+        m[1] = 0;
+        m[2] = 0;
+        for (3..vec_len) |j| m[j] = ~@as(i32, @intCast(j - 3));
+        break :blk m;
+    });
+    return klStepPrevs(prev1, prev2, prev3, cur);
+}
+
 /// Strictly validate UTF-8 across the entire slice `s`.
-/// Uses 32-byte AVX2 Keiser–Lemire on AVX2 targets and `std.unicode.utf8ValidateSlice`
-/// on other targets.
+/// Uses 32-byte AVX2 Keiser–Lemire on AVX2 targets, 16-byte SSSE3/NEON
+/// Keiser–Lemire when hardware byte-shuffle lookup is available, and 16-byte
+/// portable SSE2 SIMD range validation elsewhere.
+/// Peels block 0 so all subsequent blocks load `prev1/prev2/prev3` directly
+/// from `s[i-1..]` / `s[i-2..]` / `s[i-3..]` with zero cross-lane shuffles.
 noinline fn validateUtf8(s: []const u8) bool {
-    if (comptime !has_avx2) {
-        return std.unicode.utf8ValidateSlice(s);
+    const V = @Vector(vec_len, u8);
+    const zero: V = @splat(0);
+
+    if (s.len < vec_len) {
+        if (s.len == 0) return true;
+        var tail_buf: [vec_len + 3]u8 = @splat(0);
+        @memcpy(tail_buf[3..][0..s.len], s);
+        const tail_cur: V = tail_buf[3..][0..vec_len].*;
+        if (highBitMask(vec_len, tail_cur) == 0) return true;
+        const err = klStepPrevs(
+            tail_buf[2..][0..vec_len].*,
+            tail_buf[1..][0..vec_len].*,
+            tail_buf[0..][0..vec_len].*,
+            tail_cur,
+        );
+        return vectorMask(vec_len, err != zero) == 0;
     }
 
-    const V32 = @Vector(32, u8);
-    var prev: V32 = @splat(0);
-    var err_acc: V32 = @splat(0);
-    var i: usize = 0;
+    var err_acc: V = zero;
+    const cur0: V = s[0..vec_len].*;
+    var prev_ascii = highBitMask(vec_len, cur0) == 0;
+    if (!prev_ascii) {
+        err_acc = klStepFirst(cur0);
+    }
 
-    while (i + 32 <= s.len) : (i += 32) {
-        const cur: V32 = s[i..][0..32].*;
-        // Skip pure-ASCII chunks with a single vpor + vpmovmskb check.
-        const both = prev | cur;
-        if (highBitMask(32, both) == 0) {
-            prev = cur;
+    var i: usize = vec_len;
+    while (i + vec_len <= s.len) : (i += vec_len) {
+        const cur: V = s[i..][0..vec_len].*;
+        if (highBitMask(vec_len, cur) == 0) {
+            if (prev_ascii) {
+                @branchHint(.likely);
+                continue;
+            }
+            err_acc |= klStepPrevs(
+                s[i - 1 ..][0..vec_len].*,
+                s[i - 2 ..][0..vec_len].*,
+                s[i - 3 ..][0..vec_len].*,
+                cur,
+            );
+            prev_ascii = true;
             continue;
         }
-        err_acc |= klStepAvx2(prev, cur);
-        prev = cur;
+        err_acc |= klStepPrevs(
+            s[i - 1 ..][0..vec_len].*,
+            s[i - 2 ..][0..vec_len].*,
+            s[i - 3 ..][0..vec_len].*,
+            cur,
+        );
+        prev_ascii = false;
     }
 
     const rem = s.len - i;
     if (rem > 0) {
-        // Zero-pad the remaining 1..31 bytes into a 32-byte block.
+        // Zero-pad the remaining 1..(vec_len - 1) bytes with 3-byte overlap from `s[i-3..i]`.
         // Any truncated 2/3/4-byte sequence at the end is immediately caught
-        // against the trailing 0x00 ASCII byte at index `rem`.
-        var tail_buf: [32]u8 = @splat(0);
-        @memcpy(tail_buf[0..rem], s[i..]);
-        const tail: V32 = tail_buf;
-        err_acc |= klStepAvx2(prev, tail);
-    } else {
-        // Exact multiple of 32: check for incomplete sequence straddling EOF.
-        const last: [32]u8 = prev;
-        if (last[31] >= 0xc0 or last[30] >= 0xe0 or last[29] >= 0xf0) return false;
+        // against the trailing 0x00 ASCII byte at index `3 + rem`.
+        var tail_buf: [vec_len + 3]u8 = @splat(0);
+        tail_buf[0..3].* = s[i - 3 ..][0..3].*;
+        @memcpy(tail_buf[3..][0..rem], s[i..]);
+        const tail_cur: V = tail_buf[3..][0..vec_len].*;
+        if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+            err_acc |= klStepPrevs(
+                tail_buf[2..][0..vec_len].*,
+                tail_buf[1..][0..vec_len].*,
+                tail_buf[0..][0..vec_len].*,
+                tail_cur,
+            );
+        }
+    } else if (!prev_ascii) {
+        // Exact multiple of vec_len: check for incomplete sequence straddling EOF.
+        if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) return false;
     }
 
-    return @reduce(.Or, err_acc) == 0;
+    return vectorMask(vec_len, err_acc != zero) == 0;
 }
 
 // ============================================================================
@@ -574,7 +725,7 @@ inline fn writeString(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s
                 w.end += s.len + 2;
                 return;
             }
-            return writeStringSlow(false, w, s);
+            return writeQuotedRawSlow(w, s);
         }
         return writeStringShortEscaped(validate_utf8, w, s);
     }
@@ -717,30 +868,203 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
     w.end += d + 1;
 }
 
-/// Streaming fallback when `w.buffer` does not have enough free space to hold
-/// the entire encoded string in one pass. Validates UTF-8 upfront before
-/// emitting any bytes so invalid text never drains partial output.
-noinline fn writeStringSlow(comptime validate_utf8: bool, w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
-    @branchHint(.cold);
-    if (comptime validate_utf8) {
-        if (!validateUtf8(s)) return error.InvalidText;
-    }
+noinline fn writeQuotedRawSlow(w: *std.Io.Writer, s: []const u8) WriterError!void {
     try writeByte(w, '"');
-    var start: usize = 0;
-    for (s, 0..) |c, i| {
-        const ek = escape_kind[c];
-        if (ek <= 1) continue;
-        if (i > start) try writeAll(w, s[start..i]);
-        if (ek != 2) {
-            try writeAll(w, &[_]u8{ '\\', ek });
-        } else {
-            var esc_buf: [6]u8 = undefined;
-            writeControlHex(&esc_buf, c);
-            try writeAll(w, &esc_buf);
+    try writeAll(w, s);
+    try writeByte(w, '"');
+}
+
+noinline fn mapWriteError(err: WriterError, remaining_s: []const u8) EncodeError {
+    @branchHint(.cold);
+    if (!validateUtf8(remaining_s)) return error.InvalidText;
+    return err;
+}
+
+inline fn writeAllOrValidate(
+    comptime validate_utf8: bool,
+    noalias w: *std.Io.Writer,
+    remaining_s: []const u8,
+    bytes: []const u8,
+) (if (validate_utf8) EncodeError else WriterError)!void {
+    writeAll(w, bytes) catch |err| {
+        if (comptime validate_utf8) return mapWriteError(err, remaining_s);
+        return err;
+    };
+}
+
+inline fn writeByteOrValidate(
+    comptime validate_utf8: bool,
+    noalias w: *std.Io.Writer,
+    remaining_s: []const u8,
+    byte: u8,
+) (if (validate_utf8) EncodeError else WriterError)!void {
+    writeByte(w, byte) catch |err| {
+        if (comptime validate_utf8) return mapWriteError(err, remaining_s);
+        return err;
+    };
+}
+
+inline fn writeEscapeOrValidate(
+    comptime validate_utf8: bool,
+    noalias w: *std.Io.Writer,
+    remaining_s: []const u8,
+    c: u8,
+    ek: u8,
+) (if (validate_utf8) EncodeError else WriterError)!void {
+    if (ek != 2) {
+        if (w.buffer.len - w.end >= 2) {
+            @branchHint(.likely);
+            w.buffer[w.end] = '\\';
+            w.buffer[w.end + 1] = ek;
+            w.end += 2;
+            return;
         }
-        start = i + 1;
+        writeAllSlow(w, &[_]u8{ '\\', ek }) catch |err| {
+            if (comptime validate_utf8) return mapWriteError(err, remaining_s);
+            return err;
+        };
+    } else {
+        var esc_buf: [6]u8 = undefined;
+        writeControlHex(&esc_buf, c);
+        try writeAllOrValidate(validate_utf8, w, remaining_s, &esc_buf);
     }
-    if (start < s.len) try writeAll(w, s[start..]);
+}
+
+/// Streaming SIMD fallback when `w.buffer` does not have enough free space to hold
+/// the entire encoded string in one speculative pass.
+/// Keeps `vec_len`-byte SIMD escape scanning and piggybacks `high_or |= chunk` so
+/// pure-ASCII runs never pay upfront UTF-8 validation. Any non-ASCII segment is
+/// strictly validated BEFORE being emitted, and any `WriteFailed` error checks the
+/// remaining tail so `error.InvalidText` always takes precedence.
+/// Intentionally NOT marked `.cold` so small streaming buffers (64B/256B) compile
+/// at full optimization speed.
+noinline fn writeStringSlow(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
+    try writeByteOrValidate(validate_utf8, w, s, '"');
+
+    const V = @Vector(vec_len, u8);
+    const Mask = @Int(.unsigned, vec_len);
+    const Shift = std.math.Log2Int(Mask);
+    const quote: V = @splat('"');
+    const backslash: V = @splat('\\');
+    const space: V = @splat(0x20);
+
+    var cursor: usize = 0;
+    var i: usize = 0;
+    var high_or: V = @splat(0);
+
+    while (i + vec_len <= s.len) : (i += vec_len) {
+        const chunk: V = s[i..][0..vec_len].*;
+        var rem_hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+        if (rem_hits == 0) {
+            @branchHint(.likely);
+            if (comptime validate_utf8) high_or |= chunk;
+            continue;
+        }
+
+        const chunk_hi: Mask = if (comptime validate_utf8) highBitMask(vec_len, chunk) else 0;
+        var prev_end: usize = 0;
+        while (rem_hits != 0) {
+            const k: usize = @ctz(rem_hits);
+            const at = i + k;
+            if (comptime validate_utf8) {
+                const lo_mask: Mask = (@as(Mask, 1) << @as(Shift, @intCast(k))) - 1;
+                const prev_mask: Mask = (@as(Mask, 1) << @as(Shift, @intCast(prev_end))) - 1;
+                const seg_hi = chunk_hi & (lo_mask & ~prev_mask);
+                if (highBitMask(vec_len, high_or) != 0 or seg_hi != 0) {
+                    @branchHint(.unlikely);
+                    const seg = s[cursor..at];
+                    const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+                    if (!ok) return error.InvalidText;
+                }
+                high_or = @splat(0);
+            }
+            const c = s[at];
+            const ek = escape_kind[c];
+            const rem_after = s[at + 1 ..];
+            if (at > cursor) {
+                try writeAllOrValidate(validate_utf8, w, rem_after, s[cursor..at]);
+            }
+            try writeEscapeOrValidate(validate_utf8, w, rem_after, c, ek);
+            cursor = at + 1;
+            prev_end = k + 1;
+            rem_hits &= rem_hits - 1;
+        }
+        if (comptime validate_utf8) {
+            if (prev_end < vec_len and (chunk_hi >> @as(Shift, @intCast(prev_end))) != 0) {
+                high_or = @splat(0x80);
+            }
+        }
+    }
+
+    // Overlapping final SIMD check when no escapes have occurred yet (`cursor == 0`)
+    // and `s.len >= vec_len`: finishes plain streaming prose with zero scalar tail!
+    var tail_acc: u8 = 0;
+    if (i < s.len and cursor == 0 and s.len >= vec_len) {
+        const tail_start = s.len - vec_len;
+        const tail_chunk: V = s[tail_start..][0..vec_len].*;
+        const hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+        if (hits == 0) {
+            @branchHint(.likely);
+            if (comptime validate_utf8) high_or |= tail_chunk;
+            i = s.len;
+        }
+    }
+
+    // 16-byte SIMD step for 16..31 byte tails on AVX2 targets.
+    if (comptime vec_len == 32) {
+        if (i + 16 <= s.len) {
+            const V16 = @Vector(16, u8);
+            const chunk16: V16 = s[i..][0..16].*;
+            const hits16 = vectorMask(16, (chunk16 == @as(V16, @splat('"'))) |
+                (chunk16 == @as(V16, @splat('\\'))) |
+                (chunk16 < @as(V16, @splat(0x20))));
+            if (hits16 == 0) {
+                if (comptime validate_utf8) {
+                    if (highBitMask(16, chunk16) != 0) tail_acc |= 0x80;
+                }
+                i += 16;
+            }
+        }
+    }
+
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        const ek = escape_kind[c];
+        if (ek <= 1) {
+            if (comptime validate_utf8) tail_acc |= c;
+            continue;
+        }
+        if (comptime validate_utf8) {
+            if (highBitMask(vec_len, high_or) != 0 or (tail_acc & 0x80) != 0) {
+                @branchHint(.unlikely);
+                const seg = s[cursor..i];
+                const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+                if (!ok) return error.InvalidText;
+            }
+            high_or = @splat(0);
+            tail_acc = 0;
+        }
+        const rem_after = s[i + 1 ..];
+        if (i > cursor) {
+            try writeAllOrValidate(validate_utf8, w, rem_after, s[cursor..i]);
+        }
+        try writeEscapeOrValidate(validate_utf8, w, rem_after, c, ek);
+        cursor = i + 1;
+    }
+
+    // Strictly validate the final (or entire) unescaped segment BEFORE emitting it.
+    if (comptime validate_utf8) {
+        if (highBitMask(vec_len, high_or) != 0 or (tail_acc & 0x80) != 0) {
+            @branchHint(.unlikely);
+            const seg = s[cursor..];
+            const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+            if (!ok) return error.InvalidText;
+        }
+    }
+
+    if (cursor < s.len) {
+        try writeAll(w, s[cursor..]);
+    }
     try writeByte(w, '"');
 }
 
@@ -830,7 +1154,7 @@ fn enumLiteralTable(comptime E: type) [(@typeInfo(E).@"enum").field_names.len][]
 inline fn enumJsonLiteral(comptime E: type, value: E) []const u8 {
     if (comptime enumHasSequentialTags(E)) {
         const tbl = comptime enumLiteralTable(E);
-        return tbl[@backingInt(value)];
+        return tbl[@intCast(@backingInt(value))];
     }
     return switch (value) {
         inline else => |tag| comptime "\"" ++ escapedLiteral(@tagName(tag)) ++ "\"",
@@ -1484,4 +1808,222 @@ test "odd-width integers and tiny streaming buffer fallback" {
     var tiny_buf: [2]u8 = undefined;
     var tiny_w = std.Io.Writer.fixed(&tiny_buf);
     try testing.expectError(error.InvalidText, writeJsonString(&tiny_w, "0123456789abcdef0123456789abcdef\xff"));
+}
+
+test "sequential and non-sequential enums with signed and wide backing ints" {
+    const testing = std.testing;
+
+    const SeqI8 = enum(i8) { a = 0, b = 1, c = 2 };
+    const SeqI32 = enum(i32) { alpha = 0, beta = 1, gamma = 2 };
+    const SeqU128 = enum(u128) { zero = 0, one = 1, two = 2 };
+    const SeqI128 = enum(i128) { first = 0, second = 1 };
+    const SeqU0 = enum(u0) { only = 0 };
+    const SeqI1 = enum(i1) { z = 0 };
+    const NegI8 = enum(i8) { neg = -1, zero = 0, pos = 1 };
+    const WideNonSeq = enum(u128) { low = 0, high = (@as(u128, 1) << 100) };
+
+    const Box = struct {
+        a: SeqI8,
+        b: SeqI32,
+        c: SeqU128,
+        d: SeqI128,
+        e: SeqU0,
+        f: SeqI1,
+        g: NegI8,
+        h: WideNonSeq,
+    };
+
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+
+    // Test standalone enum encoding
+    try encode(SeqI8, &out.writer, .b);
+    try testing.expectEqualStrings("\"b\"", out.written());
+    out.clearRetainingCapacity();
+
+    try encode(SeqI32, &out.writer, .gamma);
+    try testing.expectEqualStrings("\"gamma\"", out.written());
+    out.clearRetainingCapacity();
+
+    try encode(SeqU128, &out.writer, .two);
+    try testing.expectEqualStrings("\"two\"", out.written());
+    out.clearRetainingCapacity();
+
+    try encode(NegI8, &out.writer, .neg);
+    try testing.expectEqualStrings("\"neg\"", out.written());
+    out.clearRetainingCapacity();
+
+    // Test inside a fixed-shape struct (exercises encodeFixedUnchecked too)
+    try encode(Box, &out.writer, .{
+        .a = .c,
+        .b = .beta,
+        .c = .one,
+        .d = .second,
+        .e = .only,
+        .f = .z,
+        .g = .neg,
+        .h = .high,
+    });
+    try testing.expectEqualStrings(
+        "{\"a\":\"c\",\"b\":\"beta\",\"c\":\"one\",\"d\":\"second\",\"e\":\"only\",\"f\":\"z\",\"g\":\"neg\",\"h\":\"high\"}",
+        out.written(),
+    );
+}
+
+test "exhaustive 1-byte, 2-byte, and boundary 3/4-byte UTF-8 SIMD parity" {
+    const testing = std.testing;
+
+    // All 256 single bytes at multiple offsets straddling 16B and 32B boundaries
+    var buf: [64]u8 = undefined;
+    for ([_]usize{ 0, 15, 16, 31, 32 }) |off| {
+        for (0..256) |b0| {
+            @memset(buf[0..off], 'x');
+            buf[off] = @intCast(b0);
+            const s = buf[0 .. off + 1];
+            try testing.expectEqual(std.unicode.utf8ValidateSlice(s), validateUtf8(s));
+        }
+    }
+
+    // All 65,536 2-byte pairs (both standalone and straddling boundary at offset 15 & 31)
+    for ([_]usize{ 0, 15, 31 }) |off| {
+        @memset(buf[0..off], 'a');
+        for (0..256) |b0| {
+            buf[off] = @intCast(b0);
+            for (0..256) |b1| {
+                buf[off + 1] = @intCast(b1);
+                const s = buf[0 .. off + 2];
+                try testing.expectEqual(std.unicode.utf8ValidateSlice(s), validateUtf8(s));
+            }
+        }
+    }
+
+    // All (b0, b1) prefixes with representative 3rd and 4th bytes for 3B/4B leads
+    for ([_]usize{ 0, 14, 15, 30, 31 }) |off| {
+        @memset(buf[0..off], 'a');
+        for (0xe0..0xf6) |b0| {
+            buf[off] = @intCast(b0);
+            for (0..256) |b1| {
+                buf[off + 1] = @intCast(b1);
+                for ([_]u8{ 0x00, 0x7f, 0x80, 0xbf, 0xc0 }) |b2| {
+                    buf[off + 2] = b2;
+                    const s3 = buf[0 .. off + 3];
+                    try testing.expectEqual(std.unicode.utf8ValidateSlice(s3), validateUtf8(s3));
+
+                    buf[off + 3] = 0x80;
+                    const s4 = buf[0 .. off + 4];
+                    try testing.expectEqual(std.unicode.utf8ValidateSlice(s4), validateUtf8(s4));
+                }
+            }
+        }
+    }
+}
+
+test "small streaming buffers preserve exact output and UTF-8 safety invariants" {
+    const testing = std.testing;
+
+    const CapturingStream = struct {
+        const Self = @This();
+        out: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        interface: std.Io.Writer = undefined,
+
+        fn init(self: *Self, buf: []u8) void {
+            self.interface = .{
+                .vtable = &.{
+                    .drain = drain,
+                    .flush = std.Io.Writer.defaultFlush,
+                    .rebase = std.Io.Writer.defaultRebase,
+                },
+                .buffer = buf,
+                .end = 0,
+            };
+        }
+
+        fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Self = @fieldParentPtr("interface", io_w);
+            if (io_w.end > 0) {
+                self.out.appendSlice(self.alloc, io_w.buffer[0..io_w.end]) catch return error.WriteFailed;
+                io_w.end = 0;
+            }
+            var written: usize = 0;
+            if (data.len > 0) {
+                for (data[0 .. data.len - 1]) |slice| {
+                    self.out.appendSlice(self.alloc, slice) catch return error.WriteFailed;
+                    written += slice.len;
+                }
+                const last = data[data.len - 1];
+                for (0..splat) |_| {
+                    self.out.appendSlice(self.alloc, last) catch return error.WriteFailed;
+                    written += last.len;
+                }
+            }
+            return written;
+        }
+    };
+
+    const valid_cases = [_][]const u8{
+        "",
+        "a",
+        "\"",
+        "\"leading escape and long ASCII tail 0123456789abcdef0123456789abcdef",
+        "The quick brown fox jumps over the lazy dog while scanning clean ASCII bytes at full SIMD throughput.",
+        "Line one \"quoted\" \\path\\to\\file\nLine two\twith café and 東京 notes 🚲 and \x00\x07\x0b\x1f controls.",
+        "東京のカフェでDéboraとAiméeが橋本と日本語テキストを検証する — café, naïve, résumé, über, 東京, 大阪, 🚲🚀✨.",
+        "é\"quoted\"東京\\slash\n🚲",
+    };
+
+    var backing: [256]u8 = undefined;
+    for (valid_cases) |sample| {
+        var expected = std.Io.Writer.Allocating.init(testing.allocator);
+        defer expected.deinit();
+        try writeJsonString(&expected.writer, sample);
+
+        for ([_]usize{ 0, 1, 2, 3, 4, 7, 15, 16, 31, 32, 33, 64, 256 }) |cap| {
+            var stream = CapturingStream{ .alloc = testing.allocator };
+            defer stream.out.deinit(testing.allocator);
+            stream.init(backing[0..cap]);
+            try writeJsonString(&stream.interface, sample);
+            try stream.interface.flush();
+            try testing.expectEqualStrings(expected.written(), stream.out.items);
+
+            stream.out.clearRetainingCapacity();
+            stream.init(backing[0..cap]);
+            try writeValidatedJsonString(&stream.interface, sample);
+            try stream.interface.flush();
+            try testing.expectEqualStrings(expected.written(), stream.out.items);
+        }
+    }
+
+    // Invalid UTF-8 cases: never emit invalid UTF-8 bytes to streaming sink,
+    // and always return error.InvalidText (never error.WriteFailed) on tiny fixed buffers.
+    const invalid_cases = [_][]const u8{
+        "\xff",
+        "\"\xff",
+        "a\xff\"b",
+        "0123456789abcdef0123456789abcdef\xff",
+        "0123456789abcdef0123456789abcde\xc2\"after",
+        "hello \"world\" and then 0123456789abcdef0123456789abcdef\xed\xa0\x80tail",
+        "é\"quoted\" \xf4\x90\x80\x80 0123456789abcdef0123456789abcdef",
+        "\"0123456789abcdef0123456789abcdef\" \x80",
+    };
+
+    for (invalid_cases) |bad| {
+        // Streaming writers with small buffers must reject with InvalidText and
+        // never emit any invalid UTF-8 bytes before failing.
+        for ([_]usize{ 0, 1, 2, 4, 16, 32, 64 }) |cap| {
+            var stream = CapturingStream{ .alloc = testing.allocator };
+            defer stream.out.deinit(testing.allocator);
+            stream.init(backing[0..cap]);
+            try testing.expectError(error.InvalidText, writeJsonString(&stream.interface, bad));
+            // Any already-emitted bytes (both drained and buffered) must be valid UTF-8.
+            try testing.expect(std.unicode.utf8ValidateSlice(stream.out.items));
+            try testing.expect(std.unicode.utf8ValidateSlice(stream.interface.buffered()));
+        }
+
+        // Tiny fixed buffers must return InvalidText (not WriteFailed).
+        for ([_]usize{ 0, 1, 2, 4, 8, 16, 32 }) |cap| {
+            var fixed_w = std.Io.Writer.fixed(backing[0..cap]);
+            try testing.expectError(error.InvalidText, writeJsonString(&fixed_w, bad));
+        }
+    }
 }
