@@ -1,5 +1,11 @@
 # Zig JSON Codec Performance Report
 
+[Apple M4 results](#apple-m4-on-macos) · [Linux x86-64 results](#linux-x86-64-results) · [Run on macOS](#running-on-macos)
+
+## Linux x86-64 reference
+
+The Linux tables and verification matrix below describe the [previous codec](https://github.com/tylergannon/agent-harness/tree/6620e7775eb6daa45c5a6a6b0e9fed9bdb656f6f/zig). The M4 comparison measures both revisions on the same Mac.
+
 Measured on quiet Bob (`AMD Ryzen 7 255`, Zen 4, `x86_64-linux`, AVX2 + BMI2, Zig `0.17.1`, `-Doptimize=ReleaseFast`) against `lalinsky/json.zig` (`443bd1c303d75700f769084d82de42628db3b7eb`) and Zig `std.json`, on both `-Dcpu=native` (32B AVX2) and portable `-Dcpu=x86_64` (16B baseline SSE2):
 
 ```sh
@@ -11,7 +17,7 @@ cd zig && zig build bench-compare -Doptimize=ReleaseFast -Dcpu=x86_64 \
   -Dlalinsky=/path/to/lalinsky-json.zig/src/json.zig
 ```
 
-## Summary
+## Linux x86-64 summary
 
 - **Memory layout & allocations:** Every decoded value lives in a single descending-alignment block allocated from `result_allocator`: **0 / 0** allocs/remaps on fixed shapes, **1 / 0** on every dynamic shape (vs up to `2,514 / 14` on `api_list_1000` and `208 / 58` on `tree_node` in `lalinsky/json.zig`), and **2.29× less retained memory** on `slab_1000` (`272.5 KiB` across `1,000 / 0` allocs/remaps vs `lalinsky`'s `624.0 KiB` across `13,000 / 2,000`, and less than `std.json`'s `292.4 KiB`).
 - **Decode throughput:** **17 of 17 clean sweep** against `lalinsky/json.zig` on **both** `-Dcpu=native` (AVX2, **1.17×–3.29×**) and portable `-Dcpu=x86_64` (SSE2, **1.05×–3.26×**).
@@ -32,7 +38,7 @@ cd zig && zig build bench-compare -Doptimize=ReleaseFast -Dcpu=x86_64 \
 
 ---
 
-## Results (`ours` vs `lalinsky/json.zig` vs `std.json`)
+## Linux x86-64 results
 
 ### Decode Throughput & Memory (Quiet Bob, `ReleaseFast`)
 
@@ -114,7 +120,74 @@ Both modes are shown side-by-side: **Strict (`ours`)** validates RFC 3629 UTF-8 
 
 ---
 
-## Running on macOS (Apple Silicon NEON & Intel)
+## Apple M4 on macOS
+
+On Apple M4, the [NEON and short-enum update](https://github.com/tylergannon/agent-harness/commit/eb2272f8aeebd928b29278120c600594a63a21e3) increased decode throughput by **15.2% on fixed structs**, **24.7% on small answers** and **13.6% on the warm 1,000-item API list** relative to [6620e77](https://github.com/tylergannon/agent-harness/commit/6620e7775eb6daa45c5a6a6b0e9fed9bdb656f6f). Mixed integer decoding fell 1.3%. Strict UTF-8 prose encoding improved 17.7% in memory and 10.1% through a 256-byte writer. The largest strict encode drop in the table was 1.9% on streaming ASCII.
+
+Against [Lalinsky](https://github.com/lalinsky/json.zig/tree/443bd1c303d75700f769084d82de42628db3b7eb), the updated codec had higher median throughput on **12 of 17** comparable decodes, **14 of 16** strict encodes and **16 of 16** trusted encodes. Both strict losses were on raw UTF-8 prose. The late discriminator has no equivalent Lalinsky decode. Allocation and remap counts were unchanged between our builds.
+
+### How to read the M4 results
+
+- Apple M4, macOS 27.2.1 (26B131), arm64, Zig 0.17.1, `ReleaseFast` and `-Dcpu=native`. Both builds used the same [benchmark driver](../bench_compare.zig) and Lalinsky revision. Each completed a warm-up run with the driver's equivalence checks.
+- Rates are median **MiB/s** across four timed launches per build in order A B B A B A A B. A is the previous codec and B is the update. Change compares B with A. The Lalinsky and std.json columns use the B launches. Ratios divide the median rates before rounding. A ratio above one favors our codec.
+- Small differences can vary with code placement and timing. The first workload, `fixed_struct`, hits the 100,000-iteration cap in about 5 ms. Its decode times ranged from 47.5 to 60.6 ns before and 42.2 to 55.6 ns after. The two ranges overlap.
+
+### M4 decoding
+
+| Workload | Previous | Current | Change | Lalinsky | Current / Lalinsky | std.json |
+|---|---:|---:|---:|---:|---:|---:|
+| `fixed_struct` | 3,012.0 | 3,470.1 | +15.2% | 1,034.0 | 3.356× | 449.9 |
+| `small_answer` | 2,924.6 | 3,647.4 | +24.7% | 1,704.7 | 2.140× | 543.1 |
+| `typical_report` | 1,092.2 | 1,218.7 | +11.6% | 1,237.0 | 0.985× | 390.6 |
+| `typical_report_pretty` | 1,102.9 | 1,198.9 | +8.7% | 893.7 | 1.342× | 555.6 |
+| `typical_report_shuffled` | 556.5 | 662.6 | +19.1% | 753.8 | 0.879× | 404.9 |
+| `ascii_prose` | 4,952.5 | 5,510.9 | +11.3% | 6,317.3 | 0.872× | 894.4 |
+| `escaped_prose` | 1,826.3 | 1,966.4 | +7.7% | 1,028.3 | 1.912× | 726.0 |
+| `raw_utf8_prose` | 3,929.4 | 4,406.4 | +12.1% | 2,098.8 | 2.100× | 734.2 |
+| `numeric_array` | 1,916.2 | 1,926.2 | +0.5% | 811.0 | 2.375× | 452.8 |
+| `mixed_ints` | 1,249.8 | 1,233.5 | -1.3% | 670.5 | 1.840× | 287.1 |
+| `wide64_inorder` | 1,663.2 | 1,790.8 | +7.7% | 1,301.7 | 1.376× | 197.1 |
+| `wide64_shuffled` | 966.5 | 1,112.0 | +15.1% | 712.6 | 1.560× | 197.2 |
+| `tree_node` | 921.5 | 1,015.7 | +10.2% | 1,272.4 | 0.798× | 352.4 |
+| `api_list_1000` | 1,315.2 | 1,494.3 | +13.6% | 1,449.2 | 1.031× | 499.2 |
+| `api_list_1000_cold_smp` | 1,244.2 | 1,390.9 | +11.8% | 1,236.1 | 1.125× | 481.8 |
+| `tagged_batch_first` | 1,118.7 | 1,202.0 | +7.4% | 883.8 | 1.360× | — |
+| `tagged_batch_late` | 567.0 | 623.7 | +10.0% | — | — | — |
+| `slab_1000` | 1,096.5 | 1,215.5 | +10.9% | 1,239.9 | 0.980× | 388.4 |
+
+### M4 encoding
+
+The previous and current columns use strict UTF-8 validation. Trusted mode assumes valid input, as Lalinsky does. A dash in the trusted column means the driver did not time a separate trusted path. As in the x86 tables, the comparison count uses the strict rate for those rows. Formatting and key-order variants repeat the same encode and are omitted.
+
+| Workload | Previous | Current | Change | Trusted | Lalinsky | Strict / Lalinsky | Trusted / Lalinsky | std.json |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fixed_struct` | 5,755.6 | 5,740.1 | -0.3% | — | 3,064.6 | 1.873× | — | 1,352.3 |
+| `small_answer` | 4,547.1 | 4,519.2 | -0.6% | 5,315.7 | 3,627.8 | 1.246× | 1.465× | 1,198.7 |
+| `typical_report` | 5,435.3 | 5,801.2 | +6.7% | 8,327.9 | 3,798.7 | 1.527× | 2.192× | 929.0 |
+| `ascii_prose` | 20,199.4 | 19,850.6 | -1.7% | 22,839.2 | 9,875.7 | 2.010× | 2.313× | 1,447.1 |
+| `escaped_prose` | 3,039.2 | 3,056.4 | +0.6% | 4,107.0 | 2,555.7 | 1.196× | 1.607× | 1,182.3 |
+| `raw_utf8_prose` | 7,535.1 | 8,869.2 | +17.7% | 25,694.7 | 11,840.0 | 0.749× | 2.170× | 1,033.0 |
+| `numeric_array` | 2,302.9 | 2,315.2 | +0.5% | — | 1,221.9 | 1.895× | — | 927.0 |
+| `mixed_ints` | 3,719.9 | 3,708.2 | -0.3% | — | 1,865.3 | 1.988× | — | 1,067.5 |
+| `wide64_inorder` | 7,101.0 | 7,089.9 | -0.2% | 8,842.6 | 4,640.9 | 1.528× | 1.905× | 1,018.8 |
+| `tree_node` | 5,046.3 | 5,060.2 | +0.3% | 6,635.4 | 2,110.1 | 2.398× | 3.145× | 782.5 |
+| `api_list_1000` | 5,473.0 | 5,462.8 | -0.2% | 5,828.4 | 3,468.4 | 1.575× | 1.680× | 953.5 |
+| `tagged_batch_first` | 4,221.7 | 4,159.4 | -1.5% | 5,220.0 | 3,452.9 | 1.205× | 1.512× | — |
+| `tagged_batch_late` | 4,158.4 | 4,175.4 | +0.4% | — | — | — | — | — |
+| `stream_256_typical_report` | 5,124.9 | 5,042.7 | -1.6% | 6,921.4 | 4,073.3 | 1.238× | 1.699× | 929.6 |
+| `stream_256_ascii_prose` | 16,406.5 | 16,098.9 | -1.9% | 18,936.8 | 9,401.6 | 1.712× | 2.014× | 1,427.2 |
+| `stream_256_escaped_prose` | 3,388.1 | 3,402.6 | +0.4% | 4,141.1 | 2,417.1 | 1.408× | 1.713× | 1,147.1 |
+| `stream_256_raw_utf8_prose` | 8,028.9 | 8,840.0 | +10.1% | 20,334.8 | 10,369.2 | 0.853× | 1.961× | 1,011.3 |
+
+### Why the fixed struct changed
+
+The fixed struct takes the one-pass path. Its `status` field is a quoted enum, so it still used the string scanner. The updated decoder tries complete quoted literals first for enums with up to four names of at most six bytes each. On a miss, the existing reader handles escaped spellings and reports invalid input at the original position. The public API, allocation strategy and result lifetime are unchanged.
+
+In a separate experiment we varied the placement of the numeric readers, fixed decoder and enum/array helpers across eight layouts. The same baseline object ranged from 44.3 to 52.3 ns per decode. NEON alone gained or lost depending on layout. The literal shortcut was fastest in all eight layouts. With 4,096 pseudorandom status values, the combined change improved fixed-struct throughput by 9.4% on M4 and 3.3% on Ryzen 7 255. These focused tests are excluded from the tables.
+
+On little-endian AArch64 with NEON, the scanner packs 16 comparison results into four bits per byte with `SHRN`, following the [simd-json NEON example](https://github.com/simd-lite/simd-json/blob/00a71f6a931f7f365c23d7fc8d1f84ad693304d3/src/impls/neon/stage1.rs#L20-L47). The UTF-8 validator checks consecutive blocks for ASCII using a vector maximum. The first ASCII block after non-ASCII still goes through validation so a split sequence cannot be skipped.
+
+## Running on macOS
 
 Both `aarch64-macos` (Apple Silicon NEON) and `x86_64-macos` cross-compile cleanly on Zig `0.17.1` across `Debug`, `ReleaseSafe`, and `ReleaseFast` (using 16-byte NEON `tbl` lookup tables for Keiser–Lemire UTF-8 validation and 16-byte NEON vector scans on Apple Silicon).
 
@@ -128,8 +201,9 @@ zig version
 just zig-check
 just zig-fuzz
 
-# 3. Run the head-to-head benchmark (point LALINSKY_JSON_ZIG to a local checkout of lalinsky/json.zig)
-LALINSKY_JSON_ZIG=/path/to/lalinsky-json.zig/src/json.zig just zig-bench-compare
+# 3. Run the head-to-head benchmark (use the same local checkout of lalinsky/json.zig for both builds)
+(cd zig && zig build bench-compare -Doptimize=ReleaseFast -Dcpu=native \
+  -Dlalinsky=/path/to/lalinsky-json.zig/src/json.zig)
 
 # Or invoke zig build directly without lalinsky (compares ours vs ours_valid_utf8 vs std.json):
 cd zig && zig build bench-compare -Doptimize=ReleaseFast
@@ -154,7 +228,7 @@ An independent correctness red-team and benchmark fairness audit uncovered two r
 
 All speedups preserve Sprint 0018 and Three Promises guarantees: strict RFC 8259 grammar, strict UTF-8 validation on decode and default encode (`error.InvalidText`), opt-in `EncodeOptions{ .validate_utf8 = false }` (preserving `< 0x20`/`"`/`\` escaping, `error.NonFinite`, and `error.DepthLimit`), arbitrary-position union discriminators (`tagged_batch_late`), exact 0-based `diag.offset` + path diagnostics (leaving `diag` and its storage untouched on success and all `ResourceError`s), 1–64 bit signed/unsigned odd-width integers (`-0`, `minInt`), shortest round-trip `f32`/`f64` serialization (`error.NonFinite`), `max_depth = 64`, `probe_budget`, `max_items`, and comptime scratch bounds.
 
-Verified across `-Dcpu=native` (AVX2), `-Dcpu=x86_64` (portable 16B SSE2), `-Dcpu=x86_64_v2` (16B SSSE3), and cross-compiled macOS targets (`aarch64-macos` NEON & `x86_64-macos`):
+The original Linux verification matrix covered `-Dcpu=native` (AVX2), `-Dcpu=x86_64` (portable 16B SSE2), `-Dcpu=x86_64_v2` (16B SSSE3), and cross-compiled macOS targets (`aarch64-macos` NEON & `x86_64-macos`):
 
 - `just zig-check` (Debug + ReleaseSafe native): **22/22 steps, 74/74 fresh (+ 16 cached = 90/90) tests passed** (including `EncodeOptions` strict vs trusted UTF-8 parity & tiny-buffer `InvalidText`/`WriteFailed` precedence, signed/wide sequential enum, `readKeyColon` length invariance, 768-digit `2^-1075` / `f32` `2^-150` float midpoints, UTF-8 invalid-sequence boundary sweep across offsets `0..68`, text-only 1-pass edge cases, and `Cursor(false)` vs `Cursor(true)` differential parity).
 - `cd zig && zig build check -Dcpu=x86_64 --summary all` (Debug + ReleaseSafe portable SSE2): **22/22 steps, 74/74 fresh (+ 16 cached = 90/90) tests passed**.
