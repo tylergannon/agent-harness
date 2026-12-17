@@ -1154,3 +1154,43 @@ test "map: randomized round-trip & mutation fuzzing (200 seeds)" {
         }
     }
 }
+
+test "codec.Map: EncodeOptions validate_utf8 applies to keys and values while keeping structural guards" {
+    const M = codec.Map([]const u8);
+    const C = codec.Codec(M);
+
+    // Default (validate_utf8 = true) rejects invalid UTF-8 in key or value.
+    const bad_key: M = .{ .entries = &.{.{ .key = "k\xff\x01", .value = "ok" }} };
+    const bad_val: M = .{ .entries = &.{.{ .key = "ok", .value = "v\xff\n" }} };
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+
+    try testing.expectError(error.InvalidText, C.encode(&aw.writer, bad_key));
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
+    try testing.expectError(error.InvalidText, C.encodeWithOptions(&aw.writer, bad_val, .{ .validate_utf8 = true }));
+
+    // Trusted UTF-8 mode skips UTF-8 validation on keys and values while still escaping controls/quotes.
+    aw.clearRetainingCapacity();
+    try C.encodeWithOptions(&aw.writer, bad_key, .{ .validate_utf8 = false });
+    try testing.expectEqualStrings("{\"k\xff\\u0001\":\"ok\"}", aw.written());
+
+    aw.clearRetainingCapacity();
+    try C.encodeWithOptions(&aw.writer, bad_val, .{ .validate_utf8 = false });
+    try testing.expectEqualStrings("{\"ok\":\"v\xff\\n\"}", aw.written());
+
+    // DuplicateKey and MaxItemsExceeded remain enforced even with validate_utf8 = false.
+    const dup: M = .{ .entries = &.{
+        .{ .key = "dup", .value = "1" },
+        .{ .key = "dup", .value = "2" },
+    } };
+    aw.clearRetainingCapacity();
+    try testing.expectError(error.DuplicateKey, C.encodeWithOptions(&aw.writer, dup, .{ .validate_utf8 = false }));
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
+
+    var over_entries: [M.max_entries + 1]M.Entry = undefined;
+    for (&over_entries) |*e| e.* = .{ .key = "a", .value = "b" };
+    try testing.expectError(
+        error.MaxItemsExceeded,
+        C.encodeWithOptions(&aw.writer, .{ .entries = &over_entries }, .{ .validate_utf8 = false }),
+    );
+}

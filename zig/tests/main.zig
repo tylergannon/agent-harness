@@ -86,6 +86,13 @@ fn encodeToSlice(comptime T: type, allocator: std.mem.Allocator, value: T) ![]u8
     return try out.toOwnedSlice();
 }
 
+fn encodeWithOptionsToSlice(comptime T: type, allocator: std.mem.Allocator, value: T, opts: codec.EncodeOptions) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    try codec.Codec(T).encodeWithOptions(&out.writer, value, opts);
+    return try out.toOwnedSlice();
+}
+
 fn schemaToSlice(comptime T: type, allocator: std.mem.Allocator, opts: codec.SchemaOptions) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
@@ -1230,4 +1237,531 @@ test "writeSchema $defs/$ref for direct, union, mutual, root recursion, and coll
         try testing.expect(defs.get("Dup") != null);
         try testing.expect(defs.get("Dup_2") != null);
     }
+}
+
+// ============================================================================
+// 10. Red-team regression tests: extreme f32/f64 parse & Zmij round-trip,
+//     text-only 1-pass fast path edge cases
+// ============================================================================
+
+fn expectFloatZmijRoundTrip(comptime T: type, value: T) !void {
+    const U = if (T == f64) u64 else u32;
+    const encoded = try encodeToSlice(T, testing.allocator, value);
+    defer testing.allocator.free(encoded);
+
+    // Exact shortest formatting parity with std.fmt.float.render
+    var ref_buf: [std.fmt.float.bufferSize(.decimal, T)]u8 = undefined;
+    const a = @abs(value);
+    const mode: std.fmt.float.Mode = if (a == 0.0 or (a >= 1e-4 and a < 1e15)) .decimal else .scientific;
+    const ref = try std.fmt.float.render(&ref_buf, value, .{ .mode = mode });
+    try testing.expectEqualStrings(ref, encoded);
+
+    // Bit-exact round-trip through codec.decode (preserving -0.0 sign bit)
+    const decoded = try codec.Codec(T).decode(testing.allocator, encoded, null);
+    try testing.expectEqual(@as(U, @bitCast(value)), @as(U, @bitCast(decoded)));
+}
+
+test "Extreme f32/f64 parse midpoints, overflow +1 ULP, 1000-digit, huge exponents, and Zmij round-trip" {
+    const C64 = codec.Codec(f64);
+    const C32 = codec.Codec(f32);
+
+    // 768-digit exact 2^-1075 midpoint between 0 and f64 min subnormal (ties-to-even -> 0.0)
+    const half_f64_min_exact = "2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125e-324";
+    const half_f64_min_above = "2.47032822920623272088284396434110686182529901307162382212792841250337753635104375932649918180817996189898282347722858865463328355177969898199387398005390939063150356595155702263922908583924491051844359318028499365361525003193704576782492193656236698636584807570015857692699037063119282795585513329278343384093519780155312465972635795746227664652728272200563740064854999770965994704540208281662262378573934507363390079677619305775067401763246736009689513405355374585166611342237666786041621596804619144672918403005300575308490487653917113865916462395249126236538818796362393732804238910186723484976682350898633885879256283027559956575244555072551893136908362547791869486679949683240497058210285131854513962138377228261454376934125320985913276672363281251e-324";
+    const half_f64_min_below = "2.47032822920623272088284396434110686182529901307162382212792841250337753635104375932649918180817996189898282347722858865463328355177969898199387398005390939063150356595155702263922908583924491051844359318028499365361525003193704576782492193656236698636584807570015857692699037063119282795585513329278343384093519780155312465972635795746227664652728272200563740064854999770965994704540208281662262378573934507363390079677619305775067401763246736009689513405355374585166611342237666786041621596804619144672918403005300575308490487653917113865916462395249126236538818796362393732804238910186723484976682350898633885879256283027559956575244555072551893136908362547791869486679949683240497058210285131854513962138377228261454376934125320985913276672363281249e-324";
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(try C64.decode(testing.allocator, half_f64_min_exact, null))));
+    try testing.expectEqual(@as(u64, @bitCast(std.math.floatTrueMin(f64))), @as(u64, @bitCast(try C64.decode(testing.allocator, half_f64_min_above, null))));
+    try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(try C64.decode(testing.allocator, half_f64_min_below, null))));
+
+    // Exact f32 2^-150 midpoint between 0 and f32 min subnormal
+    const half_f32_min_exact = "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46";
+    const half_f32_min_above = "7.006492321624085354618647916449580656401309709382578858785341419448955413429303007433190941810607910156251e-46";
+    const half_f32_min_below = "7.006492321624085354618647916449580656401309709382578858785341419448955413429303007433190941810607910156249e-46";
+    try testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.0))), @as(u32, @bitCast(try C32.decode(testing.allocator, half_f32_min_exact, null))));
+    try testing.expectEqual(@as(u32, @bitCast(std.math.floatTrueMin(f32))), @as(u32, @bitCast(try C32.decode(testing.allocator, half_f32_min_above, null))));
+    try testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.0))), @as(u32, @bitCast(try C32.decode(testing.allocator, half_f32_min_below, null))));
+
+    // +/-0.0 sign preservation & huge exponents
+    for ([_][]const u8{ "-0", "-0.0", "-0e0", "-0e-0", "-0e+0", "-1e-400", "-0e99999999999999999999", "-0e-99999999999999999999", "-1e-99999999999999999999" }) |tok| {
+        const v64 = try C64.decode(testing.allocator, tok, null);
+        try testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(v64)));
+        const v32 = try C32.decode(testing.allocator, tok, null);
+        try testing.expectEqual(@as(u32, @bitCast(@as(f32, -0.0))), @as(u32, @bitCast(v32)));
+    }
+    for ([_][]const u8{ "0", "0.0", "0e99999999999999999999", "0e-99999999999999999999", "1e-99999999999999999999" }) |tok| {
+        const v64 = try C64.decode(testing.allocator, tok, null);
+        try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(v64)));
+        const v32 = try C32.decode(testing.allocator, tok, null);
+        try testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.0))), @as(u32, @bitCast(v32)));
+    }
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, "1e+99999999999999999999", null));
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, "-1e+99999999999999999999", null));
+    try testing.expectError(error.OutOfRange, C32.decode(testing.allocator, "1e+99999999999999999999", null));
+    try testing.expectError(error.InvalidNumber, C64.decode(testing.allocator, "0e99999999999999999999x", null));
+    try testing.expectError(error.InvalidNumber, C64.decode(testing.allocator, "1e99999999999999999999x", null));
+
+    // Overflow +1 ULP & exact overflow midpoints
+    const f64_ovf_mid = "1.79769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792e308";
+    const f64_ovf_below = "1.79769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791e308";
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, "1.7976931348623159e308", null));
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, "-1.7976931348623159e308", null));
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, f64_ovf_mid, null));
+    try testing.expectEqual(std.math.floatMax(f64), try C64.decode(testing.allocator, f64_ovf_below, null));
+    try testing.expectEqual(std.math.floatMax(f64), try C64.decode(testing.allocator, "1.7976931348623157e308", null));
+    try testing.expectEqual(std.math.floatMax(f64), try C64.decode(testing.allocator, "1.7976931348623158e308", null));
+
+    const f32_ovf_mid = "3.40282356779733661637539395458142568448e38";
+    const f32_ovf_below = "3.40282356779733661637539395458142568447e38";
+    try testing.expectError(error.OutOfRange, C32.decode(testing.allocator, f32_ovf_mid, null));
+    try testing.expectEqual(std.math.floatMax(f32), try C32.decode(testing.allocator, f32_ovf_below, null));
+
+    // 1,000-digit numbers (overflow, exact decimal scaling, trailing garbage)
+    var buf1000 = try testing.allocator.alloc(u8, 1020);
+    defer testing.allocator.free(buf1000);
+    @memset(buf1000[0..1000], '9');
+    buf1000[0] = '1';
+    try testing.expectError(error.OutOfRange, C64.decode(testing.allocator, buf1000[0..1000], null));
+    try testing.expectError(error.OutOfRange, C32.decode(testing.allocator, buf1000[0..1000], null));
+    @memcpy(buf1000[1000..1006], "e-1000");
+    try testing.expectEqual(
+        @as(u64, @bitCast(try std.fmt.parseFloat(f64, buf1000[0..1006]))),
+        @as(u64, @bitCast(try C64.decode(testing.allocator, buf1000[0..1006], null))),
+    );
+    try testing.expectEqual(
+        @as(u32, @bitCast(try std.fmt.parseFloat(f32, buf1000[0..1006]))),
+        @as(u32, @bitCast(try C32.decode(testing.allocator, buf1000[0..1006], null))),
+    );
+    buf1000[1006] = 'x';
+    try testing.expectError(error.InvalidNumber, C64.decode(testing.allocator, buf1000[0..1007], null));
+    try testing.expectError(error.InvalidNumber, C32.decode(testing.allocator, buf1000[0..1007], null));
+
+    buf1000[0] = '0';
+    buf1000[1] = '.';
+    @memset(buf1000[2..1002], '0');
+    buf1000[1002] = '5';
+    @memcpy(buf1000[1003..1008], "e1001");
+    try testing.expectEqual(@as(f64, 5.0), try C64.decode(testing.allocator, buf1000[0..1008], null));
+    try testing.expectEqual(@as(f32, 5.0), try C32.decode(testing.allocator, buf1000[0..1008], null));
+
+    // Eisel-Lemire known hard-to-round decimals
+    for ([_][]const u8{
+        "1e23",
+        "2.2250738585072011e-308",
+        "2.2250738585072012e-308",
+        "2.2250738585072013e-308",
+        "2.2250738585072014e-308",
+        "1448997445238699e-308",
+        "7385950050123456789e-20",
+        "9999999999999999999e289",
+    }) |tok| {
+        const exp64 = try std.fmt.parseFloat(f64, tok);
+        const got64 = try C64.decode(testing.allocator, tok, null);
+        try testing.expectEqual(@as(u64, @bitCast(exp64)), @as(u64, @bitCast(got64)));
+        try expectFloatZmijRoundTrip(f64, got64);
+    }
+
+    // Zmij shortest formatting & round-trip across +/-0.0, 1e-4 / 1e15 boundaries +/- ULP, subnormals & extremes
+    const f64_edges = [_]f64{
+        0.0,
+        -0.0,
+        std.math.floatTrueMin(f64),
+        -std.math.floatTrueMin(f64),
+        std.math.floatMin(f64),
+        -std.math.floatMin(f64),
+        std.math.floatMax(f64),
+        -std.math.floatMax(f64),
+        1e-4,
+        -1e-4,
+        std.math.nextAfter(f64, 1e-4, 0.0),
+        std.math.nextAfter(f64, 1e-4, 1.0),
+        1e15,
+        -1e15,
+        std.math.nextAfter(f64, 1e15, 0.0),
+        std.math.nextAfter(f64, 1e15, 2e15),
+        999999999999999.0,
+        999999999999999.875,
+        0.00010000000000000002,
+        0.9999999999999999,
+        1.0000000000000002,
+    };
+    for (f64_edges) |v| try expectFloatZmijRoundTrip(f64, v);
+
+    const f32_edges = [_]f32{
+        0.0,
+        -0.0,
+        std.math.floatTrueMin(f32),
+        -std.math.floatTrueMin(f32),
+        std.math.floatMin(f32),
+        -std.math.floatMin(f32),
+        std.math.floatMax(f32),
+        -std.math.floatMax(f32),
+        1e-4,
+        -1e-4,
+        std.math.nextAfter(f32, 1e-4, 0.0),
+        std.math.nextAfter(f32, 1e-4, 1.0),
+        1e15,
+        -1e15,
+        std.math.nextAfter(f32, 1e15, 0.0),
+        std.math.nextAfter(f32, 1e15, 2e15),
+    };
+    for (f32_edges) |v| try expectFloatZmijRoundTrip(f32, v);
+}
+
+test "Text-only 1-pass fast path: 0 allocs on empty/trailing, PlanFull/OOM diag untouched, duplicate keys, optional ?[]const u8" {
+    const InnerFixed = struct { x: i32, y: f64, flag: bool };
+    const TextOnlyComplex = struct {
+        a: []const u8,
+        b: ?[]const u8,
+        c: []u8,
+        d: ?[]u8,
+        fixed: InnerFixed,
+        arr: [2]i64,
+        @"k\"esc\n": ?[]const u8,
+
+        pub const json_schema = .{
+            .fields = .{
+                .b = .{ .required = false },
+                .d = .{ .required = false },
+                .@"k\"esc\n" = .{ .required = false },
+            },
+        };
+    };
+
+    const C = codec.Codec(TextOnlyComplex);
+    var segs: [8]codec.Segment = undefined;
+
+    // 1. Empty strings & omitted optional ?[]const u8 -> ZERO allocations!
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var counter = CountingAllocator{ .backing = failing.allocator() };
+        const json = "{\"a\":\"\",\"c\":\"\",\"fixed\":{\"x\":7,\"y\":-0.5,\"flag\":true},\"arr\":[1,2]}";
+        const val = try C.decode(counter.allocator(), json, null);
+        try testing.expectEqual(@as(usize, 0), counter.alloc_count);
+        try testing.expectEqualStrings("", val.a);
+        try testing.expectEqual(@as(?[]const u8, null), val.b);
+        try testing.expectEqualStrings("", val.c);
+        try testing.expectEqual(@as(?[]u8, null), val.d);
+        try testing.expectEqual(@as(?[]const u8, null), val.@"k\"esc\n");
+        try testing.expectEqual(@as(i32, 7), val.fixed.x);
+    }
+
+    // 2. Trailing garbage -> ZERO allocations and exact TrailingData diag!
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var counter = CountingAllocator{ .backing = failing.allocator() };
+        var diag = codec.Diagnostic{ .storage = &segs };
+        const json = "{\"a\":\"hello world\",\"c\":\"xyz\",\"fixed\":{\"x\":1,\"y\":2,\"flag\":false},\"arr\":[3,4]} trailing";
+        try testing.expectError(error.TrailingData, C.decode(counter.allocator(), json, &diag));
+        try testing.expectEqual(@as(usize, 0), counter.alloc_count);
+        try testing.expectEqual(codec.Reason.TrailingData, diag.reason);
+    }
+
+    // 3. Result allocator OutOfMemory leaves diag UNTOUCHED!
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var diag = makeSentinelDiag(&segs);
+        const json = "{\"a\":\"hello\",\"c\":\"world\",\"fixed\":{\"x\":1,\"y\":2,\"flag\":false},\"arr\":[3,4]}";
+        try testing.expectError(error.OutOfMemory, C.decode(failing.allocator(), json, &diag));
+        try expectDiagUntouched(diag, &segs);
+    }
+
+    // 4. FixedWorkspace PlanFull (names buffer too small) leaves diag UNTOUCHED!
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var tiny_names: [2]u8 = undefined;
+        var fws = codec.FixedWorkspace(u8){ .cells = &.{}, .names = &tiny_names };
+        var diag = makeSentinelDiag(&segs);
+        try testing.expectError(
+            error.PlanFull,
+            C.decodeWithWorkspace(arena.allocator(), &fws, "{}", &diag),
+        );
+        try expectDiagUntouched(diag, &segs);
+    }
+
+    // 5. Duplicate keys, missing required key, unknown key -> 0 allocs and exact diag!
+    {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var counter = CountingAllocator{ .backing = failing.allocator() };
+        var diag = codec.Diagnostic{ .storage = &segs };
+
+        const dup = "{\"a\":\"1\",\"a\":\"2\",\"c\":\"\",\"fixed\":{\"x\":1,\"y\":0,\"flag\":true},\"arr\":[0,0]}";
+        try testing.expectError(error.DuplicateKey, C.decode(counter.allocator(), dup, &diag));
+        try testing.expectEqual(codec.Reason.DuplicateKey, diag.reason);
+        try testing.expectEqual(@as(usize, 0), counter.alloc_count);
+
+        const miss = "{\"a\":\"1\",\"fixed\":{\"x\":1,\"y\":0,\"flag\":true},\"arr\":[0,0]}";
+        try testing.expectError(error.MissingKey, C.decode(counter.allocator(), miss, &diag));
+        try testing.expectEqual(codec.Reason.MissingKey, diag.reason);
+
+        const unk = "{\"a\":\"1\",\"c\":\"\",\"nope\":1,\"fixed\":{\"x\":1,\"y\":0,\"flag\":true},\"arr\":[0,0]}";
+        try testing.expectError(error.UnknownKey, C.decode(counter.allocator(), unk, &diag));
+        try testing.expectEqual(codec.Reason.UnknownKey, diag.reason);
+    }
+
+    // 6. Escaped keys, escaped strings, surrogate pairs, explicit null & present optional -> exact 1 allocation!
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var counter = CountingAllocator{ .backing = arena.allocator() };
+        const json =
+            \\{"k\"esc\n":"val\uD83D\uDE00","d":null,"arr":[-9223372036854775808,9223372036854775807],"c":"line1\nline2\t\"q\"","fixed":{"flag":true,"y":1.5,"x":-42},"b":"caf\u00e9","a":"plain"}
+        ;
+        const val = try C.decode(counter.allocator(), json, null);
+        try testing.expectEqual(@as(usize, 1), counter.alloc_count);
+        try testing.expectEqual(@as(usize, 0), counter.resize_count);
+        try testing.expectEqual(@as(usize, 0), counter.remap_count);
+        try testing.expectEqualStrings("plain", val.a);
+        try testing.expectEqualStrings("café", val.b.?);
+        try testing.expectEqualStrings("line1\nline2\t\"q\"", val.c);
+        try testing.expectEqual(@as(?[]u8, null), val.d);
+        try testing.expectEqualStrings("val😀", val.@"k\"esc\n".?);
+        try testing.expectEqual(
+            "plain".len + "café".len + "line1\nline2\t\"q\"".len + "val😀".len,
+            counter.last_len,
+        );
+    }
+
+    // 7. Nested diagnostic path accuracy inside text-only struct
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var diag = codec.Diagnostic{ .storage = &segs };
+        try testing.expectError(
+            error.InvalidNumber,
+            C.decode(arena.allocator(), "{\"a\":\"ok\",\"c\":\"\",\"fixed\":{\"x\":01,\"y\":0,\"flag\":true},\"arr\":[1,2]}", &diag),
+        );
+        try testing.expectEqual(@as(usize, 2), diag.depth);
+        try testing.expectEqualStrings("fixed", diag.path[0].field);
+        try testing.expectEqualStrings("x", diag.path[1].field);
+
+        try testing.expectError(
+            error.OutOfRange,
+            C.decode(arena.allocator(), "{\"a\":\"ok\",\"c\":\"\",\"fixed\":{\"x\":1,\"y\":0,\"flag\":true},\"arr\":[1,99999999999999999999]}", &diag),
+        );
+        try testing.expectEqual(@as(usize, 2), diag.depth);
+        try testing.expectEqualStrings("arr", diag.path[0].field);
+        try testing.expectEqual(@as(usize, 1), diag.path[1].index);
+    }
+}
+
+test "readKey / readKeyColon length invariance on oversized unknown keys (<16B vs >=16B remaining)" {
+    const SmallKey = struct { a: i64 };
+    const CS = codec.Codec(SmallKey);
+    const SmallKeyText = struct { a: []const u8 };
+    const CST = codec.Codec(SmallKeyText);
+
+    var segs: [4]codec.Segment = undefined;
+
+    for ([_][]const u8{
+        "{\"bb\" 1}",
+        "{\"bb\" 1, \"padding_sixteen\": 0}",
+    }) |wire| {
+        var diag = codec.Diagnostic{ .storage = &segs };
+        try testing.expectError(error.UnknownKey, CS.decode(testing.allocator, wire, &diag));
+        try testing.expectEqual(codec.Reason.UnknownKey, diag.reason);
+        try testing.expectEqual(@as(usize, 1), diag.offset);
+        try testing.expectError(error.UnknownKey, CS.decode(testing.allocator, wire, null));
+    }
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "{\"bb\" \"x\"}",
+        "{\"bb\" \"x\", \"padding_sixteen\": \"y\"}",
+    }) |wire| {
+        var diag = codec.Diagnostic{ .storage = &segs };
+        try testing.expectError(error.UnknownKey, CST.decode(arena.allocator(), wire, &diag));
+        try testing.expectEqual(codec.Reason.UnknownKey, diag.reason);
+        try testing.expectEqual(@as(usize, 1), diag.offset);
+        try testing.expectError(error.UnknownKey, CST.decode(arena.allocator(), wire, null));
+    }
+}
+
+test "Sequential enums backed by i8, i32, u128 (and single-variant / non-sequential signed) encode and decode round-trip" {
+    const SignedSeqEnum8 = enum(i8) { a = 0, b = 1, c = 2 };
+    const SignedSeqEnum32 = enum(i32) { x = 0, y = 1 };
+    const WideSeqEnum128 = enum(u128) { zero = 0, one = 1 };
+    const SingleEnum = enum { only };
+    const NonSeqSignedEnum = enum(i8) { neg = -1, pos = 5 };
+
+    inline for (.{
+        .{ SignedSeqEnum8, SignedSeqEnum8.a, "\"a\"" },
+        .{ SignedSeqEnum8, SignedSeqEnum8.b, "\"b\"" },
+        .{ SignedSeqEnum8, SignedSeqEnum8.c, "\"c\"" },
+        .{ SignedSeqEnum32, SignedSeqEnum32.x, "\"x\"" },
+        .{ SignedSeqEnum32, SignedSeqEnum32.y, "\"y\"" },
+        .{ WideSeqEnum128, WideSeqEnum128.zero, "\"zero\"" },
+        .{ WideSeqEnum128, WideSeqEnum128.one, "\"one\"" },
+        .{ SingleEnum, SingleEnum.only, "\"only\"" },
+        .{ NonSeqSignedEnum, NonSeqSignedEnum.neg, "\"neg\"" },
+        .{ NonSeqSignedEnum, NonSeqSignedEnum.pos, "\"pos\"" },
+    }) |case| {
+        const E = case[0];
+        const val = case[1];
+        const expected = case[2];
+        const C = codec.Codec(E);
+
+        const encoded = try encodeToSlice(E, testing.allocator, val);
+        defer testing.allocator.free(encoded);
+        try testing.expectEqualStrings(expected, encoded);
+
+        const decoded = try C.decode(testing.allocator, encoded, null);
+        try testing.expectEqual(val, decoded);
+    }
+}
+
+test "EncodeOptions.validate_utf8 strict vs trusted mode across structs, unions, arrays, escapes, and tiny buffers" {
+    // 1. Byte-for-byte parity between encode(), encodeWithOptions(true), and encodeWithOptions(false)
+    //    on valid ASCII, escaped, and multilingual UTF-8 structs, unions, arrays, and recursive trees.
+    var gen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer gen_arena.deinit();
+    const ga = gen_arena.allocator();
+
+    inline for (.{ types.TaggedReport, types.SchemaRecord, types.CustomTagged, types.Node, types.Wide64 }) |T| {
+        const val = try fixtures.generate(T, ga, .{
+            .seed = 42,
+            .max_array_length = 4,
+            .max_depth = 4,
+            .max_nodes = 32,
+            .escapes = true,
+        });
+        const enc_default = try encodeToSlice(T, testing.allocator, val);
+        defer testing.allocator.free(enc_default);
+        const enc_strict = try encodeWithOptionsToSlice(T, testing.allocator, val, .{ .validate_utf8 = true });
+        defer testing.allocator.free(enc_strict);
+        const enc_trusted = try encodeWithOptionsToSlice(T, testing.allocator, val, .{ .validate_utf8 = false });
+        defer testing.allocator.free(enc_trusted);
+
+        try testing.expectEqualStrings(enc_default, enc_strict);
+        try testing.expectEqualStrings(enc_default, enc_trusted);
+    }
+
+    // 2. Multilingual UTF-8 + every control char 0x00..0x1f + '"' + '\\' in short/long strings,
+    //    leading optional fields, mutable []u8, fixed arrays of strings, and unions.
+    const MixedText = struct {
+        pub const json_schema = .{
+            .fields = .{
+                .opt_first = .{ .required = false },
+            },
+        };
+        opt_first: ?[]const u8 = null,
+        short_utf8: []const u8,
+        long_utf8: []const u8,
+        controls: []const u8,
+        mut_text: []u8,
+        fixed_strs: [3][]const u8,
+        u: union(enum) {
+            opt_arm: struct {
+                pub const json_schema = .{
+                    .fields = .{
+                        .maybe = .{ .required = false },
+                    },
+                };
+                maybe: ?[]const u8 = null,
+                body: []const u8,
+            },
+            req_arm: struct {
+                tag: []const u8,
+            },
+        },
+    };
+
+    var all_ctrl: [34]u8 = undefined;
+    for (0..32) |i| all_ctrl[i] = @intCast(i);
+    all_ctrl[32] = '"';
+    all_ctrl[33] = '\\';
+    var mut_buf = "Débora & 橋本\n\"\\".*;
+
+    const mixed = MixedText{
+        .opt_first = "café",
+        .short_utf8 = "東京🚲",
+        .long_utf8 = "東京の夜行列車で旅をしながら、美しい海岸線と古い街並みを眺める時間は格別です。 café crème et croissants chauds 🚲🚆✨",
+        .controls = &all_ctrl,
+        .mut_text = &mut_buf,
+        .fixed_strs = .{ "short", "0123456789abcdef0123456789abcdef", "é\"\\\n\x00\x1f" },
+        .u = .{ .opt_arm = .{ .maybe = "río", .body = "El análisis multilíngüe 🌍🔥🚀 \"quoted\" \\slash" } },
+    };
+
+    const m_def = try encodeToSlice(MixedText, testing.allocator, mixed);
+    defer testing.allocator.free(m_def);
+    const m_strict = try encodeWithOptionsToSlice(MixedText, testing.allocator, mixed, .{ .validate_utf8 = true });
+    defer testing.allocator.free(m_strict);
+    const m_trusted = try encodeWithOptionsToSlice(MixedText, testing.allocator, mixed, .{ .validate_utf8 = false });
+    defer testing.allocator.free(m_trusted);
+    try testing.expectEqualStrings(m_def, m_strict);
+    try testing.expectEqualStrings(m_def, m_trusted);
+
+    // 3. Invalid UTF-8 across short/long strings & tiny buffers (0..64B):
+    //    strict mode returns error.InvalidText; trusted mode passes raw high bytes through
+    //    and still escapes < 0x20, '"', '\\' (and returns WriteFailed on undersized fixed buffers).
+    const StrBox = struct { s: []const u8 };
+    const CBox = codec.Codec(StrBox);
+    const bad_inputs = [_]struct { raw: []const u8, expected_json: []const u8 }{
+        .{ .raw = "\xff", .expected_json = "{\"s\":\"\xff\"}" },
+        .{ .raw = "\xed\xa0\x80", .expected_json = "{\"s\":\"\xed\xa0\x80\"}" },
+        .{ .raw = "\xc0\x80", .expected_json = "{\"s\":\"\xc0\x80\"}" },
+        .{ .raw = "\xe0\xa0", .expected_json = "{\"s\":\"\xe0\xa0\"}" },
+        .{ .raw = "x\xff\"\\\n\x01\x1fy", .expected_json = "{\"s\":\"x\xff\\\"\\\\\\n\\u0001\\u001fy\"}" },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef0123456789abcdef\xed\xa0\x80\"\\\r\t\x00end",
+            .expected_json = "{\"s\":\"0123456789abcdef0123456789abcdef0123456789abcdef\xed\xa0\x80\\\"\\\\\\r\\t\\u0000end\"}",
+        },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef\xf0\x90\x80",
+            .expected_json = "{\"s\":\"0123456789abcdef0123456789abcdef\xf0\x90\x80\"}",
+        },
+    };
+
+    var tiny_buf: [64]u8 = undefined;
+    for (bad_inputs) |tc| {
+        const box = StrBox{ .s = tc.raw };
+
+        // Full allocating writer: default & strict reject with InvalidText
+        try testing.expectError(error.InvalidText, encodeToSlice(StrBox, testing.allocator, box));
+        try testing.expectError(error.InvalidText, encodeWithOptionsToSlice(StrBox, testing.allocator, box, .{ .validate_utf8 = true }));
+
+        // Trusted mode succeeds and emits exact expected bytes (with escapes intact)
+        const trusted_out = try encodeWithOptionsToSlice(StrBox, testing.allocator, box, .{ .validate_utf8 = false });
+        defer testing.allocator.free(trusted_out);
+        try testing.expectEqualStrings(tc.expected_json, trusted_out);
+
+        // Tiny buffers 0..64B: strict ALWAYS rejects with InvalidText;
+        // trusted returns WriteFailed when cap < expected_json.len and exact output when cap >= expected_json.len.
+        for ([_]usize{ 0, 1, 2, 4, 7, 8, 15, 16, 31, 32, 48, 64 }) |cap| {
+            var w_def = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            try testing.expectError(error.InvalidText, CBox.encode(&w_def, box));
+
+            var w_strict = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            try testing.expectError(error.InvalidText, CBox.encodeWithOptions(&w_strict, box, .{ .validate_utf8 = true }));
+
+            var w_trusted = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            if (cap < tc.expected_json.len) {
+                try testing.expectError(error.WriteFailed, CBox.encodeWithOptions(&w_trusted, box, .{ .validate_utf8 = false }));
+            } else {
+                try CBox.encodeWithOptions(&w_trusted, box, .{ .validate_utf8 = false });
+                try testing.expectEqualStrings(tc.expected_json, w_trusted.buffered());
+            }
+        }
+    }
+
+    // 4. NonFinite and DepthLimit remain strictly enforced when validate_utf8 = false.
+    const FBox = struct { x: f64, y: f32 };
+    var err_buf: [64]u8 = undefined;
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = std.math.nan(f64), .y = 0 }, .{ .validate_utf8 = false }));
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = std.math.inf(f64), .y = 0 }, .{ .validate_utf8 = false }));
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = 0, .y = -std.math.inf(f32) }, .{ .validate_utf8 = false }));
+
+    var deep_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer deep_arena.deinit();
+    var node = types.Node{ .name = "leaf", .children = &.{} };
+    for (0..33) |_| {
+        const kids = try deep_arena.allocator().alloc(types.Node, 1);
+        kids[0] = node;
+        node = .{ .name = "n", .children = kids };
+    }
+    var deep_out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer deep_out.deinit();
+    try testing.expectError(error.DepthLimit, codec.Codec(types.Node).encodeWithOptions(&deep_out.writer, node, .{ .validate_utf8 = false }));
 }

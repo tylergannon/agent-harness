@@ -4,7 +4,7 @@
 
 ## Typed JSON answers
 
-Use `codec.Codec(T)` for one complete answer. `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its [public API](src/root.zig) has four operations (`decode`, `decodeWithWorkspace`, `encode`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
+Use `codec.Codec(T)` for one complete answer. `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its [public API](src/codec/root.zig) has five operations (`decode`, `decodeWithWorkspace`, `encode`, `encodeWithOptions`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
 
 ```zig
 const codec = @import("codec");
@@ -15,11 +15,31 @@ const answer = try C.decode(result_allocator, input, null);
 try C.encode(answer_writer, answer);
 ```
 
+By default, `C.encode` validates every string as well-formed RFC 3629 UTF-8 (`error.InvalidText` on invalid sequences). When encoding strings that are already guaranteed to be valid UTF-8 — for example, values just decoded by this codec or validated at ingestion — you can skip redundant UTF-8 re-validation with `codec.EncodeOptions` (`validate_utf8: bool = true` by default):
+
+```zig
+try C.encodeWithOptions(answer_writer, answer, .{ .validate_utf8 = false });
+```
+
+With `.validate_utf8 = false`, control characters `< 0x20`, `"`, and `\` are still strictly escaped, and `error.NonFinite` and `error.DepthLimit` remain strictly enforced. Never set `.validate_utf8 = false` on untrusted or arbitrary byte slices.
+
 Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `var d: codec.Diagnostic = .{ .storage = &segments };` with a writable array of `codec.Segment` and pass `&d`. Only a `WireError` writes the reason, 0-based byte offset, path prefix, and full depth. Success and all `ResourceError`s (`OutOfMemory`, `PlanFull`, `DepthLimit`, `ProbeLimit`, `SizeOverflow`, `Inconsistent`) leave both the diagnostic and its storage slice untouched.
 
 The input stays immutable until decode returns. Returned slices live in a single exact aligned block from `result_allocator` (zero allocations for fixed shapes and zero-byte results; `errdefer` reclaims the single block on pass-2 wire errors, which also rewinds `ArenaAllocator` and `FixedBufferAllocator`).
 
-Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order ([src/encode.zig](src/encode.zig), [src/schema.zig](src/schema.zig)). Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the implemented Sprint 0018 codec design and [performance-notes.md](docs/performance-notes.md) for benchmark baselines and next optimization steps.
+Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order ([src/codec/encode.zig](src/codec/encode.zig), [src/codec/schema.zig](src/codec/schema.zig)). Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the implemented Sprint 0018 codec design.
+
+## Performance & Benchmarks
+
+Every decoded value lives in a single descending-alignment block allocated from `result_allocator` (**0 allocations / 0 remaps** for fixed shapes, **1 allocation / 0 remaps** for every dynamic shape — compared with up to 2,514 allocations and 14–58 remaps in element-wise decoders). Packing 1,000 `Report` objects into one unreset arena (`slab_1000`) retains **272.5 KiB** (`1,000 / 0` allocs/remaps) vs `lalinsky/json.zig`'s **624.0 KiB** (`13,000 / 2,000`) — **2.29× less retained RAM** (and less than `std.json`'s `292.4 KiB`).
+
+On quiet Bob (`AMD Ryzen 7 255`, Zen 4, Zig `0.17.1`, `-Doptimize=ReleaseFast`) against `lalinsky/json.zig` and `std.json`:
+
+- **Decode:** **17/17 clean sweep** vs `lalinsky/json.zig` on both `-Dcpu=native` (AVX2) and portable `-Dcpu=x86_64` (16B SSE2) — e.g. `fixed_struct` **2,494 MB/s** (**3.29×**), `raw_utf8_prose` **4,821 MB/s** (**2.60×**), `api_list_1000` **2,050 MB/s** (**1.45×** warm arena / **1.85×** cold `smp_allocator`), `numeric_array` **1,589 MB/s** (**1.95×**), `wide64_shuffled` **1,309 MB/s** (**1.97×**), and `typical_report` **1,353 MB/s** (**1.40×**).
+- **Encode — Strict UTF-8 (default `C.encode`):** **15/16 wins** on `-Dcpu=native` (**12/12** on all warm-buffer workloads, including `raw_utf8_prose` at **11,147 MB/s = 1.10×** even while validating RFC 3629 UTF-8 against `lalinsky`'s unvalidated copy, `ascii_prose` **17,231 MB/s = 2.10×**, `typical_report` **5,049 MB/s = 1.64×**, `api_list_1000` **4,809 MB/s = 1.94×**) and **14/16 wins** on portable `-Dcpu=x86_64`.
+- **Encode — Trusted UTF-8 (`C.encodeWithOptions(..., .{ .validate_utf8 = false })`, apples-to-apples with `lalinsky`):** **16/16 clean sweep** on both `-Dcpu=native` (**1.21×–2.36×**) and portable `-Dcpu=x86_64` (**1.24×–1.95×**) — including `raw_utf8_prose` at **23,900 MB/s** (**2.36×** native / **16,523 MB/s = 1.60×** `x86_64`), `stream_256_raw_utf8_prose` at **16,598 MB/s** (**1.80×** native / **13,094 MB/s = 1.42×** `x86_64`), `ascii_prose` **19,062 MB/s** (**2.32×**), and `typical_report` **6,293 MB/s** (**2.05×**).
+
+See [docs/performance-notes.md](docs/performance-notes.md) for the complete native and portable `x86_64` tables, methodology, verification gates, macOS Apple Silicon (NEON) run instructions, and attributions, or reproduce locally with `just zig-bench-compare`.
 
 ## Development on Bob
 
