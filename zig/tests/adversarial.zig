@@ -702,3 +702,349 @@ test "adversarial FixedWorkspace PlanFull sweep and FailingAllocator OOM sweep" 
         try expectDiagUntouched(diag, &segs);
     }
 }
+
+// ============================================================================
+// 9. UTF-8 invalid-sequence boundary sweep (offsets 0..68, 16B/32B/64B straddling)
+//    across encode (0..64B buffers) and decode (Pass 1/2, text-only, decodeName)
+// ============================================================================
+
+fn testEncodeWithSmallBuf(allocator: std.mem.Allocator, s: []const u8, buf_size: usize, expect_valid: bool) !void {
+    const Sink = struct {
+        out: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        writer: std.Io.Writer,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            self.out.appendSlice(self.alloc, w.buffered()) catch return error.WriteFailed;
+            w.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |d| {
+                self.out.appendSlice(self.alloc, d) catch return error.WriteFailed;
+                written += d.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.out.appendSlice(self.alloc, last) catch return error.WriteFailed;
+                written += last.len;
+            }
+            return written;
+        }
+    };
+
+    const backing = try allocator.alloc(u8, buf_size);
+    defer allocator.free(backing);
+    var sink: Sink = .{
+        .alloc = allocator,
+        .writer = .{
+            .vtable = &.{ .drain = Sink.drain },
+            .buffer = backing,
+        },
+    };
+    defer sink.out.deinit(allocator);
+
+    const res = codec.Codec([]const u8).encode(&sink.writer, s);
+    if (!expect_valid) {
+        try testing.expectError(error.InvalidText, res);
+    } else {
+        try res;
+        try sink.writer.flush();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var ews = codec.ExpandableWorkspace(usize).init(allocator);
+        defer ews.deinit();
+        const decoded = try codec.Codec([]const u8).decodeWithWorkspace(arena.allocator(), &ews, sink.out.items, null);
+        try testing.expectEqualStrings(s, decoded);
+    }
+}
+
+test "adversarial UTF-8 invalid-sequence boundary sweep at offsets 0..68 across encode and decode" {
+    const allocator = testing.allocator;
+    const TextOnly = struct { s: []const u8 };
+    const KeyStruct = struct { a: i64 };
+
+    // Representative invalid UTF-8 sequences covering every RFC 3629 failure class
+    const bad_utf8_patterns = [_][]const u8{
+        // Stray continuation bytes
+        "\x80",
+        "\xbf",
+        // Invalid lead bytes C0, C1, F5..FF
+        "\xc0\x80",
+        "\xc0\xaf",
+        "\xc1\xbf",
+        "\xf5\x80\x80\x80",
+        "\xfe",
+        "\xff",
+        // Truncated 2-byte
+        "\xc2",
+        "\xc2\x41",
+        // Overlong 3-byte
+        "\xe0\x80\x80",
+        "\xe0\x9f\xbf",
+        // UTF-8 surrogates ED A0 80 .. ED BF BF
+        "\xed\xa0\x80",
+        "\xed\xaf\xbf",
+        "\xed\xb0\x80",
+        "\xed\xbf\xbf",
+        // Truncated 3-byte
+        "\xe1\x80",
+        "\xe2\x82\x41",
+        // Overlong 4-byte
+        "\xf0\x80\x80\x80",
+        "\xf0\x8f\xbf\xbf",
+        // > U+10FFFF
+        "\xf4\x90\x80\x80",
+        "\xf4\xbf\xbf\xbf",
+        // Truncated 4-byte
+        "\xf0\x90\x80",
+        "\xf0\x90\x80\x41",
+    };
+
+    const small_buf_sizes = [_]usize{ 0, 1, 2, 7, 15, 16, 31, 32, 33, 64 };
+    const boundary_offsets = [_]usize{ 0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65 };
+
+    var raw_buf: [256]u8 = undefined;
+    var json_buf: [512]u8 = undefined;
+    var ews = codec.ExpandableWorkspace(usize).init(allocator);
+    defer ews.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Sweep EVERY byte offset 0..68 (inclusive) with exact unpadded heap allocations
+    for (bad_utf8_patterns) |bad| {
+        for (0..69) |offset| {
+            const is_boundary = std.mem.indexOfScalar(usize, &boundary_offsets, offset) != null;
+
+            // 1. ASCII prefix + bad + suffix (0 and 17 bytes)
+            for ([_]usize{ 0, 17 }) |slen| {
+                if (slen != 0 and !is_boundary) continue;
+                @memset(raw_buf[0..offset], 'a');
+                @memcpy(raw_buf[offset..][0..bad.len], bad);
+                @memset(raw_buf[offset + bad.len ..][0..slen], 'z');
+                const total = offset + bad.len + slen;
+
+                const unpadded = try allocator.dupe(u8, raw_buf[0..total]);
+                defer allocator.free(unpadded);
+
+                // Encode with small streaming buffers
+                if (is_boundary) {
+                    for (small_buf_sizes) |bs| {
+                        try testEncodeWithSmallBuf(allocator, unpadded, bs, false);
+                    }
+                } else {
+                    try testEncodeWithSmallBuf(allocator, unpadded, 16, false);
+                    try testEncodeWithSmallBuf(allocator, unpadded, 64, false);
+                }
+
+                // Decode Pass 1/2 (`[]const u8`) -> exact diag.offset
+                json_buf[0] = '"';
+                @memcpy(json_buf[1..][0..total], unpadded);
+                json_buf[1 + total] = '"';
+                const j_str = try allocator.dupe(u8, json_buf[0 .. total + 2]);
+                defer allocator.free(j_str);
+
+                _ = arena.reset(.retain_capacity);
+                var segs: [4]codec.Segment = undefined;
+                var diag: codec.Diagnostic = .{ .storage = &segs };
+                try testing.expectError(
+                    error.InvalidText,
+                    codec.Codec([]const u8).decodeWithWorkspace(arena.allocator(), &ews, j_str, &diag),
+                );
+                try testing.expectEqual(1 + offset, diag.offset);
+                try testing.expectError(
+                    error.InvalidText,
+                    codec.Codec([]const u8).decodeWithWorkspace(arena.allocator(), &ews, j_str, null),
+                );
+
+                // Decode text-only 1-pass (`{"s":"..."}`) -> exact diag.offset
+                const pfx_obj = "{\"s\":\"";
+                @memcpy(json_buf[0..pfx_obj.len], pfx_obj);
+                @memcpy(json_buf[pfx_obj.len..][0..total], unpadded);
+                json_buf[pfx_obj.len + total] = '"';
+                json_buf[pfx_obj.len + total + 1] = '}';
+                const j_obj = try allocator.dupe(u8, json_buf[0 .. pfx_obj.len + total + 2]);
+                defer allocator.free(j_obj);
+
+                try testing.expectError(error.InvalidText, codec.Codec(TextOnly).decode(arena.allocator(), j_obj, &diag));
+                try testing.expectEqual(pfx_obj.len + offset, diag.offset);
+                try testing.expectError(error.InvalidText, codec.Codec(TextOnly).decode(arena.allocator(), j_obj, null));
+
+                // Decode `decodeName` key path (`{"...":1}`) -> exact diag.offset
+                json_buf[0] = '{';
+                json_buf[1] = '"';
+                @memcpy(json_buf[2..][0..total], unpadded);
+                @memcpy(json_buf[2 + total ..][0..4], "\":1}");
+                const j_key = try allocator.dupe(u8, json_buf[0 .. total + 6]);
+                defer allocator.free(j_key);
+
+                try testing.expectError(error.InvalidText, codec.Codec(KeyStruct).decode(arena.allocator(), j_key, &diag));
+                try testing.expectEqual(2 + offset, diag.offset);
+                try testing.expectError(error.InvalidText, codec.Codec(KeyStruct).decode(arena.allocator(), j_key, null));
+            }
+
+            // 2. Valid multibyte prefix + escaped prefix at SIMD chunk boundaries
+            if (is_boundary) {
+                // Multibyte prefix of exact byte length `offset`
+                var k: usize = 0;
+                while (k + 3 <= offset) : (k += 3) raw_buf[k..][0..3].* = "東".*;
+                while (k + 2 <= offset) : (k += 2) raw_buf[k..][0..2].* = "é".*;
+                while (k < offset) : (k += 1) raw_buf[k] = 'x';
+                @memcpy(raw_buf[offset..][0..bad.len], bad);
+                const mb_unpadded = try allocator.dupe(u8, raw_buf[0 .. offset + bad.len]);
+                defer allocator.free(mb_unpadded);
+                try testEncodeWithSmallBuf(allocator, mb_unpadded, 16, false);
+                try testEncodeWithSmallBuf(allocator, mb_unpadded, 64, false);
+
+                json_buf[0] = '"';
+                @memcpy(json_buf[1..][0 .. offset + bad.len], mb_unpadded);
+                json_buf[1 + offset + bad.len] = '"';
+                const j_mb = try allocator.dupe(u8, json_buf[0 .. offset + bad.len + 2]);
+                defer allocator.free(j_mb);
+                _ = arena.reset(.retain_capacity);
+                var segs: [4]codec.Segment = undefined;
+                var diag: codec.Diagnostic = .{ .storage = &segs };
+                try testing.expectError(
+                    error.InvalidText,
+                    codec.Codec([]const u8).decodeWithWorkspace(arena.allocator(), &ews, j_mb, &diag),
+                );
+                try testing.expectEqual(1 + offset, diag.offset);
+
+                // Escaped JSON prefix `"a\n...<bad>"`
+                const esc_pfx = "\"a\\n";
+                @memcpy(json_buf[0..esc_pfx.len], esc_pfx);
+                @memset(json_buf[esc_pfx.len..][0..offset], 'a');
+                @memcpy(json_buf[esc_pfx.len + offset ..][0..bad.len], bad);
+                json_buf[esc_pfx.len + offset + bad.len] = '"';
+                const j_esc = try allocator.dupe(u8, json_buf[0 .. esc_pfx.len + offset + bad.len + 1]);
+                defer allocator.free(j_esc);
+                try testing.expectError(
+                    error.InvalidText,
+                    codec.Codec([]const u8).decodeWithWorkspace(arena.allocator(), &ews, j_esc, &diag),
+                );
+                try testing.expectEqual(esc_pfx.len + offset, diag.offset);
+            }
+        }
+    }
+
+    // 3. Valid 2B/3B/4B UTF-8 boundary codepoints straddling EVERY offset 0..68 across small buffers
+    const valid_mb = [_][]const u8{
+        "\xc2\x80",
+        "\xdf\xbf",
+        "\xe0\xa0\x80",
+        "\xed\x9f\xbf",
+        "\xee\x80\x80",
+        "\xef\xbf\xbf",
+        "\xf0\x90\x80\x80",
+        "\xf4\x8f\xbf\xbf",
+    };
+    for (valid_mb) |mb| {
+        for (0..69) |offset| {
+            @memset(raw_buf[0..offset], 'a');
+            @memcpy(raw_buf[offset..][0..mb.len], mb);
+            const unpadded = try allocator.dupe(u8, raw_buf[0 .. offset + mb.len]);
+            defer allocator.free(unpadded);
+            if (std.mem.indexOfScalar(usize, &boundary_offsets, offset) != null) {
+                for (small_buf_sizes) |bs| {
+                    try testEncodeWithSmallBuf(allocator, unpadded, bs, true);
+                }
+            } else {
+                try testEncodeWithSmallBuf(allocator, unpadded, 16, true);
+                try testEncodeWithSmallBuf(allocator, unpadded, 64, true);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 10. Differential Cursor(false) vs Cursor(true) parity across mutated inputs
+// ============================================================================
+
+test "adversarial Cursor(false) vs Cursor(true) differential parity across mutated inputs" {
+    const TextOnlyShape = struct {
+        a: []const u8,
+        b: ?[]const u8,
+        c: []u8,
+        fixed: struct { x: i32, y: f64, flag: bool },
+        arr: [2]i64,
+        pub const json_schema = .{ .fields = .{ .b = .{ .required = false } } };
+    };
+    const UnionShape = union(enum) {
+        fixed_arm: struct { x: i64, y: f64 },
+        text_arm: struct { msg: []const u8, code: u32 },
+        empty_arm: struct {},
+    };
+
+    const bases = [_][]const u8{
+        "{\"a\":\"hello\",\"b\":\"opt\",\"c\":\"world\",\"fixed\":{\"x\":1,\"y\":2.5,\"flag\":true},\"arr\":[1,2]}",
+        "{\"type\":\"fixed_arm\",\"x\":10,\"y\":3.14}",
+        "{\"type\":\"text_arm\",\"msg\":\"abc\\ndef\",\"code\":9}",
+        "[1, 2, 3, -4, 5]",
+        "[1.5, -2.5, 3e10, 0.0]",
+        "[\"one\", \"two\\n\", \"café\"]",
+        "{\"recommendations\":[{\"line\":7,\"message\":\"ab\"}],\"note\":{\"message\":\"cd\",\"type\":\"warning\"},\"evidence\":{\"payload\":[\"12\"],\"type\":\"labels\"},\"findings\":[{\"message\":\"ef\",\"line\":8}],\"title\":\"gh\",\"revision\":1}",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x1337_beef_4242);
+    const rng = prng.random();
+    var ews = codec.ExpandableWorkspace(usize).init(testing.allocator);
+    defer ews.deinit();
+    var mut_buf: [512]u8 = undefined;
+
+    for (0..600) |iter| {
+        const base = bases[iter % bases.len];
+        var len = base.len;
+        @memcpy(mut_buf[0..len], base);
+        const edits = 1 + rng.uintLessThan(usize, 3);
+        for (0..edits) |_| {
+            const action = rng.uintLessThan(u8, 4);
+            if (action == 0 and len > 0) {
+                mut_buf[rng.uintLessThan(usize, len)] = rng.int(u8);
+            } else if (action == 1 and len > 0) {
+                const pos = rng.uintLessThan(usize, len);
+                const special = [_]u8{ '"', '\\', ',', ':', '{', '}', '[', ']', 0x00, 0x1f, 0x80, 0xc0, 0xed, 0xff };
+                mut_buf[pos] = special[rng.uintLessThan(usize, special.len)];
+            } else if (action == 2 and len > 1) {
+                len = rng.uintLessThan(usize, len);
+            } else if (action == 3 and len < mut_buf.len) {
+                mut_buf[len] = rng.int(u8);
+                len += 1;
+            }
+        }
+        const mutated = try testing.allocator.dupe(u8, mut_buf[0..len]);
+        defer testing.allocator.free(mutated);
+
+        inline for (.{
+            TextOnlyShape,
+            UnionShape,
+            []const i64,
+            []const f64,
+            []const []const u8,
+            types.TaggedReport,
+            types.Point,
+        }) |T| {
+            var a1 = std.heap.ArenaAllocator.init(testing.allocator);
+            defer a1.deinit();
+            var a2 = std.heap.ArenaAllocator.init(testing.allocator);
+            defer a2.deinit();
+            var segs: [8]codec.Segment = undefined;
+            var d = makeSentinelDiag(&segs);
+
+            const r1 = codec.Codec(T).decodeWithWorkspace(a1.allocator(), &ews, mutated, &d);
+            const r2 = codec.Codec(T).decodeWithWorkspace(a2.allocator(), &ews, mutated, null);
+
+            if (r1) |v1| {
+                const v2 = try r2;
+                try testing.expectEqualDeep(v1, v2);
+                try expectDiagUntouched(d, &segs);
+            } else |e1| {
+                try testing.expectError(e1, r2);
+                if (isResourceError(e1)) {
+                    try expectDiagUntouched(d, &segs);
+                } else {
+                    try testing.expect(d.offset <= mutated.len);
+                    try testing.expect(d.path.len <= segs.len);
+                }
+            }
+        }
+    }
+}
