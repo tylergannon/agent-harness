@@ -909,7 +909,7 @@ test "cli: start, -- leading-dash prompt, resume (plain & --access), assertions,
         try testing.expect(std.mem.indexOf(u8, r_bad.stderr, "conflicts with saved model") != null);
     }
 
-    // 3. Plain resume (no --access -> Codex argv must NOT contain --sandbox).
+    // 3. Plain resume (no --access -> Codex argv must preserve recorded --sandbox danger-full-access + approval_policy=never).
     try sb.writeCodexFile(io, gpa, "answer", "second answer\n"); // already ends with \n -> no double \n
     {
         var r2 = try runAgent(gpa, io, &env, sb.workdir, &.{
@@ -948,26 +948,54 @@ test "cli: start, -- leading-dash prompt, resume (plain & --access), assertions,
         try testing.expectEqualStrings("third answer\n", r3.stdout);
     }
 
-    // Check fake-codex calls: call 1 had danger-full-access, call 2 had no --sandbox, call 3 had --sandbox read-only.
+    // 4b. Subsequent plain resume restores recorded access (`danger-full-access`), proving turn 4 was one-shot.
+    try sb.writeCodexFile(io, gpa, "answer", "fourth answer");
+    {
+        var r4 = try runAgent(gpa, io, &env, sb.workdir, &.{
+            "--state-dir",
+            quoted_state_dir,
+            "--resume",
+            sid,
+            "turn four",
+        });
+        defer r4.deinit(gpa);
+        try testing.expectEqual(@as(?u8, 0), r4.exit_code);
+        try testing.expectEqualStrings("fourth answer\n", r4.stdout);
+    }
+
+    // Check fake-codex calls:
+    // - call 1 (fresh full): `--sandbox danger-full-access` + `approval_policy=never`
+    // - call 2 (plain resume): preserves `--sandbox danger-full-access` + `approval_policy=never` + `resume`
+    // - call 3 (--access read-only): `--sandbox read-only` + `approval_policy=never` + `resume`
+    // - call 4 (plain resume after override): back to `--sandbox danger-full-access` + `approval_policy=never` + `resume`
     const calls = try sb.readCodexFile(io, gpa, "calls");
     defer gpa.free(calls);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, calls, "\n"), '\n');
     const c1 = lines.next().?;
     const c2 = lines.next().?;
     const c3 = lines.next().?;
+    const c4 = lines.next().?;
     try testing.expect(lines.next() == null);
     try testing.expect(std.mem.indexOf(u8, c1, "--sandbox danger-full-access") != null);
-    try testing.expect(std.mem.indexOf(u8, c2, "--sandbox") == null);
+    try testing.expect(std.mem.indexOf(u8, c1, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c2, "--sandbox danger-full-access") != null);
+    try testing.expect(std.mem.indexOf(u8, c2, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c2, " resume ") != null);
     try testing.expect(std.mem.indexOf(u8, c3, "--sandbox read-only") != null);
     try testing.expect(std.mem.indexOf(u8, c3, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c3, " resume ") != null);
+    try testing.expect(std.mem.indexOf(u8, c4, "--sandbox danger-full-access") != null);
+    try testing.expect(std.mem.indexOf(u8, c4, "--sandbox read-only") == null);
+    try testing.expect(std.mem.indexOf(u8, c4, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c4, " resume ") != null);
 
-    // Saved session.json still records original access ("full") and turn_count == 3.
+    // Saved session.json still records original access ("full") and turn_count == 4.
     const sjson_path = try std.fs.path.join(gpa, &.{ quoted_state_dir, "sessions", sid, "session.json" });
     defer gpa.free(sjson_path);
     const sjson_open = try readFileAlloc(io, gpa, sjson_path);
     defer gpa.free(sjson_open);
     try testing.expect(std.mem.indexOf(u8, sjson_open, "\"access\":\"full\"") != null);
-    try testing.expect(std.mem.indexOf(u8, sjson_open, "\"turn_count\":3") != null);
+    try testing.expect(std.mem.indexOf(u8, sjson_open, "\"turn_count\":4") != null);
 
     // 5. Close with archive failure -> exit 1, lifecycle=closing, retryable; resume blocked.
     try sb.writeCodexFile(io, gpa, "archive_mode", "fail");
@@ -1780,4 +1808,113 @@ test "cli: --close timeout exits 124 (exit-code precedence)" {
     defer rc.deinit(gpa);
     try testing.expectEqual(@as(?u8, 124), rc.exit_code);
     try testing.expect(std.mem.indexOf(u8, rc.stderr, "timed out") != null);
+}
+
+test "cli: plain --resume preserves --access workspace and one-shot --access override does not mutate session.json" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+
+    // 1. Fresh `--access workspace` turn.
+    try sb.writeCodexFile(io, gpa, "answer", "ws turn 1");
+    var r1 = try runAgent(gpa, io, &env, sb.workdir, &.{
+        "--state-dir",
+        sb.state_dir,
+        "--provider",
+        "codex",
+        "--model",
+        "sol",
+        "--access",
+        "workspace",
+        "workspace turn one",
+    });
+    defer r1.deinit(gpa);
+    try testing.expectEqual(@as(?u8, 0), r1.exit_code);
+    const sid = extractSessionId(r1.stderr) orelse return error.MissingSessionId;
+
+    // 2. Plain `--resume` (no --access): must pass `--sandbox workspace-write` + `approval_policy=never`.
+    try sb.writeCodexFile(io, gpa, "answer", "ws turn 2");
+    {
+        var r2 = try runAgent(gpa, io, &env, sb.workdir, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--resume",
+            sid,
+            "workspace turn two",
+        });
+        defer r2.deinit(gpa);
+        try testing.expectEqual(@as(?u8, 0), r2.exit_code);
+        try testing.expectEqualStrings("ws turn 2\n", r2.stdout);
+    }
+
+    // 3. One-shot `--resume --access read-only`.
+    try sb.writeCodexFile(io, gpa, "answer", "ws turn 3");
+    {
+        var r3 = try runAgent(gpa, io, &env, sb.workdir, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--resume",
+            sid,
+            "--access",
+            "read-only",
+            "workspace turn three",
+        });
+        defer r3.deinit(gpa);
+        try testing.expectEqual(@as(?u8, 0), r3.exit_code);
+        try testing.expectEqualStrings("ws turn 3\n", r3.stdout);
+    }
+
+    // 4. Plain `--resume` again: must return to `--sandbox workspace-write`.
+    try sb.writeCodexFile(io, gpa, "answer", "ws turn 4");
+    {
+        var r4 = try runAgent(gpa, io, &env, sb.workdir, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--resume",
+            sid,
+            "workspace turn four",
+        });
+        defer r4.deinit(gpa);
+        try testing.expectEqual(@as(?u8, 0), r4.exit_code);
+        try testing.expectEqualStrings("ws turn 4\n", r4.stdout);
+    }
+
+    const calls = try sb.readCodexFile(io, gpa, "calls");
+    defer gpa.free(calls);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, calls, "\n"), '\n');
+    const c1 = lines.next().?;
+    const c2 = lines.next().?;
+    const c3 = lines.next().?;
+    const c4 = lines.next().?;
+    try testing.expect(lines.next() == null);
+
+    try testing.expect(std.mem.indexOf(u8, c1, "--sandbox workspace-write") != null);
+    try testing.expect(std.mem.indexOf(u8, c1, "approval_policy=never") != null);
+
+    try testing.expect(std.mem.indexOf(u8, c2, "--sandbox workspace-write") != null);
+    try testing.expect(std.mem.indexOf(u8, c2, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c2, " resume ") != null);
+
+    try testing.expect(std.mem.indexOf(u8, c3, "--sandbox read-only") != null);
+    try testing.expect(std.mem.indexOf(u8, c3, "--sandbox workspace-write") == null);
+    try testing.expect(std.mem.indexOf(u8, c3, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c3, " resume ") != null);
+
+    try testing.expect(std.mem.indexOf(u8, c4, "--sandbox workspace-write") != null);
+    try testing.expect(std.mem.indexOf(u8, c4, "--sandbox read-only") == null);
+    try testing.expect(std.mem.indexOf(u8, c4, "approval_policy=never") != null);
+    try testing.expect(std.mem.indexOf(u8, c4, " resume ") != null);
+
+    const sjson_path = try std.fs.path.join(gpa, &.{ sb.state_dir, "sessions", sid, "session.json" });
+    defer gpa.free(sjson_path);
+    const sjson = try readFileAlloc(io, gpa, sjson_path);
+    defer gpa.free(sjson);
+    try testing.expect(std.mem.indexOf(u8, sjson, "\"access\":\"workspace\"") != null);
+    try testing.expect(std.mem.indexOf(u8, sjson, "\"turn_count\":4") != null);
 }

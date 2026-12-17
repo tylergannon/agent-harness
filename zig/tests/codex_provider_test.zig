@@ -250,11 +250,12 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "-",
     }, fresh_ro);
 
-    // Plain resume (access == null): omits --sandbox, -c approval_policy=never, and opening harness_args!
-    const resume_plain = try codex.buildTurnArgv(a, .{
+    // Plain resume preserving recorded access (.workspace): emits --sandbox workspace-write and
+    // -c approval_policy=never, while still omitting opening harness_args!
+    const resume_plain_ws = try codex.buildTurnArgv(a, .{
         .workdir = "/work",
         .model = "gpt-6.2-sol",
-        .access = null,
+        .access = .workspace,
         .effort = .low,
         .harness_args = &.{"--ignored-on-resume"},
         .native_id = sample_uuid,
@@ -265,16 +266,49 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "--skip-git-repo-check",
         "-C",
         "/work",
+        "--sandbox",
+        "workspace-write",
         "--json",
         "--model",
         "gpt-6.2-sol",
+        "-c",
+        "approval_policy=never",
         "-c",
         "model_reasoning_effort=\"low\"",
         "resume",
         "--",
         sample_uuid_str,
         "-",
-    }, resume_plain);
+    }, resume_plain_ws);
+
+    // Plain resume preserving recorded access (.full): emits --sandbox danger-full-access and
+    // -c approval_policy=never, still omitting opening harness_args.
+    const resume_plain_full = try codex.buildTurnArgv(a, .{
+        .workdir = "/work",
+        .model = "gpt-6.2-sol",
+        .access = .full,
+        .effort = null,
+        .harness_args = &.{"--ignored-on-resume"},
+        .native_id = sample_uuid,
+    });
+    try expectStringSliceEq(&.{
+        "codex",
+        "exec",
+        "--skip-git-repo-check",
+        "-C",
+        "/work",
+        "--sandbox",
+        "danger-full-access",
+        "--json",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "approval_policy=never",
+        "resume",
+        "--",
+        sample_uuid_str,
+        "-",
+    }, resume_plain_full);
 
     // Resume with explicit --access override: includes --sandbox and -c approval_policy=never, still omits harness_args.
     const resume_override = try codex.buildTurnArgv(a, .{
@@ -847,13 +881,13 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, plain vs acces
     const nid = r1.native_id.?;
     const cached_rel = r1.rollout_relpath.?;
 
-    // Turn 2: plain resume (access == null, uses cached rollout_relpath).
+    // Turn 2: plain resume preserving recorded .full access (uses cached rollout_relpath, omits harness_args).
     var r2 = try codex.runTurn(gpa, io, .{
         .program = build_options.fake_codex_bin,
         .workdir = sb.workdir,
         .codex_home = sb.codex_home,
         .model = "gpt-6.2-sol",
-        .access = null,
+        .access = .full,
         .effort = .medium,
         .harness_args = &.{"--should-be-omitted"},
         .native_id = nid,
@@ -924,9 +958,13 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, plain vs acces
         "--skip-git-repo-check",
         "-C",
         sb.workdir,
+        "--sandbox",
+        "danger-full-access",
         "--json",
         "--model",
         "gpt-6.2-sol",
+        "-c",
+        "approval_policy=never",
         "-c",
         "model_reasoning_effort=\"medium\"",
         "resume",
@@ -1094,6 +1132,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .workdir = sb.workdir,
             .codex_home = sb.codex_home,
             .model = "gpt-6.2-sol",
+            .access = .full,
             .native_id = r1.native_id,
             .rollout_relpath = r1.rollout_relpath,
             .prompt = "turn 2",
@@ -1260,6 +1299,7 @@ test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing r
             .workdir = sb.workdir,
             .codex_home = sb.codex_home,
             .model = "gpt-6.2-sol",
+            .access = .full,
             .native_id = sample_uuid,
             .prompt = "resume missing",
         });
@@ -1350,6 +1390,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
             .workdir = sb.workdir,
             .codex_home = sb.codex_home,
             .model = "gpt-6.2-sol",
+            .access = .full,
             .native_id = r.native_id,
             .rollout_relpath = r.rollout_relpath,
             .prompt = "retry valid json",
@@ -1640,6 +1681,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, ob
             .workdir = sb.workdir,
             .codex_home = sb.codex_home,
             .model = "gpt-6.2-sol",
+            .access = .full,
             .native_id = r1.native_id,
             .rollout_relpath = r1.rollout_relpath,
             .prompt = "turn 2 wrong id",

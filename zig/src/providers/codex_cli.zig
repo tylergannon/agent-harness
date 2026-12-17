@@ -196,9 +196,10 @@ pub const TurnArgvSpec = struct {
     program: []const u8 = "codex",
     workdir: []const u8,
     model: []const u8,
-    /// Access policy for this invocation. Always set on fresh turns;
-    /// omitted (`null`) on plain `--resume` unless an explicit `--access` override is supplied.
-    access: ?Access = null,
+    /// Access policy for this invocation. Always required on both fresh and resume turns:
+    /// `codex exec ... resume` (codex-cli 0.177.3) does not inherit `sandbox_policy` from the
+    /// rollout and silently resets to `read-only` when `--sandbox` is omitted.
+    access: Access,
     effort: ?Effort = null,
     schema_path: ?[]const u8 = null,
     /// Validated extra args; emitted ONLY on opening turns (`native_id == null`).
@@ -208,9 +209,9 @@ pub const TurnArgvSpec = struct {
 };
 
 /// Build the exact Codex CLI argument vector for a turn into `arena`.
-/// Verified against `SPRINT-0019.md` §3.6 and `codex_exec.rs:170-212`:
-///   Fresh:  `codex exec --skip-git-repo-check -C <workdir> [--sandbox <mode>] --json --model <model> [-c approval_policy=never] [-c model_reasoning_effort="<effort>"] [--output-schema <path>] <harness_args...> -- -`
-///   Resume: `codex exec --skip-git-repo-check -C <workdir> [--sandbox <mode>] --json --model <model> [-c approval_policy=never] [-c model_reasoning_effort="<effort>"] [--output-schema <path>] resume -- <thread_id> -`
+/// Verified against `SPRINT-0019.md` §3.6 (and empirical `codex-cli 0.177.3` resume behavior):
+///   Fresh:  `codex exec --skip-git-repo-check -C <workdir> --sandbox <mode> --json --model <model> -c approval_policy=never [-c model_reasoning_effort="<effort>"] [--output-schema <path>] <harness_args...> -- -`
+///   Resume: `codex exec --skip-git-repo-check -C <workdir> --sandbox <mode> --json --model <model> -c approval_policy=never [-c model_reasoning_effort="<effort>"] [--output-schema <path>] resume -- <thread_id> -`
 pub fn buildTurnArgv(arena: std.mem.Allocator, spec: TurnArgvSpec) std.mem.Allocator.Error![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(arena);
@@ -221,27 +222,14 @@ pub fn buildTurnArgv(arena: std.mem.Allocator, spec: TurnArgvSpec) std.mem.Alloc
         "--skip-git-repo-check",
         "-C",
         try arena.dupe(u8, spec.workdir),
-    });
-
-    if (spec.access) |acc| {
-        try list.appendSlice(arena, &.{
-            "--sandbox",
-            sandboxMode(acc),
-        });
-    }
-
-    try list.appendSlice(arena, &.{
+        "--sandbox",
+        sandboxMode(spec.access),
         "--json",
         "--model",
         try arena.dupe(u8, spec.model),
+        "-c",
+        "approval_policy=never",
     });
-
-    if (spec.access != null) {
-        try list.appendSlice(arena, &.{
-            "-c",
-            "approval_policy=never",
-        });
-    }
 
     if (spec.effort) |eff| {
         const eff_cfg = try std.fmt.allocPrint(arena, "model_reasoning_effort=\"{s}\"", .{effortName(eff)});
@@ -965,9 +953,10 @@ pub const TurnRequest = struct {
     workdir: []const u8,
     codex_home: []const u8,
     model: []const u8,
-    /// Access policy for this invocation. Always set on fresh turns;
-    /// omit (`null`) on plain `--resume` unless an explicit `--access` override is supplied.
-    access: ?Access = null,
+    /// Access policy for this invocation. Always required on both fresh and resume turns
+    /// (on plain `--resume`, callers pass the session's recorded access so `codex exec ... resume`
+    /// does not silently reset `sandbox_policy` to `read-only`).
+    access: Access,
     effort: ?Effort = null,
     /// Validated extra harness args (applied on opening turn only).
     harness_args: []const []const u8 = &.{},

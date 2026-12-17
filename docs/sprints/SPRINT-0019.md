@@ -20,7 +20,7 @@ Chapter: [CHAPTER-0002 · The headless Zig harness](../chapters/CHAPTER-0002-hea
 2. **Configuration & catalog (`zig/src/catalog.zig`, `zig/src/config.zig`)**: Decode real `~/.agent/config.json` via `Codec(T)` (including Pi `compaction` and router fields), resolve the 16-family offline catalog (`crates/agent-harness/catalog/go-catalog.json`), support atomic `--create-config`, `--explain`, `--timeout`, and pre-launch validation for all five providers.
 3. **Private session store (`zig/src/store.zig`)**: One private directory `<state_root>/sessions/<id>/` (`0700`) with exclusive `owner.lock` (`O_CLOEXEC`), atomic `session.json` (`Lifecycle` + `TurnState`), positional `events.jsonl` with torn-tail recovery, `statx`/`O_NOFOLLOW` confinement, stale atomic-temp cleanup, and non-destructive retryable close.
 4. **In-process POSIX supervision (`zig/src/transport/proc.zig`)**: Direct Linux `fork` + `setpgid(0, 0)` + `prctl(PR_SET_PDEATHSIG, SIGTERM)` + `getppid()` race check + collision-safe `dup2` + `execve` + `err_pipe` (no second binary), single event-driven `poll()` loop multiplexing `err_pipe`, pipes, 1-byte wake pipe, and `pidfd` + `waitid(WNOWAIT)` (zero 20 ms polling), bounded post-exit drain, and PID-reuse-safe unconditional abort group `SIGKILL` before reap.
-5. **Public `Session` API & Codex CLI route (`zig/src/session.zig`, `zig/src/providers/codex_cli.zig`)**: Single mutable `Session` owner (`start`, `resumeSession`, `runTurn`, `closeSession`, `supportsSteering`/`steer`), pure `Fold` state machine over bounded `std.json.Value` parsing, borrowed synchronous `Event` with `dupe()`, full Codex CLI flags (`approval_policy=never` on all 3 access modes; omitted on plain resume), `--output-schema`, recursive + cached rollout verification, `codex archive`, and conservative post-exec uncertainty.
+5. **Public `Session` API & Codex CLI route (`zig/src/session.zig`, `zig/src/providers/codex_cli.zig`)**: Single mutable `Session` owner (`start`, `resumeSession`, `runTurn`, `closeSession`, `supportsSteering`/`steer`), pure `Fold` state machine over bounded `std.json.Value` parsing, borrowed synchronous `Event` with `dupe()`, full Codex CLI flags (`--sandbox <mode>` + `-c approval_policy=never` on all 3 access modes for both fresh turns and resume turns), `--output-schema`, recursive + cached rollout verification, `codex archive`, and conservative post-exec uncertainty.
 6. **Single-process CLI (`zig/src/cli/`)**: `pub fn main(init: std.process.Init) u8` (no `_turn` re-exec), CLI-only signal bridge (all-3 `sa_mask` + all-3 `SIG_DFL` restore), explicit exit-code precedence, opt-in pipe-only `--cancel-on-stdin-eof`, clean stdout/stderr separation, POSIX-quoted continuation/close commands, and verified OSC 7501 status seam.
 
 ### Deliberate Deferrals (Zero Quirk Parity)
@@ -271,12 +271,13 @@ pub const Event = struct {
 
 ### 3.6 `zig/src/providers/codex_cli.zig` & `zig/src/session.zig`
 
-- **Codex CLI argv (verified against `codex_exec.rs:170-212`):**
+- **Codex CLI argv (verified against `codex_exec.rs:170-212` and live `codex-cli 0.177.3`):**
   - Base: `codex exec --skip-git-repo-check -C <workdir>`
-  - When `access != null` (always on fresh; omitted on plain resume unless `--access` override supplied):
+  - Always pass `--sandbox <mode>` and `-c approval_policy=never` on **both fresh and resume turns** (using `opts.access_override orelse pending_access_override orelse record.access` on resume, so plain `--resume` preserves the session's recorded access while `--access` overrides one-shot without mutating `session.json`):
     - `full` → `--sandbox danger-full-access` + `-c approval_policy=never`
     - `workspace` → `--sandbox workspace-write` + `-c approval_policy=never`
     - `read-only` → `--sandbox read-only` + `-c approval_policy=never`
+    - *Empirical note (`codex-cli 0.177.3`):* Live red-teaming proved `codex exec ... resume` does **not** inherit `sandbox_policy` from the rollout JSONL — omitting `--sandbox` and `-c approval_policy=never` causes Codex CLI to silently reset the resumed turn's `sandbox_policy` to `read-only`, breaking plain `--resume` for both `--access workspace` and default `--access full` sessions. Explicitly re-sending the session's recorded `--sandbox` + `-c approval_policy=never` preserves the recorded sandbox across plain resume turns.
   - Always: `--json --model <native_model_id>`
   - Effort (when non-null, validated `Effort` enum): `-c model_reasoning_effort="<effort>"`
   - Schema (when non-null): `--output-schema <session_dir/schema.json>` (0600 temp file unlinked on every exit path)
@@ -384,6 +385,7 @@ pub const Event = struct {
 | **`retained-output` / `retained-input` & `poll()` spin** | Drop `pidfd` and `stdin_eof_fd` from poll set immediately on first fire and drain wake byte; bound post-exit pipe drain to 5 s without killing surviving background work on normal exit. |
 | **TERM-ignoring grandchild & PID reuse on abort** | `waitid(WNOWAIT)` keeps leader PID/PGID reserved through `SIGTERM` + grace; abort path sends unconditional `kill(-pgid, SIGKILL)` even if leader already exited, then single consuming `wait4` reap. |
 | **Nested Codex rollouts & deleted `workdir` at close** | Recursive `<codex_home>/sessions/` walk + cached `rollout_relpath` in `session.json`; `codex archive` falls back to `codex_home` cwd; `native_id == null` closes cleanly with `release_confirmed = true`. |
+| **`codex-cli 0.177.3` plain-resume sandbox reset** | `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently resets to `read-only` if `--sandbox` is omitted; `codex-exec` always re-sends recorded `--sandbox` + `-c approval_policy=never` on plain resume (with `--access` still overriding one-shot without mutating `session.json`). |
 | **Mixed signals & `--effort` / `--harness-args` injection** | `sa_mask` masks all 3 signals during handler before restoring `SIG_DFL` on all 3; `--effort` validated against `Effort` enum; all session-owned Codex flags rejected in long/short/`=` forms. |
 
 ---

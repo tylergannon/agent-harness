@@ -809,10 +809,14 @@ pub const Session = struct {
         else
             null;
 
-        const effective_access: ?Access = if (is_opening)
+        // `codex exec ... resume` (verified on codex-cli 0.177.3) does NOT inherit `sandbox_policy`
+        // from the rollout and silently resets to `read-only` if `--sandbox` is omitted. Always pass
+        // the session's recorded access on plain `--resume`, while honoring any one-shot `--access`
+        // override without mutating `session.json`.
+        const effective_access: Access = if (is_opening)
             self.handle.record.access
         else
-            (opts.access_override orelse self.pending_access_override);
+            (opts.access_override orelse self.pending_access_override orelse self.handle.record.access);
         const effective_harness_args: []const []const u8 = if (is_opening)
             self.harness_args
         else

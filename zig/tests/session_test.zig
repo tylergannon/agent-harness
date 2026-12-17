@@ -467,9 +467,9 @@ test "session: full lifecycle start, borrowed events + dupe retention, resume pl
 
     // Inspect trace.jsonl argv across all 4 turns:
     // - Call 0 (fresh): has `--sandbox danger-full-access`, `approval_policy=never`, `--enable`, `web_search`
-    // - Call 1 (plain resume): NO `--sandbox`, NO `approval_policy=never`, NO `--enable`, HAS `resume`
-    // - Call 2 (override resume): HAS `--sandbox`, `read-only`, `approval_policy=never`, HAS `resume`
-    // - Call 3 (cleared one-shot): NO `--sandbox`, NO `approval_policy=never`, HAS `resume`
+    // - Call 1 (plain resume): preserves recorded `--sandbox danger-full-access` + `approval_policy=never`, NO `--enable`, HAS `resume`
+    // - Call 2 (override resume): HAS `--sandbox read-only`, `approval_policy=never`, NO `--enable`, HAS `resume`
+    // - Call 3 (cleared one-shot): returns to recorded `--sandbox danger-full-access` + `approval_policy=never`, NO `read-only`, HAS `resume`
     {
         const trace = try sb.readCodexFile(io, gpa, "trace.jsonl");
         defer gpa.free(trace);
@@ -486,20 +486,26 @@ test "session: full lifecycle start, borrowed events + dupe retention, resume pl
         try testing.expect(!argvContains(argv0, "resume"));
 
         const argv1 = try parseTraceLineArgv(a, trace, 1);
-        try testing.expect(!argvContains(argv1, "--sandbox"));
-        try testing.expect(!argvContains(argv1, "approval_policy=never"));
+        try testing.expect(argvContains(argv1, "--sandbox"));
+        try testing.expect(argvContains(argv1, "danger-full-access"));
+        try testing.expect(argvContains(argv1, "approval_policy=never"));
         try testing.expect(!argvContains(argv1, "--enable"));
         try testing.expect(argvContains(argv1, "resume"));
 
         const argv2 = try parseTraceLineArgv(a, trace, 2);
         try testing.expect(argvContains(argv2, "--sandbox"));
         try testing.expect(argvContains(argv2, "read-only"));
+        try testing.expect(!argvContains(argv2, "danger-full-access"));
         try testing.expect(argvContains(argv2, "approval_policy=never"));
+        try testing.expect(!argvContains(argv2, "--enable"));
         try testing.expect(argvContains(argv2, "resume"));
 
         const argv3 = try parseTraceLineArgv(a, trace, 3);
-        try testing.expect(!argvContains(argv3, "--sandbox"));
-        try testing.expect(!argvContains(argv3, "approval_policy=never"));
+        try testing.expect(argvContains(argv3, "--sandbox"));
+        try testing.expect(argvContains(argv3, "danger-full-access"));
+        try testing.expect(!argvContains(argv3, "read-only"));
+        try testing.expect(argvContains(argv3, "approval_policy=never"));
+        try testing.expect(!argvContains(argv3, "--enable"));
         try testing.expect(argvContains(argv3, "resume"));
     }
 
@@ -2199,5 +2205,127 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
                 .workdir = sb.workdir,
             }));
         }
+    }
+}
+
+test "session: plain --resume preserves workspace access and one-shot --access override never mutates session.json" {
+    if (!proc.is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .workspace, null, null);
+    defer sel.deinit();
+
+    var session_id: types.SessionId = undefined;
+    var session_dir_path: []u8 = undefined;
+    defer gpa.free(session_dir_path);
+
+    // Turn 1: fresh workspace session.
+    {
+        var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+        defer sess.deinit(io);
+        session_id = sess.sessionId();
+        session_dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn 1 workspace" });
+        defer rep.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+    }
+
+    // Turn 2: plain resume -> must preserve workspace-write + approval_policy=never.
+    {
+        var sess = try s.resumeSession(io, gpa, &session_id, .{});
+        defer sess.deinit(io);
+
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 plain resume" });
+        defer rep.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+    }
+
+    // Turn 3: resume with one-shot `--access read-only` override.
+    {
+        var sess = try s.resumeSession(io, gpa, &session_id, .{
+            .access_override = .@"read-only",
+        });
+        defer sess.deinit(io);
+
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn 3 read-only override" });
+        defer rep.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+    }
+
+    // Turn 4 & 5: reopen via plain resume -> turn 4 restores workspace-write,
+    // turn 5 applies TurnOptions.access_override = .full one-shot without mutating disk.
+    {
+        var sess = try s.resumeSession(io, gpa, &session_id, .{});
+        defer sess.deinit(io);
+
+        var rep4 = try sess.runTurn(io, gpa, .{ .prompt = "turn 4 plain resume restored" });
+        defer rep4.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep4.outcome.kind());
+
+        var rep5 = try sess.runTurn(io, gpa, .{
+            .prompt = "turn 5 full override",
+            .access_override = .full,
+        });
+        defer rep5.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep5.outcome.kind());
+    }
+
+    // Recorded access in session.json must remain `.workspace`.
+    {
+        var disk = try readDiskRecord(io, gpa, session_dir_path);
+        defer disk.arena.deinit();
+        try testing.expectEqual(@as(u64, 5), disk.record.turn_count);
+        try testing.expectEqual(types.Access.workspace, disk.record.access);
+    }
+
+    // Verify exact sandbox flags across all 5 turns.
+    {
+        const trace = try sb.readCodexFile(io, gpa, "trace.jsonl");
+        defer gpa.free(trace);
+
+        var ta = std.heap.ArenaAllocator.init(gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+
+        const argv0 = try parseTraceLineArgv(a, trace, 0);
+        try testing.expect(argvContains(argv0, "--sandbox"));
+        try testing.expect(argvContains(argv0, "workspace-write"));
+        try testing.expect(argvContains(argv0, "approval_policy=never"));
+        try testing.expect(!argvContains(argv0, "resume"));
+
+        const argv1 = try parseTraceLineArgv(a, trace, 1);
+        try testing.expect(argvContains(argv1, "--sandbox"));
+        try testing.expect(argvContains(argv1, "workspace-write"));
+        try testing.expect(argvContains(argv1, "approval_policy=never"));
+        try testing.expect(argvContains(argv1, "resume"));
+
+        const argv2 = try parseTraceLineArgv(a, trace, 2);
+        try testing.expect(argvContains(argv2, "--sandbox"));
+        try testing.expect(argvContains(argv2, "read-only"));
+        try testing.expect(!argvContains(argv2, "workspace-write"));
+        try testing.expect(argvContains(argv2, "approval_policy=never"));
+        try testing.expect(argvContains(argv2, "resume"));
+
+        const argv3 = try parseTraceLineArgv(a, trace, 3);
+        try testing.expect(argvContains(argv3, "--sandbox"));
+        try testing.expect(argvContains(argv3, "workspace-write"));
+        try testing.expect(!argvContains(argv3, "read-only"));
+        try testing.expect(argvContains(argv3, "approval_policy=never"));
+        try testing.expect(argvContains(argv3, "resume"));
+
+        const argv4 = try parseTraceLineArgv(a, trace, 4);
+        try testing.expect(argvContains(argv4, "--sandbox"));
+        try testing.expect(argvContains(argv4, "danger-full-access"));
+        try testing.expect(!argvContains(argv4, "workspace-write"));
+        try testing.expect(argvContains(argv4, "approval_policy=never"));
+        try testing.expect(argvContains(argv4, "resume"));
     }
 }
