@@ -847,7 +847,7 @@ test "fake-codex: hang, hang-ignore-term grandchild, retained-output, retained-i
         try testing.expectEqual(std.process.Child.Term{ .exited = 143 }, term);
 
         // Grandchild must still be alive (kill 0 succeeds) until SIGKILL.
-        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(gc_pid, @enumFromInt(0))));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(gc_pid, @fromBackingInt(@intCast(0)))));
         _ = linux.kill(gc_pid, .KILL);
     }
 

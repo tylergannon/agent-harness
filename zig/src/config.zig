@@ -1616,6 +1616,15 @@ pub fn checkHarnessArgs(
     var expect_codex_config_val = false;
 
     for (args) |arg| {
+        if (arg.len == 0) {
+            setErrFmt(err_alloc, err_msg, "native harness arguments must not contain empty tokens", .{});
+            return error.ForbiddenHarnessArg;
+        }
+        if (std.mem.indexOfScalar(u8, arg, 0) != null) {
+            setErrFmt(err_alloc, err_msg, "native harness arguments must not contain NUL bytes", .{});
+            return error.ForbiddenHarnessArg;
+        }
+
         if (transport == .@"codex-exec") {
             const config_val: ?[]const u8 = if (expect_codex_config_val)
                 arg

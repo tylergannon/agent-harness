@@ -135,7 +135,7 @@ fn runExplain(
     defer selection.deinit();
 
     var out_buf: [4096]u8 = undefined;
-    var out_w = std.Io.File.stdout().writer(io, &out_buf);
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     selection.writeExplanationJson(&out_w.interface) catch {
         writeErr(io, "agent: failed to encode --explain JSON\n");
         return 1;
@@ -209,6 +209,12 @@ fn runClose(
 
     if (report.warning) |w| {
         writeErrFmt(io, "agent: warning: {s}\n", .{w});
+    }
+    if (report.stop_reason == .timed_out) {
+        if (!report.release_confirmed) {
+            writeErrFmt(io, "agent: native release unconfirmed for session {s}; retry --close to confirm release\n", .{c.session_id});
+        }
+        return 124;
     }
     if (!report.release_confirmed) {
         writeErrFmt(io, "agent: native release unconfirmed for session {s}; retry --close to confirm release\n", .{c.session_id});
@@ -479,12 +485,12 @@ fn executeTurn(
 
     switch (report.outcome) {
         .completed => |c| {
-            if (signal_exit == null and meta.stop_reason != .timeout) {
-                writeStdoutAnswer(io, c.output) catch {
-                    writeErr(io, "agent: failed to write answer to stdout\n");
-                    exit_code = 1;
-                };
-            }
+            // Once the turn durably settled `.completed`, always emit the stdout answer
+            // even if a signal arrived afterward; keep signal precedence for the exit code only.
+            writeStdoutAnswer(io, c.output) catch {
+                writeErr(io, "agent: failed to write answer to stdout\n");
+                if (signal_exit == null) exit_code = 1;
+            };
             if (report.resumable) {
                 writeContinuationCommand(io, sid_slice, state_root);
             }
@@ -505,7 +511,7 @@ fn executeTurn(
             writeErrFmt(io, "agent: {s}\n", .{f.reason});
             if (report.resumable) {
                 writeContinuationCommand(io, sid_slice, state_root);
-            } else {
+            } else if (session.record().lifecycle != .closed) {
                 writeCloseCommand(io, sid_slice, state_root);
             }
         },
@@ -646,14 +652,14 @@ fn resolveStateRoot(
 
 fn writeStdoutAll(io: std.Io, bytes: []const u8) !void {
     var buf: [4096]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.writeAll(bytes);
     try w.interface.flush();
 }
 
 fn writeStdoutLine(io: std.Io, line: []const u8) !void {
     var buf: [1024]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.writeAll(line);
     try w.interface.writeByte('\n');
     try w.interface.flush();
@@ -661,7 +667,7 @@ fn writeStdoutLine(io: std.Io, line: []const u8) !void {
 
 fn writeStdoutAnswer(io: std.Io, output: []const u8) !void {
     var buf: [4096]u8 = undefined;
-    var w = std.Io.File.stdout().writer(io, &buf);
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
     try w.interface.writeAll(output);
     if (output.len == 0 or output[output.len - 1] != '\n') {
         try w.interface.writeByte('\n');
@@ -675,14 +681,14 @@ fn writeErr(io: std.Io, msg: []const u8) void {
 
 fn writeErrFmt(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
+    var w = std.Io.File.stderr().writerStreaming(io, &buf);
     w.interface.print(fmt, args) catch {};
     w.interface.flush() catch {};
 }
 
 fn writeSessionHeader(io: std.Io, session: *const agent.Session, selection: ?*const agent.Selection) void {
     var buf: [2048]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
+    var w = std.Io.File.stderr().writerStreaming(io, &buf);
     w.interface.print("Session: {s}\nState: {s}\n", .{
         session.idSlice(),
         session.sessionDirPath(),
@@ -715,7 +721,7 @@ fn writeContinuationCommand(io: std.Io, session_id: []const u8, state_root: *con
         "agent";
 
     var buf: [2048]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
+    var w = std.Io.File.stderr().writerStreaming(io, &buf);
     w.interface.writeAll("To continue this session, run: ") catch return;
     writePosixQuoted(&w.interface, exe_path) catch return;
     w.interface.print(" --resume {s}", .{session_id}) catch return;
@@ -735,7 +741,7 @@ fn writeCloseCommand(io: std.Io, session_id: []const u8, state_root: *const Reso
         "agent";
 
     var buf: [2048]u8 = undefined;
-    var w = std.Io.File.stderr().writer(io, &buf);
+    var w = std.Io.File.stderr().writerStreaming(io, &buf);
     w.interface.writeAll("To close this session, run: ") catch return;
     writePosixQuoted(&w.interface, exe_path) catch return;
     w.interface.print(" --close {s}", .{session_id}) catch return;

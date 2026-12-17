@@ -36,6 +36,7 @@ pub const RequestId = [36]u8;
 pub const SESSION_RECORD_VERSION: u32 = 1;
 pub const MAX_SESSION_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_EVENT_LINE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CHECKPOINT_REASON_BYTES: usize = 4 * 1024;
 pub const DIR_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o700);
 pub const FILE_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o600);
 
@@ -48,6 +49,7 @@ pub const CRASHED_OWNER_REASON: []const u8 = "crashed_owner";
 pub const EVENTS_SYNC_FAILED_REASON: []const u8 = "events_sync_failed";
 pub const CHECKPOINT_WRITE_FAILED_REASON: []const u8 = "checkpoint_write_failed";
 pub const CHECKPOINT_DIR_SYNC_FAILED_REASON: []const u8 = "checkpoint_dir_sync_failed";
+pub const CHECKPOINT_ENCODE_FAILED_REASON: []const u8 = "checkpoint_encode_failed";
 
 pub const ActiveTurn = struct {
     turn: u64,
@@ -735,6 +737,10 @@ pub const SettleTurnParams = struct {
     usage: ?types.Usage = null,
     native_id: ?[]const u8 = null,
     rollout_relpath: ?[]const u8 = null,
+    /// Optional lifecycle transition during settlement (e.g., `.closed` on fresh pre-exec spawn failure).
+    target_lifecycle: ?Lifecycle = null,
+    /// Optional `release_confirmed` flag update paired with `target_lifecycle`.
+    release_confirmed: ?bool = null,
 };
 
 pub const SettleResult = union(enum) {
@@ -1313,8 +1319,14 @@ pub const SessionHandle = struct {
         defer if (next_arena_owned) next_arena.deinit();
 
         const merged_usage = try mergeUsage(next_arena.allocator(), self.record.usage, params.usage);
+        const bounded_reason: ?[]const u8 = if (params.reason) |r|
+            try sanitizeBoundUtf8(next_arena.allocator(), r, MAX_CHECKPOINT_REASON_BYTES)
+        else
+            null;
 
         var candidate_src = self.record;
+        if (params.target_lifecycle) |lc| candidate_src.lifecycle = lc;
+        if (params.release_confirmed) |rc| candidate_src.release_confirmed = rc;
         candidate_src.state = params.target_state;
         candidate_src.active_turn = null;
         candidate_src.updated_at = &now_buf;
@@ -1326,13 +1338,19 @@ pub const SessionHandle = struct {
             .request_id = active.request_id,
             .kind = params.outcome_kind,
             .accepted = params.accepted or active.accepted,
-            .reason = params.reason,
+            .reason = bounded_reason,
             .finished_at = &now_buf,
             .usage = params.usage,
         };
 
         const cloned_record = try cloneRecord(next_arena.allocator(), candidate_src);
-        const encoded = try encodeSessionRecord(self.gpa, cloned_record);
+        const encoded = encodeSessionRecord(self.gpa, cloned_record) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                // Non-OOM encode failure must never leave `session.json` stuck in `.running`.
+                return self.settleEncodeFallbackUncertain(io, active, &now_buf, params);
+            },
+        };
         defer self.gpa.free(encoded);
 
         var published = false;
@@ -1415,6 +1433,66 @@ pub const SessionHandle = struct {
         }
     }
 
+    fn settleEncodeFallbackUncertain(
+        self: *SessionHandle,
+        io: std.Io,
+        active: ActiveTurn,
+        now_buf: *const [20]u8,
+        params: SettleTurnParams,
+    ) StoreError!SettleResult {
+        var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
+        var fb_arena_owned = true;
+        defer if (fb_arena_owned) fb_arena.deinit();
+
+        var fb_src = self.record;
+        fb_src.state = .uncertain;
+        fb_src.active_turn = null;
+        fb_src.updated_at = now_buf;
+        if (params.native_id) |nid| fb_src.native_id = nid;
+        if (params.rollout_relpath) |rp| fb_src.rollout_relpath = rp;
+        fb_src.last_outcome = .{
+            .turn = active.turn,
+            .request_id = active.request_id,
+            .kind = .uncertain,
+            .accepted = params.accepted or active.accepted,
+            .reason = CHECKPOINT_ENCODE_FAILED_REASON,
+            .finished_at = now_buf,
+            .usage = null,
+        };
+
+        const fb_record = try cloneRecord(fb_arena.allocator(), fb_src);
+        const fb_encoded = encodeSessionRecord(self.gpa, fb_record) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.record.state = .uncertain;
+                self.record.active_turn = null;
+                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
+            },
+        };
+        defer self.gpa.free(fb_encoded);
+
+        var fb_published = false;
+        if (writeFileAtomicTracked(
+            io,
+            self.session_dir,
+            SESSION_JSON_NAME,
+            fb_encoded,
+            .{ .permissions = FILE_PERMISSIONS, .replace = true },
+            &fb_published,
+            self.faults,
+        )) {
+            self.record_arena.deinit();
+            self.record_arena = fb_arena;
+            fb_arena_owned = false;
+            self.record = fb_record;
+            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
+        } else |_| {
+            self.record.state = .uncertain;
+            self.record.active_turn = null;
+            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
+        }
+    }
+
     /// Transitions lifecycle to `.closing` durably on disk BEFORE running provider release.
     /// Idempotent when already `.closing` (retryable after interrupted close).
     /// Never deletes the session directory or unlinks `owner.lock`.
@@ -1442,11 +1520,20 @@ pub const SessionHandle = struct {
         const prev_cancel = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev_cancel);
 
+        // Sanitize & duplicate `warning` before replacing `self.record_arena` so a caller
+        // warning borrowing from `self.record` (e.g., `native_id`) or containing invalid/oversized
+        // UTF-8 is always safe.
+        var owned_warning: ?[]u8 = null;
+        defer if (owned_warning) |w| self.gpa.free(w);
+        if (warning) |w| {
+            owned_warning = try sanitizeBoundUtf8(self.gpa, w, MAX_CHECKPOINT_REASON_BYTES);
+        }
+
         const now_buf = nowRfc3339(io);
         var next_record = self.record;
         next_record.lifecycle = .closed;
         next_record.release_confirmed = release_confirmed;
-        next_record.close_warning = warning;
+        next_record.close_warning = owned_warning;
         next_record.updated_at = &now_buf;
         try self.persistRecordStrict(io, next_record);
     }
@@ -1492,12 +1579,14 @@ pub const SessionHandle = struct {
             .warning = null,
         };
 
-        try self.finishClose(io, outcome.release_confirmed, outcome.warning);
-
+        // Duplicate any callback warning BEFORE `finishClose()` destroys `self.record_arena`,
+        // because the callback may return a slice borrowing `native_id` from the old record arena.
         const duped_warning: ?[]const u8 = if (outcome.warning) |w|
-            try report_arena.allocator().dupe(u8, w)
+            try sanitizeBoundUtf8(report_arena.allocator(), w, MAX_CHECKPOINT_REASON_BYTES)
         else
             null;
+
+        try self.finishClose(io, outcome.release_confirmed, duped_warning);
 
         return .{
             .arena = report_arena,
@@ -1692,7 +1781,60 @@ fn encodeSessionRecord(gpa: std.mem.Allocator, record: SessionRecord) StoreError
         else => return error.CorruptSession,
     };
     out.writer.writeByte('\n') catch return error.OutOfMemory;
+    if (out.written().len > MAX_SESSION_JSON_BYTES) return error.CorruptSession;
     return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+/// Lossy-UTF-8-sanitizes `bytes` and bounds the result to at most `max_bytes`
+/// on a valid UTF-8 codepoint boundary.
+pub fn sanitizeBoundUtf8(
+    alloc: std.mem.Allocator,
+    bytes: []const u8,
+    max_bytes: usize,
+) error{OutOfMemory}![]u8 {
+    if (max_bytes == 0) return try alloc.alloc(u8, 0);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    const ellipsis = "...";
+    var truncated = false;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        var piece: []const u8 = undefined;
+        if (b < 0x80) {
+            piece = bytes[i .. i + 1];
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (seq_len > 0 and i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
+                piece = bytes[i .. i + seq_len];
+                i += seq_len;
+            } else {
+                piece = "\u{FFFD}";
+                i += 1;
+            }
+        }
+        if (out.items.len + piece.len > max_bytes) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(alloc, piece);
+    }
+
+    if (truncated and max_bytes >= ellipsis.len) {
+        while (out.items.len + ellipsis.len > max_bytes) {
+            var cut = out.items.len - 1;
+            while (cut > 0 and (out.items[cut] & 0xC0) == 0x80) {
+                cut -= 1;
+            }
+            out.items.len = cut;
+        }
+        try out.appendSlice(alloc, ellipsis);
+    }
+
+    return try out.toOwnedSlice(alloc);
 }
 
 fn mapAtomicToStore(err: AtomicWriteError) StoreError {

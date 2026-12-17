@@ -39,6 +39,7 @@ pub const fd_t = if (is_linux) std.os.linux.fd_t else i32;
 pub const DEFAULT_PATH: []const u8 = "/usr/local/bin:/usr/bin:/bin";
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+pub const MAX_BYTES_PER_FD_PER_POLL: usize = 64 * 1024;
 pub const LINE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 pub const LINE_BUF_TARGET_CAPACITY: usize = 64 * 1024;
 pub const DEFAULT_INTERRUPT_GRACE_MS: u64 = 5_000;
@@ -213,6 +214,13 @@ pub const WakePipe = struct {
 
 pub const CancelPipe = WakePipe;
 
+/// Optional fault-injection hooks for deterministic post-fork transport failure tests.
+/// Leave `null` in production.
+pub const FaultHooks = struct {
+    fail_after_fork: bool = false,
+    fail_poll_after_exec: bool = false,
+};
+
 pub const RunOptions = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
@@ -255,6 +263,13 @@ pub const RunOptions = struct {
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     /// Optional output slot populated when `run()` returns `error.SpawnFailed`.
     spawn_failure: ?*SpawnFailure = null,
+    /// Optional output slot set to `true` once `fork()` succeeds in the parent and
+    /// cleared back to `false` ONLY on a confirmed pre-exec `error.SpawnFailed` reported
+    /// via `err_pipe`. Any error returned while `dispatched.* == true` is ambiguous
+    /// post-dispatch and must NEVER be classified as a definite pre-exec failure.
+    dispatched: ?*bool = null,
+    /// Optional fault-injection hooks for deterministic post-fork testing.
+    faults: ?*const FaultHooks = null,
 };
 
 pub const RunResult = struct {
@@ -419,6 +434,8 @@ fn closeAndInvalidate(fd: *fd_t) void {
 fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!RunResult {
     const linux = std.os.linux;
 
+    if (options.dispatched) |d| d.* = false;
+
     // 1. Validate inputs before allocating or creating pipes.
     if (options.argv.len == 0 or options.argv[0].len == 0) return error.InvalidArg;
     for (options.argv) |arg| {
@@ -530,6 +547,9 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
     }
 
     const child_pid: linux.pid_t = @intCast(fork_rc);
+    // Child process now exists; preserve dispatch certainty across any subsequent transport error
+    // unless `err_pipe` proves a definite pre-exec `SpawnFailed`.
+    if (options.dispatched) |d| d.* = true;
 
     // Eliminate fork/setpgid race before any signaling can occur.
     _ = linux.setpgid(child_pid, child_pid);
@@ -567,6 +587,10 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
     // Parent no longer needs pre-fork strings/envp.
     pre_fork_arena.deinit();
     pre_fork_arena = std.heap.ArenaAllocator.init(gpa);
+
+    if (options.faults) |f| {
+        if (f.fail_after_fork) return error.SystemResources;
+    }
 
     // Open pidfd for event-driven leader exit notification (O_CLOEXEC by kernel default).
     const pidfd_rc = linux.pidfd_open(child.pid, 0);
@@ -683,6 +707,12 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
 
         if (n == 0) break;
 
+        if (exec_confirmed) {
+            if (options.faults) |f| {
+                if (f.fail_poll_after_exec) return error.Unexpected;
+            }
+        }
+
         poll_iterations += 1;
         const poll_rc = linux.poll(&pfds, n, timeout_ms);
         switch (linux.errno(poll_rc)) {
@@ -727,6 +757,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
                         spawn_failure = sf;
                         break;
                     },
+                    .io_error => return error.Unexpected,
                 }
             }
         }
@@ -851,6 +882,13 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
         }
     }
 
+    // Any unterminated bytes still buffered in `line_buf` when the poll loop exits
+    // (whether via EOF, post-exit drain deadline expiry, or abort) mean stdout ended
+    // with a truncated/partial line.
+    if (options.on_stdout_line != null and line_buf.items.len > 0) {
+        has_partial_stdout_line = true;
+    }
+
     // 6. Settle child lifecycle according to exit path.
 
     // 6a. Definite pre-exec spawn failure: close pipes, reap immediately, return error.SpawnFailed.
@@ -860,6 +898,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
         child.closeAllFds();
         _ = child.reapOnce();
         if (options.spawn_failure) |out_sf| out_sf.* = sf;
+        if (options.dispatched) |d| d.* = false;
         return error.SpawnFailed;
     }
 
@@ -1468,6 +1507,7 @@ const ErrPipeState = union(enum) {
     pending,
     exec_ok,
     failed: SpawnFailure,
+    io_error,
 };
 
 fn drainErrPipe(err_fd: *fd_t, buf: *[8]u8, len: *usize) ErrPipeState {
@@ -1497,7 +1537,10 @@ fn drainErrPipe(err_fd: *fd_t, buf: *[8]u8, len: *usize) ErrPipeState {
             .AGAIN => return .pending,
             else => {
                 closeAndInvalidate(err_fd);
-                return .{ .failed = .{ .stage = .unknown, .errno_code = 0 } };
+                if (len.* > 0) {
+                    return .{ .failed = .{ .stage = .unknown, .errno_code = 0 } };
+                }
+                return .io_error;
             },
         }
     }
@@ -1529,8 +1572,11 @@ fn probeStdinEof(fd: fd_t) bool {
 
 fn pumpStdin(stdin_fd: *fd_t, data: []const u8, offset: *usize) void {
     const linux = std.os.linux;
-    while (stdin_fd.* >= 0 and offset.* < data.len) {
-        const slice = data[offset.*..];
+    var written: usize = 0;
+    while (stdin_fd.* >= 0 and offset.* < data.len and written < MAX_BYTES_PER_FD_PER_POLL) {
+        const budget = MAX_BYTES_PER_FD_PER_POLL - written;
+        const rem = data.len - offset.*;
+        const slice = data[offset.* .. offset.* + @min(rem, budget)];
         const rc = linux.write(stdin_fd.*, slice.ptr, slice.len);
         switch (linux.errno(rc)) {
             .SUCCESS => {
@@ -1539,6 +1585,7 @@ fn pumpStdin(stdin_fd: *fd_t, data: []const u8, offset: *usize) void {
                     return;
                 }
                 offset.* += rc;
+                written += rc;
                 if (offset.* >= data.len) {
                     closeAndInvalidate(stdin_fd);
                     return;
@@ -1578,8 +1625,10 @@ fn pumpStdout(
 ) StdoutPumpStatus {
     const linux = std.os.linux;
     var chunk: [16 * 1024]u8 = undefined;
-    while (stdout_fd.* >= 0) {
-        const rc = linux.read(stdout_fd.*, &chunk, chunk.len);
+    var total_read: usize = 0;
+    while (stdout_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
+        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
+        const rc = linux.read(stdout_fd.*, &chunk, to_read);
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) {
@@ -1589,6 +1638,7 @@ fn pumpStdout(
                     }
                     return .ok;
                 }
+                total_read += rc;
                 const bytes = chunk[0..rc];
                 if (callback) |cb| {
                     const status = processStdoutLines(gpa, cb, max_event_bytes, line_buf, bytes);
@@ -1659,14 +1709,17 @@ fn pumpStderr(
 ) std.mem.Allocator.Error!void {
     const linux = std.os.linux;
     var chunk: [8 * 1024]u8 = undefined;
-    while (stderr_fd.* >= 0) {
-        const rc = linux.read(stderr_fd.*, &chunk, chunk.len);
+    var total_read: usize = 0;
+    while (stderr_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
+        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
+        const rc = linux.read(stderr_fd.*, &chunk, to_read);
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) {
                     closeAndInvalidate(stderr_fd);
                     return;
                 }
+                total_read += rc;
                 try stderr_tail.append(gpa, chunk[0..rc]);
             },
             .INTR => continue,
@@ -1682,14 +1735,17 @@ fn pumpStderr(
 fn drainStderrBestEffort(stderr_fd: *fd_t, gpa: std.mem.Allocator, stderr_tail: ?*RingTail) void {
     const linux = std.os.linux;
     var chunk: [4 * 1024]u8 = undefined;
-    while (stderr_fd.* >= 0) {
-        const rc = linux.read(stderr_fd.*, &chunk, chunk.len);
+    var total_read: usize = 0;
+    while (stderr_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
+        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
+        const rc = linux.read(stderr_fd.*, &chunk, to_read);
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) {
                     closeAndInvalidate(stderr_fd);
                     return;
                 }
+                total_read += rc;
                 if (stderr_tail) |tail| {
                     tail.append(gpa, chunk[0..rc]) catch {};
                 }
@@ -1707,12 +1763,17 @@ fn drainStderrBestEffort(stderr_fd: *fd_t, gpa: std.mem.Allocator, stderr_tail: 
 fn drainDiscardFd(fd: *fd_t) void {
     const linux = std.os.linux;
     var chunk: [4 * 1024]u8 = undefined;
-    while (fd.* >= 0) {
-        const rc = linux.read(fd.*, &chunk, chunk.len);
+    var total_read: usize = 0;
+    while (fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
+        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
+        const rc = linux.read(fd.*, &chunk, to_read);
         switch (linux.errno(rc)) {
-            .SUCCESS => if (rc == 0) {
-                closeAndInvalidate(fd);
-                return;
+            .SUCCESS => {
+                if (rc == 0) {
+                    closeAndInvalidate(fd);
+                    return;
+                }
+                total_read += rc;
             },
             .INTR => continue,
             .AGAIN => return,

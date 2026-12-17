@@ -314,8 +314,9 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
     try expectStringSliceEq(&.{ "codex", "archive", sample_uuid_str }, archive_argv);
 }
 
-test "codex_cli: validateHarnessArgs rejects all session-owned flags and accepts benign flags" {
-    try codex.validateHarnessArgs(&.{ "--enable", "feat", "-c", "custom_flag=true", "--config=other=1" });
+test "codex_cli: config.checkHarnessArgs rejects all session-owned flags (including bypass forms) and accepts benign flags" {
+    const gpa = testing.allocator;
+    try agent.config.checkHarnessArgs(.@"codex-exec", &.{ "--enable", "feat", "-c", "custom_flag=true", "--config=other=1" }, false, gpa, null);
 
     const rejected = [_][]const []const u8{
         &.{"--"},
@@ -347,23 +348,17 @@ test "codex_cli: validateHarnessArgs rejects all session-owned flags and accepts
         &.{ "--config", "sandbox_mode=read-only" },
         &.{"--config=model_reasoning_effort=\"high\""},
         &.{"-capproval_policy=never"},
+        &.{"-c=sandbox_mode=read-only"},
+        &.{ "-c", "\"approval_policy\"=never" },
+        &.{ "-c", "model=gpt-5" },
+        &.{"-c"},
         &.{""},
         &.{"bad\x00arg"},
     };
     for (rejected) |args| {
         try testing.expectError(
-            if (args[0].len == 0)
-                error.EmptyArg
-            else if (std.mem.indexOfScalar(u8, args[0], 0) != null)
-                error.EmbeddedNul
-            else if (std.mem.eql(u8, args[0], "--") or std.mem.eql(u8, args[0], "resume") or
-                std.mem.eql(u8, args[0], "fork") or std.mem.eql(u8, args[0], "review"))
-                error.ReservedRoutingArg
-            else if (std.mem.startsWith(u8, args[0], "-c") or std.mem.startsWith(u8, args[0], "--config"))
-                error.ReservedConfigOverride
-            else
-                error.SessionOwnedFlag,
-            codex.validateHarnessArgs(args),
+            error.ForbiddenHarnessArg,
+            agent.config.checkHarnessArgs(.@"codex-exec", args, false, gpa, null),
         );
     }
 }
@@ -1779,5 +1774,232 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, ob
         try testing.expect(std.mem.indexOf(u8, env_dump, "PLANTED_SECRET=") == null);
         try testing.expect(std.mem.indexOf(u8, env_dump, "OPENAI_API_KEY=") == null);
         try testing.expect(std.mem.indexOf(u8, env_dump, "ANTHROPIC_API_KEY=") == null);
+    }
+}
+
+fn countOpenFds(io: std.Io) !usize {
+    var dir = try std.Io.Dir.cwd().openDir(io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |_| {
+        count += 1;
+    }
+    return count;
+}
+
+test "codex_cli: Fold rejects out-of-order item.completed before turn.started and after turn.completed" {
+    const gpa = testing.allocator;
+    const tid = "11111111-2222-4333-8444-555555555555";
+
+    // 1. item.completed BEFORE turn.started is rejected and never sets answer.
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+        _ = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ tid ++ "\"}");
+        try testing.expectError(
+            error.ProtocolViolation,
+            fold.step("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"early\"}}"),
+        );
+        try testing.expect(fold.answer == null);
+        try testing.expect(!fold.isComplete());
+    }
+
+    // 2. item.completed AFTER turn.completed is rejected and cannot overwrite retained answer.
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+        _ = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ tid ++ "\"}");
+        _ = try fold.step("{\"type\":\"turn.started\"}");
+        _ = try fold.step("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"real answer\"}}");
+        _ = try fold.step("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}");
+        try testing.expect(fold.isComplete());
+
+        try testing.expectError(
+            error.ProtocolViolation,
+            fold.step("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"spoofed\"}}"),
+        );
+        try testing.expectEqualStrings("real answer", fold.answer.?);
+        try testing.expect(!fold.isComplete());
+    }
+}
+
+test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
+    if (!proc.is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try TestSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    const nid = types.parseNativeId("22222222-3333-4444-8555-666666666666").?;
+    const rel = "sessions/2026/12/09/rollout-2026-12-09T00-00-00-22222222-3333-4444-8555-666666666666.jsonl";
+    try sb.writeCodexFile(io, gpa, rel, "{\"turn\":1}\n");
+
+    const fds_before = try countOpenFds(io);
+    for (0..25) |_| {
+        var found = (try codex.findRollout(gpa, io, sb.codex_home, nid, null, false)) orelse return error.TestUnexpectedResult;
+        defer found.deinit(gpa);
+        try testing.expect(!found.used_fast_path);
+        try testing.expectEqualStrings("2026/12/09/rollout-2026-12-09T00-00-00-22222222-3333-4444-8555-666666666666.jsonl", found.relpath);
+    }
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "codex_cli: post-fork transport errors, retained partial line, invalid UTF-8/oversized diagnostics, bypass harness args, and archive timeout" {
+    if (!proc.is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Post-fork transport errors settle `.uncertain` (`dispatched == true`), never `.failed`.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        const faults_fork: proc.FaultHooks = .{ .fail_after_fork = true };
+        var r1 = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "fail after fork",
+            .interrupt_grace_ms = 50,
+            .canceled_drain_ms = 20,
+            .proc_faults = &faults_fork,
+        });
+        defer r1.deinit();
+        try testing.expect(r1.dispatched);
+        try testing.expectEqual(types.OutcomeKind.uncertain, r1.outcome.kind());
+
+        const faults_poll: proc.FaultHooks = .{ .fail_poll_after_exec = true };
+        var r2 = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "fail poll after exec",
+            .interrupt_grace_ms = 50,
+            .canceled_drain_ms = 20,
+            .proc_faults = &faults_poll,
+        });
+        defer r2.deinit();
+        try testing.expect(r2.dispatched);
+        try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
+    }
+
+    // 2. Retained-pipe drain deadline with trailing partial JSONL line -> `.uncertain` (never `.completed`).
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "retained-partial-line");
+        try sb.writeCodexFile(io, gpa, "retain_ms", "1500");
+
+        var r = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "retained partial line",
+            .post_exit_drain_ms = 50,
+        });
+        defer r.deinit();
+        try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
+        try testing.expect(std.mem.indexOf(u8, r.outcome.uncertain.reason, "partial JSONL") != null);
+
+        // Clean up retained grandchild so test exits cleanly.
+        if (sb.readCodexFile(io, gpa, "retained")) |raw| {
+            defer gpa.free(raw);
+            if (std.fmt.parseInt(std.os.linux.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10)) |pid| {
+                _ = std.os.linux.kill(pid, .KILL);
+            } else |_| {}
+        } else |_| {}
+    }
+
+    // 3. Invalid/mid-codepoint-truncated UTF-8 stderr & oversized error.message are sanitized and bounded <= 4 KiB.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "invalid-utf8-stderr");
+
+        var r1 = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "invalid utf8 stderr",
+        });
+        defer r1.deinit();
+        try testing.expectEqual(types.OutcomeKind.uncertain, r1.outcome.kind());
+        try testing.expect(std.unicode.utf8ValidateSlice(r1.outcome.uncertain.reason));
+        try testing.expect(r1.outcome.uncertain.reason.len <= codex.MAX_REASON_BYTES);
+        try testing.expect(std.mem.indexOf(u8, r1.outcome.uncertain.reason, "\u{FFFD}") != null);
+
+        try sb.writeCodexFile(io, gpa, "mode", "oversized-error-event");
+        var r2 = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "oversized error",
+        });
+        defer r2.deinit();
+        try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
+        try testing.expect(std.unicode.utf8ValidateSlice(r2.outcome.uncertain.reason));
+        try testing.expect(r2.outcome.uncertain.reason.len <= codex.MAX_REASON_BYTES);
+        try testing.expect(std.mem.endsWith(u8, r2.outcome.uncertain.reason, "..."));
+    }
+
+    // 4. Direct codex.runTurn rejects bypass harness-arg forms pre-dispatch.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        const bypasses = [_][]const []const u8{
+            &.{"-c=sandbox_mode=read-only"},
+            &.{ "-c", "\"approval_policy\"=never" },
+            &.{ "-c", "model=gpt-5" },
+            &.{"-c"},
+        };
+        for (bypasses) |args| {
+            var r = try codex.runTurn(gpa, io, .{
+                .program = build_options.fake_codex_bin,
+                .workdir = sb.workdir,
+                .codex_home = sb.codex_home,
+                .model = "gpt-6.2-sol",
+                .access = .full,
+                .harness_args = args,
+                .prompt = "bypass",
+            });
+            defer r.deinit();
+            try testing.expect(!r.dispatched);
+            try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
+        }
+        try testing.expect(!try sb.codexFileExists(io, gpa, "calls"));
+    }
+
+    // 5. archiveSession timeout propagates typed stop_reason == .timed_out.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        const nid = types.parseNativeId("33333333-4444-4555-8666-777777777777").?;
+        try sb.writeCodexFile(io, gpa, "sessions/2026/12/09/rollout-2026-12-09T00-00-00-33333333-4444-4555-8666-777777777777.jsonl", "{}\n");
+        try sb.writeCodexFile(io, gpa, "archive_mode", "hang");
+
+        var ar = try codex.archiveSession(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .native_id = nid,
+            .timeout_ms = 150,
+        });
+        defer ar.deinit();
+        try testing.expect(!ar.release_confirmed);
+        try testing.expectEqual(@as(?types.CloseStopReason, .timed_out), ar.stop_reason);
+        try testing.expect(ar.warning != null);
     }
 }

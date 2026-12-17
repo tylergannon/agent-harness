@@ -282,7 +282,7 @@ fn waitForPidDead(pid: i32, max_ms: u64) bool {
     const linux = std.os.linux;
     var elapsed: u64 = 0;
     while (elapsed < max_ms) : (elapsed += 20) {
-        const rc = linux.kill(pid, @enumFromInt(0));
+        const rc = linux.kill(pid, @fromBackingInt(@intCast(0)));
         if (linux.errno(rc) == .SRCH) return true;
         sleepMs(20);
     }
@@ -523,7 +523,7 @@ const SpawnedAgent = struct {
         if (linux.W.IFEXITED(ustatus)) {
             return .{ .exit_code = linux.W.EXITSTATUS(ustatus), .signal = null, .stdout = out_slice, .stderr = err_slice };
         } else if (linux.W.IFSIGNALED(ustatus)) {
-            return .{ .exit_code = null, .signal = @intFromEnum(linux.W.TERMSIG(ustatus)), .stdout = out_slice, .stderr = err_slice };
+            return .{ .exit_code = null, .signal = @backingInt(linux.W.TERMSIG(ustatus)), .stdout = out_slice, .stderr = err_slice };
         }
         return .{ .exit_code = null, .signal = null, .stdout = out_slice, .stderr = err_slice };
     }
@@ -1317,7 +1317,7 @@ test "cli: mixed second signal (SIGINT then SIGTERM) terminates immediately via 
 
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0.nanoseconds, std.time.ns_per_ms);
     try testing.expectEqual(@as(?u8, null), res.exit_code);
-    try testing.expectEqual(@as(?u32, @intFromEnum(linux.SIG.TERM)), res.signal);
+    try testing.expectEqual(@as(?u32, @backingInt(linux.SIG.TERM)), res.signal);
     try testing.expect(elapsed_ms < 2000);
     try testing.expect(waitForPidDead(stub_pid, 2000));
 }
@@ -1647,7 +1647,8 @@ test "cli: default ~/.agent state dir omits --state-dir, AGENT_STATE_DIR include
         try testing.expect(std.mem.indexOf(u8, r.stderr, sb.state_dir) != null);
     }
 
-    // 3. Missing codex binary -> definite pre-exec failure (exit 1), session has native_id=null and closes cleanly!
+    // 3. Missing codex binary -> definite pre-exec failure (exit 1), settles `.closed` with
+    //    `release_confirmed == true` (no `--close` needed; `--close` stays idempotent exit 0).
     {
         var env = try sb.baseEnv(gpa);
         defer env.deinit();
@@ -1666,9 +1667,14 @@ test "cli: default ~/.agent state dir omits --state-dir, AGENT_STATE_DIR include
         try testing.expectEqual(@as(?u8, 1), r.exit_code);
         try testing.expectEqualStrings("", r.stdout);
         const sid = extractSessionId(r.stderr) orelse return error.MissingSessionId;
-        try testing.expect(std.mem.indexOf(u8, r.stderr, "--close ") != null);
+        try testing.expect(std.mem.indexOf(u8, r.stderr, "--close ") == null);
 
-        // Close succeeds with exit 0 even with missing codex binary because native_id == null!
+        const sjson = try sb.readSessionJson(io, gpa, sid);
+        defer gpa.free(sjson);
+        try testing.expect(std.mem.indexOf(u8, sjson, "\"lifecycle\":\"closed\"") != null);
+        try testing.expect(std.mem.indexOf(u8, sjson, "\"release_confirmed\":true") != null);
+
+        // Idempotent `--close` succeeds with exit 0 and reports already closed.
         var rc = try runAgent(gpa, io, &env, sb.workdir, &.{
             "--state-dir",
             sb.state_dir,
@@ -1677,5 +1683,101 @@ test "cli: default ~/.agent state dir omits --state-dir, AGENT_STATE_DIR include
         });
         defer rc.deinit(gpa);
         try testing.expectEqual(@as(?u8, 0), rc.exit_code);
+        try testing.expect(std.mem.indexOf(u8, rc.stderr, "already closed") != null);
     }
+}
+
+test "cli: regular-file stdout/stderr redirection (1>out.txt 2>err.txt) preserves Session, State, Selection, and continuation without clobbering" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+    try sb.writeCodexFile(io, gpa, "answer", "regular file redirect ok");
+
+    const abs_agent_bin = try std.Io.Dir.cwd().realPathFileAlloc(io, build_options.agent_bin, gpa);
+    defer gpa.free(abs_agent_bin);
+
+    const out_file = try std.fs.path.join(gpa, &.{ sb.root, "out.txt" });
+    defer gpa.free(out_file);
+    const err_file = try std.fs.path.join(gpa, &.{ sb.root, "err.txt" });
+    defer gpa.free(err_file);
+
+    var res = try agent.proc.run(gpa, io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "\"$1\" --state-dir \"$2\" --provider codex --model sol 'redirect test' 1>\"$3\" 2>\"$4\"",
+            "sh",
+            abs_agent_bin,
+            sb.state_dir,
+            out_file,
+            err_file,
+        },
+        .cwd = sb.workdir,
+        .environ_map = &env,
+        .parent_path = env.get("PATH"),
+        .timeout_ms = 30_000,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(agent.proc.StopReason.exited, res.stop_reason);
+    try testing.expect(res.term.isZeroExit());
+
+    const out_bytes = try readFileAlloc(io, gpa, out_file);
+    defer gpa.free(out_bytes);
+    const err_bytes = try readFileAlloc(io, gpa, err_file);
+    defer gpa.free(err_bytes);
+
+    try testing.expectEqualStrings("regular file redirect ok\n", out_bytes);
+    try testing.expect(std.mem.startsWith(u8, err_bytes, "Session: session_"));
+    try testing.expect(std.mem.indexOf(u8, err_bytes, "\nState: ") != null);
+    try testing.expect(std.mem.indexOf(u8, err_bytes, "\nSelection: {") != null);
+    try testing.expect(std.mem.indexOf(u8, err_bytes, "\nTo continue this session, run: ") != null);
+    const sid = extractSessionId(err_bytes) orelse return error.MissingSessionId;
+    try testing.expect(std.mem.indexOf(u8, err_bytes, sid) != null);
+}
+
+test "cli: --close timeout exits 124 (exit-code precedence)" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+    try sb.writeCodexFile(io, gpa, "answer", "close timeout turn ok");
+
+    var r1 = try runAgent(gpa, io, &env, sb.workdir, &.{
+        "--state-dir",
+        sb.state_dir,
+        "--provider",
+        "codex",
+        "--model",
+        "sol",
+        "start before archive timeout",
+    });
+    defer r1.deinit(gpa);
+    try testing.expectEqual(@as(?u8, 0), r1.exit_code);
+    const sid = extractSessionId(r1.stderr) orelse return error.MissingSessionId;
+
+    // Make archive hang and close with --timeout 1s -> must exit 124!
+    try sb.writeCodexFile(io, gpa, "archive_mode", "hang\n");
+    var rc = try runAgent(gpa, io, &env, sb.workdir, &.{
+        "--state-dir",
+        sb.state_dir,
+        "--close",
+        sid,
+        "--timeout",
+        "1s",
+    });
+    defer rc.deinit(gpa);
+    try testing.expectEqual(@as(?u8, 124), rc.exit_code);
+    try testing.expect(std.mem.indexOf(u8, rc.stderr, "timed out") != null);
 }

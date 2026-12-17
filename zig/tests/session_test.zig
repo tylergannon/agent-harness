@@ -848,8 +848,8 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
     var sel = try resolveCodexSelection(gpa, .full, null, null);
     defer sel.deinit();
 
-    // 6a. Fresh session with nonexistent binary -> `.failed`, disk settles back to `.idle`,
-    // `resumable == false` (no native_id), close skips archive with `release_confirmed == true`.
+    // 6a. Fresh session with nonexistent binary -> `.failed`, disk settles to `lifecycle == .closed`
+    // (`release_confirmed == true`, `state == .idle`, `resumable == false`, `native_id == null`).
     {
         var bad_store = try Store.init(gpa, sb.state_root, .{
             .program = "/nonexistent-codex-binary-sprint0019",
@@ -878,20 +878,25 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
         try testing.expect(!rep.resumable);
         try testing.expect(rep.native_id == null);
         try testing.expectEqual(types.TurnState.idle, sess.record().state);
+        try testing.expectEqual(types.Lifecycle.closed, sess.record().lifecycle);
+        try testing.expect(sess.record().release_confirmed);
         sess.deinit(io);
 
-        // Disk holds `state == .idle`, `native_id == null`.
+        // Disk holds `lifecycle == .closed`, `release_confirmed == true`, `state == .idle`, `native_id == null`.
         var disk = try readDiskRecord(io, gpa, dir_path);
         defer disk.arena.deinit();
+        try testing.expectEqual(types.Lifecycle.closed, disk.record.lifecycle);
+        try testing.expect(disk.record.release_confirmed);
         try testing.expectEqual(types.TurnState.idle, disk.record.state);
         try testing.expect(disk.record.native_id == null);
 
-        // Cannot resume a session that never established a native thread.
-        try testing.expectError(error.MissingNativeSession, bad_store.resumeSession(io, gpa, &sid, .{}));
+        // Cannot resume a closed session that failed pre-exec on its opening turn.
+        try testing.expectError(error.SessionClosed, bad_store.resumeSession(io, gpa, &sid, .{}));
 
-        // Closing skips archive and confirms release cleanly.
+        // Closing again is idempotent (`already_closed == true`, `release_confirmed == true`).
         var close_rep = try bad_store.closeSession(io, gpa, &sid, .{});
         defer close_rep.deinit();
+        try testing.expect(close_rep.already_closed);
         try testing.expect(close_rep.release_confirmed);
     }
 
@@ -1968,5 +1973,231 @@ test "session: Store.initFromOptions, missing codex_home canonicalization, Effor
         defer inspected.deinit(io);
         try testing.expectEqual(@as(u64, 1), inspected.record().turn_count);
         try testing.expect(inspected.isResumable());
+    }
+}
+
+// ============================================================================
+// 16. Wave 3C regression tests: observer OOM settlement, post-dispatch error,
+//     invalid UTF-8 / oversized diagnostics, archive timeout stop_reason, bypass harness args
+// ============================================================================
+
+test "session: observer OOM after acceptance aborts child and durably settles uncertain on disk" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    const OomObserver = struct {
+        fn onEvent(_: *anyopaque, ev: types.Event) types.ObserverError!void {
+            if (std.mem.eql(u8, ev.kind, "turn.started")) {
+                return error.OutOfMemory;
+            }
+        }
+    };
+    var dummy: u8 = 0;
+
+    var sid: types.SessionId = undefined;
+    var dir_path: []u8 = undefined;
+    {
+        var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+        defer sess.deinit(io);
+        sid = sess.sessionId();
+        dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+
+        try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
+            .prompt = "observer oom after turn.started",
+            .observer = .{ .context = &dummy, .onEvent = OomObserver.onEvent },
+        }));
+        try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+    }
+    defer gpa.free(dir_path);
+
+    // Disk must hold `.uncertain` (NEVER stuck `.running`!), with accepted=true and native_id preserved.
+    var disk = try readDiskRecord(io, gpa, dir_path);
+    defer disk.arena.deinit();
+    try testing.expectEqual(types.TurnState.uncertain, disk.record.state);
+    try testing.expect(disk.record.active_turn == null);
+    try testing.expect(disk.record.native_id != null);
+    try testing.expect(disk.record.last_outcome != null);
+    try testing.expect(disk.record.last_outcome.?.accepted);
+
+    // Subsequent resume is refused; close succeeds cleanly.
+    try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+    var close_rep = try s.closeSession(io, gpa, &sid, .{});
+    defer close_rep.deinit();
+    try testing.expect(close_rep.release_confirmed);
+}
+
+test "session: post-dispatch transport error settles uncertain on resume and blocks replay" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var good_store = try sb.makeStore(gpa);
+    defer good_store.deinit();
+
+    var sid: types.SessionId = undefined;
+    {
+        var sess = try good_store.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+        defer sess.deinit(io);
+        sid = sess.sessionId();
+
+        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1" });
+        defer rep1.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
+    }
+
+    // Turn 2 hits a post-exec poll transport error -> MUST settle `.uncertain`, NEVER `.idle`!
+    {
+        const faults: proc.FaultHooks = .{ .fail_poll_after_exec = true };
+        var fault_store = try Store.init(gpa, sb.state_root, .{
+            .program = build_options.fake_codex_bin,
+            .codex_home = sb.codex_home,
+            .parent_env = &sb.parent_env,
+            .interrupt_grace_ms = 50,
+            .canceled_drain_ms = 20,
+            .proc_faults = &faults,
+        });
+        defer fault_store.deinit();
+
+        var sess = try fault_store.resumeSession(io, gpa, &sid, .{});
+        defer sess.deinit(io);
+
+        var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 post-exec poll failure" });
+        defer rep2.deinit();
+        try testing.expect(!rep2.resumable);
+        try testing.expectEqual(types.OutcomeKind.uncertain, rep2.outcome.kind());
+        try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+    }
+
+    // Replay is refused!
+    try testing.expectError(error.SessionUncertain, good_store.resumeSession(io, gpa, &sid, .{}));
+}
+
+test "session: invalid UTF-8 stderr, oversized error.message, archive timeout stop_reason, and harness-arg bypass protection" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    // 1. invalid-utf8-stderr settles cleanly as `.uncertain` (NOT CorruptSession!) and closes.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "invalid-utf8-stderr\n");
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        var sid: types.SessionId = undefined;
+        {
+            var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+            defer sess.deinit(io);
+            sid = sess.sessionId();
+
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "bad utf8 stderr" });
+            defer rep.deinit();
+            try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
+            try testing.expect(std.unicode.utf8ValidateSlice(rep.outcome.uncertain.reason));
+            try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+        }
+
+        try sb.writeCodexFile(io, gpa, "mode", "ok\n");
+        var close_rep = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep.deinit();
+        try testing.expect(close_rep.release_confirmed);
+    }
+
+    // 2. oversized-error-event (> 1 MiB) settles cleanly with bounded reason and reopens/closes cleanly.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "oversized-error-event\n");
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        var sid: types.SessionId = undefined;
+        {
+            var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+            defer sess.deinit(io);
+            sid = sess.sessionId();
+
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "huge error event" });
+            defer rep.deinit();
+            try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
+            try testing.expect(rep.outcome.uncertain.reason.len <= codex_cli.MAX_REASON_BYTES);
+        }
+
+        try sb.writeCodexFile(io, gpa, "mode", "ok\n");
+        var close_rep = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep.deinit();
+        try testing.expect(close_rep.release_confirmed);
+    }
+
+    // 3. Session.close timeout propagates CloseReport.stop_reason == .timed_out.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        var sid: types.SessionId = undefined;
+        {
+            var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+            defer sess.deinit(io);
+            sid = sess.sessionId();
+
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "complete before archive hang" });
+            defer rep.deinit();
+            try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+        }
+
+        try sb.writeCodexFile(io, gpa, "archive_mode", "hang\n");
+        var close_rep = try s.closeSession(io, gpa, &sid, .{ .timeout_ms = 150 });
+        defer close_rep.deinit();
+        try testing.expect(!close_rep.release_confirmed);
+        try testing.expectEqual(@as(?types.CloseStopReason, .timed_out), close_rep.stop_reason);
+    }
+
+    // 4. Store.start rejects bypass harness-arg forms for direct library callers.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        const bypasses = [_][]const []const u8{
+            &.{"-c=sandbox_mode=read-only"},
+            &.{ "-c", "\"approval_policy\"=never" },
+            &.{ "-c", "model=gpt-5" },
+            &.{"-c"},
+        };
+        for (bypasses) |bad_args| {
+            var manual_sel = sel;
+            manual_sel.harness_args = bad_args;
+            try testing.expectError(error.ForbiddenHarnessArg, s.start(io, gpa, .{
+                .selection = &manual_sel,
+                .workdir = sb.workdir,
+            }));
+        }
     }
 }

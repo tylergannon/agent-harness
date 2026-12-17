@@ -35,6 +35,7 @@ pub const ModelUsage = types.ModelUsage;
 pub const Event = types.Event;
 pub const TurnOutcome = types.TurnOutcome;
 pub const TurnReport = types.TurnReport;
+pub const CloseStopReason = types.CloseStopReason;
 pub const CloseReport = types.CloseReport;
 pub const ObserverError = types.ObserverError;
 pub const EventObserver = types.EventObserver;
@@ -62,6 +63,8 @@ pub const CodexOptions = struct {
     canceled_drain_ms: u64 = codex_cli.DEFAULT_CANCELED_DRAIN_MS,
     /// Maximum allowed bytes per stdout JSONL event line.
     max_event_bytes: usize = codex_cli.MAX_EVENT_BYTES,
+    /// Optional fault-injection hooks forwarded to `transport/proc.zig` for testing.
+    proc_faults: ?*const proc.FaultHooks = null,
 };
 
 pub const StartOptions = struct {
@@ -268,9 +271,15 @@ pub const Store = struct {
                 setErrFmt(gpa, opts.err_msg, "--harness-args requires full access", .{});
                 return error.HarnessArgsRequiresFullAccess;
             }
-            codex_cli.validateHarnessArgs(opts.selection.harness_args) catch |err| {
-                setErrFmt(gpa, opts.err_msg, "{s}", .{codex_cli.harnessArgErrorReason(err)});
-                return error.ForbiddenHarnessArg;
+            config.checkHarnessArgs(
+                opts.selection.transport,
+                opts.selection.harness_args,
+                false,
+                gpa,
+                opts.err_msg,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ForbiddenHarnessArg => return error.ForbiddenHarnessArg,
             };
         }
 
@@ -661,14 +670,31 @@ pub const Session = struct {
 
         const is_opening = current_native_id == null;
         if (is_opening and self.harness_args.len > 0) {
-            codex_cli.validateHarnessArgs(self.harness_args) catch |err| {
-                return .{
-                    .arena = report_arena,
-                    .session_id = self.sessionId(),
-                    .native_id = null,
-                    .resumable = false,
-                    .outcome = .{ .failed = .{ .reason = codex_cli.harnessArgErrorReason(err) } },
-                };
+            var harness_err: []const u8 = "";
+            config.checkHarnessArgs(
+                self.handle.record.transport,
+                self.harness_args,
+                false,
+                ralloc,
+                &harness_err,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ForbiddenHarnessArg => {
+                    return .{
+                        .arena = report_arena,
+                        .session_id = self.sessionId(),
+                        .native_id = null,
+                        .resumable = false,
+                        .outcome = .{
+                            .failed = .{
+                                .reason = if (harness_err.len > 0)
+                                    harness_err
+                                else
+                                    "harness arg overrides a session-owned Codex setting",
+                            },
+                        },
+                    };
+                },
             };
         }
 
@@ -730,6 +756,41 @@ pub const Session = struct {
         // 2. Persist turn intent (`idle -> running` + fsync) BEFORE spawning Codex CLI.
         const active = try self.handle.beginTurn(io, opts.request_id);
         const turn_number = active.turn;
+
+        var bridge: TurnBridge = .{
+            .io = io,
+            .handle = &self.handle,
+            .user_observer = opts.observer,
+        };
+        // Ensure any error after `beginTurn` (including observer OOM or allocation failure)
+        // durably settles `session.json` to `.uncertain` so the session is NEVER left `.running`.
+        var settled = false;
+        errdefer if (!settled and self.handle.record.state == .running) {
+            if (!is_opening) {
+                self.pending_access_override = null;
+            }
+            const reason: []const u8 = if (bridge.observer_oom)
+                "event observer ran out of memory"
+            else if (bridge.store_error != null)
+                if (bridge.identity_checkpoint_failed)
+                    "failed to persist native session identity checkpoint"
+                else if (bridge.event_write_failed)
+                    "failed to persist turn event to events.jsonl"
+                else
+                    "failed to persist turn progress checkpoint"
+            else
+                "turn aborted by error before settlement";
+            _ = self.handle.settleTurn(io, .{
+                .target_state = .uncertain,
+                .outcome_kind = .uncertain,
+                .accepted = bridge.saw_turn_started,
+                .reason = reason,
+                .usage = null,
+                .native_id = null,
+                .rollout_relpath = null,
+            }) catch {};
+        };
+
         // Copy active.request_id out of `handle.record_arena` because later record checkpoints swap it.
         const request_id = try ralloc.dupe(u8, active.request_id);
         if (opts.meta_out) |m| m.turn_number = turn_number;
@@ -758,12 +819,6 @@ pub const Session = struct {
             &.{};
 
         // 3. Dispatch to Codex CLI with synchronous identity checkpoint + events.jsonl bridge.
-        var bridge: TurnBridge = .{
-            .io = io,
-            .handle = &self.handle,
-            .user_observer = opts.observer,
-        };
-
         var prov = try codex_cli.runTurn(gpa, io, .{
             .program = self.codex.program,
             .workdir = snap_workdir,
@@ -799,6 +854,7 @@ pub const Session = struct {
             .post_exit_drain_ms = self.codex.post_exit_drain_ms,
             .canceled_drain_ms = self.codex.canceled_drain_ms,
             .max_event_bytes = self.codex.max_event_bytes,
+            .proc_faults = self.codex.proc_faults,
         });
         defer prov.deinit();
 
@@ -821,8 +877,8 @@ pub const Session = struct {
             break :blk &nid_buf;
         } else null;
 
-        // If a native thread was established (or opening turn executed post-exec), clear opening-only harness args.
-        if (resolved_nid != null or prov.exec_confirmed) {
+        // If a native thread was established (or opening turn forked/executed), clear opening-only harness args.
+        if (resolved_nid != null or prov.exec_confirmed or prov.dispatched) {
             self.harness_args = &.{};
         }
 
@@ -928,8 +984,9 @@ pub const Session = struct {
                 },
                 .failed => |f| {
                     const reason_copy = try ralloc.dupe(u8, f.reason);
-                    if (prov.exec_confirmed) {
-                        // Conservative safety belt: once execve succeeded, never settle as definite `.failed`.
+                    if (prov.exec_confirmed or prov.dispatched) {
+                        // Conservative safety belt: once fork/execve succeeded without confirmed
+                        // pre-exec SpawnFailed, never settle as definite `.failed`.
                         break :blk .{
                             .params = .{
                                 .target_state = .uncertain,
@@ -950,6 +1007,11 @@ pub const Session = struct {
                             .accepted = bridge.saw_turn_started,
                         };
                     }
+                    // Definite pre-exec failure (e.g. SpawnFailed):
+                    // On a fresh turn with no native thread (`resolved_nid == null`), settle
+                    // directly to `lifecycle = .closed` (`release_confirmed = true`) per SPRINT-0019 §3.6
+                    // so a failed opening spawn does not leave an open unresumable dir needing `--close`.
+                    const close_fresh = resolved_nid == null;
                     break :blk .{
                         .params = .{
                             .target_state = .idle,
@@ -959,6 +1021,8 @@ pub const Session = struct {
                             .usage = null,
                             .native_id = nid_slice,
                             .rollout_relpath = prov.rollout_relpath,
+                            .target_lifecycle = if (close_fresh) .closed else null,
+                            .release_confirmed = if (close_fresh) true else null,
                         },
                         .outcome = .{
                             .failed = .{
@@ -998,6 +1062,7 @@ pub const Session = struct {
         // `error.CheckpointFailed` propagates directly so we NEVER silently report `.uncertain`
         // while leaving a resumable `.idle` record on disk.
         const settle_res = try self.handle.settleTurn(io, settlement.params);
+        settled = true;
         switch (settle_res) {
             .persisted => |persisted_state| {
                 const final_nid = self.nativeId() orelse resolved_nid;
@@ -1116,6 +1181,7 @@ pub const Session = struct {
             .already_closed = false,
             .release_confirmed = false,
             .warning = warning_copy,
+            .stop_reason = arch.stop_reason,
         };
     }
 };
@@ -1131,6 +1197,7 @@ const TurnBridge = struct {
     saw_turn_started: bool = false,
     identity_checkpoint_failed: bool = false,
     event_write_failed: bool = false,
+    observer_oom: bool = false,
     store_error: ?store.StoreError = null,
 
     fn onIdentity(ctx_ptr: *anyopaque, native_id: NativeId) codex_cli.IdentityError!void {
@@ -1187,7 +1254,10 @@ const TurnBridge = struct {
 
         // 3. Forward synchronous borrowed `Event` to caller observer.
         if (self.user_observer) |obs| {
-            try obs.onEvent(obs.context, event);
+            obs.onEvent(obs.context, event) catch |err| {
+                if (err == error.OutOfMemory) self.observer_oom = true;
+                return err;
+            };
         }
     }
 };
@@ -1208,6 +1278,7 @@ fn cloneCodexOptions(alloc: std.mem.Allocator, src: CodexOptions) std.mem.Alloca
         .post_exit_drain_ms = src.post_exit_drain_ms,
         .canceled_drain_ms = src.canceled_drain_ms,
         .max_event_bytes = src.max_event_bytes,
+        .proc_faults = src.proc_faults,
     };
 }
 

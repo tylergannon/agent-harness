@@ -3,15 +3,40 @@ const std = @import("std");
 pub const max_depth: usize = 64;
 
 pub const WireError = error{
-    Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey,
-    DuplicateKey, MissingKey, InvalidLength, MaxItemsExceeded, UnknownEnum, UnknownTag,
+    Syntax,
+    TrailingData,
+    InvalidText,
+    InvalidNumber,
+    OutOfRange,
+    UnknownKey,
+    DuplicateKey,
+    MissingKey,
+    InvalidLength,
+    MaxItemsExceeded,
+    UnknownEnum,
+    UnknownTag,
 };
 pub const Reason = enum {
-    Syntax, TrailingData, InvalidText, InvalidNumber, OutOfRange, UnknownKey,
-    DuplicateKey, MissingKey, InvalidLength, MaxItemsExceeded, UnknownEnum, UnknownTag,
+    Syntax,
+    TrailingData,
+    InvalidText,
+    InvalidNumber,
+    OutOfRange,
+    UnknownKey,
+    DuplicateKey,
+    MissingKey,
+    InvalidLength,
+    MaxItemsExceeded,
+    UnknownEnum,
+    UnknownTag,
 };
 pub const ResourceError = error{
-    OutOfMemory, PlanFull, DepthLimit, ProbeLimit, SizeOverflow, Inconsistent,
+    OutOfMemory,
+    PlanFull,
+    DepthLimit,
+    ProbeLimit,
+    SizeOverflow,
+    Inconsistent,
 };
 pub const DecodeError = WireError || ResourceError;
 pub const EncodeError = std.Io.Writer.Error || error{ InvalidText, NonFinite, DepthLimit, DuplicateKey, MaxItemsExceeded };

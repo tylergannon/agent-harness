@@ -113,10 +113,10 @@ test "wave0: Linux 0.17.1 syscall & std.Io compile and smoke probes" {
     // 5. linux.prctl(PR.SET_PDEATHSIG) compile + benign GET_PDEATHSIG runtime check
     //    (We verify the exact PR.SET_PDEATHSIG + SIG.TERM conversion compiles without altering the test runner's PDEATHSIG.)
     if (false) {
-        _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.TERM), 0, 0, 0);
+        _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.TERM), 0, 0, 0);
     }
     var current_pdeathsig: c_int = -1;
-    const prctl_rc = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&current_pdeathsig), 0, 0, 0);
+    const prctl_rc = linux.prctl(@backingInt(linux.PR.GET_PDEATHSIG), @intFromPtr(&current_pdeathsig), 0, 0, 0);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(prctl_rc));
 
     // 6. Dir.createFileAtomic + File.tryLock + linux.statx + .iterate=true dir fsync

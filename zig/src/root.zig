@@ -29,6 +29,7 @@ pub const Usage = types.Usage;
 pub const Event = types.Event;
 pub const TurnOutcome = types.TurnOutcome;
 pub const TurnReport = types.TurnReport;
+pub const CloseStopReason = types.CloseStopReason;
 pub const CloseReport = types.CloseReport;
 pub const ObserverError = types.ObserverError;
 pub const EventObserver = types.EventObserver;

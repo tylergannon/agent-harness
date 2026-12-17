@@ -205,7 +205,7 @@ test "TaggedReport all field orders, first/middle/last tags, escaped keys and ta
             for (0..8) |seed| {
                 _ = gen_arena.reset(.retain_capacity);
                 const ex = try fixtures.emit(types.TaggedReport, gen_arena.allocator(), .{
-                    .seed = seed * 31 + @intFromEnum(pos),
+                    .seed = seed * 31 + @backingInt(pos),
                     .max_array_length = 4,
                     .escapes = true,
                     .unicode_escapes = uni,

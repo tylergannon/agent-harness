@@ -1361,3 +1361,149 @@ test "store: state-machine guards, event line validation, and FD leak stability"
     const fds_after = try countOpenFds(io);
     try testing.expectEqual(fds_before, fds_after);
 }
+
+test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and degrades cleanly on non-OOM encode failure" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_root = try tmpRootPath(&tmp, gpa);
+    defer gpa.free(state_root);
+
+    var st = try store.Store.init(gpa, state_root);
+    defer st.deinit();
+
+    // 1. Raw invalid UTF-8 and mid-character truncated multibyte UTF-8 in reason.
+    {
+        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sid = sess.session_id;
+        _ = try sess.beginTurn(io, null);
+
+        const raw_bad = "bad bytes: " ++ &[_]u8{ 0xFF, 0xFE, 0xE2, 0x82 } ++ " end";
+        const res = try sess.settleTurn(io, .{
+            .target_state = .uncertain,
+            .outcome_kind = .uncertain,
+            .reason = raw_bad,
+        });
+        try testing.expectEqual(store.SettleResult{ .persisted = .uncertain }, res);
+        try testing.expect(std.unicode.utf8ValidateSlice(sess.record.last_outcome.?.reason.?));
+        try testing.expect(std.mem.indexOf(u8, sess.record.last_outcome.?.reason.?, "\u{FFFD}") != null);
+        sess.deinit(io);
+
+        var reopened = try st.openForClose(io, gpa, &sid);
+        defer reopened.deinit(io);
+        try testing.expectEqual(store.TurnState.uncertain, reopened.record.state);
+        try testing.expect(std.unicode.utf8ValidateSlice(reopened.record.last_outcome.?.reason.?));
+    }
+
+    // 2. Oversized 2 MiB reason is bounded <= 4 KiB and session.json stays well under 1 MiB.
+    {
+        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sid = sess.session_id;
+        _ = try sess.beginTurn(io, null);
+
+        const huge = try gpa.alloc(u8, 2 * 1024 * 1024);
+        defer gpa.free(huge);
+        @memset(huge, 'X');
+
+        const res = try sess.settleTurn(io, .{
+            .target_state = .uncertain,
+            .outcome_kind = .uncertain,
+            .reason = huge,
+        });
+        try testing.expectEqual(store.SettleResult{ .persisted = .uncertain }, res);
+        const saved_reason = sess.record.last_outcome.?.reason.?;
+        try testing.expect(saved_reason.len <= store.MAX_CHECKPOINT_REASON_BYTES);
+        try testing.expect(std.mem.endsWith(u8, saved_reason, "..."));
+        sess.deinit(io);
+
+        var reopened = try st.openForClose(io, gpa, &sid);
+        defer reopened.deinit(io);
+        try testing.expectEqual(store.TurnState.uncertain, reopened.record.state);
+        var rep = try reopened.closeWithRelease(io, gpa, null);
+        defer rep.deinit();
+        try testing.expect(rep.release_confirmed);
+    }
+
+    // 3. Non-OOM encode failure (e.g. invalid UTF-8 in usage model key) degrades cleanly
+    //    to `.uncertain` on disk instead of leaving `.running`!
+    {
+        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sid = sess.session_id;
+        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+        defer gpa.free(dir_path);
+        _ = try sess.beginTurn(io, null);
+
+        const bad_key = [_]u8{ 'm', 0xFF, 'k' };
+        var entries = [_]agent.codec.Map(agent.types.ModelUsage).Entry{
+            .{ .key = &bad_key, .value = .{} },
+        };
+        const bad_usage: agent.types.Usage = .{ .models = .{ .entries = &entries } };
+
+        const res = try sess.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .usage = bad_usage,
+        });
+        switch (res) {
+            .degraded_to_uncertain => |deg| {
+                try testing.expectEqualStrings(store.CHECKPOINT_ENCODE_FAILED_REASON, deg.reason);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(store.TurnState.uncertain, sess.record.state);
+        sess.deinit(io);
+
+        // Disk holds `.uncertain` (NOT `.running` and NOT `.idle`!).
+        var disk = try readDiskRecord(io, gpa, dir_path);
+        defer disk.arena.deinit();
+        try testing.expectEqual(store.TurnState.uncertain, disk.record.state);
+        try testing.expectEqualStrings(store.CHECKPOINT_ENCODE_FAILED_REASON, disk.record.last_outcome.?.reason.?);
+        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
+    }
+}
+
+test "store: closeWithRelease duplicates callback warning borrowing native_id before replacing record arena (no UAF)" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_root = try tmpRootPath(&tmp, gpa);
+    defer gpa.free(state_root);
+
+    var st = try store.Store.init(gpa, state_root);
+    defer st.deinit();
+
+    const BorrowingRelease = struct {
+        fn releaseFn(_: *anyopaque, native_id: []const u8) store.ReleaseOutcome {
+            // Deliberately borrow `native_id` directly from the old `record_arena`!
+            return .{
+                .release_confirmed = false,
+                .warning = native_id,
+            };
+        }
+    };
+
+    const native_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+    defer sess.deinit(io);
+
+    _ = try sess.beginTurn(io, null);
+    try sess.recordNativeIdentity(io, native_uuid, null);
+    _ = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
+
+    var dummy: u8 = 0;
+    var report = try sess.closeWithRelease(io, gpa, .{
+        .context = &dummy,
+        .release = BorrowingRelease.releaseFn,
+    });
+    defer report.deinit();
+
+    try testing.expect(!report.release_confirmed);
+    try testing.expectEqualStrings(native_uuid, report.warning.?);
+    try testing.expectEqualStrings(native_uuid, sess.record.close_warning.?);
+}

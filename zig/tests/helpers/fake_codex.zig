@@ -26,7 +26,7 @@ const builtin = @import("builtin");
 var g_signal_received = std.atomic.Value(i32).init(0);
 
 fn onSignal(sig: std.os.linux.SIG) callconv(.c) void {
-    g_signal_received.store(@intCast(@intFromEnum(sig)), .release);
+    g_signal_received.store(@intCast(@backingInt(sig)), .release);
 }
 
 const leak_env_names = [_][]const u8{
@@ -43,7 +43,7 @@ const leak_env_names = [_][]const u8{
 pub fn main(init: std.process.Init) u8 {
     return run(init) catch |err| {
         var ebuf: [256]u8 = undefined;
-        var ew = std.Io.File.stderr().writer(init.io, &ebuf);
+        var ew = std.Io.File.stderr().writerStreaming(init.io, &ebuf);
         ew.interface.print("fake-codex internal error: {s}\n", .{@errorName(err)}) catch {};
         ew.interface.flush() catch {};
         return 1;
@@ -184,6 +184,35 @@ fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (std.mem.eql(u8, mode, "invalid-utf8-stderr")) {
+        // Write > 20 KiB of 3-byte UTF-8 plus raw invalid bytes so RingTail wraps mid-codepoint.
+        var chunk: [300]u8 = undefined;
+        var off: usize = 0;
+        while (off < chunk.len) : (off += 3) {
+            chunk[off] = 0xE2;
+            chunk[off + 1] = 0x82;
+            chunk[off + 2] = 0xAC; // '€'
+        }
+        var k: usize = 0;
+        while (k < 80) : (k += 1) {
+            try writeStderr(io, &chunk);
+        }
+        try writeStderr(io, &.{ 0xFF, 0xFE, 0xE2, 0x82, '\n' });
+        return 1;
+    }
+
+    if (std.mem.eql(u8, mode, "oversized-error-event")) {
+        // Emit a > 1.2 MiB `error.message` event and exit 1.
+        const msg_len: usize = 1_250_000;
+        const payload = try gpa.alloc(u8, msg_len);
+        defer gpa.free(payload);
+        @memset(payload, 'A');
+        try writeStdout(io, "{\"type\":\"error\",\"message\":\"", false);
+        try writeStdout(io, payload, false);
+        try writeStdout(io, "\"}\n", false);
+        return 1;
+    }
+
     if (std.mem.eql(u8, mode, "hang")) {
         return handleHang(io, arena, codex_home, false, retain_ms);
     }
@@ -268,8 +297,13 @@ fn run(init: std.process.Init) !u8 {
         chunked,
     );
 
-    if (std.mem.eql(u8, mode, "retained-output")) {
-        try writeStderr(io, "diagnostic before exit\n");
+    if (std.mem.eql(u8, mode, "retained-output") or std.mem.eql(u8, mode, "retained-partial-line")) {
+        if (std.mem.eql(u8, mode, "retained-partial-line")) {
+            // Write an unterminated trailing JSONL fragment while a descendant holds stdout open.
+            try writeStdout(io, "{\"type\":\"trailing-unterminated", false);
+        } else {
+            try writeStderr(io, "diagnostic before exit\n");
+        }
         if (builtin.os.tag == .linux) {
             const child_pid = try spawnRetainedOutputChild(retain_ms);
             if (codex_home) |home| {
@@ -295,6 +329,12 @@ fn handleArchive(
         readHomeFileTrimmed(io, arena, home, "archive_mode")
     else
         null;
+
+    if (std.mem.eql(u8, mode, "archive-hang") or
+        (archive_mode != null and std.mem.eql(u8, archive_mode.?, "hang")))
+    {
+        return handleHang(io, arena, codex_home, false, 15_000);
+    }
 
     if (std.mem.eql(u8, mode, "archive-fail") or
         (archive_mode != null and std.mem.eql(u8, archive_mode.?, "fail")))

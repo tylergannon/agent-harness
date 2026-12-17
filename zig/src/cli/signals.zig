@@ -127,7 +127,7 @@ fn handleSignal(sig: std.os.linux.SIG) callconv(.c) void {
     if (!is_linux) return;
     const linux = std.os.linux;
 
-    const raw: u32 = @intCast(@intFromEnum(sig));
+    const raw: u32 = @intCast(@backingInt(sig));
     _ = g_received_signal.cmpxchgStrong(0, raw, .acq_rel, .acquire);
 
     // Restore SIG_DFL on all 3 handled signals while all 3 are masked in sa_mask,

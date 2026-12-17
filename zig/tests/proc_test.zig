@@ -817,3 +817,146 @@ test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
     const fds_after = try countOpenFds(io);
     try testing.expectEqual(fds_before, fds_after);
 }
+
+test "proc: dispatched flag preserves certainty across post-fork errors vs pre-exec SpawnFailed" {
+    if (!proc.is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    // 1. Definite pre-exec SpawnFailed -> dispatched == false.
+    {
+        var dispatched = true;
+        try testing.expectError(error.SpawnFailed, proc.run(gpa, io, .{
+            .argv = &.{"/nonexistent-wave3c-dispatch-check"},
+            .dispatched = &dispatched,
+        }));
+        try testing.expect(!dispatched);
+    }
+
+    // 2. Post-fork failure before pidfd_open -> dispatched == true, child reaped, no FD leak.
+    {
+        var dispatched = false;
+        const faults: proc.FaultHooks = .{ .fail_after_fork = true };
+        try testing.expectError(error.SystemResources, proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+            .dispatched = &dispatched,
+            .faults = &faults,
+            .interrupt_grace_ms = 50,
+            .canceled_drain_ms = 20,
+        }));
+        try testing.expect(dispatched);
+    }
+
+    // 3. Post-exec poll error -> dispatched == true, child reaped, no FD leak.
+    {
+        var dispatched = false;
+        const faults: proc.FaultHooks = .{ .fail_poll_after_exec = true };
+        try testing.expectError(error.Unexpected, proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "sleep 5" },
+            .dispatched = &dispatched,
+            .faults = &faults,
+            .interrupt_grace_ms = 50,
+            .canceled_drain_ms = 20,
+        }));
+        try testing.expect(dispatched);
+    }
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: continuous stdout/stderr flood cannot starve deadlines, wake cancel, or SIGKILL escalation" {
+    if (!proc.is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    // 1. Continuous stdout flood + SIGTERM ignored -> timeout + SIGKILL still fires promptly!
+    {
+        const start = std.Io.Clock.awake.now(io);
+        var res = try proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "trap '' TERM; yes 0123456789abcdef0123456789abcdef0123456789abcdef" },
+            .timeout_ms = 150,
+            .interrupt_grace_ms = 100,
+            .canceled_drain_ms = 50,
+        });
+        defer res.deinit(gpa);
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
+
+        try testing.expect(res.exec_confirmed);
+        try testing.expectEqual(proc.StopReason.timeout, res.stop_reason);
+        try testing.expect(elapsed_ms < 2000);
+    }
+
+    // 2. Continuous stderr flood -> wake pipe cancellation still fires promptly!
+    {
+        var wp = try proc.WakePipe.init();
+        defer wp.deinit();
+
+        const Trigger = struct {
+            handle: proc.CancelHandle,
+            fn run(self: *@This()) void {
+                const linux = std.os.linux;
+                const req: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&req, null);
+                self.handle.trigger();
+            }
+        };
+        var trig: Trigger = .{ .handle = wp.handle() };
+        var thread = try std.Thread.spawn(.{}, Trigger.run, .{&trig});
+        defer thread.join();
+
+        const start = std.Io.Clock.awake.now(io);
+        var res = try proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "yes 0123456789abcdef0123456789abcdef >&2" },
+            .wake_fd = wp.read_fd,
+            .timeout_ms = 10_000,
+            .interrupt_grace_ms = 100,
+            .canceled_drain_ms = 50,
+        });
+        defer res.deinit(gpa);
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
+
+        try testing.expect(res.exec_confirmed);
+        try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
+        try testing.expect(elapsed_ms < 2000);
+    }
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: retained-pipe drain deadline with unterminated stdout line sets has_partial_stdout_line" {
+    if (!proc.is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    const Counter = struct {
+        lines: usize = 0,
+        fn onLine(ctx: *anyopaque, _: []const u8) proc.CallbackError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.lines += 1;
+        }
+    };
+    var counter: Counter = .{};
+
+    // Write one complete line + an unterminated trailing fragment, spawn a short sleeper
+    // retaining stdout open, and exit 0 so post_exit_drain_ms expires before EOF.
+    var res = try proc.run(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "printf 'complete\\npartial-no-newline'; (sleep 1) &" },
+        .on_stdout_line = .{ .context = &counter, .onLine = Counter.onLine },
+        .post_exit_drain_ms = 50,
+    });
+    defer res.deinit(gpa);
+
+    try testing.expect(res.exec_confirmed);
+    try testing.expectEqual(proc.StopReason.exited, res.stop_reason);
+    try testing.expect(res.term.isZeroExit());
+    try testing.expectEqual(@as(usize, 1), counter.lines);
+    try testing.expect(res.post_exit_drain_timed_out);
+    try testing.expect(res.has_partial_stdout_line);
+}

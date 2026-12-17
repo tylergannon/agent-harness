@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("../types.zig");
+const config = @import("../config.zig");
 const proc = @import("../transport/proc.zig");
 
 pub const Access = types.Access;
@@ -30,6 +31,8 @@ pub const OutcomeKind = types.OutcomeKind;
 pub const LOCAL_REQUEST_ID: []const u8 = "codex-exec";
 pub const MAX_EVENT_BYTES: usize = proc.MAX_EVENT_BYTES;
 pub const MAX_DIAGNOSTIC_BYTES: usize = proc.MAX_DIAGNOSTIC_BYTES;
+pub const MAX_REASON_BYTES: usize = 4 * 1024;
+const MAX_ROLLOUT_WALK_DEPTH: usize = 16;
 pub const DEFAULT_INTERRUPT_GRACE_MS: u64 = proc.DEFAULT_INTERRUPT_GRACE_MS;
 pub const DEFAULT_POST_EXIT_DRAIN_MS: u64 = proc.DEFAULT_POST_EXIT_DRAIN_MS;
 pub const DEFAULT_CANCELED_DRAIN_MS: u64 = proc.DEFAULT_CANCELED_DRAIN_MS;
@@ -187,103 +190,6 @@ pub fn sandboxMode(access: Access) []const u8 {
 
 pub fn effortName(effort: Effort) []const u8 {
     return @tagName(effort);
-}
-
-pub const HarnessArgError = error{
-    EmptyArg,
-    EmbeddedNul,
-    ReservedRoutingArg,
-    SessionOwnedFlag,
-    ReservedConfigOverride,
-};
-
-/// Rejects session-owned Codex flags and routing tokens in `--harness-args`
-/// across long, short, attached, and `=value` forms.
-pub fn validateHarnessArgs(args: []const []const u8) HarnessArgError!void {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (arg.len == 0) return error.EmptyArg;
-        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.EmbeddedNul;
-
-        // Reserved routing / subcommand tokens.
-        if (std.mem.eql(u8, arg, "--") or
-            std.mem.eql(u8, arg, "resume") or
-            std.mem.eql(u8, arg, "fork") or
-            std.mem.eql(u8, arg, "review"))
-        {
-            return error.ReservedRoutingArg;
-        }
-
-        // Session-owned boolean flags.
-        if (std.mem.eql(u8, arg, "--full-auto") or
-            std.mem.eql(u8, arg, "--dangerously-bypass-approvals-and-sandbox") or
-            std.mem.eql(u8, arg, "--json"))
-        {
-            return error.SessionOwnedFlag;
-        }
-
-        // Session-owned value flags (exact, =value, or attached short).
-        if (matchesFlag(arg, "--cd") or
-            matchesShortFlag(arg, 'C') or
-            matchesFlag(arg, "--model") or
-            matchesShortFlag(arg, 'm') or
-            matchesFlag(arg, "--sandbox") or
-            matchesShortFlag(arg, 's') or
-            matchesFlag(arg, "--ask-for-approval") or
-            matchesShortFlag(arg, 'a') or
-            matchesFlag(arg, "--output-schema"))
-        {
-            return error.SessionOwnedFlag;
-        }
-
-        // `-c` / `--config` overrides of session-owned keys.
-        if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
-            if (i + 1 < args.len) {
-                i += 1;
-                if (isReservedConfigOverride(args[i])) return error.ReservedConfigOverride;
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--config=")) {
-            if (isReservedConfigOverride(arg["--config=".len..])) return error.ReservedConfigOverride;
-            continue;
-        }
-        if (arg.len > 2 and arg[0] == '-' and arg[1] == 'c') {
-            if (isReservedConfigOverride(arg[2..])) return error.ReservedConfigOverride;
-            continue;
-        }
-    }
-}
-
-fn matchesFlag(arg: []const u8, long_flag: []const u8) bool {
-    if (std.mem.eql(u8, arg, long_flag)) return true;
-    if (arg.len > long_flag.len and std.mem.startsWith(u8, arg, long_flag) and arg[long_flag.len] == '=') {
-        return true;
-    }
-    return false;
-}
-
-fn matchesShortFlag(arg: []const u8, short_char: u8) bool {
-    return arg.len >= 2 and arg[0] == '-' and arg[1] == short_char;
-}
-
-fn isReservedConfigOverride(kv: []const u8) bool {
-    const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
-    const key = std.mem.trim(u8, kv[0..eq], " \t");
-    return std.mem.eql(u8, key, "approval_policy") or
-        std.mem.eql(u8, key, "sandbox_mode") or
-        std.mem.eql(u8, key, "model_reasoning_effort");
-}
-
-pub fn harnessArgErrorReason(err: HarnessArgError) []const u8 {
-    return switch (err) {
-        error.EmptyArg => "harness args must not contain empty tokens",
-        error.EmbeddedNul => "harness args must not contain NUL bytes",
-        error.ReservedRoutingArg => "harness arg conflicts with Agent Harness session routing",
-        error.SessionOwnedFlag => "harness arg overrides a session-owned Codex flag",
-        error.ReservedConfigOverride => "harness arg overrides a session-owned Codex config key",
-    };
 }
 
 pub const TurnArgvSpec = struct {
@@ -562,6 +468,10 @@ pub const Fold = struct {
             }
             self.turn_started = true;
         } else if (std.mem.eql(u8, kind, "item.completed")) {
+            if (!self.turn_started or self.completed) {
+                self.setProtocolError("Codex exec returned an out-of-order item completion");
+                return error.ProtocolViolation;
+            }
             if (obj.get("item")) |item_val| {
                 if (item_val == .object) {
                     const item_obj = item_val.object;
@@ -666,7 +576,7 @@ pub const Fold = struct {
     }
 
     fn setDiagnosticFailure(self: *Fold, msg: []const u8) std.mem.Allocator.Error!void {
-        const copy = try self.gpa.dupe(u8, msg);
+        const copy = try sanitizeBoundUtf8(self.gpa, msg, MAX_REASON_BYTES);
         if (self.diagnostic_failure) |old| self.gpa.free(old);
         self.diagnostic_failure = copy;
     }
@@ -907,27 +817,85 @@ pub fn findRollout(
         }
     }
 
-    // Fallback: recursive walk under `<codex_home>/<subdir>/`.
-    var walker = try base_dir.walk(gpa);
-    defer walker.deinit();
+    // Fallback: manual bounded recursive walk under `<codex_home>/<subdir>/`.
+    // Zig 0.17.1 `Dir.Walker.deinit()` frees stack storage without closing open nested
+    // directory descriptors on early return, so we manage the open dir stack explicitly.
+    const WalkFrame = struct {
+        dir: std.Io.Dir,
+        owns_dir: bool,
+        iter: std.Io.Dir.Iterator,
+        prefix: []u8,
+    };
 
-    while (true) {
-        const entry = (walker.next(io) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        }) orelse break;
+    var stack: std.ArrayList(WalkFrame) = .empty;
+    defer {
+        while (stack.pop()) |frame_val| {
+            var frame = frame_val;
+            if (frame.owns_dir) frame.dir.close(io);
+            if (frame.prefix.len > 0) gpa.free(frame.prefix);
+        }
+        stack.deinit(gpa);
+    }
+
+    try stack.append(gpa, .{
+        .dir = base_dir,
+        .owns_dir = false,
+        .iter = base_dir.iterate(),
+        .prefix = &.{},
+    });
+
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const maybe_entry = top.iter.next(io) catch |err| switch (err) {
+            error.Canceled => return null,
+            else => null,
+        };
+        const entry = maybe_entry orelse {
+            var done = stack.pop().?;
+            if (done.owns_dir) done.dir.close(io);
+            if (done.prefix.len > 0) gpa.free(done.prefix);
+            continue;
+        };
+
+        if (entry.kind == .directory) {
+            if (stack.items.len >= MAX_ROLLOUT_WALK_DEPTH) continue;
+            var sub_dir = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            var sub_dir_owned = true;
+            errdefer if (sub_dir_owned) sub_dir.close(io);
+
+            const sub_prefix = if (top.prefix.len == 0)
+                try gpa.dupe(u8, entry.name)
+            else
+                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ top.prefix, entry.name });
+            errdefer gpa.free(sub_prefix);
+
+            try stack.append(gpa, .{
+                .dir = sub_dir,
+                .owns_dir = true,
+                .iter = sub_dir.iterate(),
+                .prefix = sub_prefix,
+            });
+            sub_dir_owned = false;
+            continue;
+        }
 
         if (entry.kind != .file) continue;
-        if (!std.mem.startsWith(u8, entry.basename, "rollout-")) continue;
-        if (!std.mem.endsWith(u8, entry.basename, suffix)) continue;
+        if (!std.mem.startsWith(u8, entry.name, "rollout-")) continue;
+        if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
 
-        if (statxRolloutFile(base_dir.handle, entry.path)) |st| {
+        const relpath = if (top.prefix.len == 0)
+            try gpa.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ top.prefix, entry.name });
+
+        if (statxRolloutFile(base_dir.handle, relpath)) |st| {
             return .{
-                .relpath = try gpa.dupe(u8, entry.path),
+                .relpath = relpath,
                 .stat = st,
                 .used_fast_path = false,
             };
         }
+        gpa.free(relpath);
     }
 
     return null;
@@ -1032,6 +1000,8 @@ pub const TurnRequest = struct {
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     max_event_bytes: usize = MAX_EVENT_BYTES,
+    /// Optional fault-injection hooks forwarded to `transport/proc.zig` for testing.
+    proc_faults: ?*const proc.FaultHooks = null,
 };
 
 pub const ProviderTurnResult = struct {
@@ -1039,6 +1009,7 @@ pub const ProviderTurnResult = struct {
     outcome: TurnOutcome,
     native_id: ?NativeId = null,
     rollout_relpath: ?[]const u8 = null,
+    dispatched: bool = false,
     exec_confirmed: bool = false,
     stop_reason: ?proc.StopReason = null,
     term: ?proc.Term = null,
@@ -1100,12 +1071,21 @@ pub fn runTurn(
         };
     }
 
-    if (req.native_id == null) {
-        validateHarnessArgs(req.harness_args) catch |err| {
-            result.outcome = .{
-                .failed = .{ .reason = harnessArgErrorReason(err) },
-            };
-            return result;
+    if (req.native_id == null and req.harness_args.len > 0) {
+        var harness_err: []const u8 = "";
+        config.checkHarnessArgs(.@"codex-exec", req.harness_args, false, arena, &harness_err) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ForbiddenHarnessArg => {
+                result.outcome = .{
+                    .failed = .{
+                        .reason = if (harness_err.len > 0)
+                            harness_err
+                        else
+                            "harness arg overrides a session-owned Codex setting",
+                    },
+                };
+                return result;
+            },
         };
     }
 
@@ -1191,6 +1171,7 @@ pub fn runTurn(
     };
 
     var spawn_failure: proc.SpawnFailure = .{ .stage = .unknown, .errno_code = 0 };
+    var dispatched: bool = false;
 
     var proc_res = proc.run(gpa, io, .{
         .argv = argv,
@@ -1213,6 +1194,8 @@ pub fn runTurn(
         .post_exit_drain_ms = req.post_exit_drain_ms,
         .canceled_drain_ms = req.canceled_drain_ms,
         .spawn_failure = &spawn_failure,
+        .dispatched = &dispatched,
+        .faults = req.proc_faults,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SpawnFailed => {
@@ -1230,16 +1213,51 @@ pub fn runTurn(
             return result;
         },
         error.SystemResources => {
+            if (dispatched) {
+                result.dispatched = true;
+                result.native_id = fold.native_id;
+                result.next_seq = stream_ctx.next_seq;
+                const req_id = if (fold.native_id) |nid|
+                    try arena.dupe(u8, &nid)
+                else
+                    LOCAL_REQUEST_ID;
+                result.outcome = .{
+                    .uncertain = .{
+                        .request_id = req_id,
+                        .accepted = fold.turn_started,
+                        .reason = "post-dispatch transport resource error supervising Codex exec",
+                    },
+                };
+                return result;
+            }
             result.outcome = .{ .failed = .{ .reason = "insufficient system resources to start Codex exec" } };
             return result;
         },
         error.Unexpected => {
+            if (dispatched) {
+                result.dispatched = true;
+                result.native_id = fold.native_id;
+                result.next_seq = stream_ctx.next_seq;
+                const req_id = if (fold.native_id) |nid|
+                    try arena.dupe(u8, &nid)
+                else
+                    LOCAL_REQUEST_ID;
+                result.outcome = .{
+                    .uncertain = .{
+                        .request_id = req_id,
+                        .accepted = fold.turn_started,
+                        .reason = "post-dispatch transport error supervising Codex exec",
+                    },
+                };
+                return result;
+            }
             result.outcome = .{ .failed = .{ .reason = "unexpected error starting Codex exec" } };
             return result;
         },
     };
     defer proc_res.deinit(gpa);
 
+    result.dispatched = dispatched;
     result.exec_confirmed = proc_res.exec_confirmed;
     result.stop_reason = proc_res.stop_reason;
     result.term = proc_res.term;
@@ -1429,6 +1447,7 @@ pub const ArchiveResult = struct {
     skipped_no_native_id: bool = false,
     already_archived: bool = false,
     warning: ?[]const u8 = null,
+    stop_reason: ?types.CloseStopReason = null,
 
     pub fn deinit(self: *ArchiveResult) void {
         self.arena.deinit();
@@ -1527,6 +1546,12 @@ pub fn archiveSession(
         result.release_confirmed = true;
         return result;
     }
+
+    result.stop_reason = switch (proc_res.stop_reason) {
+        .timeout => .timed_out,
+        .canceled, .stdin_eof => .canceled,
+        else => null,
+    };
 
     const detail = try formatArchiveFailure(arena, &nid, &proc_res);
     result.warning = detail;
@@ -1721,7 +1746,7 @@ fn buildUncertainReason(
 
     const stderr_trimmed = std.mem.trim(u8, proc_res.stderr, " \t\r\n");
     if (stderr_trimmed.len > 0) {
-        try parts.append(arena, try arena.dupe(u8, stderr_trimmed));
+        try parts.append(arena, try sanitizeBoundUtf8(arena, stderr_trimmed, MAX_REASON_BYTES));
     }
 
     if (parts.items.len == 0) {
@@ -1735,7 +1760,7 @@ fn buildUncertainReason(
         if (idx > 0) try out.appendSlice(arena, "; ");
         try out.appendSlice(arena, part);
     }
-    return try out.toOwnedSlice(arena);
+    return try sanitizeBoundUtf8(arena, out.items, MAX_REASON_BYTES);
 }
 
 fn formatArchiveFailure(
@@ -1752,16 +1777,68 @@ fn formatArchiveFailure(
     const out_trim = std.mem.trim(u8, proc_res.stdout, " \t\r\n");
     const err_trim = std.mem.trim(u8, proc_res.stderr, " \t\r\n");
 
-    if (out_trim.len > 0 and err_trim.len > 0) {
-        return std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}; {s}", .{ nid, status_str, out_trim, err_trim });
+    const raw = if (out_trim.len > 0 and err_trim.len > 0)
+        try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}; {s}", .{ nid, status_str, out_trim, err_trim })
+    else if (err_trim.len > 0)
+        try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}", .{ nid, status_str, err_trim })
+    else if (out_trim.len > 0)
+        try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}", .{ nid, status_str, out_trim })
+    else
+        try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ nid, status_str });
+    return try sanitizeBoundUtf8(arena, raw, MAX_REASON_BYTES);
+}
+
+/// Lossy-UTF-8-sanitizes `bytes` (replacing invalid/truncated sequences with U+FFFD)
+/// and bounds the result to at most `max_bytes` on a UTF-8 codepoint boundary.
+pub fn sanitizeBoundUtf8(
+    alloc: std.mem.Allocator,
+    bytes: []const u8,
+    max_bytes: usize,
+) std.mem.Allocator.Error![]u8 {
+    if (max_bytes == 0) return try alloc.alloc(u8, 0);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    const ellipsis = "...";
+    var truncated = false;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        var piece: []const u8 = undefined;
+        if (b < 0x80) {
+            piece = bytes[i .. i + 1];
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+            if (seq_len > 0 and i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
+                piece = bytes[i .. i + seq_len];
+                i += seq_len;
+            } else {
+                piece = "\u{FFFD}";
+                i += 1;
+            }
+        }
+        if (out.items.len + piece.len > max_bytes) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(alloc, piece);
     }
-    if (err_trim.len > 0) {
-        return std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}", .{ nid, status_str, err_trim });
+
+    if (truncated and max_bytes >= ellipsis.len) {
+        while (out.items.len + ellipsis.len > max_bytes) {
+            // Drop one complete UTF-8 codepoint from the end.
+            var cut = out.items.len - 1;
+            while (cut > 0 and (out.items[cut] & 0xC0) == 0x80) {
+                cut -= 1;
+            }
+            out.items.len = cut;
+        }
+        try out.appendSlice(alloc, ellipsis);
     }
-    if (out_trim.len > 0) {
-        return std.fmt.allocPrint(arena, "archive Codex session {s}: {s}: {s}", .{ nid, status_str, out_trim });
-    }
-    return std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ nid, status_str });
+
+    return try out.toOwnedSlice(alloc);
 }
 
 fn encodeJsonStringLossy(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]u8 {

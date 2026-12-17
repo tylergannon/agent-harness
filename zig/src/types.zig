@@ -169,12 +169,18 @@ pub const TurnReport = struct {
     }
 };
 
+pub const CloseStopReason = enum {
+    timed_out,
+    canceled,
+};
+
 pub const CloseReport = struct {
     arena: std.heap.ArenaAllocator,
     session_id: SessionId,
     already_closed: bool,
     release_confirmed: bool,
     warning: ?[]const u8 = null,
+    stop_reason: ?CloseStopReason = null,
 
     pub fn deinit(self: *CloseReport) void {
         self.arena.deinit();
