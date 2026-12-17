@@ -1,10 +1,10 @@
 # Agent Harness in Zig
 
-[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes and compiled sprint planner. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes, embedded Pi runtime, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our verified Zig 0.17.1 dependency stack, unified `agent-harness` + `z-kit` networking strategy, and embedded Pi build-vs-borrow decisions. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
 ## Typed JSON answers
 
-Use `codec.Codec(T)` for one complete answer. Its [public API](src/root.zig) has four operations (`decode`, `decodeWithWorkspace`, `encode`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
+Use `codec.Codec(T)` for one complete answer. `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its [public API](src/root.zig) has four operations (`decode`, `decodeWithWorkspace`, `encode`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
 
 ```zig
 const codec = @import("codec");
@@ -19,7 +19,7 @@ Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `v
 
 The input stays immutable until decode returns. Returned slices live in a single exact aligned block from `result_allocator` (zero allocations for fixed shapes and zero-byte results; `errdefer` reclaims the single block on pass-2 wire errors, which also rewinds `ArenaAllocator` and `FixedBufferAllocator`).
 
-Objects are closed. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the full design and [performance-notes.md](docs/performance-notes.md) for benchmark baselines and next optimization steps.
+Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order ([src/encode.zig](src/encode.zig), [src/schema.zig](src/schema.zig)). Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the implemented Sprint 0018 codec design and [performance-notes.md](docs/performance-notes.md) for benchmark baselines and next optimization steps.
 
 ## Development on Bob
 

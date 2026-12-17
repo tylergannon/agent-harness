@@ -94,6 +94,12 @@ sprints:
   - id: SPRINT-0017
     title: "What should the generated Zig JSON reader remember?"
     created: "2026-12-15T01:03:21.551060609Z"
-    updated: "2026-12-15T01:03:21.551060609Z"
-    status: planned
+    updated: "2026-12-16T19:21:37Z"
+    status: done
+    chapter: CHAPTER-0002
+  - id: SPRINT-0018
+    title: Clean-sheet generated Zig JSON codec
+    created: "2026-12-16T19:21:37Z"
+    updated: "2026-12-16T22:43:15Z"
+    status: done
     chapter: CHAPTER-0002
