@@ -1,8 +1,16 @@
-//! Single-process `agent` CLI entrypoint (Wave 3B).
+//! Single-process `agent` CLI entrypoint (`std.Io`, Zig 0.17.1).
+//!
+//! No `_turn` self-re-exec, no `pflag` quirks, no legacy `--mode`.
+//! - Stdout: strictly final answer (with trailing `\n`), `--explain` JSON,
+//!   `--create-config` path, `--version`, or `--help`.
+//! - Stderr: session ID, state dir, selection summary, diagnostics, and
+//!   POSIX-quoted continuation (`--resume`) or close (`--close`) commands.
+//! - Exit-code precedence: `signal (129/130/143) > timeout (124) > outcome`
+//!   (`0` completed, `1` failed, `2` usage/config/preflight/invalid-schema,
+//!    `3` uncertain, `4` completed invalid output).
+
 const std = @import("std");
-const clap = @import("clap");
 const agent = @import("agent");
-const codec = @import("codec");
 const args_mod = @import("args.zig");
 const signals = @import("signals.zig");
 const rex = @import("rex.zig");
@@ -10,37 +18,796 @@ const rex = @import("rex.zig");
 pub const version_string = "agent 0.1.0-dev (zig)";
 
 pub fn main(init: std.process.Init) u8 {
-    _ = agent;
-    _ = codec;
-    _ = signals;
-    _ = rex;
+    return run(init);
+}
 
-    var diag: clap.Diagnostic = .{};
-    var res = args_mod.parse(init.gpa, init.minimal.args, &diag) catch |err| {
-        diag.reportToFile(init.io, .stderr(), err) catch {};
+fn run(init: std.process.Init) u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const env = init.environ_map;
+
+    const parse_outcome = args_mod.parseProcessArgs(gpa, init.minimal.args) catch {
+        writeErr(io, "agent: out of memory\n");
+        return 1;
+    };
+
+    var parsed = switch (parse_outcome) {
+        .ok => |p| p,
+        .usage_error => |msg| {
+            defer gpa.free(msg);
+            writeErrFmt(io, "agent: {s}\n", .{msg});
+            return 2;
+        },
+    };
+    defer parsed.deinit();
+
+    return switch (parsed.command) {
+        .help => blk: {
+            writeStdoutAll(io, args_mod.usage_text) catch {
+                writeErr(io, "agent: failed to write help to stdout\n");
+                break :blk 1;
+            };
+            break :blk 0;
+        },
+        .version => blk: {
+            writeStdoutAll(io, version_string ++ "\n") catch {
+                writeErr(io, "agent: failed to write version to stdout\n");
+                break :blk 1;
+            };
+            break :blk 0;
+        },
+        .create_config => runCreateConfig(gpa, io, env),
+        .explain => |ex| runExplain(gpa, io, env, ex),
+        .close => |c| runClose(gpa, io, env, c),
+        .fresh => |f| runFresh(gpa, io, env, f),
+        .resume_session => |r| runResume(gpa, io, env, r),
+    };
+}
+
+// ============================================================================
+// Command handlers
+// ============================================================================
+
+fn runCreateConfig(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) u8 {
+    const home = env.get("HOME") orelse "";
+    if (home.len == 0) {
+        writeErr(io, "agent: $HOME is not defined\n");
+        return 2;
+    }
+
+    const created_path = agent.config.createStarterConfig(gpa, io, home) catch |err| switch (err) {
+        error.MissingHome => {
+            writeErr(io, "agent: $HOME is not defined\n");
+            return 2;
+        },
+        error.ExistingConfig => {
+            writeErrFmt(io, "agent: config already exists at {s}/.agent/config.json\n", .{trimTrailingSlashes(home)});
+            return 2;
+        },
+        error.IoFailed => {
+            writeErr(io, "agent: failed to create starter config\n");
+            return 1;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer gpa.free(created_path);
+
+    writeStdoutLine(io, created_path) catch {
+        writeErr(io, "agent: failed to write config path to stdout\n");
+        return 1;
+    };
+    writeErrFmt(io, "{s}\n", .{agent.config.created_summary});
+    return 0;
+}
+
+fn runExplain(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    ex: args_mod.ExplainArgs,
+) u8 {
+    var err_msg: []const u8 = "";
+    defer freeErrMsg(gpa, &err_msg);
+
+    var loaded = agent.config.loadHomeConfig(gpa, io, env.get("HOME"), &err_msg) catch |err| {
+        reportDiagnostic(io, err_msg, err);
         return 2;
     };
-    defer res.deinit();
+    defer loaded.deinit();
 
-    if (res.args.version != 0) {
-        var buf: [256]u8 = undefined;
-        var w = std.Io.File.stdout().writer(init.io, &buf);
-        w.interface.writeAll(version_string ++ "\n") catch return 1;
-        w.interface.flush() catch return 1;
+    var selection = agent.config.resolveSelection(
+        gpa,
+        ex.select,
+        loaded.config,
+        detectCaller(env),
+        &err_msg,
+    ) catch |err| {
+        reportDiagnostic(io, err_msg, err);
+        return 2;
+    };
+    defer selection.deinit();
+
+    var out_buf: [4096]u8 = undefined;
+    var out_w = std.Io.File.stdout().writer(io, &out_buf);
+    selection.writeExplanationJson(&out_w.interface) catch {
+        writeErr(io, "agent: failed to encode --explain JSON\n");
+        return 1;
+    };
+    out_w.interface.writeByte('\n') catch {
+        writeErr(io, "agent: failed to write --explain JSON\n");
+        return 1;
+    };
+    out_w.interface.flush() catch {
+        writeErr(io, "agent: failed to flush --explain JSON\n");
+        return 1;
+    };
+    return 0;
+}
+
+fn runClose(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    c: args_mod.CloseArgs,
+) u8 {
+    var state_root = resolveStateRoot(gpa, io, c.state_dir, env) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: unable to resolve state directory (set --state-dir, AGENT_STATE_DIR, or HOME)\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer state_root.deinit(gpa);
+
+    var sigs = signals.SignalBridge.install() catch |err| {
+        writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer sigs.deinit();
+
+    const codex_prog = resolveCodexProgram(gpa, io, env) catch {
+        writeErr(io, "agent: out of memory\n");
+        return 1;
+    };
+    defer if (codex_prog.owned) gpa.free(codex_prog.path);
+
+    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: missing state directory\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer store.deinit();
+
+    var report = store.closeSession(io, gpa, c.session_id, .{
+        .timeout_ms = c.timeout_ms,
+        .wake_fd = sigs.wakeFd(),
+        .parent_env = env,
+        .parent_path = env.get("PATH"),
+    }) catch |err| {
+        if (sigs.exitCode()) |code| return code;
+        reportSessionError(io, "", err, c.session_id);
+        return sessionErrorExitCode(err);
+    };
+    defer report.deinit();
+
+    if (sigs.exitCode()) |code| return code;
+
+    if (report.warning) |w| {
+        writeErrFmt(io, "agent: warning: {s}\n", .{w});
+    }
+    if (!report.release_confirmed) {
+        writeErrFmt(io, "agent: native release unconfirmed for session {s}; retry --close to confirm release\n", .{c.session_id});
+        return 1;
+    }
+    if (report.already_closed) {
+        writeErrFmt(io, "Session {s} is already closed.\n", .{c.session_id});
         return 0;
     }
+    writeErrFmt(io, "Closed session {s}\n", .{c.session_id});
+    return 0;
+}
 
-    if (res.args.help != 0) {
-        var buf: [512]u8 = undefined;
-        var w = std.Io.File.stdout().writer(init.io, &buf);
-        w.interface.writeAll("Usage: agent [options] <prompt>\n") catch return 1;
-        w.interface.flush() catch return 1;
-        return 0;
+fn runFresh(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    f: args_mod.FreshArgs,
+) u8 {
+    // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE touching config or session store.
+    const stdin_eof_fd = verifyStdinEofFd(io, f.cancel_on_stdin_eof) orelse return 2;
+
+    // 2. Load home config and resolve selection BEFORE creating any session dir.
+    var err_msg: []const u8 = "";
+    defer freeErrMsg(gpa, &err_msg);
+
+    var loaded = agent.config.loadHomeConfig(gpa, io, env.get("HOME"), &err_msg) catch |err| {
+        reportDiagnostic(io, err_msg, err);
+        return 2;
+    };
+    defer loaded.deinit();
+
+    var selection = agent.config.resolveSelection(
+        gpa,
+        f.select,
+        loaded.config,
+        detectCaller(env),
+        &err_msg,
+    ) catch |err| {
+        reportDiagnostic(io, err_msg, err);
+        return 2;
+    };
+    defer selection.deinit();
+
+    selection.ensureDispatchSupported() catch {
+        writeErrFmt(
+            io,
+            "agent: provider transport \"{s}\" is not supported for execution in this build (only codex-exec is supported)\n",
+            .{@tagName(selection.transport)},
+        );
+        return 2;
+    };
+
+    // 3. Resolve state root.
+    var state_root = resolveStateRoot(gpa, io, f.state_dir, env) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: unable to resolve state directory (set --state-dir, AGENT_STATE_DIR, or HOME)\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer state_root.deinit(gpa);
+
+    // 4. Probe OSC 7501 reporter before turn start and install CLI-only signal bridge.
+    var rex_rep = rex.Reporter.init(io, env);
+
+    var sigs = signals.SignalBridge.install() catch |err| {
+        writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer sigs.deinit();
+
+    const codex_prog = resolveCodexProgram(gpa, io, env) catch {
+        writeErr(io, "agent: out of memory\n");
+        return 1;
+    };
+    defer if (codex_prog.owned) gpa.free(codex_prog.path);
+
+    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: missing state directory\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer store.deinit();
+
+    // 5. Preflight workdir, codex_home, prompt, and inline output_schema inside Store.start
+    //    (creates NO session directory on preflight failure).
+    freeErrMsg(gpa, &err_msg);
+    var session = store.start(io, gpa, .{
+        .selection = &selection,
+        .workdir = f.workdir,
+        .output_schema = f.output_schema,
+        .prompt = f.prompt,
+        .parent_env = env,
+        .err_msg = &err_msg,
+    }) catch |err| {
+        if (sigs.exitCode()) |code| return code;
+        reportSessionError(io, err_msg, err, "");
+        return sessionErrorExitCode(err);
+    };
+    defer session.deinit(io);
+
+    writeSessionHeader(io, &session, &selection);
+
+    return executeTurn(
+        gpa,
+        io,
+        env,
+        &session,
+        &state_root,
+        &sigs,
+        &rex_rep,
+        f.prompt,
+        f.output_schema,
+        f.timeout_ms,
+        stdin_eof_fd,
+    );
+}
+
+fn runResume(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    r: args_mod.ResumeArgs,
+) u8 {
+    // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE opening session store.
+    const stdin_eof_fd = verifyStdinEofFd(io, r.cancel_on_stdin_eof) orelse return 2;
+
+    // 2. Resolve state root.
+    var state_root = resolveStateRoot(gpa, io, r.state_dir, env) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: unable to resolve state directory (set --state-dir, AGENT_STATE_DIR, or HOME)\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer state_root.deinit(gpa);
+
+    // 3. Probe OSC 7501 reporter and install CLI-only signal bridge.
+    var rex_rep = rex.Reporter.init(io, env);
+
+    var sigs = signals.SignalBridge.install() catch |err| {
+        writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer sigs.deinit();
+
+    const codex_prog = resolveCodexProgram(gpa, io, env) catch {
+        writeErr(io, "agent: out of memory\n");
+        return 1;
+    };
+    defer if (codex_prog.owned) gpa.free(codex_prog.path);
+
+    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+        error.MissingStateRoot => {
+            writeErr(io, "agent: missing state directory\n");
+            return 2;
+        },
+        error.OutOfMemory => {
+            writeErr(io, "agent: out of memory\n");
+            return 1;
+        },
+    };
+    defer store.deinit();
+
+    var err_msg: []const u8 = "";
+    defer freeErrMsg(gpa, &err_msg);
+
+    var session = store.resumeSession(io, gpa, r.session_id, .{
+        .provider = r.provider,
+        .model = r.model,
+        .effort = r.effort,
+        .workdir = r.workdir,
+        .access_override = r.access_override,
+        .err_msg = &err_msg,
+    }) catch |err| {
+        if (sigs.exitCode()) |code| return code;
+        reportSessionError(io, err_msg, err, r.session_id);
+        if (err == error.SessionUncertain) {
+            writeCloseCommand(io, r.session_id, &state_root);
+        }
+        return sessionErrorExitCode(err);
+    };
+    defer session.deinit(io);
+
+    writeSessionHeader(io, &session, null);
+
+    return executeTurn(
+        gpa,
+        io,
+        env,
+        &session,
+        &state_root,
+        &sigs,
+        &rex_rep,
+        r.prompt,
+        r.output_schema,
+        r.timeout_ms,
+        stdin_eof_fd,
+    );
+}
+
+fn executeTurn(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    session: *agent.Session,
+    state_root: *const ResolvedStateRoot,
+    sigs: *const signals.SignalBridge,
+    rex_rep: *rex.Reporter,
+    prompt: []const u8,
+    output_schema: ?[]const u8,
+    timeout_ms: u64,
+    stdin_eof_fd: ?agent.proc.fd_t,
+) u8 {
+    rex_rep.report(io, .working);
+
+    var meta: agent.TurnMeta = .{};
+    var report = session.runTurn(io, gpa, .{
+        .prompt = prompt,
+        .output_schema = output_schema,
+        .timeout_ms = timeout_ms,
+        .wake_fd = sigs.wakeFd(),
+        .stdin_eof_fd = stdin_eof_fd,
+        .parent_env = env,
+        .parent_path = env.get("PATH"),
+        .meta_out = &meta,
+    }) catch |err| {
+        if (sigs.exitCode()) |code| {
+            rex_rep.report(io, .idle);
+            writeCloseCommand(io, session.idSlice(), state_root);
+            return code;
+        }
+        rex_rep.report(io, .@"error");
+        reportSessionError(io, "", err, session.idSlice());
+        return sessionErrorExitCode(err);
+    };
+    defer report.deinit();
+
+    // Exit-code precedence (Sprint 0019 §3.7):
+    //   signal (129/130/143) > timeout (124) > outcome (0/1/2/3/4)
+    const signal_exit = sigs.exitCode();
+    var exit_code: u8 = if (signal_exit) |code|
+        code
+    else if (meta.stop_reason == .timeout)
+        124
+    else switch (report.outcome) {
+        .completed => 0,
+        .failed => 1,
+        .invalid_schema => 2,
+        .uncertain => 3,
+        .invalid_output => 4,
+    };
+
+    const sid = report.session_id;
+    const sid_slice: []const u8 = &sid;
+
+    switch (report.outcome) {
+        .completed => |c| {
+            if (signal_exit == null and meta.stop_reason != .timeout) {
+                writeStdoutAnswer(io, c.output) catch {
+                    writeErr(io, "agent: failed to write answer to stdout\n");
+                    exit_code = 1;
+                };
+            }
+            if (report.resumable) {
+                writeContinuationCommand(io, sid_slice, state_root);
+            }
+        },
+        .invalid_output => |inv| {
+            writeErrFmt(io, "agent: invalid structured output: {s}\n", .{inv.reason});
+            if (report.resumable) {
+                writeContinuationCommand(io, sid_slice, state_root);
+            }
+        },
+        .invalid_schema => |s| {
+            writeErrFmt(io, "agent: invalid output schema: {s}\n", .{s.reason});
+            if (report.resumable) {
+                writeContinuationCommand(io, sid_slice, state_root);
+            }
+        },
+        .failed => |f| {
+            writeErrFmt(io, "agent: {s}\n", .{f.reason});
+            if (report.resumable) {
+                writeContinuationCommand(io, sid_slice, state_root);
+            } else {
+                writeCloseCommand(io, sid_slice, state_root);
+            }
+        },
+        .uncertain => |u| {
+            writeErrFmt(io, "agent: turn uncertain: {s}\n", .{u.reason});
+            writeCloseCommand(io, sid_slice, state_root);
+        },
     }
 
-    var buf: [256]u8 = undefined;
-    var w = std.Io.File.stderr().writer(init.io, &buf);
-    w.interface.writeAll("agent CLI stub (Wave 0)\n") catch {};
+    if (signal_exit != null) {
+        rex_rep.report(io, .idle);
+    } else if (exit_code == 0) {
+        rex_rep.report(io, .done);
+    } else {
+        rex_rep.report(io, .@"error");
+    }
+
+    return exit_code;
+}
+
+// ============================================================================
+// Environment, state root, and pipe helpers
+// ============================================================================
+
+fn detectCaller(env: *const std.process.Environ.Map) agent.Caller {
+    if (env.get("AGENT_CALLER")) |raw| {
+        if (agent.config.parseCaller(raw)) |c| return c;
+    }
+    const is_claude = isNonEmpty(env.get("CLAUDECODE")) or isNonEmpty(env.get("CLAUDE_CODE_SESSION_ID"));
+    const is_codex = isNonEmpty(env.get("CODEX_THREAD_ID"));
+    if (is_claude and !is_codex) return .claude;
+    if (is_codex and !is_claude) return .codex;
+    return .shell;
+}
+
+fn isNonEmpty(opt: ?[]const u8) bool {
+    const s = opt orelse return false;
+    return s.len > 0;
+}
+
+const ResolvedProgram = struct {
+    path: []const u8,
+    owned: bool,
+};
+
+fn resolveCodexProgram(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+) std.mem.Allocator.Error!ResolvedProgram {
+    const raw: []const u8 = blk: {
+        if (env.get("AGENT_CODEX_BIN")) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        if (env.get("CODEX_BIN")) |p| {
+            if (p.len > 0) break :blk p;
+        }
+        return .{ .path = "codex", .owned = false };
+    };
+    if (std.mem.indexOfScalar(u8, raw, '/') != null and !std.fs.path.isAbsolute(raw)) {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.process.currentPath(io, &cwd_buf)) |n| {
+            const abs = try std.fs.path.resolve(gpa, &.{ cwd_buf[0..n], raw });
+            return .{ .path = abs, .owned = true };
+        } else |_| {}
+    }
+    return .{ .path = raw, .owned = false };
+}
+
+fn codexOptions(program: []const u8, env: *const std.process.Environ.Map) agent.CodexOptions {
+    return .{
+        .program = program,
+        .parent_env = env,
+        .parent_path = env.get("PATH"),
+    };
+}
+
+/// Verifies `--cancel-on-stdin-eof` has a pipe/FIFO stdin before dispatch.
+/// Returns `null` on validation error (after printing diagnostic to stderr).
+/// Returns `.{ null }` when the flag is disabled, or `.{ fd }` when enabled & verified.
+fn verifyStdinEofFd(io: std.Io, enabled: bool) ??agent.proc.fd_t {
+    if (!enabled) return @as(?agent.proc.fd_t, null);
+    const stdin_file = std.Io.File.stdin();
+    const st = stdin_file.stat(io) catch {
+        writeErr(io, "agent: --cancel-on-stdin-eof requires stdin to be a pipe or FIFO\n");
+        return null;
+    };
+    if (st.kind != .named_pipe) {
+        writeErrFmt(io, "agent: --cancel-on-stdin-eof requires stdin to be a pipe or FIFO (got {s})\n", .{@tagName(st.kind)});
+        return null;
+    }
+    return @as(?agent.proc.fd_t, stdin_file.handle);
+}
+
+const ResolvedStateRoot = struct {
+    abs_path: []u8,
+    custom: bool,
+
+    fn deinit(self: *ResolvedStateRoot, gpa: std.mem.Allocator) void {
+        gpa.free(self.abs_path);
+        self.* = undefined;
+    }
+};
+
+fn resolveStateRoot(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    explicit_flag: ?[]const u8,
+    env: *const std.process.Environ.Map,
+) error{ MissingStateRoot, OutOfMemory }!ResolvedStateRoot {
+    const env_state = env.get("AGENT_STATE_DIR");
+    const custom = (explicit_flag != null) or isNonEmpty(env_state);
+
+    const raw = try agent.store.resolveStateRoot(gpa, .{
+        .state_dir = explicit_flag,
+        .env_state_dir = env_state,
+        .home_dir = env.get("HOME"),
+    });
+    defer gpa.free(raw);
+
+    const abs_path: []u8 = if (std.fs.path.isAbsolute(raw))
+        try std.fs.path.resolve(gpa, &.{raw})
+    else blk: {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = std.process.currentPath(io, &cwd_buf) catch return error.MissingStateRoot;
+        break :blk try std.fs.path.resolve(gpa, &.{ cwd_buf[0..n], raw });
+    };
+
+    return .{
+        .abs_path = abs_path,
+        .custom = custom,
+    };
+}
+
+// ============================================================================
+// Stdout / stderr formatting & POSIX shell quoting
+// ============================================================================
+
+fn writeStdoutAll(io: std.Io, bytes: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.writeAll(bytes);
+    try w.interface.flush();
+}
+
+fn writeStdoutLine(io: std.Io, line: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.writeAll(line);
+    try w.interface.writeByte('\n');
+    try w.interface.flush();
+}
+
+fn writeStdoutAnswer(io: std.Io, output: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.writeAll(output);
+    if (output.len == 0 or output[output.len - 1] != '\n') {
+        try w.interface.writeByte('\n');
+    }
+    try w.interface.flush();
+}
+
+fn writeErr(io: std.Io, msg: []const u8) void {
+    std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+}
+
+fn writeErrFmt(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.print(fmt, args) catch {};
     w.interface.flush() catch {};
-    return 2;
+}
+
+fn writeSessionHeader(io: std.Io, session: *const agent.Session, selection: ?*const agent.Selection) void {
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.print("Session: {s}\nState: {s}\n", .{
+        session.idSlice(),
+        session.sessionDirPath(),
+    }) catch {};
+    if (selection) |sel| {
+        w.interface.writeAll("Selection: ") catch {};
+        sel.writeExplanationJson(&w.interface) catch {};
+        w.interface.writeByte('\n') catch {};
+    }
+    w.interface.flush() catch {};
+}
+
+fn writePosixQuoted(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('\'');
+    for (s) |ch| {
+        if (ch == '\'') {
+            try writer.writeAll("'\"'\"'");
+        } else {
+            try writer.writeByte(ch);
+        }
+    }
+    try writer.writeByte('\'');
+}
+
+fn writeContinuationCommand(io: std.Io, session_id: []const u8, state_root: *const ResolvedStateRoot) void {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_path: []const u8 = if (std.process.executablePath(io, &exe_buf)) |n|
+        exe_buf[0..n]
+    else |_|
+        "agent";
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.writeAll("To continue this session, run: ") catch return;
+    writePosixQuoted(&w.interface, exe_path) catch return;
+    w.interface.print(" --resume {s}", .{session_id}) catch return;
+    if (state_root.custom) {
+        w.interface.writeAll(" --state-dir ") catch return;
+        writePosixQuoted(&w.interface, state_root.abs_path) catch return;
+    }
+    w.interface.writeAll(" 'Your next prompt'\n") catch return;
+    w.interface.flush() catch {};
+}
+
+fn writeCloseCommand(io: std.Io, session_id: []const u8, state_root: *const ResolvedStateRoot) void {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_path: []const u8 = if (std.process.executablePath(io, &exe_buf)) |n|
+        exe_buf[0..n]
+    else |_|
+        "agent";
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.File.stderr().writer(io, &buf);
+    w.interface.writeAll("To close this session, run: ") catch return;
+    writePosixQuoted(&w.interface, exe_path) catch return;
+    w.interface.print(" --close {s}", .{session_id}) catch return;
+    if (state_root.custom) {
+        w.interface.writeAll(" --state-dir ") catch return;
+        writePosixQuoted(&w.interface, state_root.abs_path) catch return;
+    }
+    w.interface.writeByte('\n') catch return;
+    w.interface.flush() catch {};
+}
+
+// ============================================================================
+// Error reporting & exit-code classification
+// ============================================================================
+
+fn freeErrMsg(gpa: std.mem.Allocator, slot: *[]const u8) void {
+    if (slot.*.len > 0) {
+        gpa.free(slot.*);
+        slot.* = "";
+    }
+}
+
+fn reportDiagnostic(io: std.Io, err_msg: []const u8, err: anyerror) void {
+    if (err_msg.len > 0) {
+        writeErrFmt(io, "agent: {s}\n", .{err_msg});
+    } else {
+        writeErrFmt(io, "agent: {s}\n", .{@errorName(err)});
+    }
+}
+
+fn reportSessionError(io: std.Io, err_msg: []const u8, err: agent.SessionError, session_id: []const u8) void {
+    if (err_msg.len > 0) {
+        writeErrFmt(io, "agent: {s}\n", .{err_msg});
+        return;
+    }
+    switch (err) {
+        error.SessionNotFound => writeErrFmt(io, "agent: session {s} was not found\n", .{session_id}),
+        error.SessionBusy => writeErrFmt(io, "agent: session {s} is currently locked by another active owner\n", .{session_id}),
+        error.SessionClosed => writeErrFmt(io, "agent: session {s} is closed or closing\n", .{session_id}),
+        error.SessionUncertain => writeErrFmt(io, "agent: session {s} is uncertain and cannot be resumed\n", .{session_id}),
+        error.InvalidSessionId => writeErrFmt(io, "agent: invalid session ID \"{s}\"\n", .{session_id}),
+        error.MissingNativeSession => writeErrFmt(io, "agent: session {s} has no retained native session\n", .{session_id}),
+        error.CheckpointFailed => writeErr(io, "agent: failed to persist session checkpoint durably\n"),
+        error.UnsafePath => writeErr(io, "agent: unsafe session path or permissions\n"),
+        error.CorruptSession => writeErrFmt(io, "agent: session {s} metadata is corrupt\n", .{session_id}),
+        else => writeErrFmt(io, "agent: {s}\n", .{@errorName(err)}),
+    }
+}
+
+fn sessionErrorExitCode(err: agent.SessionError) u8 {
+    return switch (err) {
+        error.UnsupportedProvider,
+        error.UnsupportedToolFilter,
+        error.HarnessArgsRequiresFullAccess,
+        error.ForbiddenHarnessArg,
+        error.InvalidSchema,
+        error.BlankPrompt,
+        error.InvalidWorkdir,
+        error.MissingCodexHome,
+        error.SelectionConflict,
+        error.InvalidEffort,
+        error.InvalidSessionId,
+        error.MissingStateRoot,
+        => 2,
+        else => 1,
+    };
+}
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') {
+        end -= 1;
+    }
+    return path[0..end];
 }
