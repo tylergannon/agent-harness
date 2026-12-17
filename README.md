@@ -19,7 +19,7 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Ru
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
 | Stream turn events and cancel a turn | Yes | Yes | — |
-| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) (raw schema deferred) |
+| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) (CLI forwards `--output-schema`) |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
@@ -30,7 +30,7 @@ The grid describes the versions above. A dash means no implementation is listed.
 
 ## Zig
 
-Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed [Codec(T)](zig/README.md#typed-json-answers) generates a decoder, declaration-order encoder (union discriminator first), owned struct-shape validator, and closed JSON Schema writer (with `$defs`/`$ref` for recursive types) directly from Zig types. The caller supplies a complete answer and owns the decoded storage. Provider integration, embedded Pi, workflows, and the Zig CLI are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed [Codec(T)](zig/README.md#typed-json-answers) generates a decoder, declaration-order encoder (union discriminator first), owned struct-shape validator, and closed JSON Schema writer (with `$defs`/`$ref` for recursive types) directly from Zig types. The caller supplies a complete answer and owns the decoded storage. Provider integration, embedded Pi, workflows, Rex distribution, and the Zig CLI are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md), the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md), and the [workflow & Rex design](zig/docs/workflow-and-rex.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 
