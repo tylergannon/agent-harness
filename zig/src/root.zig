@@ -18,6 +18,15 @@ pub const EncodeError = diag.EncodeError;
 pub const Segment = diag.Segment;
 pub const Diagnostic = diag.Diagnostic;
 pub const SchemaOptions = meta.SchemaOptions;
+pub const EncodeOptions = struct {
+    /// Validate that every `[]const u8` / `[]u8` string is well-formed RFC 3629 UTF-8
+    /// before emitting it (returning `error.InvalidText` otherwise).
+    /// Set to `false` only when the caller guarantees strings are already valid UTF-8
+    /// (e.g., strings decoded by this codec or validated at ingestion). Control characters
+    /// `< 0x20`, `"`, and `\` are always escaped, and `error.NonFinite` / `error.DepthLimit`
+    /// remain strictly enforced.
+    validate_utf8: bool = true,
+};
 pub const FixedWorkspace = workspace.FixedWorkspace;
 pub const ExpandableWorkspace = workspace.ExpandableWorkspace;
 
@@ -142,7 +151,15 @@ pub fn Codec(comptime T: type) type {
         }
 
         pub fn encode(writer: *std.Io.Writer, value: T) EncodeError!void {
-            return encode_mod.encode(T, writer, value);
+            return encodeWithOptions(writer, value, .{});
+        }
+
+        pub fn encodeWithOptions(writer: *std.Io.Writer, value: T, options: EncodeOptions) EncodeError!void {
+            if (options.validate_utf8) {
+                return encode_mod.encodeWithMode(T, true, writer, value);
+            } else {
+                return encode_mod.encodeWithMode(T, false, writer, value);
+            }
         }
 
         pub fn writeSchema(writer: *std.Io.Writer, options: SchemaOptions) std.Io.Writer.Error!void {

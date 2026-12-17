@@ -86,6 +86,13 @@ fn encodeToSlice(comptime T: type, allocator: std.mem.Allocator, value: T) ![]u8
     return try out.toOwnedSlice();
 }
 
+fn encodeWithOptionsToSlice(comptime T: type, allocator: std.mem.Allocator, value: T, opts: codec.EncodeOptions) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    try codec.Codec(T).encodeWithOptions(&out.writer, value, opts);
+    return try out.toOwnedSlice();
+}
+
 fn schemaToSlice(comptime T: type, allocator: std.mem.Allocator, opts: codec.SchemaOptions) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
@@ -1602,4 +1609,159 @@ test "Sequential enums backed by i8, i32, u128 (and single-variant / non-sequent
         const decoded = try C.decode(testing.allocator, encoded, null);
         try testing.expectEqual(val, decoded);
     }
+}
+
+test "EncodeOptions.validate_utf8 strict vs trusted mode across structs, unions, arrays, escapes, and tiny buffers" {
+    // 1. Byte-for-byte parity between encode(), encodeWithOptions(true), and encodeWithOptions(false)
+    //    on valid ASCII, escaped, and multilingual UTF-8 structs, unions, arrays, and recursive trees.
+    var gen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer gen_arena.deinit();
+    const ga = gen_arena.allocator();
+
+    inline for (.{ types.TaggedReport, types.SchemaRecord, types.CustomTagged, types.Node, types.Wide64 }) |T| {
+        const val = try fixtures.generate(T, ga, .{
+            .seed = 42,
+            .max_array_length = 4,
+            .max_depth = 4,
+            .max_nodes = 32,
+            .escapes = true,
+        });
+        const enc_default = try encodeToSlice(T, testing.allocator, val);
+        defer testing.allocator.free(enc_default);
+        const enc_strict = try encodeWithOptionsToSlice(T, testing.allocator, val, .{ .validate_utf8 = true });
+        defer testing.allocator.free(enc_strict);
+        const enc_trusted = try encodeWithOptionsToSlice(T, testing.allocator, val, .{ .validate_utf8 = false });
+        defer testing.allocator.free(enc_trusted);
+
+        try testing.expectEqualStrings(enc_default, enc_strict);
+        try testing.expectEqualStrings(enc_default, enc_trusted);
+    }
+
+    // 2. Multilingual UTF-8 + every control char 0x00..0x1f + '"' + '\\' in short/long strings,
+    //    leading optional fields, mutable []u8, fixed arrays of strings, and unions.
+    const MixedText = struct {
+        pub const json_schema = .{
+            .fields = .{
+                .opt_first = .{ .required = false },
+            },
+        };
+        opt_first: ?[]const u8 = null,
+        short_utf8: []const u8,
+        long_utf8: []const u8,
+        controls: []const u8,
+        mut_text: []u8,
+        fixed_strs: [3][]const u8,
+        u: union(enum) {
+            opt_arm: struct {
+                pub const json_schema = .{
+                    .fields = .{
+                        .maybe = .{ .required = false },
+                    },
+                };
+                maybe: ?[]const u8 = null,
+                body: []const u8,
+            },
+            req_arm: struct {
+                tag: []const u8,
+            },
+        },
+    };
+
+    var all_ctrl: [34]u8 = undefined;
+    for (0..32) |i| all_ctrl[i] = @intCast(i);
+    all_ctrl[32] = '"';
+    all_ctrl[33] = '\\';
+    var mut_buf = "Débora & 橋本\n\"\\".*;
+
+    const mixed = MixedText{
+        .opt_first = "café",
+        .short_utf8 = "東京🚲",
+        .long_utf8 = "東京の夜行列車で旅をしながら、美しい海岸線と古い街並みを眺める時間は格別です。 café crème et croissants chauds 🚲🚆✨",
+        .controls = &all_ctrl,
+        .mut_text = &mut_buf,
+        .fixed_strs = .{ "short", "0123456789abcdef0123456789abcdef", "é\"\\\n\x00\x1f" },
+        .u = .{ .opt_arm = .{ .maybe = "río", .body = "El análisis multilíngüe 🌍🔥🚀 \"quoted\" \\slash" } },
+    };
+
+    const m_def = try encodeToSlice(MixedText, testing.allocator, mixed);
+    defer testing.allocator.free(m_def);
+    const m_strict = try encodeWithOptionsToSlice(MixedText, testing.allocator, mixed, .{ .validate_utf8 = true });
+    defer testing.allocator.free(m_strict);
+    const m_trusted = try encodeWithOptionsToSlice(MixedText, testing.allocator, mixed, .{ .validate_utf8 = false });
+    defer testing.allocator.free(m_trusted);
+    try testing.expectEqualStrings(m_def, m_strict);
+    try testing.expectEqualStrings(m_def, m_trusted);
+
+    // 3. Invalid UTF-8 across short/long strings & tiny buffers (0..64B):
+    //    strict mode returns error.InvalidText; trusted mode passes raw high bytes through
+    //    and still escapes < 0x20, '"', '\\' (and returns WriteFailed on undersized fixed buffers).
+    const StrBox = struct { s: []const u8 };
+    const CBox = codec.Codec(StrBox);
+    const bad_inputs = [_]struct { raw: []const u8, expected_json: []const u8 }{
+        .{ .raw = "\xff", .expected_json = "{\"s\":\"\xff\"}" },
+        .{ .raw = "\xed\xa0\x80", .expected_json = "{\"s\":\"\xed\xa0\x80\"}" },
+        .{ .raw = "\xc0\x80", .expected_json = "{\"s\":\"\xc0\x80\"}" },
+        .{ .raw = "\xe0\xa0", .expected_json = "{\"s\":\"\xe0\xa0\"}" },
+        .{ .raw = "x\xff\"\\\n\x01\x1fy", .expected_json = "{\"s\":\"x\xff\\\"\\\\\\n\\u0001\\u001fy\"}" },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef0123456789abcdef\xed\xa0\x80\"\\\r\t\x00end",
+            .expected_json = "{\"s\":\"0123456789abcdef0123456789abcdef0123456789abcdef\xed\xa0\x80\\\"\\\\\\r\\t\\u0000end\"}",
+        },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef\xf0\x90\x80",
+            .expected_json = "{\"s\":\"0123456789abcdef0123456789abcdef\xf0\x90\x80\"}",
+        },
+    };
+
+    var tiny_buf: [64]u8 = undefined;
+    for (bad_inputs) |tc| {
+        const box = StrBox{ .s = tc.raw };
+
+        // Full allocating writer: default & strict reject with InvalidText
+        try testing.expectError(error.InvalidText, encodeToSlice(StrBox, testing.allocator, box));
+        try testing.expectError(error.InvalidText, encodeWithOptionsToSlice(StrBox, testing.allocator, box, .{ .validate_utf8 = true }));
+
+        // Trusted mode succeeds and emits exact expected bytes (with escapes intact)
+        const trusted_out = try encodeWithOptionsToSlice(StrBox, testing.allocator, box, .{ .validate_utf8 = false });
+        defer testing.allocator.free(trusted_out);
+        try testing.expectEqualStrings(tc.expected_json, trusted_out);
+
+        // Tiny buffers 0..64B: strict ALWAYS rejects with InvalidText;
+        // trusted returns WriteFailed when cap < expected_json.len and exact output when cap >= expected_json.len.
+        for ([_]usize{ 0, 1, 2, 4, 7, 8, 15, 16, 31, 32, 48, 64 }) |cap| {
+            var w_def = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            try testing.expectError(error.InvalidText, CBox.encode(&w_def, box));
+
+            var w_strict = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            try testing.expectError(error.InvalidText, CBox.encodeWithOptions(&w_strict, box, .{ .validate_utf8 = true }));
+
+            var w_trusted = std.Io.Writer.fixed(tiny_buf[0..cap]);
+            if (cap < tc.expected_json.len) {
+                try testing.expectError(error.WriteFailed, CBox.encodeWithOptions(&w_trusted, box, .{ .validate_utf8 = false }));
+            } else {
+                try CBox.encodeWithOptions(&w_trusted, box, .{ .validate_utf8 = false });
+                try testing.expectEqualStrings(tc.expected_json, w_trusted.buffered());
+            }
+        }
+    }
+
+    // 4. NonFinite and DepthLimit remain strictly enforced when validate_utf8 = false.
+    const FBox = struct { x: f64, y: f32 };
+    var err_buf: [64]u8 = undefined;
+    var err_w = std.Io.Writer.fixed(&err_buf);
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = std.math.nan(f64), .y = 0 }, .{ .validate_utf8 = false }));
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = std.math.inf(f64), .y = 0 }, .{ .validate_utf8 = false }));
+    try testing.expectError(error.NonFinite, codec.Codec(FBox).encodeWithOptions(&err_w, .{ .x = 0, .y = -std.math.inf(f32) }, .{ .validate_utf8 = false }));
+
+    var deep_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer deep_arena.deinit();
+    var node = types.Node{ .name = "leaf", .children = &.{} };
+    for (0..33) |_| {
+        const kids = try deep_arena.allocator().alloc(types.Node, 1);
+        kids[0] = node;
+        node = .{ .name = "n", .children = kids };
+    }
+    var deep_out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer deep_out.deinit();
+    try testing.expectError(error.DepthLimit, codec.Codec(types.Node).encodeWithOptions(&deep_out.writer, node, .{ .validate_utf8 = false }));
 }

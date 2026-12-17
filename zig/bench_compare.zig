@@ -296,6 +296,12 @@ fn verifyEquivalence(
     const v_ours = try C.decodeWithWorkspace(a, &ws, input, null);
     var enc_ours = std.Io.Writer.Allocating.init(a);
     try C.encode(&enc_ours.writer, v_ours);
+    var enc_ours_valid = std.Io.Writer.Allocating.init(a);
+    try C.encodeWithOptions(&enc_ours_valid.writer, v_ours, .{ .validate_utf8 = false });
+    if (!std.mem.eql(u8, enc_ours.written(), enc_ours_valid.written())) {
+        std.debug.print("EQUIV FAIL [{s}]: ours strict != ours_valid_utf8 encoded bytes\n", .{name});
+        return error.EquivalenceCheckFailed;
+    }
     const re_ours = try C.decodeWithWorkspace(a, &ws, enc_ours.written(), null);
     if (!deepEql(T, v_ours, re_ours)) {
         std.debug.print("EQUIV FAIL [{s}]: ours encode->decode roundtrip mismatch\n", .{name});
@@ -428,7 +434,7 @@ const CountingSink = struct {
 // Core benchmark runners
 // ============================================================================
 
-const Engine = enum { ours, lalinsky_mod, std_json };
+const Engine = enum { ours, ours_valid_utf8, lalinsky_mod, std_json };
 
 const Stats = struct {
     dec_ns: f64,
@@ -465,6 +471,7 @@ fn calibrateAndRun(
     var counter = CountingAllocator{ .child = arena.allocator() };
     const sample: T = switch (engine) {
         .ours => try C.decodeWithWorkspace(counter.allocator(), &ws, input, if (comptime with_diag) &diag else null),
+        .ours_valid_utf8 => unreachable,
         .lalinsky_mod => if (comptime build_options.has_lalinsky)
             try lalinsky.decodeFromSliceLeaky(T, counter.allocator(), input, .{})
         else
@@ -475,6 +482,7 @@ fn calibrateAndRun(
 
     switch (engine) {
         .ours => try C.encode(&enc_buf.writer, sample),
+        .ours_valid_utf8 => unreachable,
         .lalinsky_mod => if (comptime build_options.has_lalinsky)
             try lalinsky.encode(sample, &enc_buf.writer)
         else
@@ -490,6 +498,7 @@ fn calibrateAndRun(
         _ = arena.reset(.retain_capacity);
         const v: T = switch (engine) {
             .ours => try C.decodeWithWorkspace(arena.allocator(), &ws, input, if (comptime with_diag) &diag else null),
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.decodeFromSliceLeaky(T, arena.allocator(), input, .{})
             else
@@ -511,6 +520,7 @@ fn calibrateAndRun(
         _ = arena.reset(.retain_capacity);
         const v: T = switch (engine) {
             .ours => try C.decodeWithWorkspace(arena.allocator(), &ws, input, if (comptime with_diag) &diag else null),
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.decodeFromSliceLeaky(T, arena.allocator(), input, .{})
             else
@@ -524,6 +534,7 @@ fn calibrateAndRun(
     _ = arena.reset(.retain_capacity);
     const decoded: T = switch (engine) {
         .ours => try C.decodeWithWorkspace(arena.allocator(), &ws, input, null),
+        .ours_valid_utf8 => unreachable,
         .lalinsky_mod => if (comptime build_options.has_lalinsky)
             try lalinsky.decodeFromSliceLeaky(T, arena.allocator(), input, .{})
         else
@@ -536,6 +547,7 @@ fn calibrateAndRun(
         enc_buf.clearRetainingCapacity();
         switch (engine) {
             .ours => try C.encode(&enc_buf.writer, decoded),
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.encode(decoded, &enc_buf.writer)
             else
@@ -561,6 +573,64 @@ fn calibrateAndRun(
     };
 }
 
+fn benchOursValidUtf8Encode(
+    comptime T: type,
+    input: []const u8,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+) !Stats {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var enc_buf = std.Io.Writer.Allocating.init(gpa);
+    defer enc_buf.deinit();
+
+    const C = codec.Codec(T);
+    var ws = if (comptime C.Workspace.is_fixed) C.Workspace{} else C.Workspace.init(gpa);
+    defer ws.deinit();
+
+    const decoded = try C.decodeWithWorkspace(arena.allocator(), &ws, input, null);
+
+    // Warmup allocation capacity before timing
+    try C.encodeWithOptions(&enc_buf.writer, decoded, .{ .validate_utf8 = false });
+    std.mem.doNotOptimizeAway(enc_buf.written().len);
+
+    // Calibrate encode iterations to ~80ms
+    const cal_start = std.Io.Clock.awake.now(io);
+    var cal_iters: usize = 0;
+    while (cal_iters < 200_000) {
+        enc_buf.clearRetainingCapacity();
+        try C.encodeWithOptions(&enc_buf.writer, decoded, .{ .validate_utf8 = false });
+        std.mem.doNotOptimizeAway(enc_buf.written().ptr);
+        cal_iters += 1;
+        if (cal_iters >= 16 and (cal_iters & (cal_iters - 1)) == 0) {
+            if (cal_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds >= 20 * std.time.ns_per_ms) break;
+        }
+    }
+    const cal_ns = @max(@as(i96, 1), cal_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+    const raw_est = @divTrunc(@as(i128, cal_iters) * (80 * std.time.ns_per_ms), cal_ns);
+    const iters: usize = @intCast(std.math.clamp(raw_est, 64, 200_000));
+
+    const enc_start = std.Io.Clock.awake.now(io);
+    for (0..iters) |_| {
+        enc_buf.clearRetainingCapacity();
+        try C.encodeWithOptions(&enc_buf.writer, decoded, .{ .validate_utf8 = false });
+        std.mem.doNotOptimizeAway(enc_buf.written().ptr);
+    }
+    const enc_total_ns = @max(@as(i96, 1), enc_start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+
+    const enc_ns = @as(f64, @floatFromInt(enc_total_ns)) / @as(f64, @floatFromInt(iters));
+    const enc_f: f64 = @floatFromInt(enc_buf.written().len);
+    return .{
+        .dec_ns = 0.0,
+        .dec_mb_s = 0.0,
+        .enc_ns = enc_ns,
+        .enc_mb_s = (enc_f / enc_ns) * (1e9 / (1024.0 * 1024.0)),
+        .allocs = 0,
+        .remaps = 0,
+    };
+}
+
 fn printRow(w: *std.Io.Writer, name: []const u8, bytes: usize, engine: []const u8, s: Stats) !void {
     try w.print("{s}\t{d}\t{s}\t{d:.1}\t{d:.1}\t{d:.1}\t{d:.1}\t{d}\t{d}\n", .{
         name, bytes, engine, s.dec_ns, s.dec_mb_s, s.enc_ns, s.enc_mb_s, s.allocs, s.remaps,
@@ -569,6 +639,7 @@ fn printRow(w: *std.Io.Writer, name: []const u8, bytes: usize, engine: []const u
 
 fn compare(
     comptime T: type,
+    comptime run_valid_utf8: bool,
     comptime run_lalinsky: bool,
     comptime run_std_json: bool,
     name: []const u8,
@@ -579,6 +650,9 @@ fn compare(
 ) !void {
     try verifyEquivalence(T, run_lalinsky, run_std_json, name, input, gpa);
     try printRow(w, name, input.len, "ours", try calibrateAndRun(T, .ours, false, input, gpa, io));
+    if (comptime run_valid_utf8) {
+        try printRow(w, name, input.len, "ours_valid_utf8", try benchOursValidUtf8Encode(T, input, gpa, io));
+    }
     if (comptime build_options.has_lalinsky and run_lalinsky) {
         try printRow(w, name, input.len, "lalinsky", try calibrateAndRun(T, .lalinsky_mod, false, input, gpa, io));
     }
@@ -624,6 +698,7 @@ fn benchColdSmpDecode(
                     std.mem.doNotOptimizeAway(&v);
                 }
             },
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky) {
                 const p = try lalinsky.decodeFromSlice(T, counter.allocator(), input, .{});
                 defer p.deinit();
@@ -656,6 +731,7 @@ fn benchColdSmpDecode(
                     std.mem.doNotOptimizeAway(&v);
                 }
             },
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky) {
                 const p = try lalinsky.decodeFromSlice(T, smp, input, .{});
                 defer p.deinit();
@@ -692,6 +768,7 @@ fn benchColdSmpDecode(
                     std.mem.doNotOptimizeAway(&v);
                 }
             },
+            .ours_valid_utf8 => unreachable,
             .lalinsky_mod => if (comptime build_options.has_lalinsky) {
                 const p = try lalinsky.decodeFromSlice(T, smp, input, .{});
                 defer p.deinit();
@@ -726,7 +803,7 @@ fn benchStream256Encode(
     io: std.Io,
     w: *std.Io.Writer,
 ) !void {
-    const C = if (engine == .ours) codec.Codec(T) else void;
+    const C = if (engine == .ours or engine == .ours_valid_utf8) codec.Codec(T) else void;
 
     // Warmup + measure output byte count & drains
     var out_bytes: usize = 0;
@@ -736,6 +813,7 @@ fn benchStream256Encode(
         var sink = CountingSink.init(&buf);
         switch (engine) {
             .ours => try C.encode(&sink.writer, value),
+            .ours_valid_utf8 => try C.encodeWithOptions(&sink.writer, value, .{ .validate_utf8 = false }),
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.encode(value, &sink.writer)
             else
@@ -755,6 +833,7 @@ fn benchStream256Encode(
         var sink = CountingSink.init(&buf);
         switch (engine) {
             .ours => try C.encode(&sink.writer, value),
+            .ours_valid_utf8 => try C.encodeWithOptions(&sink.writer, value, .{ .validate_utf8 = false }),
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.encode(value, &sink.writer)
             else
@@ -778,6 +857,7 @@ fn benchStream256Encode(
         var sink = CountingSink.init(&buf);
         switch (engine) {
             .ours => try C.encode(&sink.writer, value),
+            .ours_valid_utf8 => try C.encodeWithOptions(&sink.writer, value, .{ .validate_utf8 = false }),
             .lalinsky_mod => if (comptime build_options.has_lalinsky)
                 try lalinsky.encode(value, &sink.writer)
             else
@@ -792,6 +872,7 @@ fn benchStream256Encode(
     const enc_mb_s = (@as(f64, @floatFromInt(out_bytes)) / enc_ns) * (1e9 / (1024.0 * 1024.0));
     const eng_name = switch (engine) {
         .ours => "ours",
+        .ours_valid_utf8 => "ours_valid_utf8",
         .lalinsky_mod => "lalinsky",
         .std_json => "std.json",
     };
@@ -806,14 +887,92 @@ fn benchStream256Encode(
     });
 }
 
+/// 256-byte draining sink that captures the full stream for warmup byte-for-byte equivalence checks.
+const CapturingSink256 = struct {
+    out: std.ArrayList(u8) = .empty,
+    alloc: std.mem.Allocator,
+    writer: std.Io.Writer,
+
+    fn init(alloc: std.mem.Allocator, buf: []u8) CapturingSink256 {
+        return .{
+            .alloc = alloc,
+            .writer = .{
+                .vtable = &.{ .drain = drain },
+                .buffer = buf,
+            },
+        };
+    }
+
+    fn deinit(self: *CapturingSink256) void {
+        self.out.deinit(self.alloc);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CapturingSink256 = @alignCast(@fieldParentPtr("writer", w));
+        if (w.end > 0) {
+            self.out.appendSlice(self.alloc, w.buffer[0..w.end]) catch return error.WriteFailed;
+            w.end = 0;
+        }
+        const slice = data[0 .. data.len - 1];
+        const pattern = data[slice.len];
+        var written: usize = 0;
+        for (slice) |bytes| {
+            self.out.appendSlice(self.alloc, bytes) catch return error.WriteFailed;
+            written += bytes.len;
+        }
+        for (0..splat) |_| {
+            self.out.appendSlice(self.alloc, pattern) catch return error.WriteFailed;
+            written += pattern.len;
+        }
+        return written;
+    }
+};
+
+fn verifyStream256Equivalence(comptime T: type, name: []const u8, value: T, gpa: std.mem.Allocator) !void {
+    const C = codec.Codec(T);
+    var buf1: [256]u8 = undefined;
+    var s_ours = CapturingSink256.init(gpa, &buf1);
+    defer s_ours.deinit();
+    try C.encode(&s_ours.writer, value);
+    try s_ours.writer.flush();
+
+    var buf2: [256]u8 = undefined;
+    var s_valid = CapturingSink256.init(gpa, &buf2);
+    defer s_valid.deinit();
+    try C.encodeWithOptions(&s_valid.writer, value, .{ .validate_utf8 = false });
+    try s_valid.writer.flush();
+
+    if (!std.mem.eql(u8, s_ours.out.items, s_valid.out.items)) {
+        std.debug.print("EQUIV FAIL [{s}]: stream_256 ours != ours_valid_utf8\n", .{name});
+        return error.EquivalenceCheckFailed;
+    }
+
+    if (comptime build_options.has_lalinsky) {
+        var buf3: [256]u8 = undefined;
+        var s_lal = CapturingSink256.init(gpa, &buf3);
+        defer s_lal.deinit();
+        try lalinsky.encode(value, &s_lal.writer);
+        try s_lal.writer.flush();
+        if (s_ours.out.items.len != s_lal.out.items.len) {
+            std.debug.print("EQUIV FAIL [{s}]: stream_256 len mismatch ours={d} lalinsky={d}\n", .{
+                name, s_ours.out.items.len, s_lal.out.items.len,
+            });
+            return error.EquivalenceCheckFailed;
+        }
+    }
+}
+
 fn compareStream256(
     comptime T: type,
     name: []const u8,
     value: T,
+    gpa: std.mem.Allocator,
     io: std.Io,
     w: *std.Io.Writer,
 ) !void {
+    try verifyStream256Equivalence(T, name, value, gpa);
     try benchStream256Encode(T, .ours, name, value, io, w);
+    try benchStream256Encode(T, .ours_valid_utf8, name, value, io, w);
     if (comptime build_options.has_lalinsky) {
         try benchStream256Encode(T, .lalinsky_mod, name, value, io, w);
     }
@@ -847,6 +1006,7 @@ fn benchSlab1000(
         for (&results) |*slot| {
             slot.* = switch (engine) {
                 .ours => try C.decodeWithWorkspace(counter.allocator(), &ws, input, null),
+                .ours_valid_utf8 => unreachable,
                 .lalinsky_mod => if (comptime build_options.has_lalinsky)
                     try lalinsky.decodeFromSliceLeaky(Report, counter.allocator(), input, .{})
                 else
@@ -870,6 +1030,7 @@ fn benchSlab1000(
         for (&results) |*slot| {
             slot.* = switch (engine) {
                 .ours => try C.decodeWithWorkspace(slab.allocator(), &ws, input, null),
+                .ours_valid_utf8 => unreachable,
                 .lalinsky_mod => if (comptime build_options.has_lalinsky)
                     try lalinsky.decodeFromSliceLeaky(Report, slab.allocator(), input, .{})
                 else
@@ -886,6 +1047,7 @@ fn benchSlab1000(
     const mb_s = (@as(f64, @floatFromInt(total_in)) / ns_per_slab) * (1e9 / (1024.0 * 1024.0));
     const eng_name = switch (engine) {
         .ours => "ours",
+        .ours_valid_utf8 => unreachable,
         .lalinsky_mod => "lalinsky",
         .std_json => "std.json",
     };
@@ -1072,28 +1234,28 @@ pub fn main(init: std.process.Init) !void {
     try w.writeAll("workload\tbytes\tengine\tdec_ns\tdec_mb_s\tenc_ns\tenc_mb_s\tallocs\tremaps\n");
 
     // Primary corpus: strictly minified (0-whitespace) in-order JSON
-    try compare(FixedTelemetry, true, true, "fixed_struct", fixed_json, gpa, io, w);
-    try compare(SmallAnswer, true, true, "small_answer", small_json, gpa, io, w);
-    try compare(Report, true, true, "typical_report", report_json, gpa, io, w);
+    try compare(FixedTelemetry, false, true, true, "fixed_struct", fixed_json, gpa, io, w);
+    try compare(SmallAnswer, true, true, true, "small_answer", small_json, gpa, io, w);
+    try compare(Report, true, true, true, "typical_report", report_json, gpa, io, w);
 
     // Explicit formatting, key-order, and diagnostic sensitivity rows
-    try compare(Report, true, true, "typical_report_pretty", report_pretty_json, gpa, io, w);
-    try compare(Report, true, true, "typical_report_shuffled", report_shuffled_json, gpa, io, w);
+    try compare(Report, false, true, true, "typical_report_pretty", report_pretty_json, gpa, io, w);
+    try compare(Report, false, true, true, "typical_report_shuffled", report_shuffled_json, gpa, io, w);
     try printRow(w, "typical_report_diag", report_json.len, "ours(null)", try calibrateAndRun(Report, .ours, false, report_json, gpa, io));
     try printRow(w, "typical_report_diag", report_json.len, "ours(diag)", try calibrateAndRun(Report, .ours, true, report_json, gpa, io));
 
-    // Prose & numeric workloads (note: our encoder validates UTF-8 on encode; lalinsky.encode does not)
-    try compare(EscapedProse, true, true, "ascii_prose", ascii_json, gpa, io, w);
-    try compare(EscapedProse, true, true, "escaped_prose", prose_json, gpa, io, w);
-    try compare(EscapedProse, true, true, "raw_utf8_prose", raw_utf8_json, gpa, io, w);
-    try compare(NumericArray, true, true, "numeric_array", num_json, gpa, io, w);
-    try compare(MixedInts, true, true, "mixed_ints", mixed_ints_json, gpa, io, w);
+    // Prose & numeric workloads (`ours` validates UTF-8 on encode; `ours_valid_utf8` matches `lalinsky.encode`)
+    try compare(EscapedProse, true, true, true, "ascii_prose", ascii_json, gpa, io, w);
+    try compare(EscapedProse, true, true, true, "escaped_prose", prose_json, gpa, io, w);
+    try compare(EscapedProse, true, true, true, "raw_utf8_prose", raw_utf8_json, gpa, io, w);
+    try compare(NumericArray, false, true, true, "numeric_array", num_json, gpa, io, w);
+    try compare(MixedInts, false, true, true, "mixed_ints", mixed_ints_json, gpa, io, w);
 
     // Wide structs, recursive trees, and large API list (warm arena + cold smp_allocator)
-    try compare(Wide64, true, true, "wide64_inorder", wide64_inorder_json, gpa, io, w);
-    try compare(Wide64, true, true, "wide64_shuffled", wide64_shuffled_json, gpa, io, w);
-    try compare(TreeNode, true, true, "tree_node", tree_json, gpa, io, w);
-    try compare(ApiList, true, true, "api_list_1000", api_json, gpa, io, w);
+    try compare(Wide64, true, true, true, "wide64_inorder", wide64_inorder_json, gpa, io, w);
+    try compare(Wide64, false, true, true, "wide64_shuffled", wide64_shuffled_json, gpa, io, w);
+    try compare(TreeNode, true, true, true, "tree_node", tree_json, gpa, io, w);
+    try compare(ApiList, true, true, true, "api_list_1000", api_json, gpa, io, w);
 
     try benchColdSmpDecode(ApiList, .ours, false, "api_list_1000_cold_smp", "ours", api_json, io, w);
     try benchColdSmpDecode(ApiList, .ours, true, "api_list_1000_cold_smp", "ours(cold_ws)", api_json, io, w);
@@ -1103,8 +1265,8 @@ pub fn main(init: std.process.Init) !void {
     try benchColdSmpDecode(ApiList, .std_json, false, "api_list_1000_cold_smp", "std.json", api_json, io, w);
 
     // Tagged unions
-    try compare(TaggedBatch, true, false, "tagged_batch_first", batch_first_json, gpa, io, w);
-    try compare(TaggedBatch, false, false, "tagged_batch_late", batch_late_json, gpa, io, w);
+    try compare(TaggedBatch, true, true, false, "tagged_batch_first", batch_first_json, gpa, io, w);
+    try compare(TaggedBatch, false, false, false, "tagged_batch_late", batch_late_json, gpa, io, w);
 
     // Accumulating 1000-object slab (minified in-order Report JSON)
     try benchSlab1000(.ours, report_json, gpa, io, w);
@@ -1114,10 +1276,10 @@ pub fn main(init: std.process.Init) !void {
     try benchSlab1000(.std_json, report_json, gpa, io, w);
 
     // 256-byte draining streaming writer encode timing
-    try compareStream256(Report, "stream_256_typical_report", report_val, io, w);
-    try compareStream256(EscapedProse, "stream_256_ascii_prose", ascii_val, io, w);
-    try compareStream256(EscapedProse, "stream_256_escaped_prose", prose_val, io, w);
-    try compareStream256(EscapedProse, "stream_256_raw_utf8_prose", raw_utf8_val, io, w);
+    try compareStream256(Report, "stream_256_typical_report", report_val, gpa, io, w);
+    try compareStream256(EscapedProse, "stream_256_ascii_prose", ascii_val, gpa, io, w);
+    try compareStream256(EscapedProse, "stream_256_escaped_prose", prose_val, gpa, io, w);
+    try compareStream256(EscapedProse, "stream_256_raw_utf8_prose", raw_utf8_val, gpa, io, w);
 
     try w.flush();
 }

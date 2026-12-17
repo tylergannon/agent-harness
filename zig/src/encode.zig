@@ -38,10 +38,14 @@ const has_neon = builtin.cpu.arch == .aarch64 and
 const vec_len: usize = if (has_avx2) 32 else 16;
 
 pub fn encode(comptime T: type, noalias writer: *std.Io.Writer, value: T) EncodeError!void {
+    return encodeWithMode(T, true, writer, value);
+}
+
+pub fn encodeWithMode(comptime T: type, comptime validate_utf8: bool, noalias writer: *std.Io.Writer, value: T) EncodeError!void {
     if (comptime @typeInfo(T) == .@"struct") {
-        return encodeStruct(T, writer, &value, 0);
+        return encodeStruct(T, validate_utf8, writer, &value, 0);
     }
-    try encodeValue(T, writer, value, 0);
+    try encodeValue(T, validate_utf8, writer, value, 0);
 }
 
 pub fn writeJsonString(noalias writer: *std.Io.Writer, s: []const u8) EncodeError!void {
@@ -741,25 +745,35 @@ inline fn writeKeyedString(
                 acc |= escape_kind[c];
                 body[idx] = c;
             }
-            if (acc == 0) {
-                @branchHint(.likely);
-                body[s.len] = '"';
-                if (comptime suffix.len > 0) {
-                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+            if (comptime validate_utf8) {
+                if (acc == 0) {
+                    @branchHint(.likely);
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    w.end += total;
+                    return;
                 }
-                w.end += total;
-                return;
-            }
-            if (acc == 1) {
-                if (comptime validate_utf8) {
+                if (acc == 1) {
                     if (!validateUtf8Short(s)) return error.InvalidText;
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    w.end += total;
+                    return;
                 }
-                body[s.len] = '"';
-                if (comptime suffix.len > 0) {
-                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+            } else {
+                if (acc <= 1) {
+                    @branchHint(.likely);
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    w.end += total;
+                    return;
                 }
-                w.end += total;
-                return;
             }
             if (comptime prefix.len > 0) {
                 w.end += prefix.len;
@@ -1408,9 +1422,10 @@ inline fn writeGapAndEscape(
     try writeEscapeOrValidate(validate_utf8, w, remaining_s, c, ek);
 }
 
-/// Finish streaming string encoding from `(start_cursor, start_i)` once UTF-8
-/// validity of `s[start_cursor..]` has already been proven.
-noinline fn finishWriteStringSlowUnchecked(
+/// Finish streaming string encoding from `(start_cursor, start_i)` without
+/// UTF-8 validation (either trusted-UTF-8 mode or after UTF-8 validity of
+/// `s[start_cursor..]` has already been proven).
+inline fn finishWriteStringSlowUncheckedInline(
     noalias w: *std.Io.Writer,
     s: []const u8,
     start_cursor: usize,
@@ -1441,6 +1456,29 @@ noinline fn finishWriteStringSlowUnchecked(
         }
     }
 
+    if (i < s.len and s.len >= vec_len) {
+        const tail_start = s.len - vec_len;
+        const tail_chunk: V = s[tail_start..][0..vec_len].*;
+        const Mask = @Int(.unsigned, vec_len);
+        const Shift = std.math.Log2Int(Mask);
+        const skip: Shift = @intCast(i - tail_start);
+        const hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+        if ((hits >> skip) == 0) {
+            @branchHint(.likely);
+            if (cursor < s.len) {
+                const tail = s[cursor..];
+                if (w.buffer.len - w.end >= tail.len) {
+                    @memcpy(w.buffer[w.end..][0..tail.len], tail);
+                    w.end += tail.len;
+                } else {
+                    try w.writeAll(tail);
+                }
+            }
+            try writeByte(w, '"');
+            return;
+        }
+    }
+
     if (comptime vec_len == 32) {
         if (i + 16 <= s.len) {
             const V16 = @Vector(16, u8);
@@ -1461,9 +1499,26 @@ noinline fn finishWriteStringSlowUnchecked(
     }
 
     if (cursor < s.len) {
-        try writeAll(w, s[cursor..]);
+        const tail = s[cursor..];
+        if (w.buffer.len - w.end >= tail.len) {
+            @memcpy(w.buffer[w.end..][0..tail.len], tail);
+            w.end += tail.len;
+        } else {
+            try w.writeAll(tail);
+        }
     }
     try writeByte(w, '"');
+}
+
+/// Out-of-line wrapper for strict-mode fallback paths so `writeStringSlow(true, ...)`
+/// stays compact while `writeStringSlow(false, ...)` inlines directly.
+noinline fn finishWriteStringSlowUnchecked(
+    noalias w: *std.Io.Writer,
+    s: []const u8,
+    start_cursor: usize,
+    start_i: usize,
+) WriterError!void {
+    return finishWriteStringSlowUncheckedInline(w, s, start_cursor, start_i);
 }
 
 /// Fused single-pass streaming SIMD UTF-8 + escape scan once the first non-ASCII
@@ -1603,7 +1658,7 @@ noinline fn writeStringSlowResume(comptime validate_utf8: bool, noalias w: *std.
 
 inline fn writeStringSlowBody(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8, start_pos: usize) (if (validate_utf8) EncodeError else WriterError)!void {
     if (comptime !validate_utf8) {
-        return finishWriteStringSlowUnchecked(w, s, start_pos, start_pos);
+        return finishWriteStringSlowUncheckedInline(w, s, start_pos, start_pos);
     }
 
     const V = @Vector(vec_len, u8);
@@ -2098,6 +2153,7 @@ inline fn writeLitReg(
 }
 
 inline fn writeKeyedStringReg(
+    comptime validate_utf8: bool,
     noalias w: *std.Io.Writer,
     buf: *[*]u8,
     end: *usize,
@@ -2105,7 +2161,7 @@ inline fn writeKeyedStringReg(
     comptime prefix: []const u8,
     s: []const u8,
     comptime suffix: []const u8,
-) EncodeError!void {
+) (if (validate_utf8) EncodeError else WriterError)!void {
     if (s.len <= 16) {
         const total = prefix.len + s.len + 2 + suffix.len;
         if (cap.* - end.* >= total) {
@@ -2121,29 +2177,41 @@ inline fn writeKeyedStringReg(
                 acc |= escape_kind[c];
                 body[idx] = c;
             }
-            if (acc == 0) {
-                @branchHint(.likely);
-                body[s.len] = '"';
-                if (comptime suffix.len > 0) {
-                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+            if (comptime validate_utf8) {
+                if (acc == 0) {
+                    @branchHint(.likely);
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    end.* += total;
+                    return;
                 }
-                end.* += total;
-                return;
-            }
-            if (acc == 1) {
-                if (!validateUtf8Short(s)) {
-                    w.end = end.*;
-                    return error.InvalidText;
+                if (acc == 1) {
+                    if (!validateUtf8Short(s)) {
+                        w.end = end.*;
+                        return error.InvalidText;
+                    }
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    end.* += total;
+                    return;
                 }
-                body[s.len] = '"';
-                if (comptime suffix.len > 0) {
-                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+            } else {
+                if (acc <= 1) {
+                    @branchHint(.likely);
+                    body[s.len] = '"';
+                    if (comptime suffix.len > 0) {
+                        body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                    }
+                    end.* += total;
+                    return;
                 }
-                end.* += total;
-                return;
             }
             w.end = end.* + prefix.len;
-            try writeStringShortEscaped(true, w, s);
+            try writeStringShortEscaped(validate_utf8, w, s);
             if (comptime suffix.len > 0) {
                 try writeAll(w, suffix);
             }
@@ -2154,9 +2222,9 @@ inline fn writeKeyedStringReg(
         }
         w.end = end.*;
         if (comptime prefix.len > 0) {
-            try writeAllOrValidate(true, w, s, prefix);
+            try writeAllOrValidate(validate_utf8, w, s, prefix);
         }
-        try writeStringShortSlow(true, w, s);
+        try writeStringShortSlow(validate_utf8, w, s);
         if (comptime suffix.len > 0) {
             try writeAll(w, suffix);
         }
@@ -2168,9 +2236,9 @@ inline fn writeKeyedStringReg(
 
     w.end = end.*;
     if (comptime prefix.len > 0) {
-        try writeAllOrValidate(true, w, s, prefix);
+        try writeAllOrValidate(validate_utf8, w, s, prefix);
     }
-    try writeStringLong(true, w, s);
+    try writeStringLong(validate_utf8, w, s);
     if (comptime suffix.len > 0) {
         try writeAll(w, suffix);
     }
@@ -2181,6 +2249,7 @@ inline fn writeKeyedStringReg(
 
 inline fn emitFieldValueReg(
     comptime F: type,
+    comptime validate_utf8: bool,
     noalias w: *std.Io.Writer,
     buf: *[*]u8,
     end: *usize,
@@ -2191,17 +2260,17 @@ inline fn emitFieldValueReg(
     comptime suffix: []const u8,
 ) EncodeError!void {
     if (comptime meta.isText(F)) {
-        return writeKeyedStringReg(w, buf, end, cap, prefix, fval, suffix);
+        return writeKeyedStringReg(validate_utf8, w, buf, end, cap, prefix, fval, suffix);
     }
     switch (@typeInfo(F)) {
         .optional => |o| {
             if (fval) |v| {
                 if (comptime meta.isText(o.child)) {
-                    return writeKeyedStringReg(w, buf, end, cap, prefix, v, suffix);
+                    return writeKeyedStringReg(validate_utf8, w, buf, end, cap, prefix, v, suffix);
                 }
                 if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
                 w.end = end.*;
-                try encodeValue(o.child, w, v, depth);
+                try encodeValue(o.child, validate_utf8, w, v, depth);
                 buf.* = w.buffer.ptr;
                 end.* = w.end;
                 cap.* = w.buffer.len;
@@ -2220,7 +2289,7 @@ inline fn emitFieldValueReg(
             }
             if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
             w.end = end.*;
-            try encodeSliceNonEmpty(p.child, w, fval, depth, suffix);
+            try encodeSliceNonEmpty(p.child, validate_utf8, w, fval, depth, suffix);
             buf.* = w.buffer.ptr;
             end.* = w.end;
             cap.* = w.buffer.len;
@@ -2228,7 +2297,7 @@ inline fn emitFieldValueReg(
         else => {
             if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
             w.end = end.*;
-            try encodeValue(F, w, fval, depth);
+            try encodeValue(F, validate_utf8, w, fval, depth);
             buf.* = w.buffer.ptr;
             end.* = w.end;
             cap.* = w.buffer.len;
@@ -2239,6 +2308,7 @@ inline fn emitFieldValueReg(
 
 inline fn emitFieldValue(
     comptime F: type,
+    comptime validate_utf8: bool,
     noalias w: *std.Io.Writer,
     comptime prefix: []const u8,
     fval: F,
@@ -2246,16 +2316,16 @@ inline fn emitFieldValue(
     comptime suffix: []const u8,
 ) EncodeError!void {
     if (comptime meta.isText(F)) {
-        return writeKeyedString(true, w, prefix, fval, suffix);
+        return writeKeyedString(validate_utf8, w, prefix, fval, suffix);
     }
     switch (@typeInfo(F)) {
         .optional => |o| {
             if (fval) |v| {
                 if (comptime meta.isText(o.child)) {
-                    return writeKeyedString(true, w, prefix, v, suffix);
+                    return writeKeyedString(validate_utf8, w, prefix, v, suffix);
                 }
                 if (comptime prefix.len > 0) try writeAll(w, prefix);
-                try encodeValue(o.child, w, v, depth);
+                try encodeValue(o.child, validate_utf8, w, v, depth);
                 if (comptime suffix.len > 0) try writeAll(w, suffix);
             } else {
                 try writeAll(w, comptime prefix ++ "null" ++ suffix);
@@ -2267,11 +2337,11 @@ inline fn emitFieldValue(
                 return writeAll(w, comptime prefix ++ "[]" ++ suffix);
             }
             if (comptime prefix.len > 0) try writeAll(w, prefix);
-            try encodeSliceNonEmpty(p.child, w, fval, depth, suffix);
+            try encodeSliceNonEmpty(p.child, validate_utf8, w, fval, depth, suffix);
         },
         else => {
             if (comptime prefix.len > 0) try writeAll(w, prefix);
-            try encodeValue(F, w, fval, depth);
+            try encodeValue(F, validate_utf8, w, fval, depth);
             if (comptime suffix.len > 0) try writeAll(w, suffix);
         },
     }
@@ -2296,7 +2366,8 @@ noinline fn encodeStructRunSlow(
         const fname = s.field_names[fi];
         const F = s.field_types[fi];
         try writeAll(w, comptime (if (fi == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":");
-        try encodeValue(F, w, @field(value.*, fname), depth);
+        // Fixed-size runs (`maxFixedBytes(F) != null`) never contain strings.
+        try encodeValue(F, true, w, @field(value.*, fname), depth);
     }
     if (comptime close_fused) {
         try writeByte(w, '}');
@@ -2315,6 +2386,7 @@ noinline fn encodeStructRunSlow(
 /// registers across all runs and inline short strings!
 inline fn encodeStructFields(
     comptime S: type,
+    comptime validate_utf8: bool,
     noalias w: *std.Io.Writer,
     noalias value: *const S,
     depth: usize,
@@ -2332,11 +2404,11 @@ inline fn encodeStructFields(
             const pfx = comptime (if (i == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":";
             if (comptime sm.fields[i].required) {
                 try writeAll(w, pfx);
-                try encodeValue(F, w, @field(value.*, fname), depth);
+                try encodeValue(F, validate_utf8, w, @field(value.*, fname), depth);
             } else {
                 if (@field(value.*, fname)) |v| {
                     try writeAll(w, pfx);
-                    try encodeValue(@typeInfo(F).optional.child, w, v, depth);
+                    try encodeValue(@typeInfo(F).optional.child, validate_utf8, w, v, depth);
                 }
             }
         }
@@ -2452,7 +2524,7 @@ inline fn encodeStructFields(
                 const next_name = s.field_names[run.end_idx];
                 const next_F = s.field_types[run.end_idx];
                 const is_last = (run.end_idx + 1 == s.field_names.len) and emit_close_brace;
-                try emitFieldValueReg(next_F, w, &buf, &end, &cap, "", @field(value.*, next_name), depth, if (is_last) "}" else "");
+                try emitFieldValueReg(next_F, validate_utf8, w, &buf, &end, &cap, "", @field(value.*, next_name), depth, if (is_last) "}" else "");
                 if (comptime is_last) {
                     w.end = end;
                     return;
@@ -2467,14 +2539,14 @@ inline fn encodeStructFields(
             const is_last = (idx + 1 == s.field_names.len) and emit_close_brace;
             const pfx = comptime (if (idx == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":";
             if (comptime sm.fields[idx].required) {
-                try emitFieldValueReg(F, w, &buf, &end, &cap, pfx, @field(value.*, fname), depth, if (is_last) "}" else "");
+                try emitFieldValueReg(F, validate_utf8, w, &buf, &end, &cap, pfx, @field(value.*, fname), depth, if (is_last) "}" else "");
                 if (comptime is_last) {
                     w.end = end;
                     return;
                 }
             } else {
                 if (@field(value.*, fname)) |v| {
-                    try emitFieldValueReg(@typeInfo(F).optional.child, w, &buf, &end, &cap, pfx, v, depth, if (is_last) "}" else "");
+                    try emitFieldValueReg(@typeInfo(F).optional.child, validate_utf8, w, &buf, &end, &cap, pfx, v, depth, if (is_last) "}" else "");
                     if (comptime is_last) {
                         w.end = end;
                         return;
@@ -2495,7 +2567,7 @@ inline fn encodeStructFields(
     w.end = end;
 }
 
-fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, noalias value: *const S, depth: usize) EncodeError!void {
+fn encodeStruct(comptime S: type, comptime validate_utf8: bool, noalias w: *std.Io.Writer, noalias value: *const S, depth: usize) EncodeError!void {
     if (depth >= diag.max_depth) return error.DepthLimit;
     comptime @setEvalBranchQuota(2_000_000);
 
@@ -2528,7 +2600,7 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, noalias value: *con
     };
 
     if (comptime first_req_idx == 0) {
-        return encodeStructFields(S, w, value, depth + 1, 0, "{\"", true);
+        return encodeStructFields(S, validate_utf8, w, value, depth + 1, 0, "{\"", true);
     }
 
     try writeByte(w, '{');
@@ -2537,7 +2609,7 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, noalias value: *con
         if (@field(value.*, fname)) |v| {
             if (!first) try writeByte(w, ',');
             first = false;
-            try emitFieldValue(@typeInfo(F).optional.child, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", v, depth + 1, "");
+            try emitFieldValue(@typeInfo(F).optional.child, validate_utf8, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", v, depth + 1, "");
         }
     }
     if (comptime first_req_idx < s.field_names.len) {
@@ -2545,9 +2617,9 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, noalias value: *con
         const F = s.field_types[first_req_idx];
         const is_last = first_req_idx + 1 == s.field_names.len;
         if (!first) try writeByte(w, ',');
-        try emitFieldValue(F, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", @field(value.*, fname), depth + 1, if (is_last) "}" else "");
+        try emitFieldValue(F, validate_utf8, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", @field(value.*, fname), depth + 1, if (is_last) "}" else "");
         if (comptime is_last) return;
-        return encodeStructFields(S, w, value, depth + 1, first_req_idx + 1, ",\"", true);
+        return encodeStructFields(S, validate_utf8, w, value, depth + 1, first_req_idx + 1, ",\"", true);
     }
     try writeByte(w, '}');
 }
@@ -2637,7 +2709,7 @@ fn encodeFlatScalarSlice(comptime Child: type, noalias w: *std.Io.Writer, items:
     return writeAllSlow(w, close_suffix);
 }
 
-fn encodeSliceNonEmpty(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child, depth: usize, comptime suffix: []const u8) EncodeError!void {
+fn encodeSliceNonEmpty(comptime Child: type, comptime validate_utf8: bool, noalias w: *std.Io.Writer, items: []const Child, depth: usize, comptime suffix: []const u8) EncodeError!void {
     if (depth >= diag.max_depth) return error.DepthLimit;
 
     const close_suffix = comptime "]" ++ suffix;
@@ -2647,22 +2719,22 @@ fn encodeSliceNonEmpty(comptime Child: type, noalias w: *std.Io.Writer, items: [
 
     try writeByte(w, '[');
     if (comptime @typeInfo(Child) == .@"struct") {
-        try encodeStruct(Child, w, &items[0], depth + 1);
+        try encodeStruct(Child, validate_utf8, w, &items[0], depth + 1);
         for (items[1..]) |*item| {
             try writeByte(w, ',');
-            try encodeStruct(Child, w, item, depth + 1);
+            try encodeStruct(Child, validate_utf8, w, item, depth + 1);
         }
     } else {
-        try encodeValue(Child, w, items[0], depth + 1);
+        try encodeValue(Child, validate_utf8, w, items[0], depth + 1);
         for (items[1..]) |item| {
             try writeByte(w, ',');
-            try encodeValue(Child, w, item, depth + 1);
+            try encodeValue(Child, validate_utf8, w, item, depth + 1);
         }
     }
     try writeAll(w, close_suffix);
 }
 
-fn encodeSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child, depth: usize) EncodeError!void {
+fn encodeSlice(comptime Child: type, comptime validate_utf8: bool, noalias w: *std.Io.Writer, items: []const Child, depth: usize) EncodeError!void {
     if (depth >= diag.max_depth) return error.DepthLimit;
 
     if (comptime meta.isFlatScalar(Child)) {
@@ -2676,22 +2748,22 @@ fn encodeSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const C
 
     try writeByte(w, '[');
     if (comptime @typeInfo(Child) == .@"struct") {
-        try encodeStruct(Child, w, &items[0], depth + 1);
+        try encodeStruct(Child, validate_utf8, w, &items[0], depth + 1);
         for (items[1..]) |*item| {
             try writeByte(w, ',');
-            try encodeStruct(Child, w, item, depth + 1);
+            try encodeStruct(Child, validate_utf8, w, item, depth + 1);
         }
     } else {
-        try encodeValue(Child, w, items[0], depth + 1);
+        try encodeValue(Child, validate_utf8, w, items[0], depth + 1);
         for (items[1..]) |item| {
             try writeByte(w, ',');
-            try encodeValue(Child, w, item, depth + 1);
+            try encodeValue(Child, validate_utf8, w, item, depth + 1);
         }
     }
     try writeByte(w, ']');
 }
 
-fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usize) EncodeError!void {
+fn encodeValue(comptime T: type, comptime validate_utf8: bool, noalias w: *std.Io.Writer, value: T, depth: usize) EncodeError!void {
     switch (@typeInfo(T)) {
         .bool => {
             if (value) {
@@ -2714,14 +2786,14 @@ fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usi
         },
         .optional => |o| {
             if (value) |v| {
-                try encodeValue(o.child, w, v, depth);
+                try encodeValue(o.child, validate_utf8, w, v, depth);
             } else {
                 try writeAll(w, "null");
             }
         },
         .pointer => |p| {
-            if (comptime meta.isText(T)) return writeString(true, w, value);
-            try encodeSlice(p.child, w, value, depth);
+            if (comptime meta.isText(T)) return writeString(validate_utf8, w, value);
+            try encodeSlice(p.child, validate_utf8, w, value, depth);
         },
         .array => |a| {
             if (comptime maxFixedBytes(T)) |max_bytes| {
@@ -2735,9 +2807,9 @@ fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usi
                     return;
                 }
             }
-            try encodeSlice(a.child, w, &value, depth);
+            try encodeSlice(a.child, validate_utf8, w, &value, depth);
         },
-        .@"struct" => try encodeStruct(T, w, &value, depth),
+        .@"struct" => try encodeStruct(T, validate_utf8, w, &value, depth),
         .@"union" => {
             if (depth >= diag.max_depth) return error.DepthLimit;
             comptime @setEvalBranchQuota(2_000_000);
@@ -2751,10 +2823,10 @@ fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usi
                     if (comptime ps.field_names.len == 0) {
                         try writeAll(w, tag_hdr ++ "}");
                     } else if (comptime psm.fields[0].required) {
-                        try encodeStructFields(Payload, w, &payload, depth + 1, 0, tag_hdr ++ ",\"", true);
+                        try encodeStructFields(Payload, validate_utf8, w, &payload, depth + 1, 0, tag_hdr ++ ",\"", true);
                     } else {
                         try writeAll(w, tag_hdr);
-                        try encodeStructFields(Payload, w, &payload, depth + 1, 0, ",\"", true);
+                        try encodeStructFields(Payload, validate_utf8, w, &payload, depth + 1, 0, ",\"", true);
                     }
                 },
             }
@@ -3198,4 +3270,101 @@ test "fused SIMD UTF-8 boundary lengths and multi-run struct error/fallback inva
     var we = std.Io.Writer.fixed(exact);
     try encode(MultiRun, &we, good);
     try testing.expectEqualStrings(alloc_w.written(), we.buffered());
+}
+
+test "encodeWithMode trusted UTF-8 vs strict UTF-8 across short, long, and tiny buffers" {
+    const testing = std.testing;
+
+    const Payload = struct {
+        opt_lead: ?[]const u8 = null,
+        short_s: []const u8,
+        long_s: []const u8,
+        mut_s: []u8,
+        items: []const []const u8,
+        score: f64,
+    };
+
+    var mut_valid = "café\t\"ok\"".*;
+    const valid = Payload{
+        .opt_lead = "東京🚲",
+        .short_s = "café",
+        .long_s = "東京の夜行列車で旅をしながら、美しい海岸線と古い街並みを眺める時間は格別です。 \"quoted\" \\path\n\t\x00\x1f 🚲🚆✨",
+        .mut_s = &mut_valid,
+        .items = &.{
+            "",
+            "plain ascii",
+            "0123456789abcdef0123456789abcdef",
+            "Débora, Aimée, 橋本 — 0123456789abcdef0123456789abcdef",
+            "\"esc\"\\\x01\x08\x0c\n\r\t\x1f",
+        },
+        .score = 42.5,
+    };
+
+    var strict_default = std.Io.Writer.Allocating.init(testing.allocator);
+    defer strict_default.deinit();
+    try encode(Payload, &strict_default.writer, valid);
+
+    var strict_mode = std.Io.Writer.Allocating.init(testing.allocator);
+    defer strict_mode.deinit();
+    try encodeWithMode(Payload, true, &strict_mode.writer, valid);
+    try testing.expectEqualStrings(strict_default.written(), strict_mode.written());
+
+    var trusted_mode = std.Io.Writer.Allocating.init(testing.allocator);
+    defer trusted_mode.deinit();
+    try encodeWithMode(Payload, false, &trusted_mode.writer, valid);
+    try testing.expectEqualStrings(strict_default.written(), trusted_mode.written());
+
+    // Exact-size fixed buffer exercises streaming fallback identically in both modes
+    const exact = try testing.allocator.alloc(u8, strict_default.written().len);
+    defer testing.allocator.free(exact);
+    var wf_trusted = std.Io.Writer.fixed(exact);
+    try encodeWithMode(Payload, false, &wf_trusted, valid);
+    try testing.expectEqualStrings(strict_default.written(), wf_trusted.buffered());
+
+    // Raw high bytes + all control chars < 0x20, '"', '\\' in trusted mode:
+    // strict mode rejects with InvalidText; trusted mode passes raw high bytes through
+    // while strictly escaping every control char, quote, and backslash.
+    const invalid_cases = [_]struct { raw: []const u8, expected: []const u8 }{
+        .{ .raw = "\xff", .expected = "\"\xff\"" },
+        .{ .raw = "\xed\xa0\x80", .expected = "\"\xed\xa0\x80\"" },
+        .{ .raw = "\xc0\x80", .expected = "\"\xc0\x80\"" },
+        .{ .raw = "a\xff\"\\\n\x00\x1fb", .expected = "\"a\xff\\\"\\\\\\n\\u0000\\u001fb\"" },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef\xff\xfe\"\\\t\x07tail",
+            .expected = "\"0123456789abcdef0123456789abcdef\xff\xfe\\\"\\\\\\t\\u0007tail\"",
+        },
+        .{
+            .raw = "0123456789abcdef0123456789abcdef\xed\xa0\x80_0123456789abcdef",
+            .expected = "\"0123456789abcdef0123456789abcdef\xed\xa0\x80_0123456789abcdef\"",
+        },
+    };
+    const StrBox = struct { s: []const u8 };
+    for (invalid_cases) |tc| {
+        var w_strict = std.Io.Writer.Allocating.init(testing.allocator);
+        defer w_strict.deinit();
+        try testing.expectError(error.InvalidText, encodeWithMode([]const u8, true, &w_strict.writer, tc.raw));
+        try testing.expectError(error.InvalidText, encodeWithMode(StrBox, true, &w_strict.writer, .{ .s = tc.raw }));
+
+        var w_trusted = std.Io.Writer.Allocating.init(testing.allocator);
+        defer w_trusted.deinit();
+        try encodeWithMode([]const u8, false, &w_trusted.writer, tc.raw);
+        try testing.expectEqualStrings(tc.expected, w_trusted.written());
+
+        // Tiny fixed buffers: strict returns InvalidText, trusted returns WriteFailed (never calls validateUtf8).
+        var tiny_backing: [64]u8 = undefined;
+        for ([_]usize{ 0, 1, 2, 4, 8, 16 }) |cap| {
+            if (cap >= tc.expected.len) continue;
+            var fw_strict = std.Io.Writer.fixed(tiny_backing[0..cap]);
+            try testing.expectError(error.InvalidText, encodeWithMode([]const u8, true, &fw_strict, tc.raw));
+            var fw_trusted = std.Io.Writer.fixed(tiny_backing[0..cap]);
+            try testing.expectError(error.WriteFailed, encodeWithMode([]const u8, false, &fw_trusted, tc.raw));
+        }
+    }
+
+    // NonFinite still strictly enforced in trusted UTF-8 mode
+    var bad_float = valid;
+    bad_float.score = std.math.inf(f64);
+    var nf_buf: [512]u8 = undefined;
+    var nf_w = std.Io.Writer.fixed(&nf_buf);
+    try testing.expectError(error.NonFinite, encodeWithMode(Payload, false, &nf_w, bad_float));
 }
