@@ -45,7 +45,9 @@ pub const TypeInfo = struct {
     Cell: type,
     max_name_bytes: usize,
     max_align: usize,
+    active_buckets: u7,
     is_fixed_shape: bool,
+    text_only_fields: ?usize,
     defs: []const DefEntry,
 
     pub fn defName(comptime self: TypeInfo, comptime T: type) ?[]const u8 {
@@ -56,8 +58,43 @@ pub const TypeInfo = struct {
     }
 };
 
+pub const max_text_only_fields: usize = 64;
+
 pub fn isText(comptime T: type) bool {
     return T == []const u8 or T == []u8;
+}
+
+pub fn isOptionalText(comptime T: type) bool {
+    return @typeInfo(T) == .optional and isText(@typeInfo(T).optional.child);
+}
+
+/// True iff `T` is a leaf JSON value (no nested `{}` or `[]` frames needed on error path).
+pub fn isLeaf(comptime T: type) bool {
+    if (isText(T)) return true;
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum" => true,
+        .optional => |o| isLeaf(o.child),
+        else => false,
+    };
+}
+
+/// Returns the number of retained text fields (1..=max_text_only_fields) if `T` is a struct
+/// whose non-text fields are all fixed-shape (zero variable non-u8 lists, zero dynamic unions).
+/// Enables the 1-pass exact-allocation text-only fast path.
+pub fn textOnlyFieldCount(comptime T: type) ?usize {
+    if (@typeInfo(T) != .@"struct") return null;
+    const s = @typeInfo(T).@"struct";
+    var text_count: usize = 0;
+    for (s.field_types) |F| {
+        if (isText(F) or isOptionalText(F)) {
+            text_count += 1;
+            if (text_count > max_text_only_fields) return null;
+        } else if (!isFixedShape(F)) {
+            return null;
+        }
+    }
+    if (text_count == 0) return null;
+    return text_count;
 }
 
 pub fn isFlatScalar(comptime E: type) bool {
@@ -463,11 +500,15 @@ pub fn analyze(comptime Root: type) TypeInfo {
 
         var max_name_bytes: usize = 0;
         var max_align: usize = 1;
+        var active_buckets: u7 = 0;
         for (g.types) |T| {
             max_name_bytes = @max(max_name_bytes, ownNameBytes(T));
             if (@typeInfo(T) == .pointer) {
                 const E = @typeInfo(T).pointer.child;
-                if (E != u8 and @sizeOf(E) > 0) max_align = @max(max_align, @alignOf(E));
+                if (E != u8 and @sizeOf(E) > 0) {
+                    max_align = @max(max_align, @alignOf(E));
+                    active_buckets |= @as(u7, 1) << @intCast(layout.bucketIndex(E));
+                }
             }
         }
 
@@ -497,7 +538,9 @@ pub fn analyze(comptime Root: type) TypeInfo {
             .Cell = root_bounds.Cell(),
             .max_name_bytes = max_name_bytes,
             .max_align = max_align,
+            .active_buckets = active_buckets,
             .is_fixed_shape = isFixedShape(Root),
+            .text_only_fields = textOnlyFieldCount(Root),
             .defs = buildDefs(g.recursive_types),
         };
     }
