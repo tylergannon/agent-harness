@@ -73,6 +73,178 @@ fn indicesWithLen(comptime names: []const [:0]const u8, comptime target_len: usi
     return &frozen;
 }
 
+/// Matches `key` (exact comptime length `len`) against candidate indices `matching` into `names`.
+/// - Small buckets (`<= 4`): inline `eqlComptimeBytes` checks.
+/// - `> 4` keys with `len <= 8`: switches on the packed `@Int(.unsigned, len * 8)` word via a
+///   comptime non-exhaustive `@Enum`, lowering to a jump table or binary search (O(1)–O(log N)).
+/// - `> 4` keys with `len > 8`: picks the most discriminating 8-byte window at comptime,
+///   switches on that `u64` word, and verifies the full key with `eqlComptimeBytes`.
+inline fn packBytes(comptime Word: type, comptime n: usize, bytes: []const u8) Word {
+    return @bitCast(bytes[0..n].*);
+}
+
+inline fn matchLenBucket(
+    comptime names: []const [:0]const u8,
+    comptime len: usize,
+    comptime matching: []const usize,
+    key: *const [len]u8,
+) ?usize {
+    comptime @setEvalBranchQuota(2_000_000);
+    if (comptime matching.len == 0) return null;
+    if (comptime matching.len <= 4) {
+        inline for (matching) |idx| {
+            if (cursor.eqlComptimeBytes(names[idx], key)) return idx;
+        }
+        return null;
+    }
+
+    if (comptime len <= 8) {
+        const Word = @Int(.unsigned, len * 8);
+        const words: [matching.len]Word = comptime blk: {
+            var arr: [matching.len]Word = undefined;
+            for (matching, 0..) |idx, i| {
+                arr[i] = packBytes(Word, len, names[idx]);
+            }
+            break :blk arr;
+        };
+        const KeyEnum = comptime blk: {
+            var enum_names: [matching.len][]const u8 = undefined;
+            for (0..matching.len) |i| {
+                enum_names[i] = std.fmt.comptimePrint("k{d}", .{i});
+            }
+            break :blk @Enum(Word, .nonexhaustive, &enum_names, &words);
+        };
+        const key_word: Word = @bitCast(key.*);
+        return switch (@as(KeyEnum, @fromBackingInt(@intCast(key_word)))) {
+            _ => null,
+            inline else => |tag| comptime blk: {
+                const raw: Word = @backingInt(tag);
+                for (words, 0..) |w, i| {
+                    if (w == raw) break :blk matching[i];
+                }
+                unreachable;
+            },
+        };
+    }
+
+    const win = comptime blk: {
+        var best_off: usize = len - 8;
+        var best_distinct: usize = 0;
+        var best_max_bucket: usize = matching.len + 1;
+
+        // Probe the trailing 8-byte window first (distinguishes common-prefix keys immediately),
+        // then remaining offsets 0..len-8.
+        var step: usize = 0;
+        const total_offsets = len - 7;
+        while (step < total_offsets) : (step += 1) {
+            const off: usize = if (step == 0) len - 8 else step - 1;
+            var unique: [matching.len]u64 = undefined;
+            var counts: [matching.len]usize = undefined;
+            var n_unique: usize = 0;
+            var max_bucket: usize = 0;
+            for (matching) |idx| {
+                const name_bytes: []const u8 = names[idx];
+                const w: u64 = packBytes(u64, 8, name_bytes[off..]);
+                var found: ?usize = null;
+                for (0..n_unique) |u| {
+                    if (unique[u] == w) {
+                        found = u;
+                        break;
+                    }
+                }
+                if (found) |u| {
+                    counts[u] += 1;
+                    if (counts[u] > max_bucket) max_bucket = counts[u];
+                } else {
+                    unique[n_unique] = w;
+                    counts[n_unique] = 1;
+                    if (1 > max_bucket) max_bucket = 1;
+                    n_unique += 1;
+                }
+            }
+            if (n_unique > best_distinct or (n_unique == best_distinct and max_bucket < best_max_bucket)) {
+                best_distinct = n_unique;
+                best_max_bucket = max_bucket;
+                best_off = off;
+                if (n_unique == matching.len) break;
+            }
+        }
+
+        var unique_words: [best_distinct]u64 = undefined;
+        var n_unique: usize = 0;
+        for (matching) |idx| {
+            const name_bytes: []const u8 = names[idx];
+            const w: u64 = packBytes(u64, 8, name_bytes[best_off..]);
+            var seen_w = false;
+            for (0..n_unique) |u| {
+                if (unique_words[u] == w) {
+                    seen_w = true;
+                    break;
+                }
+            }
+            if (!seen_w) {
+                unique_words[n_unique] = w;
+                n_unique += 1;
+            }
+        }
+        const frozen_words = unique_words;
+        break :blk .{ .off = best_off, .words = frozen_words };
+    };
+
+    const WinEnum = comptime blk: {
+        var enum_names: [win.words.len][]const u8 = undefined;
+        for (0..win.words.len) |i| {
+            enum_names[i] = std.fmt.comptimePrint("w{d}", .{i});
+        }
+        break :blk @Enum(u64, .nonexhaustive, &enum_names, &win.words);
+    };
+    const key_win: u64 = @bitCast(key[win.off..][0..8].*);
+    return switch (@as(WinEnum, @fromBackingInt(@intCast(key_win)))) {
+        _ => null,
+        inline else => |tag| blk: {
+            const target_word: u64 = comptime @backingInt(tag);
+            const group = comptime gblk: {
+                var cnt: usize = 0;
+                for (matching) |idx| {
+                    const name_bytes: []const u8 = names[idx];
+                    if (packBytes(u64, 8, name_bytes[win.off..]) == target_word) cnt += 1;
+                }
+                var arr: [cnt]usize = undefined;
+                var k: usize = 0;
+                for (matching) |idx| {
+                    const name_bytes: []const u8 = names[idx];
+                    if (packBytes(u64, 8, name_bytes[win.off..]) == target_word) {
+                        arr[k] = idx;
+                        k += 1;
+                    }
+                }
+                const frozen = arr;
+                break :gblk &frozen;
+            };
+            inline for (group) |idx| {
+                if (cursor.eqlComptimeBytes(names[idx], key)) break :blk idx;
+            }
+            break :blk null;
+        },
+    };
+}
+
+inline fn matchNameIndex(comptime names: []const [:0]const u8, key: []const u8) ?usize {
+    const range = comptime nameLenRange(names);
+    if (key.len >= range.min and key.len <= range.max) {
+        switch (key.len) {
+            inline range.min...range.max => |len| {
+                const matching = comptime indicesWithLen(names, len);
+                if (comptime matching.len > 0) {
+                    return matchLenBucket(names, len, matching, key[0..len]);
+                }
+            },
+            else => unreachable,
+        }
+    }
+    return null;
+}
+
 /// Attaches a leaf segment (`field` or `index`) on the cold `WireError` path without
 /// pushing/popping a `diag.Frame` on the happy path. Leaves `ResourceError` untouched.
 fn attachLeafDiag(c: anytype, err: DecodeError, seg: diag.Segment) DecodeError {
@@ -198,8 +370,8 @@ fn finishFixedUnionArm(
     return @unionInit(T, arm_name, arm_val);
 }
 
-/// 1-pass exact-allocation fast path for structs with 1..=8 retained text fields
-/// (`[]const u8`/`[]u8`/`?[]const u8`/`?[]u8`) and fixed-shape remaining fields.
+/// 1-pass exact-allocation fast path for structs with 1..=meta.max_text_only_fields
+/// retained text fields (`[]const u8`/`[]u8`/`?[]const u8`/`?[]u8`) and fixed-shape remaining fields.
 /// Parses scalars/enums directly into `out`, validates & records string spans on stack,
 /// verifies `finish()` before allocating, then performs 0 allocs (if total text == 0) or
 /// 1 exact aligned allocation and copies/unescapes only the recorded spans.
@@ -290,7 +462,7 @@ fn decodeTextOnlyRootImpl(
                 switch (key.len) {
                     inline range.min...range.max => |len| {
                         const matching = comptime indicesWithLen(s.field_names, len);
-                        if (comptime matching.len > 0) {
+                        if (comptime matching.len > 0 and matching.len <= 4) {
                             inline for (matching) |idx| {
                                 const fname = s.field_names[idx];
                                 if (cursor.eqlComptimeBytes(fname, key[0..len])) {
@@ -303,6 +475,21 @@ fn decodeTextOnlyRootImpl(
                                     continue :members;
                                 }
                             }
+                        } else if (comptime matching.len > 4) {
+                            if (matchLenBucket(s.field_names, len, matching, key[0..len])) |matched| {
+                                switch (matched) {
+                                    inline 0...(s.field_names.len - 1) => |idx| {
+                                        const fname = s.field_names[idx];
+                                        const bit = @as(Mask, 1) << @as(Shift, idx);
+                                        if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                        seen |= bit;
+                                        next_field = s.field_names.len;
+                                        try decodeTextOnlyField(T, idx, text_slots[idx], &c, &ctx, &out, &spans, &total_text);
+                                        continue :members;
+                                    },
+                                    else => unreachable,
+                                }
+                            }
                         }
                     },
                     else => unreachable,
@@ -310,32 +497,22 @@ fn decodeTextOnlyRootImpl(
             }
             return c.fail(error.UnknownKey, key_start);
         } else {
+            var via_token = false;
             const matched_idx: usize = blk: {
                 if (next_field < s.field_names.len) {
                     switch (next_field) {
                         inline 0...(s.field_names.len - 1) => |idx| {
-                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) {
+                                via_token = true;
+                                break :blk idx;
+                            }
                         },
                         else => unreachable,
                     }
                 }
                 const key_res = try c.readKeyColon(ctx.name_buf);
                 if (key_res != .ok) return c.fail(error.UnknownKey, key_start);
-                const key = key_res.ok;
-                const range = comptime nameLenRange(s.field_names);
-                if (key.len >= range.min and key.len <= range.max) {
-                    switch (key.len) {
-                        inline range.min...range.max => |len| {
-                            const matching = comptime indicesWithLen(s.field_names, len);
-                            if (comptime matching.len > 0) {
-                                inline for (matching) |idx| {
-                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
-                                }
-                            }
-                        },
-                        else => unreachable,
-                    }
-                }
+                if (matchNameIndex(s.field_names, key_res.ok)) |idx| break :blk idx;
                 return c.fail(error.UnknownKey, key_start);
             };
             switch (matched_idx) {
@@ -344,7 +521,7 @@ fn decodeTextOnlyRootImpl(
                     const bit = @as(Mask, 1) << @as(Shift, idx);
                     if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
                     seen |= bit;
-                    next_field = idx + 1;
+                    next_field = if (via_token) idx + 1 else s.field_names.len;
                     try decodeTextOnlyField(T, idx, text_slots[idx], &c, &ctx, &out, &spans, &total_text);
                 },
                 else => unreachable,
@@ -475,21 +652,7 @@ fn readUnionTag(comptime U: type, comptime disc: []const u8, c: anytype, name_bu
     const tag_start = c.pos;
     const tag_res = c.readKey(name_buf) catch |err| return attachLeafDiag(c, err, .{ .field = disc });
     if (tag_res != .ok) return c.failAt(error.UnknownTag, tag_start, .{ .field = disc });
-    const key = tag_res.ok;
-    const range = comptime nameLenRange(u.field_names);
-    if (key.len >= range.min and key.len <= range.max) {
-        switch (key.len) {
-            inline range.min...range.max => |len| {
-                const matching = comptime indicesWithLen(u.field_names, len);
-                if (comptime matching.len > 0) {
-                    inline for (matching) |k| {
-                        if (cursor.eqlComptimeBytes(u.field_names[k], key[0..len])) return k;
-                    }
-                }
-            },
-            else => unreachable,
-        }
-    }
+    if (matchNameIndex(u.field_names, tag_res.ok)) |k| return k;
     return c.failAt(error.UnknownTag, tag_start, .{ .field = disc });
 }
 
@@ -780,7 +943,7 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
                 switch (key.len) {
                     inline range.min...range.max => |len| {
                         const matching = comptime indicesWithLen(s.field_names, len);
-                        if (comptime matching.len > 0) {
+                        if (comptime matching.len > 0 and matching.len <= 4) {
                             inline for (matching) |idx| {
                                 const fname = s.field_names[idx];
                                 if (cursor.eqlComptimeBytes(fname, key[0..len])) {
@@ -792,6 +955,21 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
                                     continue :members;
                                 }
                             }
+                        } else if (comptime matching.len > 4) {
+                            if (matchLenBucket(s.field_names, len, matching, key[0..len])) |matched| {
+                                switch (matched) {
+                                    inline 0...(s.field_names.len - 1) => |idx| {
+                                        const fname = s.field_names[idx];
+                                        const bit = @as(Mask, 1) << @as(Shift, idx);
+                                        if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                        seen |= bit;
+                                        next_field = s.field_names.len;
+                                        try measureFieldValue(s.field_types[idx], sm.fields[idx].max_items, fname, c, ctx);
+                                        continue :members;
+                                    },
+                                    else => unreachable,
+                                }
+                            }
                         }
                     },
                     else => unreachable,
@@ -799,11 +977,15 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
             }
             return c.fail(error.UnknownKey, key_start);
         } else if (comptime s.field_names.len > 32) {
+            var via_token = false;
             const matched_idx: usize = blk: {
                 if (next_field < s.field_names.len) {
                     switch (next_field) {
                         inline 0...(s.field_names.len - 1) => |idx| {
-                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) {
+                                via_token = true;
+                                break :blk idx;
+                            }
                         },
                         else => unreachable,
                     }
@@ -822,20 +1004,7 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
                     }
                 }
 
-                const range = comptime nameLenRange(s.field_names);
-                if (key.len >= range.min and key.len <= range.max) {
-                    switch (key.len) {
-                        inline range.min...range.max => |len| {
-                            const matching = comptime indicesWithLen(s.field_names, len);
-                            if (comptime matching.len > 0) {
-                                inline for (matching) |idx| {
-                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
-                                }
-                            }
-                        },
-                        else => unreachable,
-                    }
-                }
+                if (matchNameIndex(s.field_names, key)) |idx| break :blk idx;
                 return c.fail(error.UnknownKey, key_start);
             };
             switch (matched_idx) {
@@ -844,7 +1013,7 @@ fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_alrea
                     const bit = @as(Mask, 1) << @as(Shift, idx);
                     if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
                     seen |= bit;
-                    next_field = idx + 1;
+                    next_field = if (via_token) idx + 1 else s.field_names.len;
                     try measureFieldValue(s.field_types[idx], sm.fields[idx].max_items, fname, c, ctx);
                 },
                 else => unreachable,
@@ -960,24 +1129,14 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
             const start = c.pos;
             const res = try c.readKey(ctx.name_buf);
             if (res != .ok) return c.fail(error.UnknownEnum, start);
-            const key = res.ok;
-            const range = comptime nameLenRange(e.field_names);
-            if (key.len >= range.min and key.len <= range.max) {
-                switch (key.len) {
-                    inline range.min...range.max => |len| {
-                        const matching = comptime indicesWithLen(e.field_names, len);
-                        if (comptime matching.len > 0) {
-                            inline for (matching) |idx| {
-                                const ename = e.field_names[idx];
-                                if (cursor.eqlComptimeBytes(ename, key[0..len])) {
-                                    out.* = @field(T, ename);
-                                    return;
-                                }
-                            }
-                        }
-                    },
-                    else => unreachable,
-                }
+            if (matchNameIndex(e.field_names, res.ok)) |matched| {
+                const values = comptime blk: {
+                    var arr: [e.field_names.len]T = undefined;
+                    for (e.field_names, 0..) |ename, i| arr[i] = @field(T, ename);
+                    break :blk arr;
+                };
+                out.* = values[matched];
+                return;
             }
             return c.fail(error.UnknownEnum, start);
         },
@@ -1191,7 +1350,7 @@ fn decodeStructBody(
                 switch (key.len) {
                     inline range.min...range.max => |len| {
                         const matching = comptime indicesWithLen(s.field_names, len);
-                        if (comptime matching.len > 0) {
+                        if (comptime matching.len > 0 and matching.len <= 4) {
                             inline for (matching) |idx| {
                                 const fname = s.field_names[idx];
                                 if (cursor.eqlComptimeBytes(fname, key[0..len])) {
@@ -1203,6 +1362,21 @@ fn decodeStructBody(
                                     continue :members;
                                 }
                             }
+                        } else if (comptime matching.len > 4) {
+                            if (matchLenBucket(s.field_names, len, matching, key[0..len])) |matched| {
+                                switch (matched) {
+                                    inline 0...(s.field_names.len - 1) => |idx| {
+                                        const fname = s.field_names[idx];
+                                        const bit = @as(Mask, 1) << @as(Shift, idx);
+                                        if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
+                                        seen |= bit;
+                                        next_field = s.field_names.len;
+                                        try decodeFieldValue(s.field_types[idx], fixed_only, sm.fields[idx].max_items, fname, c, ctx, &@field(out.*, fname));
+                                        continue :members;
+                                    },
+                                    else => unreachable,
+                                }
+                            }
                         }
                     },
                     else => unreachable,
@@ -1210,11 +1384,15 @@ fn decodeStructBody(
             }
             return c.fail(error.UnknownKey, key_start);
         } else if (comptime s.field_names.len > 32) {
+            var via_token = false;
             const matched_idx: usize = blk: {
                 if (next_field < s.field_names.len) {
                     switch (next_field) {
                         inline 0...(s.field_names.len - 1) => |idx| {
-                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) break :blk idx;
+                            if (c.tryToken(comptime comptimeFieldToken(s.field_names[idx]))) {
+                                via_token = true;
+                                break :blk idx;
+                            }
                         },
                         else => unreachable,
                     }
@@ -1234,20 +1412,7 @@ fn decodeStructBody(
                     }
                 }
 
-                const range = comptime nameLenRange(s.field_names);
-                if (key.len >= range.min and key.len <= range.max) {
-                    switch (key.len) {
-                        inline range.min...range.max => |len| {
-                            const matching = comptime indicesWithLen(s.field_names, len);
-                            if (comptime matching.len > 0) {
-                                inline for (matching) |idx| {
-                                    if (cursor.eqlComptimeBytes(s.field_names[idx], key[0..len])) break :blk idx;
-                                }
-                            }
-                        },
-                        else => unreachable,
-                    }
-                }
+                if (matchNameIndex(s.field_names, key)) |idx| break :blk idx;
                 return c.fail(error.UnknownKey, key_start);
             };
             switch (matched_idx) {
@@ -1256,7 +1421,7 @@ fn decodeStructBody(
                     const bit = @as(Mask, 1) << @as(Shift, idx);
                     if (seen & bit != 0) return c.failAt(error.DuplicateKey, key_start, .{ .field = fname });
                     seen |= bit;
-                    next_field = idx + 1;
+                    next_field = if (via_token) idx + 1 else s.field_names.len;
                     try decodeFieldValue(s.field_types[idx], fixed_only, sm.fields[idx].max_items, fname, c, ctx, &@field(out.*, fname));
                 },
                 else => unreachable,

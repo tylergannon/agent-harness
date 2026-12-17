@@ -421,8 +421,10 @@ pub fn Cursor(comptime track_diag: bool) type {
                     return;
                 }
                 if (isWsLeSpace(ch)) {
-                    self.pos += 1;
-                    if (self.pos < src.len and src[self.pos] > ' ') {
+                    var i = self.pos + 1;
+                    while (i < src.len and src[i] == ' ') : (i += 1) {}
+                    self.pos = i;
+                    if (i < src.len and src[i] > ' ') {
                         @branchHint(.likely);
                         return;
                     }
@@ -434,7 +436,11 @@ pub fn Cursor(comptime track_diag: bool) type {
         noinline fn skipWsLoop(self: *Self) void {
             const src = self.input;
             var i = self.pos;
-            while (i < src.len and isWs(src[i])) : (i += 1) {}
+            while (i < src.len) : (i += 1) {
+                const ch = src[i];
+                if (ch == ' ') continue;
+                if (ch > ' ' or !isWsLeSpace(ch)) break;
+            }
             self.pos = i;
         }
 
@@ -671,7 +677,37 @@ pub fn Cursor(comptime track_diag: bool) type {
             const src = self.input;
             const content_start = self.pos;
             var i = content_start;
-            var total_len: usize = 0;
+
+            // Pure-ASCII fast path: signed i8 < 0x20 catches BOTH control chars (0x00..0x1f)
+            // and non-ASCII bytes (0x80..0xff) in one instruction, avoiding per-chunk
+            // `acc |= bytes` and `highBitMask` on pure-ASCII strings.
+            while (i + width <= src.len) {
+                const bytes: Bytes = src[i..][0..width].*;
+                const stop = mask(
+                    (bytes == @as(Bytes, @splat('"'))) |
+                        (bytes == @as(Bytes, @splat('\\'))) |
+                        (@as(@Vector(width, i8), @bitCast(bytes)) < @as(@Vector(width, i8), @splat(0x20))),
+                );
+                if (stop == 0) {
+                    i += width;
+                    continue;
+                }
+                i += @ctz(stop);
+                if (src[i] == '"') {
+                    @branchHint(.likely);
+                    self.pos = i + 1;
+                    return .{
+                        .start = content_start,
+                        .end = i,
+                        .decoded_len = i - content_start,
+                        .has_escapes = false,
+                        .present = true,
+                    };
+                }
+                break;
+            }
+
+            var total_len: usize = i - content_start;
             var has_escapes = false;
 
             while (true) {
@@ -775,11 +811,11 @@ pub fn Cursor(comptime track_diag: bool) type {
 
             while (true) {
                 var hit_special = false;
-                while (i + width <= src.len) {
+                const fast_limit = i + @min(src.len - i, dst.len - d);
+                while (i + width <= fast_limit) {
                     const bytes: Bytes = src[i..][0..width].*;
                     const special = stringSpecialMask(bytes);
                     if (special == 0) {
-                        if (dst.len - d < width) return error.Inconsistent;
                         dst[d..][0..width].* = bytes;
                         i += width;
                         d += width;
@@ -787,12 +823,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                     }
                     const n: usize = @ctz(special);
                     if (n > 0) {
-                        if (dst.len - d < n) return error.Inconsistent;
-                        if (dst.len - d >= width) {
-                            dst[d..][0..width].* = bytes;
-                        } else {
-                            @memcpy(dst[d..][0..n], src[i..][0..n]);
-                        }
+                        dst[d..][0..width].* = bytes;
                         i += n;
                         d += n;
                     }
@@ -1011,6 +1042,10 @@ pub fn Cursor(comptime track_diag: bool) type {
                     if (src[start + n] == '"') {
                         @branchHint(.likely);
                         self.pos = start + n + 1;
+                        if (n > name_buf.len) {
+                            @branchHint(.unlikely);
+                            return .too_long;
+                        }
                         return .{ .ok = src[start .. start + n] };
                     }
                     self.pos = open;
@@ -1057,6 +1092,11 @@ pub fn Cursor(comptime track_diag: bool) type {
                     if (src[start + n] == '"') {
                         @branchHint(.likely);
                         const after_q = start + n + 1;
+                        if (n > name_buf.len) {
+                            @branchHint(.unlikely);
+                            self.pos = after_q;
+                            return .too_long;
+                        }
                         if (after_q < src.len and src[after_q] == ':') {
                             @branchHint(.likely);
                             self.pos = after_q + 1;

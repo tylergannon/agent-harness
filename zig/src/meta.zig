@@ -58,7 +58,7 @@ pub const TypeInfo = struct {
     }
 };
 
-pub const max_text_only_fields: usize = 8;
+pub const max_text_only_fields: usize = 64;
 
 pub fn isText(comptime T: type) bool {
     return T == []const u8 or T == []u8;
