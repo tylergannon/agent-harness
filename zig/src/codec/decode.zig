@@ -199,7 +199,11 @@ fn measure(comptime T: type, comptime max_items: ?usize, c: *Cursor, ctx: anytyp
             try c.consumeByte('{');
             ctx.depth += 1;
             defer ctx.depth -= 1;
-            try measureStructBody(T, null, false, c, ctx);
+            if (comptime meta.isMap(T)) {
+                try measureMapBody(T, c, ctx);
+            } else {
+                try measureStructBody(T, null, false, c, ctx);
+            }
         },
         .@"union" => |u| {
             if (ctx.depth >= diag.max_depth) return error.DepthLimit;
@@ -238,6 +242,28 @@ fn checkRequired(comptime sm: meta.StructMeta, comptime Mask: type, comptime Shi
             }
         }
     }
+}
+
+fn measureMapBody(comptime M: type, c: *Cursor, ctx: anytype) DecodeError!void {
+    const slot = try ctx.open();
+    var n: usize = 0;
+    while (!c.takeByte('}')) : (n += 1) {
+        if (n != 0) try c.consumeByte(',');
+        const ch = try c.peek();
+        if (ch == '}') return c.fail(error.Syntax, c.pos);
+        const key_start = c.pos;
+        if (ch != '"') return c.fail(error.Syntax, key_start);
+        if (n >= M.max_entries) return c.failAt(error.MaxItemsExceeded, key_start, .{ .index = n });
+        var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = n } };
+        c.frame = &f;
+        defer c.frame = f.parent;
+        const key_len = try c.measureString();
+        try ctx.buckets.addText(key_len);
+        try c.consumeByte(':');
+        try measure(M.Value, null, c, ctx);
+    }
+    try ctx.patch(slot, n);
+    try ctx.buckets.add(M.Entry, n);
 }
 
 fn measureStructBody(comptime S: type, comptime disc_key: ?[]const u8, tag_already_seen: bool, c: *Cursor, ctx: anytype) DecodeError!void {
@@ -381,7 +407,12 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
             try c.consumeByte('{');
             ctx.depth += 1;
             defer ctx.depth -= 1;
-            try decodeStructBody(T, fixed_only, null, null, false, c, ctx, out);
+            if (comptime meta.isMap(T)) {
+                if (comptime fixed_only) unreachable;
+                try decodeMapBody(T, c, ctx, out);
+            } else {
+                try decodeStructBody(T, fixed_only, null, null, false, c, ctx, out);
+            }
         },
         .@"union" => |u| {
             if (ctx.depth >= diag.max_depth) return error.DepthLimit;
@@ -405,6 +436,35 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
         },
         else => unreachable,
     }
+}
+
+fn decodeMapBody(comptime M: type, c: *Cursor, ctx: anytype, out: *M) DecodeError!void {
+    const count = try ctx.readFact();
+    if (count > M.max_entries) return error.Inconsistent;
+    const entries = try ctx.cursors.claim(M.Entry, count);
+    var i: usize = 0;
+    while (!c.takeByte('}')) : (i += 1) {
+        if (i != 0) try c.consumeByte(',');
+        const ch = try c.peek();
+        if (ch == '}') return c.fail(error.Syntax, c.pos);
+        if (i >= entries.len) return error.Inconsistent;
+        const key_start = c.pos;
+        var f: diag.Frame = .{ .parent = c.frame, .segment = .{ .index = i } };
+        c.frame = &f;
+        defer c.frame = f.parent;
+        const key = try c.deliverString(ctx.cursors.text);
+        ctx.cursors.text = ctx.cursors.text[key.len..];
+        for (entries[0..i]) |prev| {
+            if (prev.key.len == key.len and std.mem.eql(u8, prev.key, key)) {
+                return c.fail(error.DuplicateKey, key_start);
+            }
+        }
+        try c.consumeByte(':');
+        entries[i].key = key;
+        try decodeValue(M.Value, false, null, c, ctx, &entries[i].value);
+    }
+    if (i != entries.len) return error.Inconsistent;
+    out.* = .{ .entries = entries };
 }
 
 fn decodeStructBody(

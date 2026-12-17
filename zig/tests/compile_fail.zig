@@ -242,6 +242,38 @@ test "compile-fail rejects unsupported Zig types" {
             \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
             ,
         },
+        .{
+            .file = "max_items_on_map.zig",
+            .code =
+            \\const Bad = struct {
+            \\    pub const json_schema = .{ .fields = .{ .m = .{ .max_items = 4 } } };
+            \\    m: codec.Map(u32),
+            \\};
+            \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
+            ,
+        },
+        .{
+            .file = "map_invalid_value.zig",
+            .code =
+            \\const Bad = codec.Map(*const u32);
+            \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
+            ,
+        },
+        .{
+            .file = "map_overaligned_value.zig",
+            .code =
+            \\const Big = struct { x: u8 align(128) };
+            \\const Bad = codec.Map(Big);
+            \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
+            ,
+        },
+        .{
+            .file = "union_map_payload.zig",
+            .code =
+            \\const Bad = union(enum) { a: codec.Map(u32) };
+            \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
+            ,
+        },
     };
 
     for (cases) |tc| {
@@ -271,6 +303,40 @@ test "compile-fail enforces scratch contracts and lazy decode() stack threshold"
         \\    next: []const Node,
         \\};
         \\export fn f() usize { return @sizeOf(codec.Codec(Node).Workspace); }
+    );
+
+    // .scratch = .bounded on struct containing codec.Map(V)
+    try expectCompileFail(&tmp, "bounded_on_map.zig",
+        \\const Bad = struct {
+        \\    pub const json_schema = .{ .scratch = .bounded };
+        \\    m: codec.Map(u32),
+        \\};
+        \\export fn f() usize { return @sizeOf(codec.Codec(Bad).Workspace); }
+    );
+
+    // codec.Map(V): decodeWithWorkspace + encode + writeSchema compile, decode() fails
+    try expectCompilePass(&tmp, "map_other_methods.zig",
+        \\const M = codec.Map(u32);
+        \\fn useAll(a: std.mem.Allocator, w: *std.Io.Writer, inp: []const u8) !void {
+        \\    const C = codec.Codec(M);
+        \\    var ws = C.Workspace.init(a);
+        \\    defer ws.deinit();
+        \\    const v = try C.decodeWithWorkspace(a, &ws, inp, null);
+        \\    try C.encode(w, v);
+        \\    try C.writeSchema(w, .{});
+        \\}
+        \\export fn trigger() void {
+        \\    var buf: [8]u8 = undefined;
+        \\    var w = std.Io.Writer.fixed(&buf);
+        \\    useAll(std.heap.page_allocator, &w, "") catch {};
+        \\}
+    );
+
+    try expectCompileFail(&tmp, "map_decode_fails.zig",
+        \\const M = codec.Map(u32);
+        \\export fn trigger() void {
+        \\    _ = codec.Codec(M).decode(std.heap.page_allocator, "", null) catch {};
+        \\}
     );
 
     // .scratch = .{ .max_bytes = N } exact passes, 1-byte shortfall fails

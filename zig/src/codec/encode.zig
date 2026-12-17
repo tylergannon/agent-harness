@@ -93,6 +93,26 @@ fn encodeValue(comptime T: type, writer: *std.Io.Writer, value: T, depth: usize)
         },
         .@"struct" => {
             if (depth >= diag.max_depth) return error.DepthLimit;
+            if (comptime meta.isMap(T)) {
+                if (value.entries.len > T.max_entries) return error.MaxItemsExceeded;
+                for (value.entries, 0..) |entry, i| {
+                    if (!std.unicode.utf8ValidateSlice(entry.key)) return error.InvalidText;
+                    for (value.entries[0..i]) |prev| {
+                        if (prev.key.len == entry.key.len and std.mem.eql(u8, prev.key, entry.key)) {
+                            return error.DuplicateKey;
+                        }
+                    }
+                }
+                try writer.writeByte('{');
+                for (value.entries, 0..) |entry, i| {
+                    if (i != 0) try writer.writeByte(',');
+                    try writeValidatedJsonString(writer, entry.key);
+                    try writer.writeByte(':');
+                    try encodeValue(T.Value, writer, entry.value, depth + 1);
+                }
+                try writer.writeByte('}');
+                return;
+            }
             try writer.writeByte('{');
             try encodeStructFields(T, writer, value, depth + 1, true);
             try writer.writeByte('}');

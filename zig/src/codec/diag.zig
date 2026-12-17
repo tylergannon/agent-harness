@@ -14,7 +14,7 @@ pub const ResourceError = error{
     OutOfMemory, PlanFull, DepthLimit, ProbeLimit, SizeOverflow, Inconsistent,
 };
 pub const DecodeError = WireError || ResourceError;
-pub const EncodeError = std.Io.Writer.Error || error{ InvalidText, NonFinite, DepthLimit };
+pub const EncodeError = std.Io.Writer.Error || error{ InvalidText, NonFinite, DepthLimit, DuplicateKey, MaxItemsExceeded };
 
 pub const Segment = union(enum) { field: []const u8, index: usize };
 pub const Diagnostic = struct {

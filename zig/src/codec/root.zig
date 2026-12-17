@@ -21,8 +21,8 @@ pub const SchemaOptions = meta.SchemaOptions;
 pub const FixedWorkspace = workspace.FixedWorkspace;
 pub const ExpandableWorkspace = workspace.ExpandableWorkspace;
 
-/// Bounded dynamic JSON string-keyed map (max 256 entries).
-/// Wave 1A wires full Codec(T) decode/encode/schema support.
+/// Bounded dynamic JSON string-keyed map (max 256 entries) decoded in a single
+/// result allocation alongside the enclosing type.
 pub fn Map(comptime V: type) type {
     return struct {
         pub const Entry = struct {

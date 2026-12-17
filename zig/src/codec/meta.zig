@@ -60,6 +60,10 @@ pub fn isText(comptime T: type) bool {
     return T == []const u8 or T == []u8;
 }
 
+pub fn isMap(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "__codec_map_marker");
+}
+
 pub fn isFlatScalar(comptime E: type) bool {
     return switch (@typeInfo(E)) {
         .bool => true,
@@ -97,6 +101,7 @@ fn checkShape(comptime T: type, comptime allow_unions: bool, comptime active: []
         .array => |a| if (a.len == 0) true else checkShape(a.child, allow_unions, next, done),
         .optional => |o| checkShape(o.child, allow_unions, next, done),
         .@"struct" => |s| blk: {
+            if (isMap(T)) break :blk false;
             for (s.field_types) |F| if (!checkShape(F, allow_unions, next, done)) break :blk false;
             break :blk true;
         },
@@ -248,6 +253,7 @@ fn parseEnumMeta(comptime T: type, comptime path: []const u8) EnumMeta {
 }
 
 fn scratchOf(comptime T: type) ScratchClaim {
+    if (isMap(T)) return .auto;
     return switch (@typeInfo(T)) {
         .@"struct" => structMeta(T).scratch,
         .@"union" => unionMeta(T).scratch,
@@ -312,6 +318,12 @@ const GraphState = struct {
                 _ = parseEnumMeta(T, path);
             },
             .@"struct" => |s| {
+                if (isMap(T)) {
+                    if (@alignOf(T) > layout.max_supported_align or @alignOf(T.Entry) > layout.max_supported_align)
+                        fail(path, "map entry alignment > 64");
+                    self.visit(T.Value, next, path ++ "{}");
+                    return;
+                }
                 if (s.layout != .auto or s.is_tuple or @alignOf(T) > layout.max_supported_align)
                     fail(path, "only ordinary auto non-tuple structs (align <= 64) are supported");
                 validateNames(s.field_names, path);
@@ -333,7 +345,7 @@ const GraphState = struct {
                     const ap = path ++ "." ++ anm;
                     if ((a.@"align" orelse 0) > layout.max_supported_align or @alignOf(P) > layout.max_supported_align)
                         fail(ap, "union arm alignment > 64");
-                    if (@typeInfo(P) != .@"struct" or @typeInfo(P).@"struct".is_tuple or @typeInfo(P).@"struct".layout != .auto)
+                    if (@typeInfo(P) != .@"struct" or @typeInfo(P).@"struct".is_tuple or @typeInfo(P).@"struct".layout != .auto or isMap(P))
                         fail(ap, "union payload must be an ordinary struct");
                     for (@typeInfo(P).@"struct".field_names) |pfn| {
                         if (std.mem.eql(u8, pfn, um.discriminator)) fail(ap ++ "." ++ pfn, "collides with discriminator");
@@ -377,6 +389,7 @@ fn buildDefs(comptime rec: []const type) []const DefEntry {
 }
 
 fn ownNameBytes(comptime T: type) usize {
+    if (isMap(T)) return 0;
     var m: usize = 0;
     switch (@typeInfo(T)) {
         .@"struct" => |s| for (s.field_names) |n| {
@@ -405,8 +418,14 @@ fn maxNamesSubgraph(comptime T: type, comptime types: []const type, comptime vis
         },
         .array => |a| m = @max(m, maxNamesSubgraph(a.child, types, vis)),
         .optional => |o| m = @max(m, maxNamesSubgraph(o.child, types, vis)),
-        .@"struct" => |s| for (s.field_types) |F| {
-            m = @max(m, maxNamesSubgraph(F, types, vis));
+        .@"struct" => |s| {
+            if (isMap(T)) {
+                m = @max(m, maxNamesSubgraph(T.Value, types, vis));
+            } else {
+                for (s.field_types) |F| {
+                    m = @max(m, maxNamesSubgraph(F, types, vis));
+                }
+            }
         },
         .@"union" => |u| for (u.field_types) |P| {
             m = @max(m, maxNamesSubgraph(P, types, vis));
@@ -430,7 +449,7 @@ fn boundsMemo(comptime T: type, comptime types: []const type, comptime memo: *[t
             .optional => |o| (Bounds{}).alt(boundsMemo(o.child, types, memo, active)),
             .array => |a| if (a.len == 0) Bounds{} else boundsMemo(a.child, types, memo, active).repeat(a.len),
             .pointer => |p| boundsMemo(p.child, types, memo, active).repeat(null).withFact(math.maxInt(usize)),
-            .@"struct" => |s| sb: {
+            .@"struct" => |s| if (isMap(T)) Bounds.unbounded else sb: {
                 var acc: Bounds = .{};
                 for (s.field_types, structMeta(T).fields) |F, fm| {
                     const cb: Bounds = if (fm.max_items) |lim| ml: {
@@ -465,7 +484,9 @@ pub fn analyze(comptime Root: type) TypeInfo {
         var max_align: usize = 1;
         for (g.types) |T| {
             max_name_bytes = @max(max_name_bytes, ownNameBytes(T));
-            if (@typeInfo(T) == .pointer) {
+            if (isMap(T)) {
+                if (@sizeOf(T.Entry) > 0) max_align = @max(max_align, @alignOf(T.Entry));
+            } else if (@typeInfo(T) == .pointer) {
                 const E = @typeInfo(T).pointer.child;
                 if (E != u8 and @sizeOf(E) > 0) max_align = @max(max_align, @alignOf(E));
             }

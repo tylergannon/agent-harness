@@ -136,7 +136,15 @@ fn writeSchemaBody(comptime T: type, comptime info: meta.TypeInfo, comptime fiel
             try writeNode(a.child, info, null, null, writer, options);
             try writer.print(",\"minItems\":{d},\"maxItems\":{d}", .{ a.len, a.len });
         },
-        .@"struct" => try writeStructBody(T, info, null, null, field_desc, writer, options),
+        .@"struct" => {
+            if (comptime meta.isMap(T)) {
+                try writeDesc(writer, field_desc);
+                try writer.writeAll("\"type\":\"object\",\"additionalProperties\":");
+                try writeNode(T.Value, info, null, null, writer, options);
+            } else {
+                try writeStructBody(T, info, null, null, field_desc, writer, options);
+            }
+        },
         .@"union" => |u| {
             const um = comptime meta.unionMeta(T);
             try writeDesc(writer, field_desc orelse um.description);
