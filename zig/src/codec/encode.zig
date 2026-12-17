@@ -530,7 +530,7 @@ noinline fn validateUtf8(s: []const u8) bool {
         var tail_buf: [vec_len + 3]u8 = @splat(0);
         @memcpy(tail_buf[3..][0..s.len], s);
         const tail_cur: V = tail_buf[3..][0..vec_len].*;
-        if (highBitMask(vec_len, tail_cur) == 0) return true;
+        if (isAscii(vec_len, tail_cur)) return true;
         const err = klStepPrevs(
             tail_buf[2..][0..vec_len].*,
             tail_buf[1..][0..vec_len].*,
@@ -542,7 +542,7 @@ noinline fn validateUtf8(s: []const u8) bool {
 
     var err_acc: V = zero;
     const cur0: V = s[0..vec_len].*;
-    var prev_ascii = highBitMask(vec_len, cur0) == 0;
+    var prev_ascii = isAscii(vec_len, cur0);
     if (!prev_ascii) {
         err_acc = klStepFirst(cur0);
     }
@@ -550,7 +550,14 @@ noinline fn validateUtf8(s: []const u8) bool {
     var i: usize = vec_len;
     while (i + vec_len <= s.len) : (i += vec_len) {
         const cur: V = s[i..][0..vec_len].*;
-        if (highBitMask(vec_len, cur) == 0) {
+        if (comptime has_neon) {
+            // A leading ASCII byte may still interrupt a sequence from the
+            // previous vector. Only skip validation if both are ASCII.
+            const ascii = isAscii(vec_len, cur);
+            const skip = ascii and prev_ascii;
+            prev_ascii = ascii;
+            if (skip) continue;
+        } else if (isAscii(vec_len, cur)) {
             if (prev_ascii) {
                 @branchHint(.likely);
                 continue;
@@ -563,6 +570,8 @@ noinline fn validateUtf8(s: []const u8) bool {
             );
             prev_ascii = true;
             continue;
+        } else {
+            prev_ascii = false;
         }
         err_acc |= klStepPrevs(
             s[i - 1 ..][0..vec_len].*,
@@ -570,7 +579,6 @@ noinline fn validateUtf8(s: []const u8) bool {
             s[i - 3 ..][0..vec_len].*,
             cur,
         );
-        prev_ascii = false;
     }
 
     const rem = s.len - i;
@@ -582,7 +590,7 @@ noinline fn validateUtf8(s: []const u8) bool {
         tail_buf[0..3].* = s[i - 3 ..][0..3].*;
         @memcpy(tail_buf[3..][0..rem], s[i..]);
         const tail_cur: V = tail_buf[3..][0..vec_len].*;
-        if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+        if (!prev_ascii or !isAscii(vec_len, tail_cur)) {
             err_acc |= klStepPrevs(
                 tail_buf[2..][0..vec_len].*,
                 tail_buf[1..][0..vec_len].*,
@@ -609,10 +617,11 @@ inline fn vectorMask(comptime n: usize, v: @Vector(n, bool)) @Int(.unsigned, n) 
     return if (reversed) @bitReverse(mask) else mask;
 }
 
-/// Extract MSB of each byte lane (compiles to a single `vpmovmskb` / `pmovmskb` on x86_64).
-inline fn highBitMask(comptime n: usize, v: @Vector(n, u8)) @Int(.unsigned, n) {
+/// NEON can test the maximum byte directly. Keep the movemask on x86.
+inline fn isAscii(comptime n: usize, v: @Vector(n, u8)) bool {
+    if (comptime has_neon) return @reduce(.Max, v) < 0x80;
     const signed: @Vector(n, i8) = @bitCast(v);
-    return vectorMask(n, signed < @as(@Vector(n, i8), @splat(0)));
+    return vectorMask(n, signed < @as(@Vector(n, i8), @splat(0))) == 0;
 }
 
 /// Escape / classification lookup table:
@@ -928,7 +937,7 @@ inline fn writeStringLongUtf8(
         const chunk: V = s[i..][0..vec_len].*;
         dst[d..][0..vec_len].* = chunk;
 
-        const cur_ascii = highBitMask(vec_len, chunk) == 0;
+        const cur_ascii = isAscii(vec_len, chunk);
         if (!cur_ascii or !prev_ascii) {
             @branchHint(.likely);
             err_acc |= klStepPrevs(
@@ -1005,7 +1014,7 @@ inline fn writeStringLongUtf8(
         if (s.len >= vec_len + 3) {
             const tail_start = s.len - vec_len;
             const tail_chunk: V = s[tail_start..][0..vec_len].*;
-            if (!prev_ascii or highBitMask(vec_len, tail_chunk) != 0) {
+            if (!prev_ascii or !isAscii(vec_len, tail_chunk)) {
                 err_acc |= klStepPrevs(
                     s[tail_start - 1 ..][0..vec_len].*,
                     s[tail_start - 2 ..][0..vec_len].*,
@@ -1039,7 +1048,7 @@ inline fn writeStringLongUtf8(
             const rem = s.len - i;
             @memcpy(tail_buf[3..][0..rem], s[i..]);
             const tail_cur: V = tail_buf[3..][0..vec_len].*;
-            if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+            if (!prev_ascii or !isAscii(vec_len, tail_cur)) {
                 err_acc |= klStepPrevs(
                     tail_buf[2..][0..vec_len].*,
                     tail_buf[1..][0..vec_len].*,
@@ -1280,7 +1289,7 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
             if (hits16 == 0) {
                 dst[d..][0..16].* = chunk16;
                 if (comptime validate_utf8) {
-                    if (highBitMask(16, chunk16) != 0) tail_acc |= 0x80;
+                    if (!isAscii(16, chunk16)) tail_acc |= 0x80;
                 }
                 i += 16;
                 d += 16;
@@ -1559,7 +1568,7 @@ inline fn finishWriteStringSlowUtf8(
             }
             return finishWriteStringSlowUnchecked(w, s, cursor, i);
         }
-        const cur_ascii = highBitMask(vec_len, chunk) == 0;
+        const cur_ascii = isAscii(vec_len, chunk);
         if (!cur_ascii or !prev_ascii) {
             @branchHint(.likely);
             err_acc |= klStepPrevs(
@@ -1584,7 +1593,7 @@ inline fn finishWriteStringSlowUtf8(
                 }
                 return finishWriteStringSlowUnchecked(w, s, cursor, i);
             }
-            if (!prev_ascii or highBitMask(vec_len, tail_chunk) != 0) {
+            if (!prev_ascii or !isAscii(vec_len, tail_chunk)) {
                 err_acc |= klStepPrevs(
                     s[tail_start - 1 ..][0..vec_len].*,
                     s[tail_start - 2 ..][0..vec_len].*,
@@ -1609,7 +1618,7 @@ inline fn finishWriteStringSlowUtf8(
             const rem = s.len - i;
             @memcpy(tail_buf[3..][0..rem], s[i..]);
             const tail_cur: V = tail_buf[3..][0..vec_len].*;
-            if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+            if (!prev_ascii or !isAscii(vec_len, tail_cur)) {
                 err_acc |= klStepPrevs(
                     tail_buf[2..][0..vec_len].*,
                     tail_buf[1..][0..vec_len].*,
@@ -1763,7 +1772,7 @@ inline fn writeStringSlowBody(comptime validate_utf8: bool, noalias w: *std.Io.W
                 (chunk16 == @as(V16, @splat('\\'))) |
                 (chunk16 < @as(V16, @splat(0x20))));
             if (hits16 == 0) {
-                if (highBitMask(16, chunk16) != 0) tail_acc |= 0x80;
+                if (!isAscii(16, chunk16)) tail_acc |= 0x80;
                 i += 16;
             }
         }

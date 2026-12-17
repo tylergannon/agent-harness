@@ -1274,6 +1274,14 @@ fn decodeValue(comptime T: type, comptime fixed_only: bool, comptime max_items: 
         .@"enum" => |e| {
             _ = try c.peek();
             const start = c.pos;
+            if (comptime e.field_names.len <= 4 and nameLenRange(e.field_names).max <= 6) {
+                inline for (e.field_names) |name| {
+                    if (c.tryToken(comptime comptimeStringToken(name))) {
+                        out.* = @field(T, name);
+                        return;
+                    }
+                }
+            }
             const res = try c.readKey(ctx.name_buf);
             if (res != .ok) return c.fail(error.UnknownEnum, start);
             if (matchNameIndex(e.field_names, res.ok)) |matched| {

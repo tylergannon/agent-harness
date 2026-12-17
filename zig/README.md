@@ -33,13 +33,15 @@ Objects are closed. Tagged unions encode the discriminator first and remaining p
 
 Every decoded value lives in a single descending-alignment block allocated from `result_allocator` (**0 allocations / 0 remaps** for fixed shapes, **1 allocation / 0 remaps** for every dynamic shape — compared with up to 2,514 allocations and 14–58 remaps in element-wise decoders). Packing 1,000 `Report` objects into one unreset arena (`slab_1000`) retains **272.5 KiB** (`1,000 / 0` allocs/remaps) vs `lalinsky/json.zig`'s **624.0 KiB** (`13,000 / 2,000`) — **2.29× less retained RAM** (and less than `std.json`'s `292.4 KiB`).
 
-On quiet Bob (`AMD Ryzen 7 255`, Zen 4, Zig `0.17.1`, `-Doptimize=ReleaseFast`) against `lalinsky/json.zig` and `std.json`:
+On [Apple M4 with macOS](docs/performance-notes.md#apple-m4-on-macos), NEON scanning and short enum matching raised decode throughput by **15.2% for fixed structs** and **24.7% for small answers** over the previous codec. Against Lalinsky, the updated codec was faster on **12/17** comparable decodes, **14/16** strict encodes and **16/16** trusted encodes.
+
+For the previous codec, the Linux comparison used a quiet AMD Ryzen 7 255 (Zen 4) with Zig `0.17.1` in `ReleaseFast` mode.
 
 - **Decode:** **17/17 clean sweep** vs `lalinsky/json.zig` on both `-Dcpu=native` (AVX2) and portable `-Dcpu=x86_64` (16B SSE2) — e.g. `fixed_struct` **2,494 MB/s** (**3.29×**), `raw_utf8_prose` **4,821 MB/s** (**2.60×**), `api_list_1000` **2,050 MB/s** (**1.45×** warm arena / **1.85×** cold `smp_allocator`), `numeric_array` **1,589 MB/s** (**1.95×**), `wide64_shuffled` **1,309 MB/s** (**1.97×**), and `typical_report` **1,353 MB/s** (**1.40×**).
 - **Encode — Strict UTF-8 (default `C.encode`):** **15/16 wins** on `-Dcpu=native` (**12/12** on all warm-buffer workloads, including `raw_utf8_prose` at **11,147 MB/s = 1.10×** even while validating RFC 3629 UTF-8 against `lalinsky`'s unvalidated copy, `ascii_prose` **17,231 MB/s = 2.10×**, `typical_report` **5,049 MB/s = 1.64×**, `api_list_1000` **4,809 MB/s = 1.94×**) and **14/16 wins** on portable `-Dcpu=x86_64`.
 - **Encode — Trusted UTF-8 (`C.encodeWithOptions(..., .{ .validate_utf8 = false })`, apples-to-apples with `lalinsky`):** **16/16 clean sweep** on both `-Dcpu=native` (**1.21×–2.36×**) and portable `-Dcpu=x86_64` (**1.24×–1.95×**) — including `raw_utf8_prose` at **23,900 MB/s** (**2.36×** native / **16,523 MB/s = 1.60×** `x86_64`), `stream_256_raw_utf8_prose` at **16,598 MB/s** (**1.80×** native / **13,094 MB/s = 1.42×** `x86_64`), `ascii_prose` **19,062 MB/s** (**2.32×**), and `typical_report` **6,293 MB/s** (**2.05×**).
 
-See [docs/performance-notes.md](docs/performance-notes.md) for the complete native and portable `x86_64` tables, methodology, verification gates, macOS Apple Silicon (NEON) run instructions, and attributions, or reproduce locally with `just zig-bench-compare`.
+See the [performance report](docs/performance-notes.md) for the macOS and Linux tables, methodology, verification gates and reproduction commands.
 
 ## Development on Bob
 
