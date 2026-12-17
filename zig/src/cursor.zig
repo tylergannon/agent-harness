@@ -9,9 +9,9 @@
 //!   `L762-L786`).
 //! - Fixed-width bounds-checked SIMD string stores adapted from `simdjson` (`stringparsing.h`),
 //!   guarded by `dst.len - d >= width` so no caller padding is required.
-//! - Exact lane-masked `hasNonAscii` + chunked ASCII-skipping UTF-8 validation + cold
-//!   exact-offset finder preserves strict RFC 8259 and exact 0-based `diag.offset` with zero
-//!   UTF-8 work on pure-ASCII strings or pure-ASCII runs between escapes.
+//! - Exact lane-masked `hasNonAscii` + Keiser–Lemire SIMD UTF-8 validation (32B AVX2 /
+//!   16B SSSE3/NEON / 16B portable SSE2) + cold exact-offset finder preserves strict RFC 8259
+//!   and exact 0-based `diag.offset` with zero UTF-8 work on pure-ASCII strings or runs.
 const std = @import("std");
 const builtin = @import("builtin");
 const u = std.unicode;
@@ -22,6 +22,10 @@ const DecodeError = diag.DecodeError;
 
 pub const has_avx2 = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+const has_ssse3 = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
+const has_neon = builtin.cpu.arch == .aarch64 and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon);
 pub const width: usize = if (has_avx2) 32 else 16;
 pub const Bytes = @Vector(width, u8);
 pub const Mask = if (width == 32) u32 else u16;
@@ -177,6 +181,21 @@ const hex_table: [256]u8 = blk: {
     break :blk t;
 };
 
+// 0 = invalid escape, 1 = \uXXXX, >= 2 = exact single-byte unescaped output.
+const escape_out_table: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0);
+    t['"'] = '"';
+    t['\\'] = '\\';
+    t['/'] = '/';
+    t['b'] = 0x08;
+    t['f'] = 0x0c;
+    t['n'] = '\n';
+    t['r'] = '\r';
+    t['t'] = '\t';
+    t['u'] = 1;
+    break :blk t;
+};
+
 inline fn hex4(src: []const u8, at: usize) error{InvalidText}!u16 {
     if (src.len - at < 4) return error.InvalidText;
     const d0 = hex_table[src[at]];
@@ -187,50 +206,301 @@ inline fn hex4(src: []const u8, at: usize) error{InvalidText}!u16 {
     return (@as(u16, d0) << 12) | (@as(u16, d1) << 8) | (@as(u16, d2) << 4) | @as(u16, d3);
 }
 
-/// Fast SIMD-assisted UTF-8 validator for non-ASCII runs: resumes full-width SIMD
-/// ASCII skipping even after encountering non-ASCII characters.
-fn validateUtf8Fast(raw: []const u8) bool {
-    var i: usize = 0;
-    while (i < raw.len) {
-        while (i + width <= raw.len) {
-            const chunk: Bytes = raw[i..][0..width].*;
-            if (highBitMask(chunk) != 0) break;
-            i += width;
-        }
-        while (i < raw.len and raw[i] < 0x80) : (i += 1) {}
-        if (i >= raw.len) return true;
+// ============================================================================
+// SIMD UTF-8 validation (Keiser & Lemire 2020, simdjson / simdutf, Apache-2.0)
+// ============================================================================
 
-        while (i < raw.len) {
-            const b0 = raw[i];
-            if (b0 < 0x80) break;
-            if (b0 < 0xc2) return false;
-            if (b0 < 0xe0) {
-                if (raw.len - i < 2) return false;
-                if ((raw[i + 1] & 0xc0) != 0x80) return false;
-                i += 2;
-            } else if (b0 < 0xf0) {
-                if (raw.len - i < 3) return false;
-                const b1 = raw[i + 1];
-                const b2 = raw[i + 2];
-                if ((b1 & 0xc0) != 0x80 or (b2 & 0xc0) != 0x80) return false;
-                if (b0 == 0xe0 and b1 < 0xa0) return false; // overlong
-                if (b0 == 0xed and b1 >= 0xa0) return false; // UTF-16 surrogate
-                i += 3;
-            } else if (b0 <= 0xf4) {
-                if (raw.len - i < 4) return false;
-                const b1 = raw[i + 1];
-                const b2 = raw[i + 2];
-                const b3 = raw[i + 3];
-                if ((b1 & 0xc0) != 0x80 or (b2 & 0xc0) != 0x80 or (b3 & 0xc0) != 0x80) return false;
-                if (b0 == 0xf0 and b1 < 0x90) return false; // overlong
-                if (b0 == 0xf4 and b1 > 0x8f) return false; // > U+10FFFF
-                i += 4;
-            } else {
-                return false;
-            }
+const kl_too_short: u8 = 1 << 0;
+const kl_too_long: u8 = 1 << 1;
+const kl_overlong_3: u8 = 1 << 2;
+const kl_too_large: u8 = 1 << 3;
+const kl_surrogate: u8 = 1 << 4;
+const kl_overlong_2: u8 = 1 << 5;
+const kl_overlong_4: u8 = 1 << 6;
+const kl_two_conts: u8 = 1 << 7;
+const kl_carry: u8 = kl_too_long | kl_two_conts | kl_too_short;
+
+const kl_b1_hi_16: [16]u8 = .{
+    kl_too_long,                  kl_too_long,  kl_too_long,                                 kl_too_long,
+    kl_too_long,                  kl_too_long,  kl_too_long,                                 kl_too_long,
+    kl_two_conts,                 kl_two_conts, kl_two_conts,                                kl_two_conts,
+    kl_too_short | kl_overlong_2, kl_too_short, kl_too_short | kl_overlong_3 | kl_surrogate, kl_too_short | kl_overlong_4 | kl_too_large,
+};
+
+const kl_b1_lo_16: [16]u8 = .{
+    kl_carry | kl_overlong_2 | kl_overlong_3 | kl_overlong_4,
+    kl_carry | kl_overlong_2,
+    kl_carry,
+    kl_carry,
+    kl_carry | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_surrogate | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+    kl_carry | kl_overlong_4 | kl_too_large,
+};
+
+const kl_b2_hi_16: [16]u8 = .{
+    kl_too_short,                                                               kl_too_short,                                                              kl_too_short,                                                             kl_too_short,
+    kl_too_short,                                                               kl_too_short,                                                              kl_too_short,                                                             kl_too_short,
+    kl_too_long | kl_overlong_2 | kl_two_conts | kl_overlong_3 | kl_overlong_4, kl_too_long | kl_overlong_2 | kl_two_conts | kl_overlong_3 | kl_too_large, kl_too_long | kl_overlong_2 | kl_two_conts | kl_surrogate | kl_too_large, kl_too_long | kl_overlong_2 | kl_two_conts | kl_surrogate | kl_too_large,
+    kl_too_short,                                                               kl_too_short,                                                              kl_too_short,                                                             kl_too_short,
+};
+
+inline fn vpshufb32(table: @Vector(32, u8), idx: @Vector(32, u8)) @Vector(32, u8) {
+    return asm ("vpshufb %[idx], %[tbl], %[ret]"
+        : [ret] "=x" (-> @Vector(32, u8)),
+        : [tbl] "x" (table),
+          [idx] "x" (idx),
+    );
+}
+
+inline fn pshufb16(table: @Vector(16, u8), idx: @Vector(16, u8)) @Vector(16, u8) {
+    if (comptime has_ssse3) {
+        return asm ("pshufb %[idx], %[ret]"
+            : [ret] "=x" (-> @Vector(16, u8)),
+            : [tbl] "0" (table),
+              [idx] "x" (idx),
+        );
+    } else if (comptime has_neon) {
+        return asm ("tbl %[ret].16b, {%[tbl].16b}, %[idx].16b"
+            : [ret] "=w" (-> @Vector(16, u8)),
+            : [tbl] "w" (table),
+              [idx] "w" (idx),
+        );
+    } else {
+        unreachable;
+    }
+}
+
+inline fn klStepAvx2Prevs(
+    prev1: @Vector(32, u8),
+    prev2: @Vector(32, u8),
+    prev3: @Vector(32, u8),
+    cur: @Vector(32, u8),
+) @Vector(32, u8) {
+    const V32 = @Vector(32, u8);
+    const tbl_b1_hi: V32 = kl_b1_hi_16 ++ kl_b1_hi_16;
+    const tbl_b1_lo: V32 = kl_b1_lo_16 ++ kl_b1_lo_16;
+    const tbl_b2_hi: V32 = kl_b2_hi_16 ++ kl_b2_hi_16;
+
+    const shift4: @Vector(32, u3) = @splat(4);
+    const lo_mask: V32 = @splat(0x0f);
+    const b1_hi = vpshufb32(tbl_b1_hi, prev1 >> shift4);
+    const b1_lo = vpshufb32(tbl_b1_lo, prev1 & lo_mask);
+    const b2_hi = vpshufb32(tbl_b2_hi, cur >> shift4);
+    const special = b1_hi & b1_lo & b2_hi;
+
+    const is_3_4 = (prev2 -| @as(V32, @splat(0xdf))) | (prev3 -| @as(V32, @splat(0xef)));
+    const must23: V32 = @select(u8, is_3_4 > @as(V32, @splat(0)), @as(V32, @splat(kl_two_conts)), @as(V32, @splat(0)));
+    return special ^ must23;
+}
+
+inline fn klStep16LookupPrevs(
+    prev1: @Vector(16, u8),
+    prev2: @Vector(16, u8),
+    prev3: @Vector(16, u8),
+    cur: @Vector(16, u8),
+) @Vector(16, u8) {
+    const V16 = @Vector(16, u8);
+    const tbl_b1_hi: V16 = kl_b1_hi_16;
+    const tbl_b1_lo: V16 = kl_b1_lo_16;
+    const tbl_b2_hi: V16 = kl_b2_hi_16;
+
+    const shift4: @Vector(16, u3) = @splat(4);
+    const lo_mask: V16 = @splat(0x0f);
+    const b1_hi = pshufb16(tbl_b1_hi, prev1 >> shift4);
+    const b1_lo = pshufb16(tbl_b1_lo, prev1 & lo_mask);
+    const b2_hi = pshufb16(tbl_b2_hi, cur >> shift4);
+    const special = b1_hi & b1_lo & b2_hi;
+
+    const is_3_4 = (prev2 -| @as(V16, @splat(0xdf))) | (prev3 -| @as(V16, @splat(0xef)));
+    const must23: V16 = @select(u8, is_3_4 > @as(V16, @splat(0)), @as(V16, @splat(kl_two_conts)), @as(V16, @splat(0)));
+    return special ^ must23;
+}
+
+inline fn klStep16PortablePrevs(
+    prev1: @Vector(16, u8),
+    prev2: @Vector(16, u8),
+    prev3: @Vector(16, u8),
+    cur: @Vector(16, u8),
+) @Vector(16, u8) {
+    const V16 = @Vector(16, u8);
+    const I16 = @Vector(16, i8);
+    const zero: V16 = @splat(0);
+    const cur_s: I16 = @bitCast(cur);
+
+    const bad_c0c1 = (cur & @as(V16, @splat(0xfe))) == @as(V16, @splat(0xc0));
+    const bad_f5ff_u8 = cur -| @as(V16, @splat(0xf4));
+
+    const expected_cont_u8 = (prev1 -| @as(V16, @splat(0xbf))) |
+        (prev2 -| @as(V16, @splat(0xdf))) |
+        (prev3 -| @as(V16, @splat(0xef)));
+    const expected_zero = expected_cont_u8 == zero;
+    const is_cont = cur_s < @as(I16, @splat(-64));
+    const cont_err = expected_zero == is_cont;
+
+    const cur_lt_a0 = cur_s < @as(I16, @splat(-96));
+    const cur_ge_a0 = cur_s >= @as(I16, @splat(-96));
+    const cur_lt_90 = cur_s < @as(I16, @splat(-112));
+    const cur_ge_90 = cur_s >= @as(I16, @splat(-112));
+    const special_err =
+        ((prev1 == @as(V16, @splat(0xe0))) & cur_lt_a0) |
+        ((prev1 == @as(V16, @splat(0xed))) & cur_ge_a0) |
+        ((prev1 == @as(V16, @splat(0xf0))) & cur_lt_90) |
+        ((prev1 == @as(V16, @splat(0xf4))) & cur_ge_90);
+
+    const bool_err = bad_c0c1 | cont_err | special_err;
+    const err_mask: V16 = @select(u8, bool_err, @as(V16, @splat(0xff)), zero);
+    return err_mask | bad_f5ff_u8;
+}
+
+inline fn klStepPrevs(prev1: Bytes, prev2: Bytes, prev3: Bytes, cur: Bytes) Bytes {
+    if (comptime has_avx2) return klStepAvx2Prevs(prev1, prev2, prev3, cur);
+    if (comptime has_ssse3 or has_neon) return klStep16LookupPrevs(prev1, prev2, prev3, cur);
+    return klStep16PortablePrevs(prev1, prev2, prev3, cur);
+}
+
+inline fn klStepFirst(cur: Bytes) Bytes {
+    const zero: Bytes = @splat(0);
+    const prev1 = @shuffle(u8, zero, cur, blk: {
+        var m: [width]i32 = undefined;
+        m[0] = 0;
+        for (1..width) |j| m[j] = ~@as(i32, @intCast(j - 1));
+        break :blk m;
+    });
+    const prev2 = @shuffle(u8, zero, cur, blk: {
+        var m: [width]i32 = undefined;
+        m[0] = 0;
+        m[1] = 0;
+        for (2..width) |j| m[j] = ~@as(i32, @intCast(j - 2));
+        break :blk m;
+    });
+    const prev3 = @shuffle(u8, zero, cur, blk: {
+        var m: [width]i32 = undefined;
+        m[0] = 0;
+        m[1] = 0;
+        m[2] = 0;
+        for (3..width) |j| m[j] = ~@as(i32, @intCast(j - 3));
+        break :blk m;
+    });
+    return klStepPrevs(prev1, prev2, prev3, cur);
+}
+
+fn validateUtf8Short(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c0 = s[i];
+        if (c0 < 0x80) {
+            i += 1;
+            continue;
+        }
+        if (c0 <= 0xdf) {
+            if (c0 < 0xc2 or i + 1 >= s.len) return false;
+            if ((s[i + 1] & 0xc0) != 0x80) return false;
+            i += 2;
+        } else if (c0 <= 0xef) {
+            if (i + 2 >= s.len) return false;
+            const c1 = s[i + 1];
+            const c2 = s[i + 2];
+            if ((c1 & 0xc0) != 0x80 or (c2 & 0xc0) != 0x80) return false;
+            if ((c0 == 0xe0 and c1 < 0xa0) or (c0 == 0xed and c1 >= 0xa0)) return false;
+            i += 3;
+        } else {
+            if (c0 > 0xf4 or i + 3 >= s.len) return false;
+            const c1 = s[i + 1];
+            const c2 = s[i + 2];
+            const c3 = s[i + 3];
+            if ((c1 & 0xc0) != 0x80 or (c2 & 0xc0) != 0x80 or (c3 & 0xc0) != 0x80) return false;
+            if ((c0 == 0xf0 and c1 < 0x90) or (c0 == 0xf4 and c1 >= 0x90)) return false;
+            i += 4;
         }
     }
     return true;
+}
+
+noinline fn validateUtf8Simd(s: []const u8) bool {
+    const zero: Bytes = @splat(0);
+
+    if (s.len < width) {
+        if (s.len == 0) return true;
+        var tail_buf: [width + 3]u8 = @splat(0);
+        @memcpy(tail_buf[3..][0..s.len], s);
+        const tail_cur: Bytes = tail_buf[3..][0..width].*;
+        if (highBitMask(tail_cur) == 0) return true;
+        const err = klStepPrevs(
+            tail_buf[2..][0..width].*,
+            tail_buf[1..][0..width].*,
+            tail_buf[0..][0..width].*,
+            tail_cur,
+        );
+        return mask(err != zero) == 0;
+    }
+
+    var err_acc: Bytes = zero;
+    const cur0: Bytes = s[0..width].*;
+    var prev_ascii = highBitMask(cur0) == 0;
+    if (!prev_ascii) {
+        err_acc = klStepFirst(cur0);
+    }
+
+    var i: usize = width;
+    while (i + width <= s.len) : (i += width) {
+        const cur: Bytes = s[i..][0..width].*;
+        if (highBitMask(cur) == 0) {
+            if (prev_ascii) {
+                @branchHint(.likely);
+                continue;
+            }
+            err_acc |= klStepPrevs(
+                s[i - 1 ..][0..width].*,
+                s[i - 2 ..][0..width].*,
+                s[i - 3 ..][0..width].*,
+                cur,
+            );
+            prev_ascii = true;
+            continue;
+        }
+        err_acc |= klStepPrevs(
+            s[i - 1 ..][0..width].*,
+            s[i - 2 ..][0..width].*,
+            s[i - 3 ..][0..width].*,
+            cur,
+        );
+        prev_ascii = false;
+    }
+
+    const rem = s.len - i;
+    if (rem > 0) {
+        var tail_buf: [width + 3]u8 = @splat(0);
+        tail_buf[0..3].* = s[i - 3 ..][0..3].*;
+        @memcpy(tail_buf[3..][0..rem], s[i..]);
+        const tail_cur: Bytes = tail_buf[3..][0..width].*;
+        if (!prev_ascii or highBitMask(tail_cur) != 0) {
+            err_acc |= klStepPrevs(
+                tail_buf[2..][0..width].*,
+                tail_buf[1..][0..width].*,
+                tail_buf[0..][0..width].*,
+                tail_cur,
+            );
+        }
+    } else if (!prev_ascii) {
+        if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) return false;
+    }
+
+    return mask(err_acc != zero) == 0;
+}
+
+/// Fast SIMD UTF-8 validator: scalar for <= 16 bytes, Keiser–Lemire SIMD for longer runs.
+inline fn validateUtf8Fast(raw: []const u8) bool {
+    if (raw.len <= 16) return validateUtf8Short(raw);
+    return validateUtf8Simd(raw);
 }
 
 /// Cold exact-offset finder for malformed UTF-8 sequences so `diag.offset` is exact.
@@ -344,43 +614,16 @@ pub fn unescapeValidated(raw: []const u8, dst: []u8) void {
             }
         }
         if (i >= raw.len) break;
-        switch (raw[i + 1]) {
-            '"', '\\', '/' => {
-                dst[d] = raw[i + 1];
-                d += 1;
-                i += 2;
-            },
-            'b' => {
-                dst[d] = 0x08;
-                d += 1;
-                i += 2;
-            },
-            'f' => {
-                dst[d] = 0x0c;
-                d += 1;
-                i += 2;
-            },
-            'n' => {
-                dst[d] = '\n';
-                d += 1;
-                i += 2;
-            },
-            'r' => {
-                dst[d] = '\r';
-                d += 1;
-                i += 2;
-            },
-            't' => {
-                dst[d] = '\t';
-                d += 1;
-                i += 2;
-            },
-            'u' => {
-                const cp = decodeUnicodeEscape(raw, &i) catch unreachable;
-                d += encodeUtf8Inline(cp, dst[d..]) catch unreachable;
-            },
-            else => unreachable,
-        }
+        const mapped = escape_out_table[raw[i + 1]];
+        if (mapped >= 2) {
+            @branchHint(.likely);
+            dst[d] = mapped;
+            d += 1;
+            i += 2;
+        } else if (mapped == 1) {
+            const cp = decodeUnicodeEscape(raw, &i) catch unreachable;
+            d += encodeUtf8Inline(cp, dst[d..]) catch unreachable;
+        } else unreachable;
     }
     std.debug.assert(d == dst.len);
 }
@@ -662,112 +905,227 @@ pub fn Cursor(comptime track_diag: bool) type {
             return self.fail(error.Syntax, self.input.len);
         }
 
-        /// Pass-1 SIMD string measurement: stops ONLY on `"`, `\`, `< 0x20`, piggybacks
-        /// `acc |= bytes` with exact lane-masked non-ASCII detection (zero false positives
-        /// on pure-ASCII runs between escapes!), validates UTF-8 once on non-ASCII runs,
-        /// and computes `\uXXXX` UTF-8 lengths directly without `utf8Encode`.
+        /// Pass-1 SIMD string measurement with an inline 16-byte fast path for short plain-ASCII
+        /// strings (< 16 bytes), avoiding call overhead, 40-byte `TextSpan` return, and 32B YMM
+        /// register pressure on recursive/short-string structs (`tree_node`, `typical_report`).
         pub inline fn measureString(self: *Self) DecodeError!usize {
-            return (try self.scanTextSpan()).decoded_len;
+            try self.consumeByte('"');
+            const src = self.input;
+            const start = self.pos;
+            if (src.len - start >= 16) {
+                @branchHint(.likely);
+                const chunk: Bytes16 = src[start..][0..16].*;
+                const stop = mask16(
+                    (chunk == @as(Bytes16, @splat('"'))) |
+                        (chunk == @as(Bytes16, @splat('\\'))) |
+                        (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
+                );
+                if (stop == 0) {
+                    return (try self.scanTextSpanSlow(start, start + 16)).decoded_len;
+                }
+                const n: usize = @ctz(stop);
+                if (src[start + n] == '"') {
+                    @branchHint(.likely);
+                    self.pos = start + n + 1;
+                    return n;
+                }
+                return (try self.scanTextSpanSlow(start, start + n)).decoded_len;
+            }
+            return (try self.scanTextSpanSlow(start, start)).decoded_len;
         }
 
         /// Scans and validates a JSON string, returning its source span, exact decoded byte length,
         /// and whether it contained escapes. Pure ASCII pays zero UTF-8 validation.
-        pub fn scanTextSpan(self: *Self) DecodeError!TextSpan {
+        pub inline fn scanTextSpan(self: *Self) DecodeError!TextSpan {
             try self.consumeByte('"');
             const src = self.input;
-            const content_start = self.pos;
-            var i = content_start;
-
-            // Pure-ASCII fast path: signed i8 < 0x20 catches BOTH control chars (0x00..0x1f)
-            // and non-ASCII bytes (0x80..0xff) in one instruction, avoiding per-chunk
-            // `acc |= bytes` and `highBitMask` on pure-ASCII strings.
-            while (i + width <= src.len) {
-                const bytes: Bytes = src[i..][0..width].*;
-                const stop = mask(
-                    (bytes == @as(Bytes, @splat('"'))) |
-                        (bytes == @as(Bytes, @splat('\\'))) |
-                        (@as(@Vector(width, i8), @bitCast(bytes)) < @as(@Vector(width, i8), @splat(0x20))),
+            const start = self.pos;
+            if (src.len - start >= 16) {
+                @branchHint(.likely);
+                const chunk: Bytes16 = src[start..][0..16].*;
+                const stop = mask16(
+                    (chunk == @as(Bytes16, @splat('"'))) |
+                        (chunk == @as(Bytes16, @splat('\\'))) |
+                        (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
                 );
                 if (stop == 0) {
-                    i += width;
-                    continue;
+                    return self.scanTextSpanSlow(start, start + 16);
                 }
-                i += @ctz(stop);
-                if (src[i] == '"') {
+                const n: usize = @ctz(stop);
+                if (src[start + n] == '"') {
                     @branchHint(.likely);
-                    self.pos = i + 1;
+                    self.pos = start + n + 1;
                     return .{
-                        .start = content_start,
-                        .end = i,
-                        .decoded_len = i - content_start,
+                        .start = start,
+                        .end = start + n,
+                        .decoded_len = n,
                         .has_escapes = false,
                         .present = true,
                     };
                 }
-                break;
+                return self.scanTextSpanSlow(start, start + n);
             }
+            return self.scanTextSpanSlow(start, start);
+        }
 
-            var total_len: usize = i - content_start;
+        noinline fn scanTextSpanSlow(self: *Self, content_start: usize, i_init: usize) DecodeError!TextSpan {
+            const src = self.input;
+            var i = i_init;
+            var total_len: usize = i_init - content_start;
             var has_escapes = false;
 
-            while (true) {
-                const run_start = i;
-                var acc: Bytes = @splat(0);
-                var non_ascii = false;
-                var hit_special = false;
-
-                while (i + width <= src.len) {
-                    const bytes: Bytes = src[i..][0..width].*;
-                    const special = stringSpecialMask(bytes);
-                    if (special == 0) {
-                        acc |= bytes;
+            outer: while (true) {
+                var run_start = i;
+                ascii_simd: while (i + width <= src.len) {
+                    const chunk_base = i;
+                    const bytes: Bytes = src[chunk_base..][0..width].*;
+                    var stop = mask(
+                        (bytes == @as(Bytes, @splat('"'))) |
+                            (bytes == @as(Bytes, @splat('\\'))) |
+                            (@as(@Vector(width, i8), @bitCast(bytes)) < @as(@Vector(width, i8), @splat(0x20))),
+                    );
+                    if (stop == 0) {
                         i += width;
                         continue;
                     }
-                    const n: usize = @ctz(special);
-                    const before_mask: Mask = (special & (0 -% special)) -% 1;
-                    const hi = highBitMask(acc) | (highBitMask(bytes) & before_mask);
-                    i += n;
-                    if (src[i] == '"' and hi == 0) {
-                        @branchHint(.likely);
-                        self.pos = i + 1;
-                        return .{
-                            .start = content_start,
-                            .end = i,
-                            .decoded_len = total_len + (i - run_start),
-                            .has_escapes = has_escapes,
-                            .present = true,
-                        };
-                    }
-                    non_ascii = hi != 0;
-                    hit_special = true;
-                    break;
-                }
-
-                if (!hit_special) {
-                    var tail_or: u8 = if (highBitMask(acc) != 0) 0x80 else 0;
-                    while (i < src.len) {
-                        const ch = src[i];
-                        if (ch == '"' or ch == '\\' or ch < 0x20) {
-                            hit_special = true;
-                            break;
+                    while (stop != 0) {
+                        const bit: usize = @ctz(stop);
+                        const pos = chunk_base + bit;
+                        const ch = src[pos];
+                        if (ch == '"') {
+                            @branchHint(.likely);
+                            total_len += pos - run_start;
+                            self.pos = pos + 1;
+                            return .{
+                                .start = content_start,
+                                .end = pos,
+                                .decoded_len = total_len,
+                                .has_escapes = has_escapes,
+                                .present = true,
+                            };
                         }
-                        tail_or |= ch;
-                        i += 1;
+                        if (ch == '\\') {
+                            has_escapes = true;
+                            total_len += pos - run_start;
+                            if (pos + 1 >= src.len) return self.fail(error.InvalidText, pos);
+                            const mapped = escape_out_table[src[pos + 1]];
+                            if (mapped >= 2) {
+                                @branchHint(.likely);
+                                total_len += 1;
+                                run_start = pos + 2;
+                                const next_bit = bit + 2;
+                                if (next_bit < width) {
+                                    stop &= (~@as(Mask, 0)) << @intCast(next_bit);
+                                    continue;
+                                }
+                                i = run_start;
+                                continue :ascii_simd;
+                            }
+                            if (mapped == 1) {
+                                var p = pos;
+                                total_len += measureUnicodeEscape(src, &p) catch return self.fail(error.InvalidText, pos);
+                                i = p;
+                                run_start = p;
+                                continue :ascii_simd;
+                            }
+                            return self.fail(error.InvalidText, pos);
+                        }
+                        if (ch < 0x20) return self.fail(error.InvalidText, pos);
+
+                        // ch >= 0x80: non-ASCII run! Reuse already-loaded `bytes` then scan to `"`, `\`, or `< 0x20`.
+                        total_len += pos - run_start;
+                        const utf8_start = pos;
+                        var hit_special = false;
+                        const special0 = stringSpecialMask(bytes) & ((~@as(Mask, 0)) << @intCast(bit));
+                        if (special0 != 0) {
+                            i = chunk_base + @ctz(special0);
+                            hit_special = true;
+                        } else {
+                            i = chunk_base + width;
+                            while (i + width <= src.len) {
+                                const ubytes: Bytes = src[i..][0..width].*;
+                                const special = stringSpecialMask(ubytes);
+                                if (special == 0) {
+                                    i += width;
+                                    continue;
+                                }
+                                i += @ctz(special);
+                                hit_special = true;
+                                break;
+                            }
+                            if (!hit_special) {
+                                while (i < src.len) : (i += 1) {
+                                    const c = src[i];
+                                    if (c == '"' or c == '\\' or c < 0x20) {
+                                        hit_special = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        const raw = src[utf8_start..i];
+                        if (!validateUtf8Fast(raw)) {
+                            return self.fail(error.InvalidText, utf8_start + findInvalidUtf8Offset(raw));
+                        }
+                        if (!hit_special) return self.fail(error.Syntax, src.len);
+                        total_len += raw.len;
+
+                        const end_ch = src[i];
+                        if (end_ch == '"') {
+                            @branchHint(.likely);
+                            self.pos = i + 1;
+                            return .{
+                                .start = content_start,
+                                .end = i,
+                                .decoded_len = total_len,
+                                .has_escapes = has_escapes,
+                                .present = true,
+                            };
+                        }
+                        if (end_ch < 0x20) return self.fail(error.InvalidText, i);
+
+                        // end_ch == '\\'
+                        has_escapes = true;
+                        const esc_start = i;
+                        if (i + 1 >= src.len) return self.fail(error.InvalidText, esc_start);
+                        const mapped = escape_out_table[src[i + 1]];
+                        if (mapped >= 2) {
+                            @branchHint(.likely);
+                            total_len += 1;
+                            i += 2;
+                        } else if (mapped == 1) {
+                            total_len += measureUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
+                        } else {
+                            return self.fail(error.InvalidText, esc_start);
+                        }
+                        continue :outer;
                     }
-                    non_ascii = tail_or >= 0x80;
+                    // Remaining lanes [run_start .. chunk_base + width) were plain ASCII.
+                    i = chunk_base + width;
                 }
 
-                if (non_ascii) {
-                    const raw = src[run_start..i];
-                    if (!validateUtf8Fast(raw)) {
-                        return self.fail(error.InvalidText, run_start + findInvalidUtf8Offset(raw));
-                    }
-                }
-
-                if (!hit_special) return self.fail(error.Syntax, src.len);
-
+                // Scalar tail (< width bytes remaining in src)
                 total_len += i - run_start;
+                const tail_run_start = i;
+                var tail_non_ascii = false;
+                var hit_special = false;
+                while (i < src.len) : (i += 1) {
+                    const ch = src[i];
+                    if (ch == '"' or ch == '\\' or ch < 0x20) {
+                        hit_special = true;
+                        break;
+                    }
+                    if (ch >= 0x80) tail_non_ascii = true;
+                }
+                if (tail_non_ascii) {
+                    const raw = src[tail_run_start..i];
+                    if (!validateUtf8Fast(raw)) {
+                        return self.fail(error.InvalidText, tail_run_start + findInvalidUtf8Offset(raw));
+                    }
+                }
+                if (!hit_special) return self.fail(error.Syntax, src.len);
+                total_len += i - tail_run_start;
                 const ch = src[i];
                 if (ch == '"') {
                     @branchHint(.likely);
@@ -785,129 +1143,169 @@ pub fn Cursor(comptime track_diag: bool) type {
                 // ch == '\\'
                 has_escapes = true;
                 const esc_start = i;
-                if (src.len - i < 2) return self.fail(error.InvalidText, esc_start);
-                switch (src[i + 1]) {
-                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
-                        i += 2;
-                        total_len += 1;
-                    },
-                    'u' => {
-                        total_len += measureUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
-                    },
-                    else => return self.fail(error.InvalidText, esc_start),
+                if (i + 1 >= src.len) return self.fail(error.InvalidText, esc_start);
+                const mapped = escape_out_table[src[i + 1]];
+                if (mapped >= 2) {
+                    @branchHint(.likely);
+                    total_len += 1;
+                    i += 2;
+                } else if (mapped == 1) {
+                    total_len += measureUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
+                } else {
+                    return self.fail(error.InvalidText, esc_start);
                 }
             }
         }
 
-        /// Pass-2 SIMD string delivery into the pre-sized text bucket.
+        /// Pass-2 SIMD string delivery into the pre-sized text bucket, with an inline 16-byte
+        /// fast path for short unescaped strings (< 16 bytes) and 32B/16B SIMD slow path.
         /// UTF-8 was already validated in Pass 1 (`measureString`), so raw runs copy straight at
-        /// full 32-byte AVX2 speed using bounds-checked fixed-width stores (credit simdjson
-        /// `stringparsing.h`) without re-validating UTF-8.
-        pub fn deliverString(self: *Self, dst: []u8) DecodeError![]u8 {
+        /// full SIMD speed using bounds-checked fixed-width stores.
+        pub inline fn deliverString(self: *Self, dst: []u8) DecodeError![]u8 {
             try self.consumeByte('"');
             const src = self.input;
-            var i = self.pos;
-            var d: usize = 0;
+            const start = self.pos;
+            if (src.len - start >= 16 and dst.len >= 16) {
+                @branchHint(.likely);
+                const chunk: Bytes16 = src[start..][0..16].*;
+                const special = mask16(
+                    (chunk == @as(Bytes16, @splat('"'))) |
+                        (chunk == @as(Bytes16, @splat('\\'))) |
+                        (chunk < @as(Bytes16, @splat(0x20))),
+                );
+                if (special == 0) {
+                    dst[0..16].* = chunk;
+                    return self.deliverStringSlow(dst, start + 16, 16);
+                }
+                const n: usize = @ctz(special);
+                if (src[start + n] == '"') {
+                    @branchHint(.likely);
+                    if (n > 0) dst[0..16].* = chunk;
+                    self.pos = start + n + 1;
+                    return dst[0..n];
+                }
+            }
+            return self.deliverStringSlow(dst, start, 0);
+        }
+
+        noinline fn deliverStringSlow(self: *Self, dst: []u8, i_init: usize, d_init: usize) DecodeError![]u8 {
+            const src = self.input;
+            var i = i_init;
+            var d = d_init;
 
             while (true) {
-                var hit_special = false;
-                const fast_limit = i + @min(src.len - i, dst.len - d);
-                while (i + width <= fast_limit) {
-                    const bytes: Bytes = src[i..][0..width].*;
-                    const special = stringSpecialMask(bytes);
+                while (i + width <= src.len and d + width <= dst.len) {
+                    const chunk_base = i;
+                    const bytes: Bytes = src[chunk_base..][0..width].*;
+                    var special = stringSpecialMask(bytes);
                     if (special == 0) {
                         dst[d..][0..width].* = bytes;
                         i += width;
                         d += width;
                         continue;
                     }
-                    const n: usize = @ctz(special);
-                    if (n > 0) {
-                        dst[d..][0..width].* = bytes;
-                        i += n;
-                        d += n;
-                    }
-                    if (src[i] == '"') {
-                        @branchHint(.likely);
-                        self.pos = i + 1;
-                        return dst[0..d];
-                    }
-                    hit_special = true;
-                    break;
-                }
+                    var run_start = chunk_base;
+                    while (special != 0) {
+                        const bit: usize = @ctz(special);
+                        const pos = chunk_base + bit;
+                        const n = pos - run_start;
+                        const ch = src[pos];
+                        if (ch == '"') {
+                            @branchHint(.likely);
+                            if (n > 0) {
+                                if (run_start == chunk_base and d + width <= dst.len) {
+                                    dst[d..][0..width].* = bytes;
+                                } else {
+                                    if (dst.len - d < n) return error.Inconsistent;
+                                    @memcpy(dst[d..][0..n], src[run_start..][0..n]);
+                                }
+                                d += n;
+                            }
+                            self.pos = pos + 1;
+                            return dst[0..d];
+                        }
+                        if (ch < 0x20) return self.fail(error.InvalidText, pos);
 
-                if (!hit_special) {
-                    const run_start = i;
-                    while (i < src.len) {
-                        const ch = src[i];
-                        if (ch == '"' or ch == '\\' or ch < 0x20) {
-                            hit_special = true;
+                        // ch == '\\'
+                        if (n > 0) {
+                            if (dst.len - d < n) return error.Inconsistent;
+                            @memcpy(dst[d..][0..n], src[run_start..][0..n]);
+                            d += n;
+                        }
+                        if (pos + 1 >= src.len) return self.fail(error.InvalidText, pos);
+                        const mapped = escape_out_table[src[pos + 1]];
+                        if (mapped >= 2) {
+                            @branchHint(.likely);
+                            if (d >= dst.len) return error.Inconsistent;
+                            dst[d] = mapped;
+                            d += 1;
+                            run_start = pos + 2;
+                            const next_bit = bit + 2;
+                            if (next_bit < width) {
+                                special &= (~@as(Mask, 0)) << @intCast(next_bit);
+                                continue;
+                            }
+                            i = run_start;
                             break;
                         }
-                        i += 1;
-                    }
-                    const n = i - run_start;
-                    if (n > 0) {
-                        if (dst.len - d < n) return error.Inconsistent;
-                        @memcpy(dst[d..][0..n], src[run_start..][0..n]);
-                        d += n;
-                    }
-                    if (!hit_special) return self.fail(error.Syntax, src.len);
-                    if (src[i] == '"') {
-                        @branchHint(.likely);
-                        self.pos = i + 1;
-                        return dst[0..d];
+                        if (mapped == 1) {
+                            var p = pos;
+                            const cp = decodeUnicodeEscape(src, &p) catch return self.fail(error.InvalidText, pos);
+                            d += try encodeUtf8Inline(cp, dst[d..]);
+                            i = p;
+                            break;
+                        }
+                        return self.fail(error.InvalidText, pos);
+                    } else {
+                        const tail_n = (chunk_base + width) - run_start;
+                        if (tail_n > 0) {
+                            if (dst.len - d < tail_n) return error.Inconsistent;
+                            @memcpy(dst[d..][0..tail_n], src[run_start..][0..tail_n]);
+                            d += tail_n;
+                        }
+                        i = chunk_base + width;
                     }
                 }
 
+                const run_start = i;
+                var hit_special = false;
+                while (i < src.len) : (i += 1) {
+                    const ch = src[i];
+                    if (ch == '"' or ch == '\\' or ch < 0x20) {
+                        hit_special = true;
+                        break;
+                    }
+                }
+                const n = i - run_start;
+                if (n > 0) {
+                    if (dst.len - d < n) return error.Inconsistent;
+                    @memcpy(dst[d..][0..n], src[run_start..][0..n]);
+                    d += n;
+                }
+                if (!hit_special) return self.fail(error.Syntax, src.len);
                 const ch = src[i];
+                if (ch == '"') {
+                    @branchHint(.likely);
+                    self.pos = i + 1;
+                    return dst[0..d];
+                }
                 if (ch < 0x20) return self.fail(error.InvalidText, i);
 
                 // ch == '\\'
                 const esc_start = i;
-                if (src.len - i < 2) return self.fail(error.InvalidText, esc_start);
-                switch (src[i + 1]) {
-                    '"', '\\', '/' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = src[i + 1];
-                        d += 1;
-                        i += 2;
-                    },
-                    'b' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = 0x08;
-                        d += 1;
-                        i += 2;
-                    },
-                    'f' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = 0x0c;
-                        d += 1;
-                        i += 2;
-                    },
-                    'n' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = '\n';
-                        d += 1;
-                        i += 2;
-                    },
-                    'r' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = '\r';
-                        d += 1;
-                        i += 2;
-                    },
-                    't' => {
-                        if (d >= dst.len) return error.Inconsistent;
-                        dst[d] = '\t';
-                        d += 1;
-                        i += 2;
-                    },
-                    'u' => {
-                        const cp = decodeUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
-                        d += try encodeUtf8Inline(cp, dst[d..]);
-                    },
-                    else => return self.fail(error.InvalidText, esc_start),
+                if (i + 1 >= src.len) return self.fail(error.InvalidText, esc_start);
+                const mapped = escape_out_table[src[i + 1]];
+                if (mapped >= 2) {
+                    @branchHint(.likely);
+                    if (d >= dst.len) return error.Inconsistent;
+                    dst[d] = mapped;
+                    d += 1;
+                    i += 2;
+                } else if (mapped == 1) {
+                    const cp = decodeUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
+                    d += try encodeUtf8Inline(cp, dst[d..]);
+                } else {
+                    return self.fail(error.InvalidText, esc_start);
                 }
             }
         }
@@ -983,37 +1381,28 @@ pub fn Cursor(comptime track_diag: bool) type {
                 // ch == '\\'
                 const esc_start = i;
                 if (src.len - i < 2) return self.fail(error.InvalidText, esc_start);
-                switch (src[i + 1]) {
-                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => |esc| {
-                        const out_ch: u8 = switch (esc) {
-                            '"', '\\', '/' => esc,
-                            'b' => 0x08,
-                            'f' => 0x0c,
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            else => unreachable,
-                        };
-                        i += 2;
-                        if (!overflow) {
-                            if (d < name_buf.len) {
-                                name_buf[d] = out_ch;
-                                d += 1;
-                            } else overflow = true;
-                        }
-                    },
-                    'u' => {
-                        const cp = decodeUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
-                        if (!overflow) {
-                            var tmp: [4]u8 = undefined;
-                            const n = encodeUtf8Inline(cp, &tmp) catch unreachable;
-                            if (n <= name_buf.len - d) {
-                                @memcpy(name_buf[d..][0..n], tmp[0..n]);
-                                d += n;
-                            } else overflow = true;
-                        }
-                    },
-                    else => return self.fail(error.InvalidText, esc_start),
+                const mapped = escape_out_table[src[i + 1]];
+                if (mapped >= 2) {
+                    @branchHint(.likely);
+                    i += 2;
+                    if (!overflow) {
+                        if (d < name_buf.len) {
+                            name_buf[d] = mapped;
+                            d += 1;
+                        } else overflow = true;
+                    }
+                } else if (mapped == 1) {
+                    const cp = decodeUnicodeEscape(src, &i) catch return self.fail(error.InvalidText, esc_start);
+                    if (!overflow) {
+                        var tmp: [4]u8 = undefined;
+                        const n = encodeUtf8Inline(cp, &tmp) catch unreachable;
+                        if (n <= name_buf.len - d) {
+                            @memcpy(name_buf[d..][0..n], tmp[0..n]);
+                            d += n;
+                        } else overflow = true;
+                    }
+                } else {
+                    return self.fail(error.InvalidText, esc_start);
                 }
             }
         }
