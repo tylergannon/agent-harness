@@ -421,6 +421,42 @@ test "adversarial seeded byte and structural mutations never panic, leak, or cor
 // 5. Malformed UTF-8, lone surrogates, control chars, bad escapes, overlong keys
 // ============================================================================
 
+test "short enum tokens preserve escaped values and diagnostics at every truncation" {
+    const Status = enum { ready, busy, failed };
+    const Fast = codec.Codec(struct { status: Status });
+    // Five tags force the general name reader without changing the longest name.
+    const General = codec.Codec(struct { status: enum { ready, busy, failed, idle, done } });
+    const tags = [_][]const u8{
+        "ready", "busy",  "failed", "\\u0072eady", "\\u0062usy", "fa\\u0069led",
+        "Busy",  "busyx", "bus",    "\\uD800",     "bad\\q",     "\xff",
+        "",
+    };
+    for (tags) |tag| {
+        var buf: [64]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&buf, "{{\"status\":  \"{s}\" }}", .{tag});
+        for (0..wire.len + 1) |len| {
+            const input = wire[0..len];
+            var a: [2]codec.Segment = undefined;
+            var b: [2]codec.Segment = undefined;
+            var expected = codec.Diagnostic{ .storage = &a };
+            var actual = codec.Diagnostic{ .storage = &b };
+            if (General.decode(testing.allocator, input, &expected)) |value| {
+                const plain = try Fast.decode(testing.allocator, input, null);
+                const tracked = try Fast.decode(testing.allocator, input, &actual);
+                try testing.expectEqualStrings(@tagName(value.status), @tagName(plain.status));
+                try testing.expectEqual(plain.status, tracked.status);
+            } else |err| {
+                try testing.expectError(err, Fast.decode(testing.allocator, input, null));
+                try testing.expectError(err, Fast.decode(testing.allocator, input, &actual));
+                try testing.expectEqual(expected.reason, actual.reason);
+                try testing.expectEqual(expected.offset, actual.offset);
+                try testing.expectEqual(expected.depth, actual.depth);
+                try testing.expectEqualDeep(expected.path, actual.path);
+            }
+        }
+    }
+}
+
 test "adversarial malformed UTF-8, surrogates, control chars, escapes, and overlong keys" {
     const StrBox = struct { s: []const u8 };
     const CS = codec.Codec(StrBox);
