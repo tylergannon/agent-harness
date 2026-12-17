@@ -1248,3 +1248,114 @@ test "config: alias pin resolution, catalog error propagation, configPath, expla
     }.run;
     try testing.checkAllAllocationFailures(gpa, oomParseAndResolve, .{});
 }
+
+test "config: resolveTurnAccess matches fresh precedence and validates transport compatibility" {
+    const gpa = testing.allocator;
+
+    const json =
+        \\{
+        \\  "access": "read-only",
+        \\  "roles": {
+        \\    "ws": { "access": "workspace" },
+        \\    "plain": { "model": "sol" },
+        \\    "claude-tools": { "access": "read-only", "tools": { "allow": ["Read", "Grep"] } },
+        \\    "bad-claude-tool": { "tools": { "allow": ["default"] } }
+        \\  }
+        \\}
+    ;
+    var loaded = try config.parseConfig(gpa, json, null);
+    defer loaded.deinit();
+
+    // Precedence: --access > --role > config "access" > built-in full.
+    try testing.expectEqual(
+        config.Access.full,
+        try config.resolveTurnAccess(gpa, .{ .access = .full, .role = "ws" }, loaded.config, .@"codex-exec", null),
+    );
+    try testing.expectEqual(
+        config.Access.workspace,
+        try config.resolveTurnAccess(gpa, .{ .role = "ws" }, loaded.config, .@"codex-exec", null),
+    );
+    try testing.expectEqual(
+        config.Access.@"read-only",
+        try config.resolveTurnAccess(gpa, .{ .role = "plain" }, loaded.config, .@"codex-exec", null),
+    );
+    try testing.expectEqual(
+        config.Access.@"read-only",
+        try config.resolveTurnAccess(gpa, .{}, loaded.config, .@"codex-exec", null),
+    );
+    try testing.expectEqual(
+        config.Access.full,
+        try config.resolveTurnAccess(gpa, .{}, .{}, .@"codex-exec", null),
+    );
+
+    // Missing role rejected before dispatch.
+    {
+        var msg: []const u8 = "";
+        defer if (msg.len > 0) gpa.free(msg);
+        try testing.expectError(
+            error.MissingRole,
+            config.resolveTurnAccess(gpa, .{ .role = "ghost" }, loaded.config, .@"codex-exec", &msg),
+        );
+        try testing.expect(std.mem.indexOf(u8, msg, "missing roles[\"ghost\"]") != null);
+    }
+
+    // Role tool filters rejected on codex-exec, validated on claude, accepted on pi.
+    {
+        var msg: []const u8 = "";
+        defer if (msg.len > 0) gpa.free(msg);
+        try testing.expectError(
+            error.UnsupportedToolFilter,
+            config.resolveTurnAccess(gpa, .{ .role = "claude-tools" }, loaded.config, .@"codex-exec", &msg),
+        );
+        try testing.expect(std.mem.indexOf(u8, msg, "codex-exec cannot honor roles[\"claude-tools\"].tools.allow") != null);
+    }
+    try testing.expectEqual(
+        config.Access.@"read-only",
+        try config.resolveTurnAccess(gpa, .{ .role = "claude-tools" }, loaded.config, .claude, null),
+    );
+    try testing.expectEqual(
+        config.Access.@"read-only",
+        try config.resolveTurnAccess(gpa, .{ .role = "claude-tools" }, loaded.config, .pi, null),
+    );
+    try testing.expectError(
+        error.InvalidClaudeTool,
+        config.resolveTurnAccess(gpa, .{ .role = "bad-claude-tool" }, loaded.config, .claude, null),
+    );
+
+    // Transport access restrictions enforced identically on resume turns.
+    {
+        var msg: []const u8 = "";
+        defer if (msg.len > 0) gpa.free(msg);
+        try testing.expectError(
+            error.UnsupportedAccess,
+            config.resolveTurnAccess(gpa, .{ .role = "ws" }, loaded.config, .claude, &msg),
+        );
+        try testing.expect(std.mem.indexOf(u8, msg, "roles[\"ws\"].access") != null);
+    }
+    try testing.expectError(
+        error.UnsupportedAccess,
+        config.resolveTurnAccess(gpa, .{}, loaded.config, .agy, null),
+    );
+    try testing.expectEqual(
+        config.Access.full,
+        try config.resolveTurnAccess(gpa, .{ .access = .full }, loaded.config, .agy, null),
+    );
+
+    // Direct struct with both allow and deny rejected.
+    const both_cfg: config.UserConfig = .{
+        .roles = .{
+            .entries = &.{
+                .{
+                    .key = "both",
+                    .value = .{
+                        .tools = .{ .allow = &.{"Read"}, .deny = &.{"Edit"} },
+                    },
+                },
+            },
+        },
+    };
+    try testing.expectError(
+        error.InvalidToolFilter,
+        config.resolveTurnAccess(gpa, .{ .role = "both" }, both_cfg, .pi, null),
+    );
+}

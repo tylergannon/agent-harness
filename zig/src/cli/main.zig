@@ -336,6 +336,8 @@ fn runFresh(
         &sigs,
         &rex_rep,
         f.prompt,
+        selection.access,
+        f.select.access,
         f.output_schema,
         f.timeout_ms,
         stdin_eof_fd,
@@ -348,10 +350,29 @@ fn runResume(
     env: *const std.process.Environ.Map,
     r: args_mod.ResumeArgs,
 ) u8 {
-    // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE opening session store.
+    // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE touching config or session store.
     const stdin_eof_fd = verifyStdinEofFd(io, r.cancel_on_stdin_eof) orelse return 2;
 
-    // 2. Resolve state root.
+    // 2. Load home config for per-invocation access & --role resolution BEFORE opening session store.
+    var err_msg: []const u8 = "";
+    defer freeErrMsg(gpa, &err_msg);
+
+    var loaded = agent.config.loadHomeConfig(gpa, io, env.get("HOME"), &err_msg) catch |err| {
+        reportDiagnostic(io, err_msg, err);
+        return 2;
+    };
+    defer loaded.deinit();
+
+    // Fail fast on unknown --role before opening the session store.
+    if (r.role) |rn| {
+        const exists = if (loaded.config.roles) |roles| roles.get(rn) != null else false;
+        if (!exists) {
+            writeErrFmt(io, "agent: missing roles[\"{s}\"]; run agent --create-config or add the role\n", .{rn});
+            return 2;
+        }
+    }
+
+    // 3. Resolve state root.
     var state_root = resolveStateRoot(gpa, io, r.state_dir, env) catch |err| switch (err) {
         error.MissingStateRoot => {
             writeErr(io, "agent: unable to resolve state directory (set --state-dir, AGENT_STATE_DIR, or HOME)\n");
@@ -364,7 +385,7 @@ fn runResume(
     };
     defer state_root.deinit(gpa);
 
-    // 3. Probe OSC 7501 reporter and install CLI-only signal bridge.
+    // 4. Probe OSC 7501 reporter and install CLI-only signal bridge.
     var rex_rep = rex.Reporter.init(io, env);
 
     var sigs = signals.SignalBridge.install() catch |err| {
@@ -391,15 +412,12 @@ fn runResume(
     };
     defer store.deinit();
 
-    var err_msg: []const u8 = "";
-    defer freeErrMsg(gpa, &err_msg);
-
+    freeErrMsg(gpa, &err_msg);
     var session = store.resumeSession(io, gpa, r.session_id, .{
         .provider = r.provider,
         .model = r.model,
         .effort = r.effort,
         .workdir = r.workdir,
-        .access_override = r.access_override,
         .err_msg = &err_msg,
     }) catch |err| {
         if (sigs.exitCode()) |code| return code;
@@ -410,6 +428,24 @@ fn runResume(
         return sessionErrorExitCode(err);
     };
     defer session.deinit(io);
+
+    // 5. Resolve per-invocation access (--access -> --role -> config "access" -> full)
+    //    and validate role tool filters / access compatibility against the session's route
+    //    BEFORE printing headers or dispatching.
+    freeErrMsg(gpa, &err_msg);
+    const turn_access = agent.config.resolveTurnAccess(
+        gpa,
+        .{
+            .access = r.access,
+            .role = r.role,
+        },
+        loaded.config,
+        session.record().transport,
+        &err_msg,
+    ) catch |err| {
+        reportDiagnostic(io, err_msg, err);
+        return 2;
+    };
 
     writeSessionHeader(io, &session, null);
 
@@ -422,6 +458,8 @@ fn runResume(
         &sigs,
         &rex_rep,
         r.prompt,
+        turn_access,
+        r.access,
         r.output_schema,
         r.timeout_ms,
         stdin_eof_fd,
@@ -437,6 +475,8 @@ fn executeTurn(
     sigs: *const signals.SignalBridge,
     rex_rep: *rex.Reporter,
     prompt: []const u8,
+    access: agent.Access,
+    explicit_access: ?agent.Access,
     output_schema: ?[]const u8,
     timeout_ms: u64,
     stdin_eof_fd: ?agent.proc.fd_t,
@@ -446,6 +486,7 @@ fn executeTurn(
     var meta: agent.TurnMeta = .{};
     var report = session.runTurn(io, gpa, .{
         .prompt = prompt,
+        .access = access,
         .output_schema = output_schema,
         .timeout_ms = timeout_ms,
         .wake_fd = sigs.wakeFd(),
@@ -492,25 +533,25 @@ fn executeTurn(
                 if (signal_exit == null) exit_code = 1;
             };
             if (report.resumable) {
-                writeContinuationCommand(io, sid_slice, state_root);
+                writeContinuationCommand(io, sid_slice, state_root, explicit_access);
             }
         },
         .invalid_output => |inv| {
             writeErrFmt(io, "agent: invalid structured output: {s}\n", .{inv.reason});
             if (report.resumable) {
-                writeContinuationCommand(io, sid_slice, state_root);
+                writeContinuationCommand(io, sid_slice, state_root, explicit_access);
             }
         },
         .invalid_schema => |s| {
             writeErrFmt(io, "agent: invalid output schema: {s}\n", .{s.reason});
             if (report.resumable) {
-                writeContinuationCommand(io, sid_slice, state_root);
+                writeContinuationCommand(io, sid_slice, state_root, explicit_access);
             }
         },
         .failed => |f| {
             writeErrFmt(io, "agent: {s}\n", .{f.reason});
             if (report.resumable) {
-                writeContinuationCommand(io, sid_slice, state_root);
+                writeContinuationCommand(io, sid_slice, state_root, explicit_access);
             } else if (session.record().lifecycle != .closed) {
                 writeCloseCommand(io, sid_slice, state_root);
             }
@@ -713,7 +754,12 @@ fn writePosixQuoted(writer: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!v
     try writer.writeByte('\'');
 }
 
-fn writeContinuationCommand(io: std.Io, session_id: []const u8, state_root: *const ResolvedStateRoot) void {
+fn writeContinuationCommand(
+    io: std.Io,
+    session_id: []const u8,
+    state_root: *const ResolvedStateRoot,
+    explicit_access: ?agent.Access,
+) void {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_path: []const u8 = if (std.process.executablePath(io, &exe_buf)) |n|
         exe_buf[0..n]
@@ -725,6 +771,9 @@ fn writeContinuationCommand(io: std.Io, session_id: []const u8, state_root: *con
     w.interface.writeAll("To continue this session, run: ") catch return;
     writePosixQuoted(&w.interface, exe_path) catch return;
     w.interface.print(" --resume {s}", .{session_id}) catch return;
+    if (explicit_access) |acc| {
+        w.interface.print(" --access {s}", .{@tagName(acc)}) catch return;
+    }
     if (state_root.custom) {
         w.interface.writeAll(" --state-dir ") catch return;
         writePosixQuoted(&w.interface, state_root.abs_path) catch return;

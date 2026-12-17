@@ -38,7 +38,6 @@ fn defaultCreateParams(workdir: []const u8, codex_home: []const u8) store.Create
         .transport = .@"codex-exec",
         .model = "gpt-6.2-sol",
         .effort = .high,
-        .access = .workspace,
         .workdir = workdir,
         .codex_home = codex_home,
     };
@@ -281,6 +280,15 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
         try testing.expectEqual(@as(u64, 0), sess.record.turn_count);
         try testing.expect(sess.record.native_id == null);
         try testing.expect(sess.record.rollout_relpath == null);
+
+        // Verify session.json never stores an "access" policy field.
+        {
+            const sjson_path = try std.fs.path.join(gpa, &.{ sess.sessionDirPath(), store.SESSION_JSON_NAME });
+            defer gpa.free(sjson_path);
+            const raw_json = try std.Io.Dir.cwd().readFileAlloc(io, sjson_path, gpa, .limited(store.MAX_SESSION_JSON_BYTES));
+            defer gpa.free(raw_json);
+            try testing.expect(std.mem.indexOf(u8, raw_json, "\"access\"") == null);
+        }
 
         const active = try sess.beginTurn(io, null);
         try testing.expectEqual(@as(u64, 1), active.turn);
@@ -1194,20 +1202,29 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, "{not json", .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 
-    // 2. Unknown key (Codec(SessionRecord) closed object)
+    // 2. Unknown key (Codec(SessionRecord) closed object — including removed "access" key)
     const unknown_key_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
+        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
         .{&sid},
     );
     defer gpa.free(unknown_key_json);
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, unknown_key_json, .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 
+    const legacy_access_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        .{&sid},
+    );
+    defer gpa.free(legacy_access_json);
+    try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, legacy_access_json, .{ .replace = true });
+    try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
+
     // 3. Unsupported schema version
     const bad_ver_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":99,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        "{{\"version\":99,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
         .{&sid},
     );
     defer gpa.free(bad_ver_json);
@@ -1216,7 +1233,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
 
     // 4. Mismatched ID inside session.json
     const wrong_id_json =
-        "{\"version\":1,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
+        "{\"version\":1,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, wrong_id_json, .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 }

@@ -39,6 +39,8 @@ pub const SteerError = types.SteerError;
 pub const UserConfig = config.UserConfig;
 pub const LoadedConfig = config.LoadedConfig;
 pub const SelectRequest = config.SelectRequest;
+pub const TurnAccessRequest = config.TurnAccessRequest;
+pub const ResolveAccessError = config.ResolveAccessError;
 pub const Selection = config.Selection;
 pub const Explanation = config.Explanation;
 

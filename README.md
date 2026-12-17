@@ -23,7 +23,7 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Ru
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
 | Resume and close sessions across invocations | Yes | Yes | Single-dir session store (`owner.lock`, `session.json`, `events.jsonl`) with `--resume` and non-destructive `--close` |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
-| Control agent access | Run and plan modes | Access levels and role tool filters | Access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per-invocation access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).

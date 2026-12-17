@@ -41,7 +41,7 @@ pub const usage_text: []const u8 =
     \\  agent --create-config
     \\  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE] [flags]
     \\  agent [flags] [--] PROMPT
-    \\  agent --resume SESSION [--access LEVEL] [flags] [--] PROMPT
+    \\  agent --resume SESSION [--access LEVEL] [--role ROLE] [flags] [--] PROMPT
     \\  agent --close SESSION [--state-dir DIR] [--timeout DURATION]
     \\
     \\Options:
@@ -68,6 +68,7 @@ pub const usage_text: []const u8 =
     \\
     \\Notes:
     \\  Put flags before the prompt; use -- before a prompt starting with '-'.
+    \\  Access is resolved per invocation (--access, --role, config "access", then full) and never stored on sessions.
     \\  Answers go to stdout. Session IDs, continuation commands, and diagnostics go to stderr.
     \\  Exit codes: 0 completed, 1 failed, 2 usage/config/schema, 3 uncertain, 4 invalid output,
     \\              124 timeout, 129/130/143 signal (SIGHUP/SIGINT/SIGTERM).
@@ -101,9 +102,10 @@ pub const ResumeArgs = struct {
     session_id: []const u8,
     provider: ?agent.Provider,
     model: ?[]const u8,
+    role: ?[]const u8,
     effort: agent.EffortAssertion,
     workdir: ?[]const u8,
-    access_override: ?agent.Access,
+    access: ?agent.Access,
     state_dir: ?[]const u8,
     output_schema: ?[]const u8,
     timeout_ms: u64,
@@ -384,7 +386,6 @@ fn validateRaw(
 
     if (a.@"resume") |resume_id| {
         const fresh_only = .{
-            .{ "role", a.role != null },
             .{ "router", a.router != null },
             .{ "api-key-env", a.@"api-key-env" != null },
             .{ "harness-args", a.@"harness-args" != null },
@@ -410,9 +411,10 @@ fn validateRaw(
             .session_id = resume_id,
             .provider = provider,
             .model = a.model,
+            .role = a.role,
             .effort = eff_assert,
             .workdir = a.workdir,
-            .access_override = access,
+            .access = access,
             .state_dir = a.@"state-dir",
             .output_schema = a.@"output-schema",
             .timeout_ms = timeout_ms,

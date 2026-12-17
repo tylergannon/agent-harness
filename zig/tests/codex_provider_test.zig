@@ -164,7 +164,7 @@ fn waitPidGone(io: std.Io, pid: std.os.linux.pid_t, max_wait_ms: u64) bool {
 // 1. Golden argv, harness_args validation & strict child env isolation
 // ============================================================================
 
-test "codex_cli: golden argv for fresh, plain resume, access-override resume, and archive" {
+test "codex_cli: golden argv for fresh, resume, and archive" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -250,9 +250,9 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "-",
     }, fresh_ro);
 
-    // Plain resume preserving recorded access (.workspace): emits --sandbox workspace-write and
-    // -c approval_policy=never, while still omitting opening harness_args!
-    const resume_plain_ws = try codex.buildTurnArgv(a, .{
+    // Resume with workspace access: emits --sandbox workspace-write and
+    // -c approval_policy=never, while omitting opening harness_args.
+    const resume_ws = try codex.buildTurnArgv(a, .{
         .workdir = "/work",
         .model = "gpt-6.2-sol",
         .access = .workspace,
@@ -279,11 +279,11 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "--",
         sample_uuid_str,
         "-",
-    }, resume_plain_ws);
+    }, resume_ws);
 
-    // Plain resume preserving recorded access (.full): emits --sandbox danger-full-access and
-    // -c approval_policy=never, still omitting opening harness_args.
-    const resume_plain_full = try codex.buildTurnArgv(a, .{
+    // Resume with full access: emits --sandbox danger-full-access and
+    // -c approval_policy=never, omitting opening harness_args.
+    const resume_full = try codex.buildTurnArgv(a, .{
         .workdir = "/work",
         .model = "gpt-6.2-sol",
         .access = .full,
@@ -308,10 +308,10 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "--",
         sample_uuid_str,
         "-",
-    }, resume_plain_full);
+    }, resume_full);
 
-    // Resume with explicit --access override: includes --sandbox and -c approval_policy=never, still omits harness_args.
-    const resume_override = try codex.buildTurnArgv(a, .{
+    // Resume with read-only access: emits --sandbox read-only and -c approval_policy=never, still omits harness_args.
+    const resume_ro = try codex.buildTurnArgv(a, .{
         .workdir = "/work",
         .model = "gpt-6.2-sol",
         .access = .@"read-only",
@@ -341,7 +341,7 @@ test "codex_cli: golden argv for fresh, plain resume, access-override resume, an
         "--",
         sample_uuid_str,
         "-",
-    }, resume_override);
+    }, resume_ro);
 
     // Archive argv.
     const archive_argv = try codex.buildArchiveArgv(a, "codex", sample_uuid);
@@ -787,7 +787,7 @@ test "codex_cli: findRollout recursive walk, cached statx fast path, move fallba
 // 5. End-to-end fake-codex integration tests
 // ============================================================================
 
-test "codex_cli e2e: start, identity-before-observer, trace argv, plain vs access-override resume, and archive" {
+test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn access on resume, and archive" {
     if (!proc.is_linux) return;
 
     const gpa = testing.allocator;
@@ -881,7 +881,7 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, plain vs acces
     const nid = r1.native_id.?;
     const cached_rel = r1.rollout_relpath.?;
 
-    // Turn 2: plain resume preserving recorded .full access (uses cached rollout_relpath, omits harness_args).
+    // Turn 2: resume with explicit .full access (uses cached rollout_relpath, omits harness_args).
     var r2 = try codex.runTurn(gpa, io, .{
         .program = build_options.fake_codex_bin,
         .workdir = sb.workdir,
@@ -904,7 +904,7 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, plain vs acces
     try testing.expectEqualStrings("answer 2", r2.outcome.completed.output);
     try testing.expectEqualStrings(cached_rel, r2.rollout_relpath.?);
 
-    // Turn 3: resume with explicit --access override (read-only).
+    // Turn 3: resume with explicit .@"read-only" access.
     var r3 = try codex.runTurn(gpa, io, .{
         .program = build_options.fake_codex_bin,
         .workdir = sb.workdir,

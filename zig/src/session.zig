@@ -112,8 +112,6 @@ pub const ResumeOptions = struct {
     effort: EffortAssertion = .unspecified,
     /// Optional workdir assertion (canonicalized and matched against saved workdir).
     workdir: ?[]const u8 = null,
-    /// One-shot access override for the next resumed turn ONLY (never persisted to `session.json`).
-    access_override: ?Access = null,
     /// Optional diagnostic message slot populated from caller `gpa` on error (`""` on success).
     err_msg: ?*[]const u8 = null,
 };
@@ -128,12 +126,12 @@ pub const TurnMeta = struct {
 pub const TurnOptions = struct {
     /// User prompt sent to the provider via stdin.
     prompt: []const u8,
+    /// Access policy for this turn (defaults to `.full`; sessions never store or enforce access across turns).
+    access: Access = .full,
     /// Optional inline JSON Schema string for structured output.
     output_schema: ?[]const u8 = null,
     /// Optional explicit turn request ID (defaults to CSPRNG `"req_<32 hex>"`).
     request_id: ?[]const u8 = null,
-    /// Optional one-shot access override for a resume turn (overrides `ResumeOptions.access_override` if set).
-    access_override: ?Access = null,
     /// Optional synchronous observer receiving borrowed `Event` slices.
     observer: ?EventObserver = null,
     /// Optional absolute monotonic (`.awake`) deadline.
@@ -333,7 +331,6 @@ pub const Store = struct {
             .transport = opts.selection.transport,
             .model = opts.selection.model,
             .effort = opts.selection.effort,
-            .access = opts.selection.access,
             .workdir = canon_workdir,
             .codex_home = canon_codex_home,
         });
@@ -355,7 +352,6 @@ pub const Store = struct {
             .handle = handle,
             .codex = runtime_codex,
             .harness_args = owned_harness_args,
-            .pending_access_override = null,
         };
     }
 
@@ -382,7 +378,6 @@ pub const Store = struct {
             .handle = handle,
             .codex = runtime_codex,
             .harness_args = &.{},
-            .pending_access_override = null,
         };
     }
 
@@ -392,7 +387,8 @@ pub const Store = struct {
     ///   busy (`error.SessionBusy`), missing native identity (`error.MissingNativeSession`),
     ///   unsupported transport (`error.UnsupportedProvider`), and selection assertion mismatches
     ///   (`error.SelectionConflict`).
-    /// - `opts.access_override` applies to the next resumed turn ONLY and is never persisted.
+    /// - Sessions never store or enforce an access policy across turns; pass the turn's
+    ///   resolved `access` explicitly to `Session.runTurn`.
     pub fn resumeSession(
         self: *const Store,
         io: std.Io,
@@ -525,7 +521,6 @@ pub const Store = struct {
             .handle = handle,
             .codex = runtime_codex,
             .harness_args = &.{},
-            .pending_access_override = opts.access_override,
         };
     }
 
@@ -556,8 +551,6 @@ pub const Session = struct {
     codex: CodexOptions,
     /// Opening-only harness args (cleared after the opening turn executes).
     harness_args: []const []const u8 = &.{},
-    /// One-shot access override from `resumeSession` (cleared after the next turn executes).
-    pending_access_override: ?Access = null,
 
     pub fn deinit(self: *Session, io: std.Io) void {
         self.handle.deinit(io);
@@ -670,6 +663,9 @@ pub const Session = struct {
 
         const is_opening = current_native_id == null;
         if (is_opening and self.harness_args.len > 0) {
+            if (opts.access != .full) {
+                return error.HarnessArgsRequiresFullAccess;
+            }
             var harness_err: []const u8 = "";
             config.checkHarnessArgs(
                 self.handle.record.transport,
@@ -766,9 +762,6 @@ pub const Session = struct {
         // durably settles `session.json` to `.uncertain` so the session is NEVER left `.running`.
         var settled = false;
         errdefer if (!settled and self.handle.record.state == .running) {
-            if (!is_opening) {
-                self.pending_access_override = null;
-            }
             const reason: []const u8 = if (bridge.observer_oom)
                 "event observer ran out of memory"
             else if (bridge.store_error != null)
@@ -809,14 +802,8 @@ pub const Session = struct {
         else
             null;
 
-        // `codex exec ... resume` (verified on codex-cli 0.177.3) does NOT inherit `sandbox_policy`
-        // from the rollout and silently resets to `read-only` if `--sandbox` is omitted. Always pass
-        // the session's recorded access on plain `--resume`, while honoring any one-shot `--access`
-        // override without mutating `session.json`.
-        const effective_access: Access = if (is_opening)
-            self.handle.record.access
-        else
-            (opts.access_override orelse self.pending_access_override orelse self.handle.record.access);
+        // Sessions never store or enforce an access policy across turns: always pass
+        // this turn's explicit `opts.access` directly to the provider on both fresh and resume turns.
         const effective_harness_args: []const []const u8 = if (is_opening)
             self.harness_args
         else
@@ -828,7 +815,7 @@ pub const Session = struct {
             .workdir = snap_workdir,
             .codex_home = snap_codex_home,
             .model = snap_model,
-            .access = effective_access,
+            .access = opts.access,
             .effort = self.handle.record.effort,
             .harness_args = effective_harness_args,
             .native_id = current_native_id,
@@ -861,11 +848,6 @@ pub const Session = struct {
             .proc_faults = self.codex.proc_faults,
         });
         defer prov.deinit();
-
-        // Clear one-shot resume access override immediately after execution attempt.
-        if (!is_opening) {
-            self.pending_access_override = null;
-        }
 
         if (opts.meta_out) |m| {
             m.exec_confirmed = prov.exec_confirmed;

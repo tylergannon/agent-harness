@@ -1,7 +1,7 @@
 //! Codex CLI provider route (`codex exec --json` and `codex archive`).
 //!
 //! Pure Zig 0.17.1, zero-libc on Linux. Implements:
-//! - Exact Codex CLI argv generation for fresh, plain-resume, access-override-resume, and archive invocations.
+//! - Exact Codex CLI argv generation for fresh, resume, and archive invocations (explicit per-turn access).
 //! - Strict allowlisted child environment isolation (dropping unrelated secrets, pinning `CODEX_HOME` and `AGENT_CALLER=codex`).
 //! - One shared bounded `std.json.Value` parser (`.duplicate_field_behavior = .@"error"`) for JSONL events, `--output-schema`, and structured answers.
 //! - Pure protocol `Fold` state machine + `LineFramer` over borrowed slices with per-line scratch arena reset and saturating `Usage.models` accounting.
@@ -196,9 +196,9 @@ pub const TurnArgvSpec = struct {
     program: []const u8 = "codex",
     workdir: []const u8,
     model: []const u8,
-    /// Access policy for this invocation. Always required on both fresh and resume turns:
-    /// `codex exec ... resume` (codex-cli 0.177.3) does not inherit `sandbox_policy` from the
-    /// rollout and silently resets to `read-only` when `--sandbox` is omitted.
+    /// Access policy for this invocation, resolved per turn and always passed explicitly
+    /// on both fresh and resume turns (`codex exec ... resume` resets `sandbox_policy` to
+    /// `read-only` if `--sandbox` is omitted).
     access: Access,
     effort: ?Effort = null,
     schema_path: ?[]const u8 = null,
@@ -953,9 +953,8 @@ pub const TurnRequest = struct {
     workdir: []const u8,
     codex_home: []const u8,
     model: []const u8,
-    /// Access policy for this invocation. Always required on both fresh and resume turns
-    /// (on plain `--resume`, callers pass the session's recorded access so `codex exec ... resume`
-    /// does not silently reset `sandbox_policy` to `read-only`).
+    /// Access policy for this invocation, resolved per turn and always passed explicitly
+    /// on both fresh and resume turns (sessions never store an access policy across turns).
     access: Access,
     effort: ?Effort = null,
     /// Validated extra harness args (applied on opening turn only).

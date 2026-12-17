@@ -252,6 +252,21 @@ pub const SelectRequest = struct {
     workdir: ?[]const u8 = null,
 };
 
+/// Inputs for per-turn access resolution and route compatibility validation.
+pub const TurnAccessRequest = struct {
+    access: ?Access = null,
+    role: ?[]const u8 = null,
+};
+
+pub const ResolveAccessError = error{
+    MissingRole,
+    UnsupportedAccess,
+    InvalidToolFilter,
+    UnsupportedToolFilter,
+    InvalidClaudeTool,
+    OutOfMemory,
+};
+
 pub const DispatchSupportError = error{
     UnsupportedProvider,
 };
@@ -1291,13 +1306,74 @@ fn selectRouter(
     };
 }
 
+/// Resolves per-invocation access with identical precedence on every turn (fresh or `--resume`):
+///   explicit `--access` -> role `access` -> config `"access"` -> built-in `.full`
+/// and validates role existence, role tool filters, and access compatibility against `transport`.
+///
+/// Sessions never store or enforce an access policy across turns; callers resolve and pass
+/// the resulting `Access` explicitly for each turn.
+pub fn resolveTurnAccess(
+    gpa: std.mem.Allocator,
+    req: TurnAccessRequest,
+    cfg: UserConfig,
+    transport: Transport,
+    err_msg: ?*[]const u8,
+) ResolveAccessError!Access {
+    resetErrMsg(err_msg);
+
+    var role_name: ?[]const u8 = null;
+    var role_cfg: ?*const RoleConfig = null;
+    if (req.role) |rn| {
+        if (rn.len > 0) {
+            role_name = rn;
+            role_cfg = if (cfg.roles) |roles| roles.get(rn) else null;
+            if (role_cfg == null) {
+                setErrFmt(gpa, err_msg, "missing roles[\"{s}\"]; run agent --create-config or add the role", .{rn});
+                return error.MissingRole;
+            }
+        }
+    }
+
+    if (role_cfg) |rc| {
+        if (rc.tools) |tf| {
+            if (tf.allow != null and tf.deny != null) {
+                setErrFmt(gpa, err_msg, "roles[\"{s}\"].tools may set allow or deny, not both", .{role_name.?});
+                return error.InvalidToolFilter;
+            }
+            if (tf.list()) |active| {
+                try checkToolSupport(transport, role_name.?, active, gpa, err_msg);
+            }
+        }
+    }
+
+    var owned_source: ?[]u8 = null;
+    defer if (owned_source) |s| gpa.free(s);
+
+    var resolved_access: Access = .full;
+    var access_source: []const u8 = "built-in";
+    if (req.access) |acc| {
+        resolved_access = acc;
+        access_source = "--access";
+    } else if (role_cfg != null and role_cfg.?.access != null) {
+        resolved_access = role_cfg.?.access.?;
+        owned_source = try std.fmt.allocPrint(gpa, "roles[\"{s}\"].access", .{role_name.?});
+        access_source = owned_source.?;
+    } else if (cfg.access) |acc| {
+        resolved_access = acc;
+        access_source = "access";
+    }
+
+    try checkAccessSupport(transport, resolved_access, access_source, gpa, err_msg);
+    return resolved_access;
+}
+
 fn checkAccessSupport(
     transport: Transport,
     access: Access,
     access_source: []const u8,
     err_alloc: std.mem.Allocator,
     err_msg: ?*[]const u8,
-) ResolveError!void {
+) error{UnsupportedAccess}!void {
     if (access == .workspace) {
         switch (transport) {
             .@"codex-exec", .@"codex-app-server" => {},
@@ -1373,7 +1449,7 @@ fn checkToolSupport(
     active: ToolFilter.List,
     err_alloc: std.mem.Allocator,
     err_msg: ?*[]const u8,
-) ResolveError!void {
+) error{ UnsupportedToolFilter, InvalidClaudeTool }!void {
     const kind_str = @tagName(active.kind);
     switch (transport) {
         .pi => {},
