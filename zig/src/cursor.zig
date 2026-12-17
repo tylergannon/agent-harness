@@ -48,9 +48,30 @@ pub inline fn mask(bits: @Vector(width, bool)) Mask {
     return if (lane_zero[0]) @bitCast(bits) else @bitReverse(@as(Mask, @bitCast(bits)));
 }
 
-inline fn mask16(bits: @Vector(16, bool)) u16 {
-    const lane_zero: @Vector(16, bool) = @bitCast(@as(u16, 1));
-    return if (lane_zero[0]) @bitCast(bits) else @bitReverse(@as(u16, @bitCast(bits)));
+// See simd-lite/simd-json 00a71f6a, src/impls/neon/stage1.rs:20-47.
+// NEON shrn packs adjacent comparison bytes into nibbles. String scans
+// only need the first hit and a way to drop lanes consumed by escapes.
+const lane_bits = if (has_neon) 4 else 1;
+const StringMask = @Int(.unsigned, width * lane_bits);
+
+inline fn stringMask(comptime n: usize, bits: @Vector(n, bool)) @Int(.unsigned, n * lane_bits) {
+    if (comptime has_neon) {
+        const lanes = @select(u8, bits, @as(Bytes16, @splat(255)), @as(Bytes16, @splat(0)));
+        const pairs: @Vector(8, u16) = @bitCast(lanes);
+        const nibbles: @Vector(8, u8) = @truncate(pairs >> @as(@Vector(8, u4), @splat(4)));
+        return @bitCast(nibbles);
+    }
+    const M = @Int(.unsigned, n);
+    const lane_zero: @TypeOf(bits) = @bitCast(@as(M, 1));
+    return if (lane_zero[0]) @bitCast(bits) else @bitReverse(@as(M, @bitCast(bits)));
+}
+
+inline fn firstLane(hits: anytype) usize {
+    return @ctz(hits) / lane_bits;
+}
+
+inline fn fromLane(lane: usize) StringMask {
+    return (~@as(StringMask, 0)) << @intCast(lane * lane_bits);
 }
 
 pub inline fn eq(bytes: Bytes, ch: u8) Mask {
@@ -62,12 +83,11 @@ inline fn highBitMask(bytes: Bytes) Mask {
     return mask(@as(@Vector(width, i8), @bitCast(bytes)) < @as(@Vector(width, i8), @splat(0)));
 }
 
-inline fn stringSpecialMask(bytes: Bytes) Mask {
-    // Single `vpmovmskb` by vector-ORing predicates before extracting the bitmask.
+inline fn stringSpecialMask(bytes: Bytes) StringMask {
     const is_quote = bytes == @as(Bytes, @splat('"'));
     const is_slash = bytes == @as(Bytes, @splat('\\'));
     const is_ctrl = bytes < @as(Bytes, @splat(0x20));
-    return mask(is_quote | is_slash | is_ctrl);
+    return stringMask(width, is_quote | is_slash | is_ctrl);
 }
 
 pub const Escapes = struct {
@@ -453,7 +473,14 @@ noinline fn validateUtf8Simd(s: []const u8) bool {
     var i: usize = width;
     while (i + width <= s.len) : (i += width) {
         const cur: Bytes = s[i..][0..width].*;
-        if (highBitMask(cur) == 0) {
+        if (comptime has_neon) {
+            // A leading ASCII byte may still interrupt a sequence from the
+            // previous vector. Only skip validation if both are ASCII.
+            const ascii = @reduce(.Max, cur) < 0x80;
+            const skip = ascii and prev_ascii;
+            prev_ascii = ascii;
+            if (skip) continue;
+        } else if (highBitMask(cur) == 0) {
             if (prev_ascii) {
                 @branchHint(.likely);
                 continue;
@@ -466,6 +493,8 @@ noinline fn validateUtf8Simd(s: []const u8) bool {
             );
             prev_ascii = true;
             continue;
+        } else {
+            prev_ascii = false;
         }
         err_acc |= klStepPrevs(
             s[i - 1 ..][0..width].*,
@@ -473,7 +502,6 @@ noinline fn validateUtf8Simd(s: []const u8) bool {
             s[i - 3 ..][0..width].*,
             cur,
         );
-        prev_ascii = false;
     }
 
     const rem = s.len - i;
@@ -915,7 +943,8 @@ pub fn Cursor(comptime track_diag: bool) type {
             if (src.len - start >= 16) {
                 @branchHint(.likely);
                 const chunk: Bytes16 = src[start..][0..16].*;
-                const stop = mask16(
+                const stop = stringMask(
+                    16,
                     (chunk == @as(Bytes16, @splat('"'))) |
                         (chunk == @as(Bytes16, @splat('\\'))) |
                         (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
@@ -923,7 +952,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                 if (stop == 0) {
                     return (try self.scanTextSpanSlow(start, start + 16)).decoded_len;
                 }
-                const n: usize = @ctz(stop);
+                const n: usize = firstLane(stop);
                 if (src[start + n] == '"') {
                     @branchHint(.likely);
                     self.pos = start + n + 1;
@@ -943,7 +972,8 @@ pub fn Cursor(comptime track_diag: bool) type {
             if (src.len - start >= 16) {
                 @branchHint(.likely);
                 const chunk: Bytes16 = src[start..][0..16].*;
-                const stop = mask16(
+                const stop = stringMask(
+                    16,
                     (chunk == @as(Bytes16, @splat('"'))) |
                         (chunk == @as(Bytes16, @splat('\\'))) |
                         (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
@@ -951,7 +981,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                 if (stop == 0) {
                     return self.scanTextSpanSlow(start, start + 16);
                 }
-                const n: usize = @ctz(stop);
+                const n: usize = firstLane(stop);
                 if (src[start + n] == '"') {
                     @branchHint(.likely);
                     self.pos = start + n + 1;
@@ -970,6 +1000,28 @@ pub fn Cursor(comptime track_diag: bool) type {
 
         noinline fn scanTextSpanSlow(self: *Self, content_start: usize, i_init: usize) DecodeError!TextSpan {
             const src = self.input;
+            if (comptime has_neon) {
+                // The final partial vector often holds the end of a short
+                // UTF-8 string. Keep the escape path out of this loop.
+                if (src.len - i_init < width) {
+                    var end = i_init;
+                    while (end < src.len) : (end += 1) {
+                        const ch = src[end];
+                        if (ch == '"') {
+                            if (!validateUtf8Short(src[i_init..end])) break;
+                            self.pos = end + 1;
+                            return .{
+                                .start = content_start,
+                                .end = end,
+                                .decoded_len = end - content_start,
+                                .has_escapes = false,
+                                .present = true,
+                            };
+                        }
+                        if (ch == '\\' or ch < 0x20) break;
+                    }
+                }
+            }
             var i = i_init;
             var total_len: usize = i_init - content_start;
             var has_escapes = false;
@@ -979,7 +1031,8 @@ pub fn Cursor(comptime track_diag: bool) type {
                 ascii_simd: while (i + width <= src.len) {
                     const chunk_base = i;
                     const bytes: Bytes = src[chunk_base..][0..width].*;
-                    var stop = mask(
+                    var stop = stringMask(
+                        width,
                         (bytes == @as(Bytes, @splat('"'))) |
                             (bytes == @as(Bytes, @splat('\\'))) |
                             (@as(@Vector(width, i8), @bitCast(bytes)) < @as(@Vector(width, i8), @splat(0x20))),
@@ -989,7 +1042,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                         continue;
                     }
                     while (stop != 0) {
-                        const bit: usize = @ctz(stop);
+                        const bit: usize = firstLane(stop);
                         const pos = chunk_base + bit;
                         const ch = src[pos];
                         if (ch == '"') {
@@ -1015,7 +1068,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                                 run_start = pos + 2;
                                 const next_bit = bit + 2;
                                 if (next_bit < width) {
-                                    stop &= (~@as(Mask, 0)) << @intCast(next_bit);
+                                    stop &= fromLane(next_bit);
                                     continue;
                                 }
                                 i = run_start;
@@ -1036,9 +1089,9 @@ pub fn Cursor(comptime track_diag: bool) type {
                         total_len += pos - run_start;
                         const utf8_start = pos;
                         var hit_special = false;
-                        const special0 = stringSpecialMask(bytes) & ((~@as(Mask, 0)) << @intCast(bit));
+                        const special0 = stringSpecialMask(bytes) & fromLane(bit);
                         if (special0 != 0) {
-                            i = chunk_base + @ctz(special0);
+                            i = chunk_base + firstLane(special0);
                             hit_special = true;
                         } else {
                             i = chunk_base + width;
@@ -1049,7 +1102,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                                     i += width;
                                     continue;
                                 }
-                                i += @ctz(special);
+                                i += firstLane(special);
                                 hit_special = true;
                                 break;
                             }
@@ -1168,7 +1221,8 @@ pub fn Cursor(comptime track_diag: bool) type {
             if (src.len - start >= 16 and dst.len >= 16) {
                 @branchHint(.likely);
                 const chunk: Bytes16 = src[start..][0..16].*;
-                const special = mask16(
+                const special = stringMask(
+                    16,
                     (chunk == @as(Bytes16, @splat('"'))) |
                         (chunk == @as(Bytes16, @splat('\\'))) |
                         (chunk < @as(Bytes16, @splat(0x20))),
@@ -1177,7 +1231,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                     dst[0..16].* = chunk;
                     return self.deliverStringSlow(dst, start + 16, 16);
                 }
-                const n: usize = @ctz(special);
+                const n: usize = firstLane(special);
                 if (src[start + n] == '"') {
                     @branchHint(.likely);
                     if (n > 0) dst[0..16].* = chunk;
@@ -1206,7 +1260,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                     }
                     var run_start = chunk_base;
                     while (special != 0) {
-                        const bit: usize = @ctz(special);
+                        const bit: usize = firstLane(special);
                         const pos = chunk_base + bit;
                         const n = pos - run_start;
                         const ch = src[pos];
@@ -1242,7 +1296,7 @@ pub fn Cursor(comptime track_diag: bool) type {
                             run_start = pos + 2;
                             const next_bit = bit + 2;
                             if (next_bit < width) {
-                                special &= (~@as(Mask, 0)) << @intCast(next_bit);
+                                special &= fromLane(next_bit);
                                 continue;
                             }
                             i = run_start;
@@ -1333,8 +1387,11 @@ pub fn Cursor(comptime track_diag: bool) type {
                         i += width;
                         continue;
                     }
-                    const n: usize = @ctz(special);
-                    const before_mask: Mask = (special & (0 -% special)) -% 1;
+                    const n: usize = firstLane(special);
+                    const before_mask: Mask = if (comptime has_neon)
+                        (@as(Mask, 1) << @intCast(n)) - 1
+                    else
+                        (special & (0 -% special)) -% 1;
                     non_ascii = (highBitMask(acc) | (highBitMask(bytes) & before_mask)) != 0;
                     i += n;
                     hit_special = true;
@@ -1421,13 +1478,14 @@ pub fn Cursor(comptime track_diag: bool) type {
                 @branchHint(.likely);
                 const chunk: Bytes16 = src[start..][0..16].*;
                 // Signed i8 < 0x20 catches BOTH control chars (0x00..0x1f) and non-ASCII (0x80..0xff) in 1 instruction.
-                const stop = mask16(
+                const stop = stringMask(
+                    16,
                     (chunk == @as(Bytes16, @splat('"'))) |
                         (chunk == @as(Bytes16, @splat('\\'))) |
                         (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
                 );
                 if (stop != 0) {
-                    const n: usize = @ctz(stop);
+                    const n: usize = firstLane(stop);
                     if (src[start + n] == '"') {
                         @branchHint(.likely);
                         self.pos = start + n + 1;
@@ -1471,13 +1529,14 @@ pub fn Cursor(comptime track_diag: bool) type {
                 @branchHint(.likely);
                 const chunk: Bytes16 = src[start..][0..16].*;
                 // Signed i8 < 0x20 catches BOTH control chars (0x00..0x1f) and non-ASCII (0x80..0xff) in 1 instruction.
-                const stop = mask16(
+                const stop = stringMask(
+                    16,
                     (chunk == @as(Bytes16, @splat('"'))) |
                         (chunk == @as(Bytes16, @splat('\\'))) |
                         (@as(@Vector(16, i8), @bitCast(chunk)) < @as(@Vector(16, i8), @splat(0x20))),
                 );
                 if (stop != 0) {
-                    const n: usize = @ctz(stop);
+                    const n: usize = firstLane(stop);
                     if (src[start + n] == '"') {
                         @branchHint(.likely);
                         const after_q = start + n + 1;
