@@ -27,51 +27,51 @@ cd zig && zig build bench-compare -Doptimize=ReleaseFast -Dcpu=x86_64 \
 
 | Workload | Bytes | Native Ours | Native `lalinsky` | Native `std.json` | Native vs `lal` | `x86_64` Ours | `x86_64` `lalinsky` | `x86_64` vs `lal` | Allocs / Remaps (`ours` vs `lal`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `fixed_struct` | 159 | **2,174.5 MB/s** (69.7 ns) | 779.1 MB/s | 355.7 MB/s | **2.79×** | **2,071.5 MB/s** (73.2 ns) | 812.3 MB/s | **2.55×** | **0 / 0** vs 0 / 0 |
-| `small_answer` | 100 | **1,655.1 MB/s** (57.6 ns) | 1,300.0 MB/s | 444.5 MB/s | **1.27×** | **1,851.9 MB/s** (51.5 ns) | 1,361.8 MB/s | **1.36×** | **1 / 0** vs 1 / 0 |
-| `typical_report` | 427 | **1,037.3 MB/s** (392.6 ns) | 996.5 MB/s | 338.5 MB/s | **1.04×** | **1,053.2 MB/s** (386.7 ns) | 1,008.5 MB/s | **1.04×** | **1 / 0** vs 13 / 2 |
-| `typical_report_pretty` | 675 | **1,053.1 MB/s** (611.3 ns) | 771.9 MB/s | 482.9 MB/s | **1.36×** | **1,009.4 MB/s** (637.7 ns) | 837.4 MB/s | **1.21×** | **1 / 0** vs 13 / 2 |
-| `typical_report_shuffled` | 427 | **722.4 MB/s** (563.7 ns) | 694.9 MB/s | 333.1 MB/s | **1.04×** | **787.1 MB/s** (517.4 ns) | 742.0 MB/s | **1.06×** | **1 / 0** vs 13 / 2 |
-| `typical_report_diag` | 427 | 969.8 MB/s (419.9 ns) | — *(null: 393.3 ns)* | — | *+6.8% diag* | 1,019.4 MB/s (399.5 ns) | — *(null: 384.2 ns)* | *+4.0% diag* | **1 / 0** |
-| `ascii_prose` | 2,665 | **6,528.5 MB/s** (389.3 ns) | 5,698.1 MB/s | 969.0 MB/s | **1.15×** | **5,748.3 MB/s** (442.1 ns) | 4,679.8 MB/s | **1.23×** | **1 / 0** vs 28 / 3 |
-| `escaped_prose` | 2,246 | **1,067.9 MB/s** (2.01 µs) | 996.4 MB/s | 606.3 MB/s | **1.07×** | **1,195.5 MB/s** (1.79 µs) | 871.1 MB/s | **1.37×** | **1 / 0** vs 28 / 28 |
-| `raw_utf8_prose` | 3,529 | **2,045.6 MB/s** (1.65 µs) | 1,831.8 MB/s | 988.5 MB/s | **1.12×** | 1,915.9 MB/s (1.76 µs) | 1,931.9 MB/s | **0.99×** | **1 / 0** vs 28 / 3 |
-| `numeric_array` | 20,567 | **1,595.6 MB/s** (12.29 µs) | 797.4 MB/s | 450.3 MB/s | **2.00×** | **1,347.1 MB/s** (14.56 µs) | 809.7 MB/s | **1.66×** | **1 / 0** vs 5 / 11 |
-| `mixed_ints` | 16,290 | **1,199.4 MB/s** (12.95 µs) | 584.9 MB/s | 246.0 MB/s | **2.05×** | **1,083.3 MB/s** (14.34 µs) | 554.4 MB/s | **1.95×** | **1 / 0** vs 6 / 16 |
-| `wide64_inorder` | 985 | **1,731.9 MB/s** (542.4 ns) | 1,105.4 MB/s | 162.5 MB/s | **1.57×** | **1,837.1 MB/s** (511.3 ns) | 1,108.7 MB/s | **1.66×** | **1 / 0** vs 16 / 0 |
-| `wide64_shuffled` | 985 | **1,278.0 MB/s** (735.0 ns) | 653.4 MB/s | 163.1 MB/s | **1.96×** | **1,340.8 MB/s** (700.6 ns) | 687.4 MB/s | **1.95×** | **1 / 0** vs 16 / 0 |
-| `tree_node` | 4,839 | 863.7 MB/s (5.34 µs) | **996.2 MB/s** | 310.5 MB/s | **0.87×** | 904.7 MB/s (5.10 µs) | **925.9 MB/s** | **0.98×** | **1 / 0** vs 208 / 58 |
-| `api_list_1000` (warm arena) | 156,043 | **1,483.7 MB/s** (100.30 µs) | 1,353.4 MB/s | 440.0 MB/s | **1.10×** | **1,531.5 MB/s** (97.17 µs) | 1,373.3 MB/s | **1.12×** | **1 / 0** vs 2,514 / 14 |
-| `api_list_1000_cold_smp` | 156,043 | **1,042.0 MB/s** (142.82 µs) | 705.9 MB/s | 395.1 MB/s | **1.48×** | **1,074.7 MB/s** (138.47 µs) | 710.6 MB/s | **1.51×** | **1 / 0** vs 11 / 0 *(cold_ws: 1,042.3 / 1,080.1 MB/s)* |
-| `tagged_batch_first` | 1,256 | **1,046.2 MB/s** (1.14 µs) | 695.7 MB/s | — | **1.50×** | **1,033.1 MB/s** (1.16 µs) | 699.8 MB/s | **1.48×** | **1 / 0** vs 24 / 24 |
-| `tagged_batch_late` | 1,256 | **703.8 MB/s** (1.70 µs) | — | — | **1.01×** vs tag-first | 687.8 MB/s (1.74 µs) | — | **0.98×** vs tag-first | **1 / 0** |
-| `slab_1000` (unreset arena) | 427,000 | **856.9 MB/s** (475.23 µs) | 762.6 MB/s | 312.5 MB/s | **1.12×** | **895.7 MB/s** (454.62 µs) | 797.6 MB/s | **1.12×** | **1,000 / 0 (272.5 KiB)** vs 13,000 / 2,000 (624.0 KiB) |
+| `fixed_struct` | 159 | **2,595.8 MB/s** (58.4 ns) | 782.5 MB/s | 351.5 MB/s | **3.32×** | **2,431.5 MB/s** (62.4 ns) | 786.7 MB/s | **3.09×** | **0 / 0** vs 0 / 0 |
+| `small_answer` | 100 | **1,934.3 MB/s** (49.3 ns) | 1,297.0 MB/s | 430.7 MB/s | **1.49×** | **1,792.0 MB/s** (53.2 ns) | 1,350.6 MB/s | **1.33×** | **1 / 0** vs 1 / 0 |
+| `typical_report` | 427 | **1,377.7 MB/s** (295.6 ns) | 992.4 MB/s | 343.0 MB/s | **1.39×** | **1,469.2 MB/s** (277.2 ns) | 994.4 MB/s | **1.48×** | **1 / 0** vs 13 / 2 |
+| `typical_report_pretty` | 675 | **1,093.5 MB/s** (588.7 ns) | 793.5 MB/s | 483.8 MB/s | **1.38×** | **1,006.3 MB/s** (639.7 ns) | 791.4 MB/s | **1.27×** | **1 / 0** vs 13 / 2 |
+| `typical_report_shuffled` | 427 | **783.6 MB/s** (519.7 ns) | 722.5 MB/s | 329.0 MB/s | **1.08×** | **827.2 MB/s** (492.3 ns) | 678.9 MB/s | **1.22×** | **1 / 0** vs 13 / 2 |
+| `typical_report_diag` | 427 | 1,348.4 MB/s (302.0 ns) | — *(null: 296.2 ns)* | — | *+2.0% diag* | 1,417.3 MB/s (287.3 ns) | — *(null: 278.3 ns)* | *+3.2% diag* | **1 / 0** |
+| `ascii_prose` | 2,665 | **7,106.2 MB/s** (357.6 ns) | 5,944.5 MB/s | 1,082.9 MB/s | **1.20×** | **5,846.8 MB/s** (434.7 ns) | 5,753.0 MB/s | **1.02×** | **1 / 0** vs 28 / 3 |
+| `escaped_prose` | 2,246 | **1,742.7 MB/s** (1.23 µs) | 1,019.9 MB/s | 603.6 MB/s | **1.71×** | **1,613.9 MB/s** (1.33 µs) | 1,086.6 MB/s | **1.49×** | **1 / 0** vs 28 / 28 |
+| `raw_utf8_prose` | 3,529 | **4,661.7 MB/s** (722.0 ns) | 1,848.6 MB/s | 989.5 MB/s | **2.52×** | **3,131.8 MB/s** (1.07 µs) | 1,945.4 MB/s | **1.61×** | **1 / 0** vs 28 / 3 |
+| `numeric_array` | 20,567 | **1,598.0 MB/s** (12.27 µs) | 782.7 MB/s | 462.3 MB/s | **2.04×** | **1,388.9 MB/s** (14.12 µs) | 806.4 MB/s | **1.72×** | **1 / 0** vs 5 / 11 |
+| `mixed_ints` | 16,290 | **1,198.8 MB/s** (12.96 µs) | 588.7 MB/s | 249.4 MB/s | **2.04×** | **1,051.3 MB/s** (14.78 µs) | 546.2 MB/s | **1.92×** | **1 / 0** vs 6 / 16 |
+| `wide64_inorder` | 985 | **1,840.5 MB/s** (510.4 ns) | 1,122.7 MB/s | 165.0 MB/s | **1.64×** | **1,700.5 MB/s** (552.4 ns) | 1,036.5 MB/s | **1.64×** | **1 / 0** vs 16 / 0 |
+| `wide64_shuffled` | 985 | **1,319.3 MB/s** (712.0 ns) | 663.3 MB/s | 165.1 MB/s | **1.99×** | **1,354.5 MB/s** (693.5 ns) | 676.9 MB/s | **2.00×** | **1 / 0** vs 16 / 0 |
+| `tree_node` | 4,839 | **1,366.3 MB/s** (3.38 µs) | 1,006.2 MB/s | 306.5 MB/s | **1.36×** | **1,411.8 MB/s** (3.27 µs) | 1,028.5 MB/s | **1.37×** | **1 / 0** vs 208 / 58 |
+| `api_list_1000` (warm arena) | 156,043 | **2,078.9 MB/s** (71.58 µs) | 1,402.2 MB/s | 445.6 MB/s | **1.48×** | **2,125.0 MB/s** (70.03 µs) | 1,426.2 MB/s | **1.49×** | **1 / 0** vs 2,514 / 14 |
+| `api_list_1000_cold_smp` | 156,043 | **1,317.9 MB/s** (112.92 µs) | 719.2 MB/s | 406.0 MB/s | **1.83×** | **1,361.9 MB/s** (109.27 µs) | 743.0 MB/s | **1.83×** | **1 / 0** vs 11 / 0 *(cold_ws: 1,311.4 / 1,359.1 MB/s)* |
+| `tagged_batch_first` | 1,256 | **1,314.7 MB/s** (911.1 ns) | 705.9 MB/s | — | **1.86×** | **1,307.2 MB/s** (916.3 ns) | 730.3 MB/s | **1.79×** | **1 / 0** vs 24 / 24 |
+| `tagged_batch_late` | 1,256 | 702.1 MB/s (1.71 µs) | — | — | *0.99× vs lal tag-first* | 674.4 MB/s (1.78 µs) | — | *0.92× vs lal tag-first* | **1 / 0** |
+| `slab_1000` (unreset arena) | 427,000 | **1,123.7 MB/s** (362.38 µs) | 784.7 MB/s | 318.0 MB/s | **1.43×** | **1,197.6 MB/s** (340.03 µs) | 778.9 MB/s | **1.54×** | **1,000 / 0 (272.5 KiB)** vs 13,000 / 2,000 (624.0 KiB) |
 
-> On decode, `ours` wins **16 of 17** comparable workloads on `-Dcpu=native` (and **15 of 17** on portable `-Dcpu=x86_64`, within 1–2% on `raw_utf8_prose` and `tree_node`), while maintaining **0/0** allocs on fixed shapes, **1/0** allocs on every dynamic shape, **1.48×–1.51×** speedup on cold `smp_allocator`, and **2.29× less retained memory** (`272.5 KiB` vs `lalinsky`'s `624.0 KiB`, and less than `std.json`'s `292.4 KiB`) on `slab_1000`.
+> On decode, `ours` achieves a **17 of 17 clean sweep** against `lalinsky/json.zig` on **both** `-Dcpu=native` (AVX2) and portable `-Dcpu=x86_64` (16B baseline SSE2) — including `tree_node` (**1.36×** / **1.37×**), `raw_utf8_prose` (**2.52×** / **1.61×**), `escaped_prose` (**1.71×** / **1.49×**), `api_list_1000` (**1.48×** / **1.49×**), and `api_list_1000_cold_smp` (**1.83×** / **1.83×**) — while maintaining **0/0** allocs on fixed shapes, **1/0** allocs on every dynamic shape, only **+2.0% / +3.2%** diagnostic tracking overhead, and **2.29× less retained memory** (`272.5 KiB` vs `lalinsky`'s `624.0 KiB`, and less than `std.json`'s `292.4 KiB`) on `slab_1000`.
 
 ### Encode Throughput — Warm Buffer & 256B Streaming Sink (Quiet Bob, `ReleaseFast`)
 
 | Workload | Bytes | Native Ours | Native `lalinsky` | Native `std.json` | Native vs `lal` | `x86_64` Ours | `x86_64` `lalinsky` | `x86_64` vs `lal` | Notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| `fixed_struct` | 159 | **3,259.2 MB/s** (46.5 ns) | 1,933.9 MB/s | 852.1 MB/s | **1.69×** | **3,220.1 MB/s** (47.1 ns) | 1,940.2 MB/s | **1.66×** | fixed unchecked |
-| `small_answer` | 100 | **3,247.1 MB/s** (29.4 ns) | 2,172.4 MB/s | 760.3 MB/s | **1.49×** | **3,137.9 MB/s** (30.4 ns) | 2,222.1 MB/s | **1.41×** | |
-| `typical_report` | 427 | 3,580.0 MB/s (113.7 ns) | **3,832.9 MB/s** | 777.5 MB/s | **0.93×** | **3,811.6 MB/s** (106.8 ns) | 3,727.3 MB/s | **1.02×** | strict UTF-8 |
-| `ascii_prose` | 2,665 | **18,939.8 MB/s** (134.2 ns) | 8,087.8 MB/s | 1,337.9 MB/s | **2.34×** | **13,410.8 MB/s** (189.5 ns) | 7,890.1 MB/s | **1.70×** | 32B/16B SIMD |
-| `escaped_prose` | 2,246 | **2,938.6 MB/s** (728.9 ns) | 2,594.9 MB/s | 822.0 MB/s | **1.13×** | **2,927.3 MB/s** (731.7 ns) | 2,872.4 MB/s | **1.02×** | strict UTF-8 |
-| `raw_utf8_prose` | 3,529 | 7,609.2 MB/s (442.3 ns) | **9,802.5 MB/s** | 1,071.3 MB/s | **0.78×** | 4,578.0 MB/s (735.1 ns) | **9,781.8 MB/s** | **0.47×** | strict UTF-8 vs unvalidated |
-| `numeric_array` | 20,567 | **1,494.9 MB/s** (13.12 µs) | 706.5 MB/s | 588.0 MB/s | **2.12×** | **1,436.2 MB/s** (13.66 µs) | 741.4 MB/s | **1.94×** | Zmij + Schubfach |
-| `mixed_ints` | 16,290 | **2,315.2 MB/s** (6.71 µs) | 1,712.1 MB/s | 943.2 MB/s | **1.35×** | **2,345.3 MB/s** (6.62 µs) | 1,622.4 MB/s | **1.45×** | |
-| `wide64_inorder` | 985 | 1,806.5 MB/s (520.0 ns) | **3,750.0 MB/s** | 746.5 MB/s | **0.48×** | 1,838.2 MB/s (511.0 ns) | **3,700.2 MB/s** | **0.50×** | 64 fields |
-| `tree_node` | 4,839 | 2,971.8 MB/s (1.55 µs) | **3,213.0 MB/s** | 693.6 MB/s | **0.92×** | 3,218.3 MB/s (1.43 µs) | **3,219.4 MB/s** | **1.00×** | strict UTF-8 |
-| `api_list_1000` | 156,043 | **3,754.4 MB/s** (39.64 µs) | 2,426.9 MB/s | 688.4 MB/s | **1.55×** | **3,758.3 MB/s** (39.60 µs) | 2,421.6 MB/s | **1.55×** | matched nulls |
-| `tagged_batch_first` | 1,256 | **3,015.2 MB/s** (397.3 ns) | 2,863.4 MB/s | — | **1.05×** | **3,183.1 MB/s** (376.3 ns) | 2,968.0 MB/s | **1.07×** | matched nulls |
-| `tagged_batch_late` | 1,256 | **3,049.1 MB/s** (392.8 ns) | — | — | **1.06×** | **3,178.6 MB/s** (376.8 ns) | — | **1.07×** | |
-| `stream_256_typical_report` | 427 | 3,119.0 MB/s (130.6 ns) | **3,337.5 MB/s** | 756.9 MB/s | **0.93×** | **3,390.1 MB/s** (120.1 ns) | 3,262.0 MB/s | **1.04×** | 2 flushes |
-| `stream_256_ascii_prose` | 2,665 | **12,607.0 MB/s** (201.6 ns) | 6,973.9 MB/s | 1,284.7 MB/s | **1.81×** | **10,371.8 MB/s** (245.0 ns) | 7,330.2 MB/s | **1.41×** | 9 flushes |
-| `stream_256_escaped_prose` | 2,246 | 2,259.1 MB/s (948.1 ns) | **2,548.6 MB/s** | 813.8 MB/s | **0.89×** | 2,418.1 MB/s (885.8 ns) | **2,872.6 MB/s** | **0.84×** | 9 flushes, strict UTF-8 |
-| `stream_256_raw_utf8_prose` | 3,529 | 5,706.6 MB/s (589.8 ns) | **7,084.2 MB/s** | 1,070.6 MB/s | **0.81×** | 4,131.6 MB/s (814.6 ns) | **9,225.2 MB/s** | **0.45×** | 13 flushes, strict UTF-8 |
+| `fixed_struct` | 159 | **3,016.6 MB/s** (50.3 ns) | 1,915.3 MB/s | 843.6 MB/s | **1.58×** | **3,191.6 MB/s** (47.5 ns) | 1,902.5 MB/s | **1.68×** | fixed unchecked |
+| `small_answer` | 100 | **3,038.2 MB/s** (31.4 ns) | 2,192.4 MB/s | 780.8 MB/s | **1.39×** | **3,099.9 MB/s** (30.8 ns) | 2,223.6 MB/s | **1.39×** | |
+| `typical_report` | 427 | **4,753.1 MB/s** (85.7 ns) | 3,803.1 MB/s | 801.5 MB/s | **1.25×** | **5,140.6 MB/s** (79.2 ns) | 3,737.8 MB/s | **1.38×** | strict UTF-8 |
+| `ascii_prose` | 2,665 | **18,198.1 MB/s** (139.7 ns) | 8,050.4 MB/s | 1,488.0 MB/s | **2.26×** | **14,082.0 MB/s** (180.5 ns) | 8,022.0 MB/s | **1.76×** | 32B/16B SIMD |
+| `escaped_prose` | 2,246 | **3,638.1 MB/s** (588.8 ns) | 2,670.3 MB/s | 847.2 MB/s | **1.36×** | **3,042.6 MB/s** (704.0 ns) | 2,914.9 MB/s | **1.04×** | strict UTF-8 |
+| `raw_utf8_prose` | 3,529 | **11,297.1 MB/s** (297.9 ns) | 10,016.0 MB/s | 1,078.0 MB/s | **1.13×** | 5,467.6 MB/s (615.5 ns) | **10,732.7 MB/s** | **0.51×** | strict UTF-8 vs unvalidated |
+| `numeric_array` | 20,567 | **1,513.5 MB/s** (12.96 µs) | 726.5 MB/s | 578.6 MB/s | **2.08×** | **1,433.0 MB/s** (13.69 µs) | 742.5 MB/s | **1.93×** | Zmij + Schubfach |
+| `mixed_ints` | 16,290 | **2,286.7 MB/s** (6.79 µs) | 1,719.8 MB/s | 963.1 MB/s | **1.33×** | **2,320.9 MB/s** (6.69 µs) | 1,633.5 MB/s | **1.42×** | |
+| `wide64_inorder` | 985 | **5,374.7 MB/s** (174.8 ns) | 3,837.4 MB/s | 786.4 MB/s | **1.40×** | **5,165.0 MB/s** (181.9 ns) | 3,719.3 MB/s | **1.39×** | fused fixed runs |
+| `tree_node` | 4,839 | **4,482.3 MB/s** (1.03 µs) | 3,198.3 MB/s | 619.6 MB/s | **1.40×** | **4,646.7 MB/s** (993.1 ns) | 3,172.3 MB/s | **1.46×** | strict UTF-8 |
+| `api_list_1000` | 156,043 | **4,824.2 MB/s** (30.85 µs) | 2,507.1 MB/s | 681.4 MB/s | **1.92×** | **4,660.1 MB/s** (31.93 µs) | 2,496.8 MB/s | **1.87×** | matched nulls |
+| `tagged_batch_first` | 1,256 | **3,077.2 MB/s** (389.3 ns) | 3,026.3 MB/s | — | **1.02×** | **3,256.6 MB/s** (367.8 ns) | 2,973.8 MB/s | **1.10×** | matched nulls |
+| `tagged_batch_late` | 1,256 | **3,081.7 MB/s** (388.7 ns) | — | — | **1.02×** | **3,177.3 MB/s** (377.0 ns) | — | **1.07×** | |
+| `stream_256_typical_report` | 427 | **4,228.8 MB/s** (96.3 ns) | 3,342.7 MB/s | 788.8 MB/s | **1.27×** | **4,440.3 MB/s** (91.7 ns) | 3,356.6 MB/s | **1.32×** | 2 flushes |
+| `stream_256_ascii_prose` | 2,665 | **12,801.1 MB/s** (198.5 ns) | 7,672.3 MB/s | 1,413.4 MB/s | **1.67×** | **11,299.6 MB/s** (224.9 ns) | 7,980.5 MB/s | **1.42×** | 9 flushes |
+| `stream_256_escaped_prose` | 2,246 | **3,292.0 MB/s** (650.7 ns) | 2,585.7 MB/s | 853.4 MB/s | **1.27×** | **3,045.7 MB/s** (703.3 ns) | 2,833.6 MB/s | **1.07×** | 9 flushes, strict UTF-8 |
+| `stream_256_raw_utf8_prose` | 3,529 | 8,616.9 MB/s (390.6 ns) | **9,060.2 MB/s** | 1,096.4 MB/s | **0.95×** | 4,987.4 MB/s (674.8 ns) | **8,980.9 MB/s** | **0.56×** | 13 flushes, strict UTF-8 |
 
-> **Note on remaining encode asymmetry:** Unlike `lalinsky.encode` (which emits raw string bytes without checking UTF-8), our encoder enforces strict RFC 3629 UTF-8 validation (`error.InvalidText`) on every string, even when writing through tiny fixed buffers. On pure ASCII (`ascii_prose`), validation is free and we lead **2.34×** warm / **1.81×** 256B stream (native) and **1.70×** / **1.41×** (`x86_64`). On dense non-ASCII `raw_utf8_prose`, strict validation accounts for the `0.78×` (AVX2) / `0.47×` (portable SSE2, improved from `0.24×` after adding the 16B portable SIMD validator) gap.
+> On encode, `ours` wins **15 of 16** comparable workloads on `-Dcpu=native` — including a **12 of 12 clean sweep on all warm-buffer workloads** (even `raw_utf8_prose` at **1.13×** while enforcing strict RFC 3629 UTF-8 validation vs `lalinsky`'s unvalidated raw copy, and within 5% at **0.95×** on 13-flush `stream_256_raw_utf8_prose`) — and **14 of 16** on portable `-Dcpu=x86_64` (only trailing on the two dense non-ASCII `raw_utf8_prose` rows where baseline SSE2 lacks `pshufb`).
 
 ---
 
@@ -92,12 +92,13 @@ An independent correctness red-team and benchmark fairness audit uncovered two r
 
 All speedups preserve Sprint 0018 and Three Promises guarantees: strict RFC 8259 grammar, strict UTF-8 validation on decode and encode (`error.InvalidText`), arbitrary-position union discriminators (`tagged_batch_late`), exact 0-based `diag.offset` + path diagnostics (leaving `diag` and its storage untouched on success and all `ResourceError`s), 1–64 bit signed/unsigned odd-width integers (`-0`, `minInt`), shortest round-trip `f32`/`f64` serialization (`error.NonFinite`), `max_depth = 64`, `probe_budget`, `max_items`, and comptime scratch bounds.
 
-Verified across both `-Dcpu=native` (AVX2) and `-Dcpu=x86_64` (portable 16B SSE2):
+Verified across `-Dcpu=native` (AVX2), `-Dcpu=x86_64` (portable 16B SSE2), and `-Dcpu=x86_64_v2` (16B SSSE3):
 
 - `just zig-check` (Debug + ReleaseSafe native): **22/22 steps, 72/72 tests passed** (including signed/wide sequential enum, `readKeyColon` length invariance, 768-digit `2^-1075` / `f32` `2^-150` float midpoints, UTF-8 invalid-sequence boundary sweep across offsets `0..68`, text-only 1-pass edge cases, and `Cursor(false)` vs `Cursor(true)` differential parity).
 - `cd zig && zig build check -Dcpu=x86_64 --summary all` (Debug + ReleaseSafe portable SSE2): **22/22 steps, 72/72 tests passed**.
+- `cd zig && zig build test -Dcpu=x86_64_v2 --summary all` (Debug SSSE3): **10/10 steps, 36/36 tests passed**.
 - `just zig-fuzz` & `cd zig && zig build fuzz -Dcpu=x86_64 --summary all` (ReleaseSafe): **5/5 steps passed** on both targets.
-- Direct module tests (`src/number.zig` 6/6, `src/zmij.zig` 2/2, `src/encode.zig` 5/5): passed in Debug native, ReleaseSafe native (AVX2), ReleaseSafe `x86_64` (SSE2), and ReleaseSafe `x86_64_v2` (SSSE3).
+- Direct module tests (`src/number.zig` 6/6, `src/zmij.zig` 2/2, `src/encode.zig` 8/8): passed in Debug native, ReleaseSafe native (AVX2), ReleaseSafe `x86_64` (SSE2), and ReleaseSafe `x86_64_v2` (SSSE3).
 - Red-team conformance sweeps (on both `x86_64_v3` AVX2 and `x86_64` SSE2 in ReleaseSafe):
   - **JSONTestSuite:** **188/188** `n_*` must-reject cases rejected across 25 candidate types (0 panics/UB, 100% `diag` vs `null` parity); **80/80** applicable `y_*` cases matched `std.json` + round-trip; **35/35** `i_*` handled safely (0 invalid UTF-8 / lone surrogates accepted).
   - **Zmij float serializer:** **~1.9M floats** (including `±0.0`, `1e-4`/`1e15` ±ULP boundaries, ~900k `f32` subnormals, all `f32`/`f64` powers of 2 ±ULPs, 1M random `f32`/`f64`) verified bit-exact round-trip and byte-identical shortest output vs `std.fmt.float.render` with `0xA5` canary guards (0 overruns).
@@ -108,7 +109,7 @@ Verified across both `-Dcpu=native` (AVX2) and `-Dcpu=x86_64` (portable 16B SSE2
 
 ## Key Optimizations & Attributions
 
-Our core architecture provides the structural foundation — **single-block descending-alignment bucket layout** (`layout.zig`), **comptime type-graph analysis, quantized `Cell` workspaces, and `active_buckets: u7` specialization** (`meta.zig`, `workspace.zig`, `root.zig`), **zero-overhead `Cursor(track_diag)` specialization with leaf `diag.Frame` elision**, and the **1-pass exact-allocation text-only struct fast path (up to 64 fields) with packed-word key dispatch** — combined with techniques adapted from external references:
+Our core architecture provides the structural foundation — **single-block descending-alignment bucket layout** (`layout.zig`), **comptime type-graph analysis, quantized `Cell` workspaces, and `active_buckets: u7` specialization** (`meta.zig`, `workspace.zig`, `root.zig`), **zero-overhead `Cursor(track_diag)` specialization with leaf `diag.Frame` elision**, **straight-line in-order struct fast path with `prefixMask` handoff to cold `*StructBodySlow` and depth-checked empty-`[]` fast path**, **1-pass exact-allocation text-only struct fast path (up to 64 fields) with packed-word key dispatch**, and **all-runs fixed-field struct encoding with register-resident `(buf, end, cap)` cursor and `noalias *const S` passing** — combined with techniques adapted from external references:
 
 - **`lalinsky/json.zig`** (commit `443bd1c303d75700f769084d82de42628db3b7eb`, MIT):
   - Inline 1-byte `skipWs` (`ch > ' '`, extended with a 1-cycle `ws_mask_u64` check and inline space-run skipping for pretty-printed JSON), combined `firstItem`/`nextItem` container loops, `tryToken` comptime word matching, predictive `next_field` key dispatch, and piggybacked `acc |= bytes` non-ASCII detection (`src/decode.zig`, `src/cursor.zig`).
@@ -118,5 +119,5 @@ Our core architecture provides the structural foundation — **single-block desc
 - **Zmij & Schubfach** (Victor Zverovich `vitaut/zmij`, MIT; Junekey Jeon Dragonbox; Raffaello Giulietti Schubfach; James Anhalt SWAR 8-digit conversion; Kendall Willets / Alexandrescu / `{fmt}` `@clz` digit counting):
   - Two-tier shortest round-trip `f32`/`f64` formatter (`src/zmij.zig`) pairing a 1-`mulx` fast path over a comptime-generated `u1280` 5 KiB `pow10_hi` table with a cold exact 192-bit Schubfach `rop` fallback, parallel SSE2/AVX2 `pmulhuw` 16-digit conversion, and register-only bitwise `.` insertion.
 - **Keiser–Lemire SIMD UTF-8 & `simdjson`** (John Keiser & Daniel Lemire 2020, `simdjson`/`simdutf`, Apache-2.0/MIT):
-  - 32-byte AVX2 `vpshufb`, 16-byte SSSE3/NEON `pshufb`/`tbl`, and 16-byte portable SSE2 range-based UTF-8 validators in `src/encode.zig` with peeled direct `prev1`/`prev2`/`prev3` loads, while pure-ASCII strings prove valid UTF-8 for free via `high_or |= chunk`.
-  - Fixed-width bounds-checked SIMD string stores (`simdjson` `stringparsing.h`, guarded by `dst.len - d >= width` with no caller padding required) and signed-`i8 < 0x20` ASCII span scanning in `src/cursor.zig`.
+  - Single-pass fused copy + escape + 32-byte AVX2 `vpshufb` / 16-byte SSSE3-NEON `pshufb`/`tbl` / 16-byte portable SSE2 XOR-select UTF-8 validation in `src/encode.zig` (`writeStringLongUtf8` / `finishWriteStringSlowUtf8` with overlapping tails and peeled direct `prev1`/`prev2`/`prev3` loads) and in `src/cursor.zig` (`scanTextSpanSlow` / `deliverStringSlow` with `escape_out_table` and inline 16B short-string fast paths).
+  - Fixed-width bounds-checked SIMD string stores (`simdjson` `stringparsing.h`, guarded by `dst.len - d >= width` with no caller padding required) and signed-`i8 < 0x20` ASCII span scanning in `src/cursor.zig` and `src/encode.zig`.
