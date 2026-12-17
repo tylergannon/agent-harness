@@ -2,7 +2,7 @@
 
 Status: **active** · Pinned compiler: [Zig 0.17.1](../.zigversion) · Target host: Bob (`x86_64-linux`) + macOS `arm64`
 
-This document defines the pure-Zig `0.17.1` architecture, single-dependency stack, `Codec(T)`/`z-kit` wire alignment, runtime simplifications and parallel delivery sequence for [CHAPTER-0002](../../docs/chapters/CHAPTER-0002-headless-zig-harness.md). For the workflow catalog, comptime duck-typed `Driver` stack, scenario rehearsals, KISS `TapeDriver` chaining, `ShapeGraph` and Rex rev 41 transport contract, see [workflow-and-rex.md](workflow-and-rex.md).
+This document defines the pure-Zig `0.17.1` architecture, single-dependency stack, `Codec(T)`/`z-kit` wire alignment, runtime simplifications and parallel delivery sequence for [CHAPTER-0002](../../docs/chapters/CHAPTER-0002-headless-zig-harness.md). For ordinary Zig workflows, the comptime duck-typed `Driver` stack, `$0` scenario rehearsals, KISS `TapeDriver` chaining, `ShapeGraph` and the Rex rev 41 transport contract, see [workflow-and-rex.md](workflow-and-rex.md).
 
 ## 1. Strategic Direction & Parity Policy
 
@@ -87,7 +87,7 @@ zig/src/
     antigravity.zig    # Antigravity `agy` route
     pi/                # Clean native pure-Zig embedded Pi runtime
   workflow/            # Layered cleanly above Session + CLI (see workflow-and-rex.md)
-    steps.zig          # Flat Steps & Cmd catalog, compact # Inputs + opt-in comptime {{field}} check, coverage
+    steps.zig          # Named Step & Cmd definitions, compact # Inputs + opt-in comptime {{field}} check, coverage
     scope.zig          # Hierarchical Scope(Driver), immutable binding snapshots, deterministic step_path
     spill.zig          # Byte-budget artifact spillover (32 KiB / 96 KiB) + content-addressed artifacts/
     fan_out.zig        # Multi-host fan_out on std.Io.Group + std.Io.Queue (concurrency, until, late cleanup)
@@ -97,7 +97,7 @@ zig/src/
     script.zig         # Test/rehearsal-only ScriptDriver (order-independent matching + .holdUntilCancelled; zero release bloat)
     shape.zig          # Trace-to-ShapeGraph projector (graph.json, z-kit aligned) + Mermaid/ASCII emitters
     rex.zig            # Optional Rex rev 41 CLI adapter (detached blocks, rex cp file harvest, >60s reconcile, gc)
-    preflight.zig      # Catalog preflight checks (roles, access, rex hosts check, Codec(T) schema checks)
+    preflight.zig      # Step preflight checks (roles, access, rex hosts check, Codec(T) schema checks)
   cli/                 # Single-process zig-clap 0.13.0 CLI (--session, --steer, --prompt-file, --output-schema, --result-file, OSC 7501 REX_BLOCK seam)
 ```
 
