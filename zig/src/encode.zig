@@ -38,6 +38,9 @@ const has_neon = builtin.cpu.arch == .aarch64 and
 const vec_len: usize = if (has_avx2) 32 else 16;
 
 pub fn encode(comptime T: type, noalias writer: *std.Io.Writer, value: T) EncodeError!void {
+    if (comptime @typeInfo(T) == .@"struct") {
+        return encodeStruct(T, writer, &value, 0);
+    }
     try encodeValue(T, writer, value, 0);
 }
 
@@ -457,15 +460,13 @@ inline fn klStep16PortablePrevs(
     // Rule 3: Special 2nd-byte range bounds for E0 (overlong 3B), ED (surrogates),
     // F0 (overlong 4B), and F4 (> U+10FFFF). Signed i8 maps 0x80..0x8F -> -128..-113,
     // 0x90..0x9F -> -112..-97, 0xA0..0xBF -> -96..-65.
-    const cur_lt_a0 = cur_s < @as(I16, @splat(-96));
-    const cur_ge_a0 = cur_s >= @as(I16, @splat(-96));
-    const cur_lt_90 = cur_s < @as(I16, @splat(-112));
-    const cur_ge_90 = cur_s >= @as(I16, @splat(-112));
-    const special_err =
-        ((prev1 == @as(V16, @splat(0xe0))) & cur_lt_a0) |
-        ((prev1 == @as(V16, @splat(0xed))) & cur_ge_a0) |
-        ((prev1 == @as(V16, @splat(0xf0))) & cur_lt_90) |
-        ((prev1 == @as(V16, @splat(0xf4))) & cur_ge_90);
+    // XOR-select trick: `0xed ^ 0x0d == 0xe0` and `0xf4 ^ 0x04 == 0xf0`, turning
+    // four lead-byte compares into two `pcmpeqb`s and reusing the `0xf4` constant.
+    const lt_a0_diff: V16 = @select(u8, cur_s < @as(I16, @splat(-96)), @as(V16, @splat(0x0d)), zero);
+    const lt_90_diff: V16 = @select(u8, cur_s < @as(I16, @splat(-112)), @as(V16, @splat(0x04)), zero);
+    const target_e = @as(V16, @splat(0xed)) ^ lt_a0_diff;
+    const target_f = @as(V16, @splat(0xf4)) ^ lt_90_diff;
+    const special_err = (prev1 == target_e) | (prev1 == target_f);
 
     const bool_err = bad_c0c1 | cont_err | special_err;
     const err_mask: V16 = @select(u8, bool_err, @as(V16, @splat(0xff)), zero);
@@ -701,36 +702,377 @@ noinline fn writeStringShortEscaped(comptime validate_utf8: bool, noalias w: *st
     w.end += d + 1;
 }
 
-inline fn writeString(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
+noinline fn writeStringShortSlow(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
+    @branchHint(.cold);
+    var acc: u8 = 0;
+    for (s) |c| acc |= escape_kind[c];
+    if (acc <= 1) {
+        if (comptime validate_utf8) {
+            if (acc != 0 and !validateUtf8Short(s)) return error.InvalidText;
+        }
+        return writeQuotedRawSlow(w, s);
+    }
+    return writeStringShortEscaped(validate_utf8, w, s);
+}
+
+inline fn writeKeyedString(
+    comptime validate_utf8: bool,
+    noalias w: *std.Io.Writer,
+    comptime prefix: []const u8,
+    s: []const u8,
+    comptime suffix: []const u8,
+) (if (validate_utf8) EncodeError else WriterError)!void {
     // Ultra-compact inline fast path for short strings (<= 16 bytes):
-    // branchless OR-reduction across escape_kind[c] proves unescaped ASCII
-    // (acc == 0) or unescaped UTF-8 (acc == 1) with zero per-byte branches,
-    // followed by a single bulk memcpy into w.buffer!
+    // single-pass speculative copy into w.buffer while OR-reducing escape_kind[c].
+    // Proves unescaped ASCII (acc == 0) or unescaped UTF-8 (acc == 1) with zero
+    // per-byte branches and zero second pass / variable-length memcpy!
     if (s.len <= 16) {
-        var acc: u8 = 0;
-        for (s) |c| acc |= escape_kind[c];
-        if (acc <= 1) {
+        const total = prefix.len + s.len + 2 + suffix.len;
+        if (w.buffer.len - w.end >= total) {
             @branchHint(.likely);
-            if (comptime validate_utf8) {
-                if (acc != 0) {
-                    if (!validateUtf8Short(s)) return error.InvalidText;
-                }
+            const dst = w.buffer.ptr + w.end;
+            if (comptime prefix.len > 0) {
+                dst[0..prefix.len].* = prefix.*;
             }
-            if (w.buffer.len - w.end >= s.len + 2) {
+            dst[prefix.len] = '"';
+            const body = dst + prefix.len + 1;
+            var acc: u8 = 0;
+            for (s, 0..) |c, idx| {
+                acc |= escape_kind[c];
+                body[idx] = c;
+            }
+            if (acc == 0) {
                 @branchHint(.likely);
-                const dst = w.buffer.ptr + w.end;
-                dst[0] = '"';
-                @memcpy(dst[1..][0..s.len], s);
-                dst[1 + s.len] = '"';
-                w.end += s.len + 2;
+                body[s.len] = '"';
+                if (comptime suffix.len > 0) {
+                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                }
+                w.end += total;
                 return;
             }
-            return writeQuotedRawSlow(w, s);
+            if (acc == 1) {
+                if (comptime validate_utf8) {
+                    if (!validateUtf8Short(s)) return error.InvalidText;
+                }
+                body[s.len] = '"';
+                if (comptime suffix.len > 0) {
+                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                }
+                w.end += total;
+                return;
+            }
+            if (comptime prefix.len > 0) {
+                w.end += prefix.len;
+            }
+            try writeStringShortEscaped(validate_utf8, w, s);
+            if (comptime suffix.len > 0) {
+                try writeAll(w, suffix);
+            }
+            return;
         }
-        return writeStringShortEscaped(validate_utf8, w, s);
+        if (comptime prefix.len > 0) {
+            try writeAllOrValidate(validate_utf8, w, s, prefix);
+        }
+        try writeStringShortSlow(validate_utf8, w, s);
+        if (comptime suffix.len > 0) {
+            try writeAll(w, suffix);
+        }
+        return;
     }
 
-    return writeStringLong(validate_utf8, w, s);
+    if (comptime prefix.len > 0) {
+        try writeAllOrValidate(validate_utf8, w, s, prefix);
+    }
+    try writeStringLong(validate_utf8, w, s);
+    if (comptime suffix.len > 0) {
+        try writeAll(w, suffix);
+    }
+}
+
+inline fn writeString(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
+    return writeKeyedString(validate_utf8, w, "", s, "");
+}
+
+/// Fused single-pass SIMD copy + escape + Keiser-Lemire UTF-8 validation for
+/// Fast branchless-tier inline copy for short slices (`<= 32` bytes),
+/// avoiding out-of-line `memcpyFast` calls and byte-by-byte scalar loops.
+inline fn copySmall32(dst: [*]u8, src: []const u8) void {
+    const n = src.len;
+    if (n >= 16) {
+        dst[0..16].* = src[0..16].*;
+        dst[n - 16 ..][0..16].* = src[n - 16 ..][0..16].*;
+    } else if (n >= 8) {
+        dst[0..8].* = src[0..8].*;
+        dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
+    } else if (n >= 4) {
+        dst[0..4].* = src[0..4].*;
+        dst[n - 4 ..][0..4].* = src[n - 4 ..][0..4].*;
+    } else if (n >= 2) {
+        dst[0..2].* = src[0..2].*;
+        dst[n - 1] = src[n - 1];
+    } else if (n == 1) {
+        dst[0] = src[0];
+    }
+}
+
+/// Fused single-pass SIMD copy + escape + Keiser-Lemire UTF-8 validation for
+/// `writeStringLong` once the first non-ASCII byte is encountered.
+/// Marked `inline` so UTF-8 prose pays zero secondary prologue/stack-realign/
+/// constant-reload overhead inside `writeStringLong`.
+inline fn writeStringLongUtf8(
+    noalias w: *std.Io.Writer,
+    s: []const u8,
+    dst: [*]u8,
+    start_d: usize,
+    start_i: usize,
+    start_slack: usize,
+    first_chunk: @Vector(vec_len, u8),
+    first_esc_hits: @Int(.unsigned, vec_len),
+) EncodeError!void {
+    const V = @Vector(vec_len, u8);
+    const quote: V = @splat('"');
+    const backslash: V = @splat('\\');
+    const space: V = @splat(0x20);
+    const zero: V = @splat(0);
+
+    var d = start_d;
+    var i = start_i;
+    var slack = start_slack;
+
+    // Validate first non-ASCII chunk (s[0..start_i] is pure ASCII).
+    var err_acc: V = if (start_i < 3)
+        klStepFirst(first_chunk)
+    else
+        klStepPrevs(
+            s[start_i - 1 ..][0..vec_len].*,
+            s[start_i - 2 ..][0..vec_len].*,
+            s[start_i - 3 ..][0..vec_len].*,
+            first_chunk,
+        );
+    var prev_ascii = false;
+
+    // Process escapes (if any) in `first_chunk`, advancing `i` by `vec_len`.
+    if (first_esc_hits == 0) {
+        @branchHint(.likely);
+        d += vec_len;
+        i += vec_len;
+    } else {
+        var rem_hits = first_esc_hits;
+        const k0: usize = @ctz(rem_hits);
+        d += k0;
+        var prev_end: usize = k0;
+        while (true) {
+            const c = s[i + prev_end];
+            const ek = escape_kind[c];
+            if (ek != 2) {
+                if (slack < 1) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 1;
+                dst[d] = '\\';
+                dst[d + 1] = ek;
+                d += 2;
+            } else {
+                if (slack < 5) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 5;
+                writeControlHex(dst + d, c);
+                d += 6;
+            }
+            prev_end += 1;
+            rem_hits &= rem_hits - 1;
+            if (rem_hits == 0) break;
+            const next_k: usize = @ctz(rem_hits);
+            const gap = next_k - prev_end;
+            if (gap > 0) {
+                if (i + prev_end + vec_len <= s.len) {
+                    dst[d..][0..vec_len].* = s[i + prev_end ..][0..vec_len].*;
+                } else {
+                    copySmall32(dst + d, s[i + prev_end ..][0..gap]);
+                }
+                d += gap;
+            }
+            prev_end = next_k;
+        }
+        const tail_gap = vec_len - prev_end;
+        if (tail_gap > 0) {
+            if (i + prev_end + vec_len <= s.len) {
+                dst[d..][0..vec_len].* = s[i + prev_end ..][0..vec_len].*;
+            } else {
+                copySmall32(dst + d, s[i + prev_end ..][0..tail_gap]);
+            }
+            d += tail_gap;
+        }
+        i += vec_len;
+    }
+
+    // Fused main loop: ONE pass copies, escapes, and validates UTF-8.
+    while (i + vec_len <= s.len) {
+        const chunk: V = s[i..][0..vec_len].*;
+        dst[d..][0..vec_len].* = chunk;
+
+        const cur_ascii = highBitMask(vec_len, chunk) == 0;
+        if (!cur_ascii or !prev_ascii) {
+            @branchHint(.likely);
+            err_acc |= klStepPrevs(
+                s[i - 1 ..][0..vec_len].*,
+                s[i - 2 ..][0..vec_len].*,
+                s[i - 3 ..][0..vec_len].*,
+                chunk,
+            );
+        }
+        prev_ascii = cur_ascii;
+
+        const esc_hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+        if (esc_hits == 0) {
+            @branchHint(.likely);
+            d += vec_len;
+            i += vec_len;
+            continue;
+        }
+
+        var rem_hits = esc_hits;
+        const k0: usize = @ctz(rem_hits);
+        d += k0;
+        var prev_end: usize = k0;
+        while (true) {
+            const c = s[i + prev_end];
+            const ek = escape_kind[c];
+            if (ek != 2) {
+                if (slack < 1) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 1;
+                dst[d] = '\\';
+                dst[d + 1] = ek;
+                d += 2;
+            } else {
+                if (slack < 5) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 5;
+                writeControlHex(dst + d, c);
+                d += 6;
+            }
+            prev_end += 1;
+            rem_hits &= rem_hits - 1;
+            if (rem_hits == 0) break;
+            const next_k: usize = @ctz(rem_hits);
+            const gap = next_k - prev_end;
+            if (gap > 0) {
+                if (i + prev_end + vec_len <= s.len) {
+                    dst[d..][0..vec_len].* = s[i + prev_end ..][0..vec_len].*;
+                } else {
+                    copySmall32(dst + d, s[i + prev_end ..][0..gap]);
+                }
+                d += gap;
+            }
+            prev_end = next_k;
+        }
+        const tail_gap = vec_len - prev_end;
+        if (tail_gap > 0) {
+            if (i + prev_end + vec_len <= s.len) {
+                dst[d..][0..vec_len].* = s[i + prev_end ..][0..vec_len].*;
+            } else {
+                copySmall32(dst + d, s[i + prev_end ..][0..tail_gap]);
+            }
+            d += tail_gap;
+        }
+        i += vec_len;
+    }
+
+    // Tail handling (i >= vec_len is guaranteed).
+    if (i < s.len) {
+        if (s.len >= vec_len + 3) {
+            const tail_start = s.len - vec_len;
+            const tail_chunk: V = s[tail_start..][0..vec_len].*;
+            if (!prev_ascii or highBitMask(vec_len, tail_chunk) != 0) {
+                err_acc |= klStepPrevs(
+                    s[tail_start - 1 ..][0..vec_len].*,
+                    s[tail_start - 2 ..][0..vec_len].*,
+                    s[tail_start - 3 ..][0..vec_len].*,
+                    tail_chunk,
+                );
+            }
+            if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) {
+                return error.InvalidText;
+            }
+
+            const Mask = @Int(.unsigned, vec_len);
+            const Shift = std.math.Log2Int(Mask);
+            const skip: Shift = @intCast(i - tail_start);
+            const tail_esc = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+            if ((tail_esc >> skip) == 0) {
+                @branchHint(.likely);
+                if (d == i + 1) {
+                    dst[1 + tail_start ..][0..vec_len].* = tail_chunk;
+                    d = 1 + s.len;
+                } else {
+                    const rem = s.len - i;
+                    copySmall32(dst + d, s[i..]);
+                    d += rem;
+                }
+                i = s.len;
+            }
+        } else {
+            var tail_buf: [vec_len + 3]u8 = @splat(0);
+            tail_buf[0..3].* = s[i - 3 ..][0..3].*;
+            const rem = s.len - i;
+            @memcpy(tail_buf[3..][0..rem], s[i..]);
+            const tail_cur: V = tail_buf[3..][0..vec_len].*;
+            if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+                err_acc |= klStepPrevs(
+                    tail_buf[2..][0..vec_len].*,
+                    tail_buf[1..][0..vec_len].*,
+                    tail_buf[0..][0..vec_len].*,
+                    tail_cur,
+                );
+            }
+        }
+
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            const ek = escape_kind[c];
+            if (ek <= 1) {
+                @branchHint(.likely);
+                dst[d] = c;
+                d += 1;
+            } else if (ek != 2) {
+                if (slack < 1) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 1;
+                dst[d] = '\\';
+                dst[d + 1] = ek;
+                d += 2;
+            } else {
+                if (slack < 5) {
+                    @branchHint(.unlikely);
+                    return writeStringSlow(true, w, s);
+                }
+                slack -= 5;
+                writeControlHex(dst + d, c);
+                d += 6;
+            }
+        }
+    } else if (!prev_ascii) {
+        if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) {
+            return error.InvalidText;
+        }
+    }
+
+    if (vectorMask(vec_len, err_acc != zero) != 0) {
+        return error.InvalidText;
+    }
+
+    dst[d] = '"';
+    w.end += d + 1;
 }
 
 noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
@@ -750,24 +1092,45 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
     var i: usize = 0;
 
     const V = @Vector(vec_len, u8);
+    const IV = @Vector(vec_len, i8);
     const quote: V = @splat('"');
     const backslash: V = @splat('\\');
     const space: V = @splat(0x20);
-    var high_or: V = @splat(0);
+    const space_s: IV = @splat(0x20);
 
+    // Pure-ASCII fast loop: when `validate_utf8` is true, signed `chunk_s < 0x20`
+    // simultaneously catches C0 controls (0x00..0x1f) AND all non-ASCII bytes
+    // (0x80..0xff) in a single `vpcmpgtb` / `pcmpgtb` instruction!
     while (i + vec_len <= s.len) {
         const chunk: V = s[i..][0..vec_len].*;
         dst[d..][0..vec_len].* = chunk;
-        if (comptime validate_utf8) high_or |= chunk;
-        const hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+
+        const hits = if (comptime validate_utf8) blk: {
+            const chunk_s: IV = @bitCast(chunk);
+            break :blk vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk_s < space_s));
+        } else vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+
         if (hits == 0) {
             @branchHint(.likely);
             i += vec_len;
             d += vec_len;
             continue;
         }
-        // Prefix `s[i..i+k]` is already stored into `dst[d..d+k]` by the speculative vector store!
-        const k: usize = @ctz(hits);
+
+        const esc_hits = if (comptime validate_utf8)
+            vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space))
+        else
+            hits;
+
+        if (comptime validate_utf8) {
+            if (hits != esc_hits) {
+                return writeStringLongUtf8(w, s, dst, d, i, slack, chunk, esc_hits);
+            }
+        }
+
+        // Prefix `s[i..i+k]` is already stored at `dst[d..d+k]` by the speculative store;
+        // emit the escape and let the next SIMD iteration copy the subsequent run in 1 op!
+        const k: usize = @ctz(esc_hits);
         d += k;
         i += k;
         const c = s[i];
@@ -775,7 +1138,10 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
         if (ek != 2) {
             if (slack < 1) {
                 @branchHint(.unlikely);
-                return writeStringSlow(validate_utf8, w, s);
+                // s[0..i] is guaranteed pure ASCII (valid UTF-8): commit progress & continue streaming!
+                w.end += d;
+                try writeEscapeOrValidate(validate_utf8, w, s[i + 1 ..], c, ek);
+                return writeStringSlowResume(validate_utf8, w, s, i + 1);
             }
             slack -= 1;
             dst[d] = '\\';
@@ -785,7 +1151,9 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
         } else {
             if (slack < 5) {
                 @branchHint(.unlikely);
-                return writeStringSlow(validate_utf8, w, s);
+                w.end += d;
+                try writeEscapeOrValidate(validate_utf8, w, s[i + 1 ..], c, ek);
+                return writeStringSlowResume(validate_utf8, w, s, i + 1);
             }
             slack -= 5;
             writeControlHex(dst + d, c);
@@ -794,23 +1162,100 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
         }
     }
 
-    var tail_acc: u8 = 0;
-    // Overlapping final SIMD chunk when no escapes have occurred yet (`d == i + 1`)
-    // and `s.len >= vec_len`: finishes plain prose with zero scalar tail iterations!
-    if (i < s.len and d == i + 1 and s.len >= vec_len) {
+    // All bytes in `s[0..i]` are guaranteed pure ASCII when `validate_utf8` is true!
+    // Overlapping final SIMD chunk for ANY string with `s.len >= vec_len`:
+    // handles BOTH plain ASCII tails AND non-ASCII escape-free tails (even after earlier
+    // escapes!) in one SIMD check with zero `tail_buf` copy or scalar loop!
+    if (i < s.len and s.len >= vec_len) {
         const tail_start = s.len - vec_len;
         const tail_chunk: V = s[tail_start..][0..vec_len].*;
-        const hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
-        if (hits == 0) {
+        const Mask = @Int(.unsigned, vec_len);
+        const Shift = std.math.Log2Int(Mask);
+        const skip: Shift = @intCast(i - tail_start);
+        const hits = if (comptime validate_utf8) blk: {
+            const tail_s: IV = @bitCast(tail_chunk);
+            break :blk vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_s < space_s));
+        } else vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+        if ((hits >> skip) == 0) {
             @branchHint(.likely);
-            if (comptime validate_utf8) high_or |= tail_chunk;
-            dst[1 + tail_start ..][0..vec_len].* = tail_chunk;
-            d = 1 + s.len;
-            i = s.len;
+            if (d == i + 1) {
+                dst[1 + tail_start ..][0..vec_len].* = tail_chunk;
+                d = 1 + s.len;
+            } else {
+                const rem = s.len - i;
+                copySmall32(dst + d, s[i..]);
+                d += rem;
+            }
+            dst[d] = '"';
+            w.end += d + 1;
+            return;
+        }
+        if (comptime validate_utf8) {
+            const esc_hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+            if ((esc_hits >> skip) == 0 and tail_start >= 3) {
+                // Non-ASCII in tail, zero escapes in `s[i..s.len]`: validate inline in 1 KL step!
+                // Note `s[0..i]` is pure ASCII, so `s[tail_start - 3 .. i]` is all ASCII too.
+                const err = klStepPrevs(
+                    s[tail_start - 1 ..][0..vec_len].*,
+                    s[tail_start - 2 ..][0..vec_len].*,
+                    s[tail_start - 3 ..][0..vec_len].*,
+                    tail_chunk,
+                );
+                if (vectorMask(vec_len, err != @as(V, @splat(0))) != 0 or
+                    s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0)
+                {
+                    return error.InvalidText;
+                }
+                if (d == i + 1) {
+                    dst[1 + tail_start ..][0..vec_len].* = tail_chunk;
+                    d = 1 + s.len;
+                } else {
+                    const rem = s.len - i;
+                    copySmall32(dst + d, s[i..]);
+                    d += rem;
+                }
+                dst[d] = '"';
+                w.end += d + 1;
+                return;
+            }
         }
     }
 
-    // 16-byte SIMD step for 16..31 byte tails on AVX2 targets.
+    // Overlapping 16-byte SIMD fast path for 17..31 byte plain ASCII strings on AVX2 targets.
+    if (comptime vec_len == 32) {
+        if (i == 0 and s.len >= 16 and s.len < 32) {
+            const V16 = @Vector(16, u8);
+            const I16 = @Vector(16, i8);
+            const q16: V16 = @splat('"');
+            const b16: V16 = @splat('\\');
+            const sp16: V16 = @splat(0x20);
+            const sp16_s: I16 = @splat(0x20);
+            const c0: V16 = s[0..16].*;
+            const t_start = s.len - 16;
+            const c1: V16 = s[t_start..][0..16].*;
+            const h0 = if (comptime validate_utf8)
+                vectorMask(16, (c0 == q16) | (c0 == b16) | (@as(I16, @bitCast(c0)) < sp16_s))
+            else
+                vectorMask(16, (c0 == q16) | (c0 == b16) | (c0 < sp16));
+            const h1 = if (comptime validate_utf8)
+                vectorMask(16, (c1 == q16) | (c1 == b16) | (@as(I16, @bitCast(c1)) < sp16_s))
+            else
+                vectorMask(16, (c1 == q16) | (c1 == b16) | (c1 < sp16));
+            if ((h0 | h1) == 0) {
+                @branchHint(.likely);
+                dst[1..][0..16].* = c0;
+                dst[1 + t_start ..][0..16].* = c1;
+                dst[1 + s.len] = '"';
+                w.end += 2 + s.len;
+                return;
+            }
+        }
+    }
+
+    const tail_valid_start = i;
+    var tail_acc: u8 = 0;
+
+    // 16-byte SIMD step for remaining 16..31 byte tails on AVX2 targets.
     if (comptime vec_len == 32) {
         if (i + 16 <= s.len) {
             const V16 = @Vector(16, u8);
@@ -858,9 +1303,11 @@ noinline fn writeStringLong(comptime validate_utf8: bool, noalias w: *std.Io.Wri
     }
 
     if (comptime validate_utf8) {
-        if (highBitMask(vec_len, high_or) != 0 or (tail_acc & 0x80) != 0) {
+        if ((tail_acc & 0x80) != 0) {
             @branchHint(.unlikely);
-            if (!validateUtf8(s)) return error.InvalidText;
+            const seg = s[tail_valid_start..];
+            const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+            if (!ok) return error.InvalidText;
         }
     }
 
@@ -930,85 +1377,327 @@ inline fn writeEscapeOrValidate(
     }
 }
 
-/// Streaming SIMD fallback when `w.buffer` does not have enough free space to hold
-/// the entire encoded string in one speculative pass.
-/// Keeps `vec_len`-byte SIMD escape scanning and piggybacks `high_or |= chunk` so
-/// pure-ASCII runs never pay upfront UTF-8 validation. Any non-ASCII segment is
-/// strictly validated BEFORE being emitted, and any `WriteFailed` error checks the
-/// remaining tail so `error.InvalidText` always takes precedence.
-/// Intentionally NOT marked `.cold` so small streaming buffers (64B/256B) compile
-/// at full optimization speed.
-noinline fn writeStringSlow(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
-    try writeByteOrValidate(validate_utf8, w, s, '"');
+/// Fused gap + 2-byte escape write under ONE buffer bounds check, using
+/// branchless-tier `copySmall32` to avoid `memcpyFast` and byte-by-byte loops.
+inline fn writeGapAndEscape(
+    comptime validate_utf8: bool,
+    noalias w: *std.Io.Writer,
+    remaining_s: []const u8,
+    gap: []const u8,
+    c: u8,
+    ek: u8,
+) (if (validate_utf8) EncodeError else WriterError)!void {
+    if (ek != 2) {
+        if (w.buffer.len - w.end >= gap.len + 2) {
+            @branchHint(.likely);
+            const dst = w.buffer.ptr + w.end;
+            if (gap.len <= 32) {
+                copySmall32(dst, gap);
+            } else {
+                @memcpy(dst[0..gap.len], gap);
+            }
+            dst[gap.len] = '\\';
+            dst[gap.len + 1] = ek;
+            w.end += gap.len + 2;
+            return;
+        }
+    }
+    if (gap.len > 0) {
+        try writeAllOrValidate(validate_utf8, w, remaining_s, gap);
+    }
+    try writeEscapeOrValidate(validate_utf8, w, remaining_s, c, ek);
+}
 
+/// Finish streaming string encoding from `(start_cursor, start_i)` once UTF-8
+/// validity of `s[start_cursor..]` has already been proven.
+noinline fn finishWriteStringSlowUnchecked(
+    noalias w: *std.Io.Writer,
+    s: []const u8,
+    start_cursor: usize,
+    start_i: usize,
+) WriterError!void {
     const V = @Vector(vec_len, u8);
-    const Mask = @Int(.unsigned, vec_len);
-    const Shift = std.math.Log2Int(Mask);
     const quote: V = @splat('"');
     const backslash: V = @splat('\\');
     const space: V = @splat(0x20);
 
-    var cursor: usize = 0;
-    var i: usize = 0;
-    var high_or: V = @splat(0);
+    var cursor = start_cursor;
+    var i = start_i;
 
     while (i + vec_len <= s.len) : (i += vec_len) {
         const chunk: V = s[i..][0..vec_len].*;
         var rem_hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
         if (rem_hits == 0) {
             @branchHint(.likely);
-            if (comptime validate_utf8) high_or |= chunk;
             continue;
         }
-
-        const chunk_hi: Mask = if (comptime validate_utf8) highBitMask(vec_len, chunk) else 0;
-        var prev_end: usize = 0;
         while (rem_hits != 0) {
             const k: usize = @ctz(rem_hits);
             const at = i + k;
-            if (comptime validate_utf8) {
-                const lo_mask: Mask = (@as(Mask, 1) << @as(Shift, @intCast(k))) - 1;
-                const prev_mask: Mask = (@as(Mask, 1) << @as(Shift, @intCast(prev_end))) - 1;
-                const seg_hi = chunk_hi & (lo_mask & ~prev_mask);
-                if (highBitMask(vec_len, high_or) != 0 or seg_hi != 0) {
-                    @branchHint(.unlikely);
-                    const seg = s[cursor..at];
-                    const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
-                    if (!ok) return error.InvalidText;
-                }
-                high_or = @splat(0);
-            }
             const c = s[at];
-            const ek = escape_kind[c];
-            const rem_after = s[at + 1 ..];
-            if (at > cursor) {
-                try writeAllOrValidate(validate_utf8, w, rem_after, s[cursor..at]);
-            }
-            try writeEscapeOrValidate(validate_utf8, w, rem_after, c, ek);
+            try writeGapAndEscape(false, w, "", s[cursor..at], c, escape_kind[c]);
             cursor = at + 1;
-            prev_end = k + 1;
             rem_hits &= rem_hits - 1;
-        }
-        if (comptime validate_utf8) {
-            if (prev_end < vec_len and (chunk_hi >> @as(Shift, @intCast(prev_end))) != 0) {
-                high_or = @splat(0x80);
-            }
         }
     }
 
-    // Overlapping final SIMD check when no escapes have occurred yet (`cursor == 0`)
-    // and `s.len >= vec_len`: finishes plain streaming prose with zero scalar tail!
-    var tail_acc: u8 = 0;
-    if (i < s.len and cursor == 0 and s.len >= vec_len) {
-        const tail_start = s.len - vec_len;
-        const tail_chunk: V = s[tail_start..][0..vec_len].*;
-        const hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
-        if (hits == 0) {
-            @branchHint(.likely);
-            if (comptime validate_utf8) high_or |= tail_chunk;
-            i = s.len;
+    if (comptime vec_len == 32) {
+        if (i + 16 <= s.len) {
+            const V16 = @Vector(16, u8);
+            const chunk16: V16 = s[i..][0..16].*;
+            const hits16 = vectorMask(16, (chunk16 == @as(V16, @splat('"'))) |
+                (chunk16 == @as(V16, @splat('\\'))) |
+                (chunk16 < @as(V16, @splat(0x20))));
+            if (hits16 == 0) i += 16;
         }
     }
+
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        const ek = escape_kind[c];
+        if (ek <= 1) continue;
+        try writeGapAndEscape(false, w, "", s[cursor..i], c, ek);
+        cursor = i + 1;
+    }
+
+    if (cursor < s.len) {
+        try writeAll(w, s[cursor..]);
+    }
+    try writeByte(w, '"');
+}
+
+/// Fused single-pass streaming SIMD UTF-8 + escape scan once the first non-ASCII
+/// escape-free chunk is encountered in `writeStringSlow`.
+/// Marked `inline` so `stream_256_raw_utf8_prose` pays zero secondary call/prologue overhead.
+inline fn finishWriteStringSlowUtf8(
+    noalias w: *std.Io.Writer,
+    s: []const u8,
+    cursor: usize,
+    start_i: usize,
+    first_chunk: @Vector(vec_len, u8),
+) EncodeError!void {
+    const V = @Vector(vec_len, u8);
+    const quote: V = @splat('"');
+    const backslash: V = @splat('\\');
+    const space: V = @splat(0x20);
+    const zero: V = @splat(0);
+
+    var err_acc: V = if (start_i < 3)
+        klStepFirst(first_chunk)
+    else
+        klStepPrevs(
+            s[start_i - 1 ..][0..vec_len].*,
+            s[start_i - 2 ..][0..vec_len].*,
+            s[start_i - 3 ..][0..vec_len].*,
+            first_chunk,
+        );
+    var prev_ascii = false;
+    var i: usize = start_i + vec_len;
+
+    while (i + vec_len <= s.len) : (i += vec_len) {
+        const chunk: V = s[i..][0..vec_len].*;
+        const esc_hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+        if (esc_hits != 0) {
+            @branchHint(.unlikely);
+            if (vectorMask(vec_len, err_acc != zero) != 0 or !validateUtf8(s[cursor..])) {
+                return error.InvalidText;
+            }
+            return finishWriteStringSlowUnchecked(w, s, cursor, i);
+        }
+        const cur_ascii = highBitMask(vec_len, chunk) == 0;
+        if (!cur_ascii or !prev_ascii) {
+            @branchHint(.likely);
+            err_acc |= klStepPrevs(
+                s[i - 1 ..][0..vec_len].*,
+                s[i - 2 ..][0..vec_len].*,
+                s[i - 3 ..][0..vec_len].*,
+                chunk,
+            );
+        }
+        prev_ascii = cur_ascii;
+    }
+
+    if (i < s.len) {
+        if (s.len >= vec_len + 3) {
+            const tail_start = s.len - vec_len;
+            const tail_chunk: V = s[tail_start..][0..vec_len].*;
+            const tail_esc = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+            if (tail_esc != 0) {
+                @branchHint(.unlikely);
+                if (vectorMask(vec_len, err_acc != zero) != 0 or !validateUtf8(s[cursor..])) {
+                    return error.InvalidText;
+                }
+                return finishWriteStringSlowUnchecked(w, s, cursor, i);
+            }
+            if (!prev_ascii or highBitMask(vec_len, tail_chunk) != 0) {
+                err_acc |= klStepPrevs(
+                    s[tail_start - 1 ..][0..vec_len].*,
+                    s[tail_start - 2 ..][0..vec_len].*,
+                    s[tail_start - 3 ..][0..vec_len].*,
+                    tail_chunk,
+                );
+            }
+            if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) {
+                return error.InvalidText;
+            }
+        } else {
+            for (s[i..]) |c| {
+                if (escape_kind[c] >= 2) {
+                    if (vectorMask(vec_len, err_acc != zero) != 0 or !validateUtf8(s[cursor..])) {
+                        return error.InvalidText;
+                    }
+                    return finishWriteStringSlowUnchecked(w, s, cursor, i);
+                }
+            }
+            var tail_buf: [vec_len + 3]u8 = @splat(0);
+            tail_buf[0..3].* = s[i - 3 ..][0..3].*;
+            const rem = s.len - i;
+            @memcpy(tail_buf[3..][0..rem], s[i..]);
+            const tail_cur: V = tail_buf[3..][0..vec_len].*;
+            if (!prev_ascii or highBitMask(vec_len, tail_cur) != 0) {
+                err_acc |= klStepPrevs(
+                    tail_buf[2..][0..vec_len].*,
+                    tail_buf[1..][0..vec_len].*,
+                    tail_buf[0..][0..vec_len].*,
+                    tail_cur,
+                );
+            }
+        }
+    } else if (!prev_ascii) {
+        if (s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0) {
+            return error.InvalidText;
+        }
+    }
+
+    if (vectorMask(vec_len, err_acc != zero) != 0) {
+        return error.InvalidText;
+    }
+    if (cursor < s.len) {
+        if (cursor == 0) {
+            // Entered writeStringSlow because `avail < s.len + 2`, so draining is expected.
+            try w.writeAll(s);
+        } else {
+            try writeAll(w, s[cursor..]);
+        }
+    }
+    try writeByte(w, '"');
+}
+
+/// Streaming SIMD fallback when `w.buffer` does not have enough free space to hold
+/// the entire encoded string in one speculative pass.
+/// Uses signed `chunk_s < 0x20` for single-op ASCII escape+UTF-8 screening,
+/// transitions to fused single-pass Keiser-Lemire validation on non-ASCII chunks,
+/// never emits invalid UTF-8 bytes before failing, and ensures `error.InvalidText`
+/// always takes precedence over `error.WriteFailed` on tiny fixed buffers.
+/// Intentionally NOT marked `.cold` so small streaming buffers (64B/256B) compile
+/// at full optimization speed.
+noinline fn writeStringSlow(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8) (if (validate_utf8) EncodeError else WriterError)!void {
+    try writeByteOrValidate(validate_utf8, w, s, '"');
+    return writeStringSlowBody(validate_utf8, w, s, 0);
+}
+
+noinline fn writeStringSlowResume(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8, start_pos: usize) (if (validate_utf8) EncodeError else WriterError)!void {
+    @branchHint(.cold);
+    return writeStringSlowBody(validate_utf8, w, s, start_pos);
+}
+
+inline fn writeStringSlowBody(comptime validate_utf8: bool, noalias w: *std.Io.Writer, s: []const u8, start_pos: usize) (if (validate_utf8) EncodeError else WriterError)!void {
+    if (comptime !validate_utf8) {
+        return finishWriteStringSlowUnchecked(w, s, start_pos, start_pos);
+    }
+
+    const V = @Vector(vec_len, u8);
+    const IV = @Vector(vec_len, i8);
+    const quote: V = @splat('"');
+    const backslash: V = @splat('\\');
+    const space: V = @splat(0x20);
+    const space_s: IV = @splat(0x20);
+
+    var cursor: usize = start_pos;
+    var i: usize = start_pos;
+
+    while (i + vec_len <= s.len) : (i += vec_len) {
+        const chunk: V = s[i..][0..vec_len].*;
+        const chunk_s: IV = @bitCast(chunk);
+        const hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk_s < space_s));
+        if (hits == 0) {
+            @branchHint(.likely);
+            continue;
+        }
+
+        const esc_hits = vectorMask(vec_len, (chunk == quote) | (chunk == backslash) | (chunk < space));
+        if (hits != esc_hits) {
+            // First non-ASCII byte encountered; s[0..i] is pure ASCII!
+            if (esc_hits == 0) {
+                return finishWriteStringSlowUtf8(w, s, cursor, i, chunk);
+            }
+            // Both non-ASCII and escape(s) in this chunk: validate remaining tail ONCE
+            // before emitting anything further, emit this chunk's escapes immediately,
+            // then finish unchecked from `i + vec_len`!
+            if (!validateUtf8(s[cursor..])) return error.InvalidText;
+            var rem_hits = esc_hits;
+            while (rem_hits != 0) {
+                const k: usize = @ctz(rem_hits);
+                const at = i + k;
+                const c = s[at];
+                try writeGapAndEscape(false, w, "", s[cursor..at], c, escape_kind[c]);
+                cursor = at + 1;
+                rem_hits &= rem_hits - 1;
+            }
+            return finishWriteStringSlowUnchecked(w, s, cursor, i + vec_len);
+        }
+
+        // Pure-ASCII escape(s) in this chunk: zero UTF-8 work needed!
+        var rem_hits = esc_hits;
+        while (rem_hits != 0) {
+            const k: usize = @ctz(rem_hits);
+            const at = i + k;
+            const c = s[at];
+            const ek = escape_kind[c];
+            try writeGapAndEscape(true, w, s[at + 1 ..], s[cursor..at], c, ek);
+            cursor = at + 1;
+            rem_hits &= rem_hits - 1;
+        }
+    }
+
+    // All bytes in `s[0..i]` are guaranteed pure ASCII!
+    // Overlapping final SIMD check when `s.len >= vec_len`: finishes plain ASCII
+    // OR non-ASCII escape-free tails without calling `validateUtf8` or scalar loop!
+    if (i < s.len and s.len >= vec_len) {
+        const tail_start = s.len - vec_len;
+        const tail_chunk: V = s[tail_start..][0..vec_len].*;
+        const Mask = @Int(.unsigned, vec_len);
+        const Shift = std.math.Log2Int(Mask);
+        const skip: Shift = @intCast(i - tail_start);
+        const tail_s: IV = @bitCast(tail_chunk);
+        const hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_s < space_s));
+        if ((hits >> skip) == 0) {
+            @branchHint(.likely);
+            if (cursor < s.len) try writeAll(w, s[cursor..]);
+            try writeByte(w, '"');
+            return;
+        }
+        const esc_hits = vectorMask(vec_len, (tail_chunk == quote) | (tail_chunk == backslash) | (tail_chunk < space));
+        if ((esc_hits >> skip) == 0 and tail_start >= 3) {
+            const err = klStepPrevs(
+                s[tail_start - 1 ..][0..vec_len].*,
+                s[tail_start - 2 ..][0..vec_len].*,
+                s[tail_start - 3 ..][0..vec_len].*,
+                tail_chunk,
+            );
+            if (vectorMask(vec_len, err != @as(V, @splat(0))) != 0 or
+                s[s.len - 1] >= 0xc0 or s[s.len - 2] >= 0xe0 or s[s.len - 3] >= 0xf0)
+            {
+                return error.InvalidText;
+            }
+            if (cursor < s.len) try writeAll(w, s[cursor..]);
+            try writeByte(w, '"');
+            return;
+        }
+    }
+
+    const tail_valid_start = i;
+    var tail_acc: u8 = 0;
 
     // 16-byte SIMD step for 16..31 byte tails on AVX2 targets.
     if (comptime vec_len == 32) {
@@ -1019,9 +1708,7 @@ noinline fn writeStringSlow(comptime validate_utf8: bool, noalias w: *std.Io.Wri
                 (chunk16 == @as(V16, @splat('\\'))) |
                 (chunk16 < @as(V16, @splat(0x20))));
             if (hits16 == 0) {
-                if (comptime validate_utf8) {
-                    if (highBitMask(16, chunk16) != 0) tail_acc |= 0x80;
-                }
+                if (highBitMask(16, chunk16) != 0) tail_acc |= 0x80;
                 i += 16;
             }
         }
@@ -1031,35 +1718,26 @@ noinline fn writeStringSlow(comptime validate_utf8: bool, noalias w: *std.Io.Wri
         const c = s[i];
         const ek = escape_kind[c];
         if (ek <= 1) {
-            if (comptime validate_utf8) tail_acc |= c;
+            tail_acc |= c;
             continue;
         }
-        if (comptime validate_utf8) {
-            if (highBitMask(vec_len, high_or) != 0 or (tail_acc & 0x80) != 0) {
-                @branchHint(.unlikely);
-                const seg = s[cursor..i];
-                const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
-                if (!ok) return error.InvalidText;
-            }
-            high_or = @splat(0);
-            tail_acc = 0;
+        if ((tail_acc & 0x80) != 0) {
+            @branchHint(.unlikely);
+            const seg = s[tail_valid_start..];
+            const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+            if (!ok) return error.InvalidText;
+            return finishWriteStringSlowUnchecked(w, s, cursor, i);
         }
-        const rem_after = s[i + 1 ..];
-        if (i > cursor) {
-            try writeAllOrValidate(validate_utf8, w, rem_after, s[cursor..i]);
-        }
-        try writeEscapeOrValidate(validate_utf8, w, rem_after, c, ek);
+        try writeGapAndEscape(true, w, s[i + 1 ..], s[cursor..i], c, ek);
         cursor = i + 1;
     }
 
-    // Strictly validate the final (or entire) unescaped segment BEFORE emitting it.
-    if (comptime validate_utf8) {
-        if (highBitMask(vec_len, high_or) != 0 or (tail_acc & 0x80) != 0) {
-            @branchHint(.unlikely);
-            const seg = s[cursor..];
-            const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
-            if (!ok) return error.InvalidText;
-        }
+    // Strictly validate the final non-ASCII tail BEFORE emitting it.
+    if ((tail_acc & 0x80) != 0) {
+        @branchHint(.unlikely);
+        const seg = s[tail_valid_start..];
+        const ok = if (seg.len <= 16) validateUtf8Short(seg) else validateUtf8(seg);
+        if (!ok) return error.InvalidText;
     }
 
     if (cursor < s.len) {
@@ -1217,11 +1895,28 @@ fn maxFixedContainerDepth(comptime T: type) usize {
     }
 }
 
+fn fixedCanFail(comptime T: type) bool {
+    comptime {
+        return switch (@typeInfo(T)) {
+            .float => true,
+            .optional => |o| fixedCanFail(o.child),
+            .array => |a| a.len > 0 and fixedCanFail(a.child),
+            .@"struct" => |s| blk: {
+                for (s.field_types) |F| if (fixedCanFail(F)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+}
+
 /// Encode a fixed-bound value directly into `dst` with zero per-field buffer
 /// bounds checks or `w.end` memory reloads.
+/// Returns plain `usize` (no error union) for float-free types so LLVM never
+/// emits dead `error.NonFinite` checks on `bool`/`int`/`enum` fields.
 /// Caller guarantees `dst` has at least `maxFixedBytes(T).?` bytes and
 /// `depth + maxFixedContainerDepth(T) <= diag.max_depth`.
-inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{NonFinite}!usize {
+inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) (if (fixedCanFail(T)) error{NonFinite}!usize else usize) {
     switch (@typeInfo(T)) {
         .bool => {
             if (value) {
@@ -1238,6 +1933,16 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
             return zmij.formatFinite(T, dst, value);
         },
         .@"enum" => {
+            const info = @typeInfo(T).@"enum";
+            if (comptime info.field_names.len <= 16) {
+                switch (value) {
+                    inline else => |tag| {
+                        const lit = comptime "\"" ++ escapedLiteral(@tagName(tag)) ++ "\"";
+                        dst[0..lit.len].* = lit.*;
+                        return lit.len;
+                    },
+                }
+            }
             const lit = enumJsonLiteral(T, value);
             @memcpy(dst[0..lit.len], lit);
             return lit.len;
@@ -1258,7 +1963,10 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
                     dst[pos] = ',';
                     pos += 1;
                 }
-                pos += try encodeFixedUnchecked(a.child, dst + pos, item);
+                pos += if (comptime fixedCanFail(a.child))
+                    try encodeFixedUnchecked(a.child, dst + pos, item)
+                else
+                    encodeFixedUnchecked(a.child, dst + pos, item);
             }
             dst[pos] = ']';
             return pos + 1;
@@ -1284,13 +1992,20 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
                         const prefix = comptime (if (i == 0) "{\"" else ",\"") ++ escapedLiteral(fname) ++ "\":";
                         dst[pos..][0..prefix.len].* = prefix.*;
                         pos += prefix.len;
-                        pos += try encodeFixedUnchecked(F, dst + pos, fval);
+                        pos += if (comptime fixedCanFail(F))
+                            try encodeFixedUnchecked(F, dst + pos, fval)
+                        else
+                            encodeFixedUnchecked(F, dst + pos, fval);
                     } else {
                         if (fval) |v| {
+                            const Child = @typeInfo(F).optional.child;
                             const prefix = comptime ",\"" ++ escapedLiteral(fname) ++ "\":";
                             dst[pos..][0..prefix.len].* = prefix.*;
                             pos += prefix.len;
-                            pos += try encodeFixedUnchecked(@typeInfo(F).optional.child, dst + pos, v);
+                            pos += if (comptime fixedCanFail(Child))
+                                try encodeFixedUnchecked(Child, dst + pos, v)
+                            else
+                                encodeFixedUnchecked(Child, dst + pos, v);
                         }
                     }
                 }
@@ -1302,6 +2017,7 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
                     const fval = @field(value, fname);
                     if (comptime i < first_req_idx) {
                         if (fval) |v| {
+                            const Child = @typeInfo(F).optional.child;
                             if (!first) {
                                 dst[pos] = ',';
                                 pos += 1;
@@ -1310,7 +2026,10 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
                             const prefix = comptime "\"" ++ escapedLiteral(fname) ++ "\":";
                             dst[pos..][0..prefix.len].* = prefix.*;
                             pos += prefix.len;
-                            pos += try encodeFixedUnchecked(@typeInfo(F).optional.child, dst + pos, v);
+                            pos += if (comptime fixedCanFail(Child))
+                                try encodeFixedUnchecked(Child, dst + pos, v)
+                            else
+                                encodeFixedUnchecked(Child, dst + pos, v);
                         }
                     } else if (comptime i == first_req_idx) {
                         if (!first) {
@@ -1320,18 +2039,28 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
                         const prefix = comptime "\"" ++ escapedLiteral(fname) ++ "\":";
                         dst[pos..][0..prefix.len].* = prefix.*;
                         pos += prefix.len;
-                        pos += try encodeFixedUnchecked(F, dst + pos, fval);
+                        pos += if (comptime fixedCanFail(F))
+                            try encodeFixedUnchecked(F, dst + pos, fval)
+                        else
+                            encodeFixedUnchecked(F, dst + pos, fval);
                     } else if (comptime sm.fields[i].required) {
                         const prefix = comptime ",\"" ++ escapedLiteral(fname) ++ "\":";
                         dst[pos..][0..prefix.len].* = prefix.*;
                         pos += prefix.len;
-                        pos += try encodeFixedUnchecked(F, dst + pos, fval);
+                        pos += if (comptime fixedCanFail(F))
+                            try encodeFixedUnchecked(F, dst + pos, fval)
+                        else
+                            encodeFixedUnchecked(F, dst + pos, fval);
                     } else {
                         if (fval) |v| {
+                            const Child = @typeInfo(F).optional.child;
                             const prefix = comptime ",\"" ++ escapedLiteral(fname) ++ "\":";
                             dst[pos..][0..prefix.len].* = prefix.*;
                             pos += prefix.len;
-                            pos += try encodeFixedUnchecked(@typeInfo(F).optional.child, dst + pos, v);
+                            pos += if (comptime fixedCanFail(Child))
+                                try encodeFixedUnchecked(Child, dst + pos, v)
+                            else
+                                encodeFixedUnchecked(Child, dst + pos, v);
                         }
                     }
                 }
@@ -1344,30 +2073,431 @@ inline fn encodeFixedUnchecked(comptime T: type, dst: [*]u8, value: T) error{Non
 }
 
 // ============================================================================
-// General recursive encoder with comptime pre-escaped headers & hot slice loops
+// General recursive encoder with comptime pre-escaped headers, all-runs fixed
+// batching, register-resident writer cursor, and hot slice loops
 // ============================================================================
 
-fn encodeStructFieldsAfter(comptime S: type, noalias w: *std.Io.Writer, value: S, depth: usize, comptime start_idx: usize) EncodeError!void {
-    comptime @setEvalBranchQuota(1_000_000);
-    const sm = comptime meta.structMeta(S);
-    const s = @typeInfo(S).@"struct";
-    inline for (s.field_names[start_idx..], s.field_types[start_idx..], start_idx..) |fname, F, i| {
-        const fval = @field(value, fname);
-        if (comptime sm.fields[i].required) {
-            try writeAll(w, comptime ",\"" ++ escapedLiteral(fname) ++ "\":");
-            try encodeValue(F, w, fval, depth);
-        } else {
-            if (fval) |v| {
-                try writeAll(w, comptime ",\"" ++ escapedLiteral(fname) ++ "\":");
-                try encodeValue(@typeInfo(F).optional.child, w, v, depth);
+inline fn writeLitReg(
+    noalias w: *std.Io.Writer,
+    buf: *[*]u8,
+    end: *usize,
+    cap: *usize,
+    comptime lit: []const u8,
+) WriterError!void {
+    if (cap.* - end.* >= lit.len) {
+        @branchHint(.likely);
+        buf.*[end.*..][0..lit.len].* = lit.*;
+        end.* += lit.len;
+        return;
+    }
+    w.end = end.*;
+    try writeAllSlow(w, lit);
+    buf.* = w.buffer.ptr;
+    end.* = w.end;
+    cap.* = w.buffer.len;
+}
+
+inline fn writeKeyedStringReg(
+    noalias w: *std.Io.Writer,
+    buf: *[*]u8,
+    end: *usize,
+    cap: *usize,
+    comptime prefix: []const u8,
+    s: []const u8,
+    comptime suffix: []const u8,
+) EncodeError!void {
+    if (s.len <= 16) {
+        const total = prefix.len + s.len + 2 + suffix.len;
+        if (cap.* - end.* >= total) {
+            @branchHint(.likely);
+            const dst = buf.* + end.*;
+            if (comptime prefix.len > 0) {
+                dst[0..prefix.len].* = prefix.*;
             }
+            dst[prefix.len] = '"';
+            const body = dst + prefix.len + 1;
+            var acc: u8 = 0;
+            for (s, 0..) |c, idx| {
+                acc |= escape_kind[c];
+                body[idx] = c;
+            }
+            if (acc == 0) {
+                @branchHint(.likely);
+                body[s.len] = '"';
+                if (comptime suffix.len > 0) {
+                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                }
+                end.* += total;
+                return;
+            }
+            if (acc == 1) {
+                if (!validateUtf8Short(s)) {
+                    w.end = end.*;
+                    return error.InvalidText;
+                }
+                body[s.len] = '"';
+                if (comptime suffix.len > 0) {
+                    body[s.len + 1 ..][0..suffix.len].* = suffix.*;
+                }
+                end.* += total;
+                return;
+            }
+            w.end = end.* + prefix.len;
+            try writeStringShortEscaped(true, w, s);
+            if (comptime suffix.len > 0) {
+                try writeAll(w, suffix);
+            }
+            buf.* = w.buffer.ptr;
+            end.* = w.end;
+            cap.* = w.buffer.len;
+            return;
         }
+        w.end = end.*;
+        if (comptime prefix.len > 0) {
+            try writeAllOrValidate(true, w, s, prefix);
+        }
+        try writeStringShortSlow(true, w, s);
+        if (comptime suffix.len > 0) {
+            try writeAll(w, suffix);
+        }
+        buf.* = w.buffer.ptr;
+        end.* = w.end;
+        cap.* = w.buffer.len;
+        return;
+    }
+
+    w.end = end.*;
+    if (comptime prefix.len > 0) {
+        try writeAllOrValidate(true, w, s, prefix);
+    }
+    try writeStringLong(true, w, s);
+    if (comptime suffix.len > 0) {
+        try writeAll(w, suffix);
+    }
+    buf.* = w.buffer.ptr;
+    end.* = w.end;
+    cap.* = w.buffer.len;
+}
+
+inline fn emitFieldValueReg(
+    comptime F: type,
+    noalias w: *std.Io.Writer,
+    buf: *[*]u8,
+    end: *usize,
+    cap: *usize,
+    comptime prefix: []const u8,
+    fval: F,
+    depth: usize,
+    comptime suffix: []const u8,
+) EncodeError!void {
+    if (comptime meta.isText(F)) {
+        return writeKeyedStringReg(w, buf, end, cap, prefix, fval, suffix);
+    }
+    switch (@typeInfo(F)) {
+        .optional => |o| {
+            if (fval) |v| {
+                if (comptime meta.isText(o.child)) {
+                    return writeKeyedStringReg(w, buf, end, cap, prefix, v, suffix);
+                }
+                if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
+                w.end = end.*;
+                try encodeValue(o.child, w, v, depth);
+                buf.* = w.buffer.ptr;
+                end.* = w.end;
+                cap.* = w.buffer.len;
+                if (comptime suffix.len > 0) try writeLitReg(w, buf, end, cap, suffix);
+            } else {
+                try writeLitReg(w, buf, end, cap, comptime prefix ++ "null" ++ suffix);
+            }
+        },
+        .pointer => |p| {
+            if (fval.len == 0) {
+                if (depth >= diag.max_depth) {
+                    w.end = end.*;
+                    return error.DepthLimit;
+                }
+                return writeLitReg(w, buf, end, cap, comptime prefix ++ "[]" ++ suffix);
+            }
+            if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
+            w.end = end.*;
+            try encodeSliceNonEmpty(p.child, w, fval, depth, suffix);
+            buf.* = w.buffer.ptr;
+            end.* = w.end;
+            cap.* = w.buffer.len;
+        },
+        else => {
+            if (comptime prefix.len > 0) try writeLitReg(w, buf, end, cap, prefix);
+            w.end = end.*;
+            try encodeValue(F, w, fval, depth);
+            buf.* = w.buffer.ptr;
+            end.* = w.end;
+            cap.* = w.buffer.len;
+            if (comptime suffix.len > 0) try writeLitReg(w, buf, end, cap, suffix);
+        },
     }
 }
 
-fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, value: S, depth: usize) EncodeError!void {
+inline fn emitFieldValue(
+    comptime F: type,
+    noalias w: *std.Io.Writer,
+    comptime prefix: []const u8,
+    fval: F,
+    depth: usize,
+    comptime suffix: []const u8,
+) EncodeError!void {
+    if (comptime meta.isText(F)) {
+        return writeKeyedString(true, w, prefix, fval, suffix);
+    }
+    switch (@typeInfo(F)) {
+        .optional => |o| {
+            if (fval) |v| {
+                if (comptime meta.isText(o.child)) {
+                    return writeKeyedString(true, w, prefix, v, suffix);
+                }
+                if (comptime prefix.len > 0) try writeAll(w, prefix);
+                try encodeValue(o.child, w, v, depth);
+                if (comptime suffix.len > 0) try writeAll(w, suffix);
+            } else {
+                try writeAll(w, comptime prefix ++ "null" ++ suffix);
+            }
+        },
+        .pointer => |p| {
+            if (fval.len == 0) {
+                if (depth >= diag.max_depth) return error.DepthLimit;
+                return writeAll(w, comptime prefix ++ "[]" ++ suffix);
+            }
+            if (comptime prefix.len > 0) try writeAll(w, prefix);
+            try encodeSliceNonEmpty(p.child, w, fval, depth, suffix);
+        },
+        else => {
+            if (comptime prefix.len > 0) try writeAll(w, prefix);
+            try encodeValue(F, w, fval, depth);
+            if (comptime suffix.len > 0) try writeAll(w, suffix);
+        },
+    }
+}
+
+noinline fn encodeStructRunSlow(
+    comptime S: type,
+    noalias w: *std.Io.Writer,
+    noalias value: *const S,
+    depth: usize,
+    comptime idx: usize,
+    comptime end_idx: usize,
+    comptime start_idx: usize,
+    comptime first_prefix: []const u8,
+    comptime close_fused: bool,
+    comptime next_key_fused: bool,
+) EncodeError!void {
+    @branchHint(.cold);
+    comptime @setEvalBranchQuota(2_000_000);
+    const s = @typeInfo(S).@"struct";
+    inline for (idx..end_idx) |fi| {
+        const fname = s.field_names[fi];
+        const F = s.field_types[fi];
+        try writeAll(w, comptime (if (fi == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":");
+        try encodeValue(F, w, @field(value.*, fname), depth);
+    }
+    if (comptime close_fused) {
+        try writeByte(w, '}');
+        return;
+    }
+    if (comptime next_key_fused) {
+        try writeAll(w, comptime ",\"" ++ escapedLiteral(s.field_names[end_idx]) ++ "\":");
+    }
+}
+
+/// Emit fields `start_idx..field_names.len` of `S` where all fields from `start_idx`
+/// onward have comptime-known leading separator (either `start_idx == 0` with `first_prefix`,
+/// or a prior required field / union discriminator has already been written).
+/// Partitions fields at comptime into maximal contiguous runs of required fixed-size
+/// fields (up to 256 worst-case bytes each) and keeps `(buf, end, cap)` in local
+/// registers across all runs and inline short strings!
+inline fn encodeStructFields(
+    comptime S: type,
+    noalias w: *std.Io.Writer,
+    noalias value: *const S,
+    depth: usize,
+    comptime start_idx: usize,
+    comptime first_prefix: []const u8,
+    comptime emit_close_brace: bool,
+) EncodeError!void {
+    comptime @setEvalBranchQuota(2_000_000);
+    const sm = comptime meta.structMeta(S);
+    const s = @typeInfo(S).@"struct";
+
+    // Keep compile times and memory bounded for ultra-wide (>64 field) structs like Wide256.
+    if (comptime s.field_names.len - start_idx > 64) {
+        inline for (s.field_names[start_idx..], s.field_types[start_idx..], start_idx..) |fname, F, i| {
+            const pfx = comptime (if (i == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":";
+            if (comptime sm.fields[i].required) {
+                try writeAll(w, pfx);
+                try encodeValue(F, w, @field(value.*, fname), depth);
+            } else {
+                if (@field(value.*, fname)) |v| {
+                    try writeAll(w, pfx);
+                    try encodeValue(@typeInfo(F).optional.child, w, v, depth);
+                }
+            }
+        }
+        if (comptime emit_close_brace) try writeByte(w, '}');
+        return;
+    }
+
+    var buf = w.buffer.ptr;
+    var end = w.end;
+    var cap = w.buffer.len;
+
+    comptime var idx: usize = start_idx;
+    inline while (idx < s.field_names.len) {
+        // Check if `idx` starts a run of >= 1 consecutive required fixed-size fields.
+        const run = comptime blk: {
+            var count: usize = 0;
+            var bytes: usize = 0;
+            var rdepth: usize = 0;
+            var k: usize = idx;
+            while (k < s.field_names.len) : (k += 1) {
+                if (!sm.fields[k].required) break;
+                const fb = maxFixedBytes(s.field_types[k]) orelse break;
+                const pfx_len = (if (k == start_idx) first_prefix.len else 2) + escapedLiteral(s.field_names[k]).len + 2;
+                if (count > 0 and bytes + pfx_len + fb > 256) break;
+                if (bytes + pfx_len + fb > 512) break;
+                bytes += pfx_len + fb;
+                rdepth = @max(rdepth, maxFixedContainerDepth(s.field_types[k]));
+                count += 1;
+            }
+            const end_idx = idx + count;
+            var close_fused = false;
+            var next_key_fused = false;
+            if (count > 0) {
+                if (end_idx == s.field_names.len and emit_close_brace) {
+                    bytes += 1;
+                    close_fused = true;
+                } else if (end_idx < s.field_names.len and sm.fields[end_idx].required) {
+                    const next_F = s.field_types[end_idx];
+                    // Fuse next required field's key into this run unless it's the final
+                    // optional/slice field where fusing key+null}/key+[]} directly is cleaner.
+                    const is_last_opt_or_slice = (end_idx + 1 == s.field_names.len) and emit_close_brace and
+                        (@typeInfo(next_F) == .optional or (@typeInfo(next_F) == .pointer and !meta.isText(next_F)));
+                    if (!is_last_opt_or_slice) {
+                        bytes += 2 + escapedLiteral(s.field_names[end_idx]).len + 2;
+                        next_key_fused = true;
+                    }
+                }
+            }
+            break :blk .{
+                .count = count,
+                .end_idx = end_idx,
+                .bytes = bytes,
+                .depth = rdepth,
+                .close_fused = close_fused,
+                .next_key_fused = next_key_fused,
+            };
+        };
+
+        if (comptime run.count > 0) {
+            const depth_ok = (comptime run.depth == 0) or (depth + run.depth <= diag.max_depth);
+            if (depth_ok and cap - end >= run.bytes) {
+                @branchHint(.likely);
+                const dst = buf + end;
+                var pos: usize = 0;
+                inline for (idx..run.end_idx) |fi| {
+                    const fname = s.field_names[fi];
+                    const F = s.field_types[fi];
+                    const pfx = comptime (if (fi == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":";
+                    dst[pos..][0..pfx.len].* = pfx.*;
+                    pos += pfx.len;
+                    if (comptime fixedCanFail(F)) {
+                        pos += encodeFixedUnchecked(F, dst + pos, @field(value.*, fname)) catch |err| {
+                            w.end = end;
+                            return err;
+                        };
+                    } else {
+                        pos += encodeFixedUnchecked(F, dst + pos, @field(value.*, fname));
+                    }
+                }
+                if (comptime run.close_fused) {
+                    dst[pos] = '}';
+                    w.end = end + pos + 1;
+                    return;
+                }
+                if (comptime run.next_key_fused) {
+                    const next_pfx = comptime ",\"" ++ escapedLiteral(s.field_names[run.end_idx]) ++ "\":";
+                    dst[pos..][0..next_pfx.len].* = next_pfx.*;
+                    pos += next_pfx.len;
+                }
+                end += pos;
+            } else {
+                @branchHint(.unlikely);
+                w.end = end;
+                try encodeStructRunSlow(
+                    S,
+                    w,
+                    value,
+                    depth,
+                    idx,
+                    run.end_idx,
+                    start_idx,
+                    first_prefix,
+                    run.close_fused,
+                    run.next_key_fused,
+                );
+                if (comptime run.close_fused) return;
+                buf = w.buffer.ptr;
+                end = w.end;
+                cap = w.buffer.len;
+            }
+
+            if (comptime run.next_key_fused) {
+                const next_name = s.field_names[run.end_idx];
+                const next_F = s.field_types[run.end_idx];
+                const is_last = (run.end_idx + 1 == s.field_names.len) and emit_close_brace;
+                try emitFieldValueReg(next_F, w, &buf, &end, &cap, "", @field(value.*, next_name), depth, if (is_last) "}" else "");
+                if (comptime is_last) {
+                    w.end = end;
+                    return;
+                }
+                idx = run.end_idx + 1;
+            } else {
+                idx = run.end_idx;
+            }
+        } else {
+            const fname = s.field_names[idx];
+            const F = s.field_types[idx];
+            const is_last = (idx + 1 == s.field_names.len) and emit_close_brace;
+            const pfx = comptime (if (idx == start_idx) first_prefix else ",\"") ++ escapedLiteral(fname) ++ "\":";
+            if (comptime sm.fields[idx].required) {
+                try emitFieldValueReg(F, w, &buf, &end, &cap, pfx, @field(value.*, fname), depth, if (is_last) "}" else "");
+                if (comptime is_last) {
+                    w.end = end;
+                    return;
+                }
+            } else {
+                if (@field(value.*, fname)) |v| {
+                    try emitFieldValueReg(@typeInfo(F).optional.child, w, &buf, &end, &cap, pfx, v, depth, if (is_last) "}" else "");
+                    if (comptime is_last) {
+                        w.end = end;
+                        return;
+                    }
+                } else if (comptime is_last) {
+                    try writeLitReg(w, &buf, &end, &cap, "}");
+                    w.end = end;
+                    return;
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    if (comptime emit_close_brace) {
+        try writeLitReg(w, &buf, &end, &cap, "}");
+    }
+    w.end = end;
+}
+
+fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, noalias value: *const S, depth: usize) EncodeError!void {
     if (depth >= diag.max_depth) return error.DepthLimit;
-    comptime @setEvalBranchQuota(1_000_000);
+    comptime @setEvalBranchQuota(2_000_000);
 
     // Fast path for bounded fixed-shape structs (e.g. FixedTelemetry): single
     // buffer check, zero per-field bounds checks or w.end reloads.
@@ -1375,7 +2505,10 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, value: S, depth: us
         const fixed_depth = comptime maxFixedContainerDepth(S);
         if (depth + fixed_depth <= diag.max_depth and w.buffer.len - w.end >= max_bytes) {
             @branchHint(.likely);
-            w.end += try encodeFixedUnchecked(S, w.buffer.ptr + w.end, value);
+            w.end += if (comptime fixedCanFail(S))
+                try encodeFixedUnchecked(S, w.buffer.ptr + w.end, value.*)
+            else
+                encodeFixedUnchecked(S, w.buffer.ptr + w.end, value.*);
             return;
         }
     }
@@ -1395,89 +2528,26 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, value: S, depth: us
     };
 
     if (comptime first_req_idx == 0) {
-        // Compute longest prefix of consecutive required fixed-size fields (e.g.
-        // Finding.{severity, line}, SmallAnswer.{verdict, confidence, line}) so
-        // the entire prefix + next field's key emit under ONE buffer check!
-        const prefix_info = comptime blk: {
-            var count: usize = 0;
-            var bytes: usize = 0;
-            var pdepth: usize = 1;
-            for (s.field_names, s.field_types, 0..) |fname, F, idx| {
-                if (!sm.fields[idx].required) break;
-                const fb = maxFixedBytes(F) orelse break;
-                const key_len = escapedLiteral(fname).len + 4; // `{"k":` or `,"k":`
-                if (bytes + key_len + fb > 256) break;
-                bytes += key_len + fb;
-                pdepth = @max(pdepth, 1 + maxFixedContainerDepth(F));
-                count += 1;
-            }
-            var next_key_fused = false;
-            if (count > 0 and count < s.field_names.len and sm.fields[count].required) {
-                bytes += escapedLiteral(s.field_names[count]).len + 4;
-                next_key_fused = true;
-            }
-            break :blk .{ .count = count, .bytes = bytes, .depth = pdepth, .next_key_fused = next_key_fused };
-        };
-
-        if (comptime prefix_info.count > 0) {
-            if (depth + prefix_info.depth <= diag.max_depth and w.buffer.len - w.end >= prefix_info.bytes) {
-                @branchHint(.likely);
-                const dst = w.buffer.ptr + w.end;
-                var pos: usize = 0;
-                inline for (s.field_names[0..prefix_info.count], s.field_types[0..prefix_info.count], 0..) |fname, F, i| {
-                    const pfx = comptime (if (i == 0) "{\"" else ",\"") ++ escapedLiteral(fname) ++ "\":";
-                    dst[pos..][0..pfx.len].* = pfx.*;
-                    pos += pfx.len;
-                    pos += try encodeFixedUnchecked(F, dst + pos, @field(value, fname));
-                }
-                if (comptime prefix_info.next_key_fused) {
-                    const next_pfx = comptime ",\"" ++ escapedLiteral(s.field_names[prefix_info.count]) ++ "\":";
-                    dst[pos..][0..next_pfx.len].* = next_pfx.*;
-                    pos += next_pfx.len;
-                    w.end += pos;
-                    try encodeValue(s.field_types[prefix_info.count], w, @field(value, s.field_names[prefix_info.count]), depth + 1);
-                    try encodeStructFieldsAfter(S, w, value, depth + 1, prefix_info.count + 1);
-                } else {
-                    w.end += pos;
-                    try encodeStructFieldsAfter(S, w, value, depth + 1, prefix_info.count);
-                }
-                try writeByte(w, '}');
-                return;
-            }
-        }
-
-        // Fuse '{' with first required field key; all subsequent fields always have ','.
-        try writeAll(w, comptime "{\"" ++ escapedLiteral(s.field_names[0]) ++ "\":");
-        try encodeValue(s.field_types[0], w, @field(value, s.field_names[0]), depth + 1);
-        try encodeStructFieldsAfter(S, w, value, depth + 1, 1);
-        try writeByte(w, '}');
-        return;
+        return encodeStructFields(S, w, value, depth + 1, 0, "{\"", true);
     }
 
     try writeByte(w, '{');
     var first = true;
-    inline for (s.field_names, s.field_types, 0..) |fname, F, i| {
-        const fval = @field(value, fname);
-        if (comptime i < first_req_idx) {
-            if (fval) |v| {
-                if (!first) try writeByte(w, ',');
-                first = false;
-                try writeAll(w, comptime "\"" ++ escapedLiteral(fname) ++ "\":");
-                try encodeValue(@typeInfo(F).optional.child, w, v, depth + 1);
-            }
-        } else if (comptime i == first_req_idx) {
+    inline for (s.field_names[0..first_req_idx], s.field_types[0..first_req_idx]) |fname, F| {
+        if (@field(value.*, fname)) |v| {
             if (!first) try writeByte(w, ',');
-            try writeAll(w, comptime "\"" ++ escapedLiteral(fname) ++ "\":");
-            try encodeValue(F, w, fval, depth + 1);
-        } else if (comptime sm.fields[i].required) {
-            try writeAll(w, comptime ",\"" ++ escapedLiteral(fname) ++ "\":");
-            try encodeValue(F, w, fval, depth + 1);
-        } else {
-            if (fval) |v| {
-                try writeAll(w, comptime ",\"" ++ escapedLiteral(fname) ++ "\":");
-                try encodeValue(@typeInfo(F).optional.child, w, v, depth + 1);
-            }
+            first = false;
+            try emitFieldValue(@typeInfo(F).optional.child, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", v, depth + 1, "");
         }
+    }
+    if (comptime first_req_idx < s.field_names.len) {
+        const fname = s.field_names[first_req_idx];
+        const F = s.field_types[first_req_idx];
+        const is_last = first_req_idx + 1 == s.field_names.len;
+        if (!first) try writeByte(w, ',');
+        try emitFieldValue(F, w, comptime "\"" ++ escapedLiteral(fname) ++ "\":", @field(value.*, fname), depth + 1, if (is_last) "}" else "");
+        if (comptime is_last) return;
+        return encodeStructFields(S, w, value, depth + 1, first_req_idx + 1, ",\"", true);
     }
     try writeByte(w, '}');
 }
@@ -1485,9 +2555,9 @@ fn encodeStruct(comptime S: type, noalias w: *std.Io.Writer, value: S, depth: us
 /// Hot register-resident loop for slices of floats, ints, or bools.
 /// Keeps `buf`, `end`, and `cap` in registers across all elements, avoiding
 /// per-element `w.end` memory reloads and separate comma bounds checks.
-fn encodeFlatScalarSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child) EncodeError!void {
+fn encodeFlatScalarSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child, comptime close_suffix: []const u8) EncodeError!void {
     if (items.len == 0) {
-        try writeAll(w, "[]");
+        try writeAll(w, comptime "[" ++ close_suffix);
         return;
     }
 
@@ -1540,7 +2610,13 @@ fn encodeFlatScalarSlice(comptime Child: type, noalias w: *std.Io.Writer, items:
             w.end = end;
             if (i != 0) try writeByte(w, ',');
             switch (@typeInfo(Child)) {
-                .bool => try writeAll(w, if (item) "true" else "false"),
+                .bool => {
+                    if (item) {
+                        try writeAll(w, "true");
+                    } else {
+                        try writeAll(w, "false");
+                    }
+                },
                 .int => try writeInt(Child, w, item),
                 .float => try writeFloat(Child, w, item),
                 else => unreachable,
@@ -1551,21 +2627,46 @@ fn encodeFlatScalarSlice(comptime Child: type, noalias w: *std.Io.Writer, items:
         }
     }
 
-    if (end < cap) {
+    if (cap - end >= close_suffix.len) {
         @branchHint(.likely);
-        buf[end] = ']';
-        w.end = end + 1;
+        buf[end..][0..close_suffix.len].* = close_suffix.*;
+        w.end = end + close_suffix.len;
         return;
     }
     w.end = end;
-    return writeAllSlow(w, "]");
+    return writeAllSlow(w, close_suffix);
+}
+
+fn encodeSliceNonEmpty(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child, depth: usize, comptime suffix: []const u8) EncodeError!void {
+    if (depth >= diag.max_depth) return error.DepthLimit;
+
+    const close_suffix = comptime "]" ++ suffix;
+    if (comptime meta.isFlatScalar(Child)) {
+        return encodeFlatScalarSlice(Child, w, items, close_suffix);
+    }
+
+    try writeByte(w, '[');
+    if (comptime @typeInfo(Child) == .@"struct") {
+        try encodeStruct(Child, w, &items[0], depth + 1);
+        for (items[1..]) |*item| {
+            try writeByte(w, ',');
+            try encodeStruct(Child, w, item, depth + 1);
+        }
+    } else {
+        try encodeValue(Child, w, items[0], depth + 1);
+        for (items[1..]) |item| {
+            try writeByte(w, ',');
+            try encodeValue(Child, w, item, depth + 1);
+        }
+    }
+    try writeAll(w, close_suffix);
 }
 
 fn encodeSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const Child, depth: usize) EncodeError!void {
     if (depth >= diag.max_depth) return error.DepthLimit;
 
     if (comptime meta.isFlatScalar(Child)) {
-        return encodeFlatScalarSlice(Child, w, items);
+        return encodeFlatScalarSlice(Child, w, items, "]");
     }
 
     if (items.len == 0) {
@@ -1574,20 +2675,43 @@ fn encodeSlice(comptime Child: type, noalias w: *std.Io.Writer, items: []const C
     }
 
     try writeByte(w, '[');
-    try encodeValue(Child, w, items[0], depth + 1);
-    for (items[1..]) |item| {
-        try writeByte(w, ',');
-        try encodeValue(Child, w, item, depth + 1);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        try encodeStruct(Child, w, &items[0], depth + 1);
+        for (items[1..]) |*item| {
+            try writeByte(w, ',');
+            try encodeStruct(Child, w, item, depth + 1);
+        }
+    } else {
+        try encodeValue(Child, w, items[0], depth + 1);
+        for (items[1..]) |item| {
+            try writeByte(w, ',');
+            try encodeValue(Child, w, item, depth + 1);
+        }
     }
     try writeByte(w, ']');
 }
 
 fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usize) EncodeError!void {
     switch (@typeInfo(T)) {
-        .bool => try writeAll(w, if (value) "true" else "false"),
+        .bool => {
+            if (value) {
+                try writeAll(w, "true");
+            } else {
+                try writeAll(w, "false");
+            }
+        },
         .int => try writeInt(T, w, value),
         .float => try writeFloat(T, w, value),
-        .@"enum" => try writeAll(w, enumJsonLiteral(T, value)),
+        .@"enum" => {
+            const info = @typeInfo(T).@"enum";
+            if (comptime info.field_names.len <= 16) {
+                switch (value) {
+                    inline else => |tag| try writeAll(w, comptime "\"" ++ escapedLiteral(@tagName(tag)) ++ "\""),
+                }
+            } else {
+                try writeAll(w, enumJsonLiteral(T, value));
+            }
+        },
         .optional => |o| {
             if (value) |v| {
                 try encodeValue(o.child, w, v, depth);
@@ -1604,16 +2728,19 @@ fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usi
                 const fixed_depth = comptime maxFixedContainerDepth(T);
                 if (depth + fixed_depth <= diag.max_depth and w.buffer.len - w.end >= max_bytes) {
                     @branchHint(.likely);
-                    w.end += try encodeFixedUnchecked(T, w.buffer.ptr + w.end, value);
+                    w.end += if (comptime fixedCanFail(T))
+                        try encodeFixedUnchecked(T, w.buffer.ptr + w.end, value)
+                    else
+                        encodeFixedUnchecked(T, w.buffer.ptr + w.end, value);
                     return;
                 }
             }
             try encodeSlice(a.child, w, &value, depth);
         },
-        .@"struct" => try encodeStruct(T, w, value, depth),
+        .@"struct" => try encodeStruct(T, w, &value, depth),
         .@"union" => {
             if (depth >= diag.max_depth) return error.DepthLimit;
-            comptime @setEvalBranchQuota(1_000_000);
+            comptime @setEvalBranchQuota(2_000_000);
             const um = comptime meta.unionMeta(T);
             switch (value) {
                 inline else => |payload, tag| {
@@ -1624,72 +2751,10 @@ fn encodeValue(comptime T: type, noalias w: *std.Io.Writer, value: T, depth: usi
                     if (comptime ps.field_names.len == 0) {
                         try writeAll(w, tag_hdr ++ "}");
                     } else if (comptime psm.fields[0].required) {
-                        // Fuse discriminator + consecutive required fixed-size payload fields + next key under ONE buffer check!
-                        const upfx = comptime blk: {
-                            var count: usize = 0;
-                            var bytes: usize = tag_hdr.len;
-                            var pdepth: usize = 1;
-                            for (ps.field_names, ps.field_types, 0..) |fname, F, idx| {
-                                if (!psm.fields[idx].required) break;
-                                const fb = maxFixedBytes(F) orelse break;
-                                const key_len = escapedLiteral(fname).len + 4;
-                                if (bytes + key_len + fb > 256) break;
-                                bytes += key_len + fb;
-                                pdepth = @max(pdepth, 1 + maxFixedContainerDepth(F));
-                                count += 1;
-                            }
-                            var next_key_fused = false;
-                            if (count > 0 and count < ps.field_names.len and psm.fields[count].required) {
-                                bytes += escapedLiteral(ps.field_names[count]).len + 4;
-                                next_key_fused = true;
-                            } else if (count == ps.field_names.len) {
-                                bytes += 1; // closing '}'
-                            }
-                            break :blk .{ .count = count, .bytes = bytes, .depth = pdepth, .next_key_fused = next_key_fused };
-                        };
-
-                        if (comptime upfx.count > 0) {
-                            if (depth + upfx.depth <= diag.max_depth and w.buffer.len - w.end >= upfx.bytes) {
-                                @branchHint(.likely);
-                                const dst = w.buffer.ptr + w.end;
-                                dst[0..tag_hdr.len].* = tag_hdr.*;
-                                var pos: usize = tag_hdr.len;
-                                inline for (ps.field_names[0..upfx.count], ps.field_types[0..upfx.count]) |fname, F| {
-                                    const pfx = comptime ",\"" ++ escapedLiteral(fname) ++ "\":";
-                                    dst[pos..][0..pfx.len].* = pfx.*;
-                                    pos += pfx.len;
-                                    pos += try encodeFixedUnchecked(F, dst + pos, @field(payload, fname));
-                                }
-                                if (comptime upfx.count == ps.field_names.len) {
-                                    dst[pos] = '}';
-                                    w.end += pos + 1;
-                                    return;
-                                }
-                                if (comptime upfx.next_key_fused) {
-                                    const next_pfx = comptime ",\"" ++ escapedLiteral(ps.field_names[upfx.count]) ++ "\":";
-                                    dst[pos..][0..next_pfx.len].* = next_pfx.*;
-                                    pos += next_pfx.len;
-                                    w.end += pos;
-                                    try encodeValue(ps.field_types[upfx.count], w, @field(payload, ps.field_names[upfx.count]), depth + 1);
-                                    try encodeStructFieldsAfter(Payload, w, payload, depth + 1, upfx.count + 1);
-                                } else {
-                                    w.end += pos;
-                                    try encodeStructFieldsAfter(Payload, w, payload, depth + 1, upfx.count);
-                                }
-                                try writeByte(w, '}');
-                                return;
-                            }
-                        }
-
-                        // Fuse discriminator and first required payload field key into one literal write!
-                        try writeAll(w, comptime tag_hdr ++ ",\"" ++ escapedLiteral(ps.field_names[0]) ++ "\":");
-                        try encodeValue(ps.field_types[0], w, @field(payload, ps.field_names[0]), depth + 1);
-                        try encodeStructFieldsAfter(Payload, w, payload, depth + 1, 1);
-                        try writeByte(w, '}');
+                        try encodeStructFields(Payload, w, &payload, depth + 1, 0, tag_hdr ++ ",\"", true);
                     } else {
                         try writeAll(w, tag_hdr);
-                        try encodeStructFieldsAfter(Payload, w, payload, depth + 1, 0);
-                        try writeByte(w, '}');
+                        try encodeStructFields(Payload, w, &payload, depth + 1, 0, ",\"", true);
                     }
                 },
             }
@@ -2025,5 +3090,112 @@ test "small streaming buffers preserve exact output and UTF-8 safety invariants"
             var fixed_w = std.Io.Writer.fixed(backing[0..cap]);
             try testing.expectError(error.InvalidText, writeJsonString(&fixed_w, bad));
         }
+
+        // Large fixed buffer (exercises writeStringLong & writeStringLongUtf8):
+        // MUST reject with InvalidText and leave w.end untouched!
+        var big_buf: [512]u8 = undefined;
+        var big_w = std.Io.Writer.fixed(&big_buf);
+        try big_w.writeAll("prefix:");
+        const saved_end = big_w.end;
+        try testing.expectError(error.InvalidText, writeJsonString(&big_w, bad));
+        try testing.expectEqual(saved_end, big_w.end);
     }
+}
+
+test "fused SIMD UTF-8 boundary lengths and multi-run struct error/fallback invariants" {
+    const testing = std.testing;
+
+    // Lengths 16..37 and 63..66 straddling 16B/32B boundaries with & without escapes
+    const bad_tails = [_][]const u8{
+        "\xc2",
+        "\xe0\xa0",
+        "\xf0\x90\x80",
+        "\xed\xa0\x80",
+        "\xf4\x90\x80\x80",
+        "\x80",
+        "\xff",
+    };
+    var scratch: [128]u8 = undefined;
+    var out_buf: [512]u8 = undefined;
+    for ([_]usize{ 0, 1, 2, 15, 16, 17, 18, 30, 31, 32, 33, 34, 35, 63, 64, 65 }) |pfx_len| {
+        for (bad_tails) |bt| {
+            // Plain prefix + bad tail
+            @memset(scratch[0..pfx_len], 'a');
+            @memcpy(scratch[pfx_len..][0..bt.len], bt);
+            const s1 = scratch[0 .. pfx_len + bt.len];
+            var w1 = std.Io.Writer.fixed(&out_buf);
+            try testing.expectError(error.InvalidText, writeJsonString(&w1, s1));
+            try testing.expectEqual(@as(usize, 0), w1.end);
+
+            // Escaped prefix + bad tail
+            if (pfx_len >= 4) {
+                scratch[1] = '"';
+                scratch[3] = '\n';
+                var w2 = std.Io.Writer.fixed(&out_buf);
+                try testing.expectError(error.InvalidText, writeJsonString(&w2, s1));
+                try testing.expectEqual(@as(usize, 0), w2.end);
+            }
+
+            // Valid UTF-8 prefix (`é`) + ASCII + bad tail
+            if (pfx_len >= 4) {
+                @memset(scratch[0..pfx_len], 'a');
+                scratch[0] = 0xc3;
+                scratch[1] = 0xa9;
+                @memcpy(scratch[pfx_len..][0..bt.len], bt);
+                var w3 = std.Io.Writer.fixed(&out_buf);
+                try testing.expectError(error.InvalidText, writeJsonString(&w3, s1));
+                try testing.expectEqual(@as(usize, 0), w3.end);
+            }
+        }
+    }
+
+    // Multi-run struct with floats, strings, optionals, and empty slices:
+    // test NonFinite, InvalidText, and small-buffer fallback (encodeStructRunSlow).
+    const MultiRun = struct {
+        a: u32,
+        b: i16,
+        c: bool,
+        s1: []const u8,
+        d: f64,
+        e: enum { x, y, z },
+        s2: ?[]const u8,
+        items: []const u32,
+    };
+
+    const good = MultiRun{
+        .a = 42,
+        .b = -7,
+        .c = true,
+        .s1 = "café",
+        .d = 3.5,
+        .e = .y,
+        .s2 = null,
+        .items = &.{},
+    };
+    var alloc_w = std.Io.Writer.Allocating.init(testing.allocator);
+    defer alloc_w.deinit();
+    try encode(MultiRun, &alloc_w.writer, good);
+    try testing.expectEqualStrings(
+        "{\"a\":42,\"b\":-7,\"c\":true,\"s1\":\"café\",\"d\":3.5,\"e\":\"y\",\"s2\":null,\"items\":[]}",
+        alloc_w.written(),
+    );
+
+    // NonFinite inside second fixed run returns error.NonFinite
+    var bad_float = good;
+    bad_float.d = std.math.nan(f64);
+    var wf = std.Io.Writer.fixed(&out_buf);
+    try testing.expectError(error.NonFinite, encode(MultiRun, &wf, bad_float));
+
+    // Invalid UTF-8 in short string after first fixed run returns error.InvalidText
+    var bad_str = good;
+    bad_str.s1 = "ok\xff";
+    var ws = std.Io.Writer.fixed(&out_buf);
+    try testing.expectError(error.InvalidText, encode(MultiRun, &ws, bad_str));
+
+    // Exact-size fixed buffer exercises encodeStructRunSlow fallback cleanly
+    const exact = try testing.allocator.alloc(u8, alloc_w.written().len);
+    defer testing.allocator.free(exact);
+    var we = std.Io.Writer.fixed(exact);
+    try encode(MultiRun, &we, good);
+    try testing.expectEqualStrings(alloc_w.written(), we.buffered());
 }
