@@ -40,6 +40,9 @@ a built binary against an authenticated provider. It starts a session, runs
 the printed continuation command in another process, validates a JSON answer,
 closes the session, and verifies that it stays closed.
 
+[Go CI](../.github/workflows/go-ci.yml) runs these checks on `main` on a
+schedule or through an owner-initiated `go-ci` repository dispatch.
+
 ## Publish the Go module
 
 Run the checks above from `go/`. After the PR lands, tag the checked revision

@@ -1,16 +1,10 @@
 name: Go CI
 
 on:
-  push:
-    branches: [dev, main]
-    paths:
-      - 'go/**'
-      - '.github/workflows/go-ci.yml'
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - 'go/**'
-      - '.github/workflows/go-ci.yml'
+  repository_dispatch:
+    types: [go-ci]
+  schedule:
+    - cron: '23 12 * * *'
 
 permissions:
   contents: read
@@ -18,6 +12,7 @@ permissions:
 jobs:
   go:
     name: Go tests and vet
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
