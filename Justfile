@@ -453,7 +453,7 @@ sync-dev: verify-hooks
         exit 1
     fi
 
-    git fetch origin refs/heads/main:refs/remotes/origin/main refs/heads/dev:refs/remotes/origin/dev
+    git fetch origin +refs/heads/main:refs/remotes/origin/main +refs/heads/dev:refs/remotes/origin/dev
     main=$(git rev-parse refs/remotes/origin/main)
     remote_dev=$(git rev-parse refs/remotes/origin/dev)
     local_dev=$(git rev-parse HEAD)
@@ -499,7 +499,7 @@ sync-dev: verify-hooks
         }
     fi
 
-    git fetch origin refs/heads/main:refs/remotes/origin/main refs/heads/dev:refs/remotes/origin/dev
+    git fetch origin +refs/heads/main:refs/remotes/origin/main +refs/heads/dev:refs/remotes/origin/dev
     if [[ $(git rev-parse refs/remotes/origin/dev) != "$main" ]]; then
         echo "origin/dev does not match origin/main ($main) after sync-dev." >&2
         exit 1
