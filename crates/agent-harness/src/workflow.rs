@@ -214,7 +214,7 @@ impl Scope {
         let result = match (outcome, close_result) {
             (Ok(value), Ok(_)) => Ok(value),
             (Ok(_), Err(close_err)) => Err(Error::msg(format!(
-                "workflow {}: close session {session_id}: {close_err}",
+                "workflow {}: close session: {close_err}",
                 self.name
             ))),
             (Err(primary), Ok(_)) => Err(primary),
@@ -223,8 +223,8 @@ impl Scope {
 
         if self.debug {
             match &result {
-                Ok(_) => eprintln!("[workflow:{}] ok session={session_id}", self.name),
-                Err(err) => eprintln!("[workflow:{}] err session={session_id}: {err}", self.name),
+                Ok(_) => eprintln!("[workflow:{}] ok", self.name),
+                Err(err) => eprintln!("[workflow:{}] err: {err}", self.name),
             }
         }
         result
