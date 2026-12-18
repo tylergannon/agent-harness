@@ -5,11 +5,44 @@
 [![CodeQL on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
 
-Agent Harness is a headless Rust library and command-line tool for running coding agents from a terminal, script, or application. Start an agent in a project directory, collect its answer, and continue the same session in a later invocation. Use plan mode for read-only work and JSON Schema when a script needs a structured answer.
+Agent Harness is a headless library and CLI for running coding agents from a terminal, script, or application. Start an agent in a project directory, stream its work, collect a structured answer, and continue the same session later.
+
+## Implementations and features
+
+Go, Rust, and Zig build their offline model tables from the [shared catalog](catalog/README.md).
+
+This repository is the shared home of Agent Harness in Go, Rust, and Zig. **Zig 0.17.1 is the leading ("tip") implementation** and is planned to become the distributed `agent` CLI once qualified with best-in-class capability and memory characteristics. Go and Rust remain supported. All three share product knowledge and make independent feature and release decisions.
+
+| Capability | Go | Rust | Zig |
+| --- | --- | --- | --- |
+| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
+| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
+| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`); app-server, Claude, and Antigravity planned |
+| On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
+| Embedded Pi with configurable model routing | Yes | Yes | — |
+| Stream turn events and cancel a turn | Yes | Yes | Synchronous `EventObserver`, `WakePipe`, and signal/timeout/stdin-EOF cancellation |
+| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) and inline `--output-schema` JSON validation |
+| Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
+| Resume and close sessions across invocations | Yes | Yes | Single-dir session store (`owner.lock`, `session.json`, `events.jsonl`) with `--resume` and non-destructive `--close` |
+| Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per-invocation access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
+| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
+
+The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
+
+## Go
+
+The [Go implementation](go/README.md) provides the `github.com/tylergannon/agent-harness/go` library and the `agent` CLI.
+
+## Zig
+
+Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed surface includes [Codec(T)](zig/README.md#typed-json-answers) (comptime decoder, declaration-order encoder with union discriminator first, owned struct-shape validator, and closed JSON Schema writer with `$defs`/`$ref`), `~/.agent/config.json` with `--create-config` and `--explain`, a private single-directory session store (`owner.lock`, `session.json`, `events.jsonl`), Linux in-process POSIX process supervision, the Codex CLI (`codex-exec`) route, the public `Store`/`Session` API, and a single-process static `agent` CLI with OSC 7501 status reporting. Codex app-server, Claude Code, Antigravity, embedded Pi, forking/steering, and parallel workflows are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+
+## Rust
 
 `agent` supports Codex CLI, Codex app-server, Claude Code, Google Antigravity, and embedded Pi. The native routes use their installed, authenticated CLIs. Pi runs inside the harness and uses a configured router profile or an endpoint supplied with `--router` and `--api-key-env`.
 
-## Get started
+### Get started
 
 Build from source on macOS or Linux. Rustup selects the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
 
@@ -17,10 +50,33 @@ Build from source on macOS or Linux. Rustup selects the toolchain pinned in [rus
 cargo build --release --locked -p agent-cli
 target/release/agent --create-config
 target/release/agent --explain --provider codex
-target/release/agent --provider codex --mode plan 'Find the entry point for this project.'
+target/release/agent --provider codex --access read-only 'Find the entry point for this project.'
 ```
 
-`--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, and execution settings before starting a session.
+`--create-config` writes editable defaults to `~/.agent/config.json`. Use `--explain` to inspect the provider, model, access, and any role tool filter before starting a session.
+
+New sessions run with `full` access and the harness's configured tools. `--access workspace` confines writes to the working directory on the Codex routes, and `--access read-only` prevents edits. Access comes from `--access`, then the role, then `access` in the config file. A role may omit its model and may narrow tools with one `allow` or `deny` list of native tool names:
+
+```json
+{
+  "access": "workspace",
+  "roles": {
+    "reviewer": { "access": "read-only" },
+    "reader": { "model": "sonnet", "access": "full", "tools": { "allow": ["Read", "Grep"] } }
+  }
+}
+```
+
+`agent --role reviewer 'Review my changes'` then uses whatever the harness offers under read-only access. A route that cannot honor the requested access or filter names the route and setting before starting a session. The role filter and `--harness-args` apply when the native session starts. On `--resume` or `--fork`, an explicit `--access` applies natively to that invocation only and is not saved; without it, the wrapper sends no permission override and loads no default, so the provider keeps whatever its own session holds. A resumed Pi session uses the tools its transcript declares unless `--access` is given, which selects that turn's tools from the configured registry. Antigravity has no headless fork, and Codex exec forks are not supported.
+
+| Route | Access | Role tool filter |
+| --- | --- | --- |
+| Codex exec, Codex app server | full, workspace, read-only (native sandbox) | not supported |
+| Claude | full, read-only (plan mode) | exact built-in names; an `allow` list drops MCP servers, so it cannot name MCP tools |
+| Pi | full, read-only (keeps `read`, `grep`, `find` and `ls`) | exact names over the configured `defaultTools`, or Pi's default tools |
+| Antigravity | full | not supported |
+
+Filters only narrow what the route already offers; they never turn tools on. Claude sessions load the user's configured tools and settings unless an embedder turns `user_configuration` off.
 
 Answers go to stdout. Session details and the continuation command go to stderr. Use the same state directory when continuing or closing a session.
 
@@ -31,29 +87,36 @@ target/release/agent --close SESSION_ID
 
 Run `agent --help` for working-directory selection, session forking, live steering, and structured output. For Rust integrations, see the [library](crates/agent-harness) and the [embedding example](consumers/downstream). The public API provides turn events, cancellation, and session ownership.
 
-## Development
+### Development
 
-Use `dev` for day-to-day work and local installs. Squash-merge a reviewed promotion from `dev` into `main` when it is ready for qualification.
+Target `dev` for normal PRs and local installs. The following commands and promotion checks apply to Rust. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
 
 ```sh
 git switch dev
-cargo install --locked --path crates/agent-cli --root "$HOME/.local/agent-dev"
-AGENT_STATE_DIR="$HOME/.agent-dev" "$HOME/.local/agent-dev/bin/agent" --help
+just install-dev
+agent --version
 ```
 
-Set `AGENT_STATE_DIR` to that same directory for subsequent development runs.
+From a clean root checkout, `just install-dev` fast-forwards to `origin/dev`, installs `agent` and `codex-supervisor` in `~/.local/bin`, and verifies both builds. Each install embeds its UTC build time and Git revision, for example `agent 0.1.0-dev.20261212T031706Z+g3622dd72dddb`. Plain Cargo builds keep the package version.
 
-Before promotion, run the repository checks.
+To keep development sessions separate, set `AGENT_STATE_DIR="$HOME/.agent-dev"` for development runs.
+
+Use `just check` for formatting, strict Clippy, and locked workspace tests. To qualify a release candidate, use a clean checkout of the exact remote `dev` head on the trusted macOS provider host.
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --locked
+just qualify "$(git rev-parse HEAD)"
 ```
 
-After `main` moves, run [`tools/sync-dev.sh`](tools/sync-dev.sh) from a clean `dev` worktree. It advances local and remote `dev` when the change is a fast-forward or both tips have identical trees.
+The host needs the pinned Rust toolchain, Just, Python 3, jq, the macOS allocator tools, an owner-authenticated GitHub CLI, and working logins for all five routes including the configured Pi router. The recipe dispatches the protected workflow on `main` and checks its results against the candidate SHA. Provider credentials stay on the local host. The dispatch workflow must already be installed on the default branch for GitHub to accept the event.
 
-If development continued during a squash promotion, record the current remote `dev` SHA, then rebase just the pending commits with `git rebase --onto origin/main PROMOTED_DEV_SHA dev`, using the reviewed PR head as `PROMOTED_DEV_SHA`. Push the result with `git push --force-with-lease=refs/heads/dev:PRE_REBASE_DEV_SHA origin dev` using the recorded remote SHA. For a separate PR to `main`, merge its changes into active development work.
+| Promotion check | Required result |
+| --- | --- |
+| Hosted CI and binaries | Linux x86_64, Linux arm64 and macOS arm64 pass `just check`. A changed vendored Pi workspace passes its own tests. On each target, the optimized executable creates a fresh config, selects the expected transport, starts a fixture session, resumes it and closes it. The job summary records the binary SHA-256. |
+| Security | RustSec passes for both lockfiles, Gitleaks passes for the candidate history, and zizmor passes for the workflows. Both CodeQL analyses complete for the exact SHA. New open alerts and all open high or critical security alerts on `dev` require disposition before promotion. OpenSSF Scorecard remains a scheduled review of repository practices. |
+| Live behavior | The local release executable reads a random value, recalls it after the file is removed, preserves native session identity, and closes on Codex CLI, Codex app-server, Claude, Antigravity and Pi. An unavailable provider leaves the candidate pending. |
+| Resource use | Twelve synthetic Pi start/resume/close cycles share one process. A change in post-close descriptor or thread count, a rise of more than 1 MiB in each successive three-cycle RSS median after warmup, or an allocator leak fails the run. The report records three startup RSS samples and post-close RSS. Review a reproducible jump against the last qualified main measurement from the same host before merging. The [earlier measurements](docs/sprints/SPRINT-0009.md#memory-and-lifetime) provide context for the first run. |
+
+The recipe prints the path to a short report in the repository’s shared Git directory. Include it in the promotion PR. Verify that its SHA is still the PR head before squash-merging. If the head changes, qualify again. After merging, verify that the squash commit has the candidate’s tree and run `just sync-dev` from a clean `dev` checkout. It resets local and remote `dev` with a lease and verifies that both match `main`. If pending work arrived, preserve it on a topic branch and restore it through a PR after the reset.
 
 An owner can dispatch CI and security checks on the new `main` revision. A release requires passing checks and triaged security findings for its exact commit, plus verification of the binaries that will be published.
 

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent_harness::selection::Request;
+use agent_harness::selection::{Access, Request};
 use agent_harness::session::{OpenSession, Progress, ResumeRequest, SessionErrorKind, Store};
 use agent_harness::turn::{CancelToken, Event, TurnError, channel_observer};
 use serde_json::{Value, json};
@@ -59,14 +59,14 @@ impl Lab {
         }
     }
 
-    fn start(&self, mode: &str) -> OpenSession {
+    fn start(&self, access: &str) -> OpenSession {
         let addr = self.router.local_addr().expect("bound endpoint");
         let selected = agent_harness::fresh_selection(
             self.temp.path(),
             &Request {
                 router: format!("http://{addr}/v1"),
                 api_key_env: KEY_ENV.into(),
-                mode: Some(mode.into()),
+                access: Some(access.into()),
                 model: MODEL.into(),
                 ..Default::default()
             },
@@ -159,6 +159,68 @@ fn end(wire: &mut TcpStream, reason: &str) {
     wire.write_all(b"data: [DONE]\n\n").expect("SSE done");
 }
 
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().expect("name").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Runs one continuation of `id` and returns the tool names it offered.
+/// With `write`, the model first writes that file.
+fn continue_with(
+    lab: &Lab,
+    id: &str,
+    fork: bool,
+    access: Option<Access>,
+    write: Option<&str>,
+) -> (String, Vec<String>) {
+    let req = ResumeRequest {
+        access,
+        ..ResumeRequest::default()
+    };
+    let session = if fork {
+        lab.store.fork(id, &req)
+    } else {
+        lab.store.resume(id, &req)
+    }
+    .expect("continuation")
+    .with_deadline(Instant::now() + WAIT);
+    let child = session.id().to_owned();
+    let names = thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let (mut wire, body) = request(&lab.router);
+            start_stream(&mut wire);
+            if let Some(path) = write {
+                let call = tool(
+                    0,
+                    "write1",
+                    "write",
+                    json!({"path":path,"content":"written"}),
+                );
+                delta(&mut wire, json!({"tool_calls":[call]}));
+                end(&mut wire, "tool_calls");
+                drop(wire);
+                let (mut next, _) = request(&lab.router);
+                start_stream(&mut next);
+                wire = next;
+            }
+            delta(&mut wire, json!({"content":"done"}));
+            end(&mut wire, "stop");
+            tool_names(&body)
+        });
+        let report = session.run_turn("continue", None, &mut |_| Ok(()), &CancelToken::new());
+        report.result.expect("continued Pi turn");
+        peer.join().expect("continuation router")
+    });
+    (child, names)
+}
+
 fn tool(index: usize, id: &str, name: &str, args: Value) -> Value {
     json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})
 }
@@ -177,9 +239,20 @@ fn fresh_plan_and_reasoning_replay() {
     if !child("fresh_plan_and_reasoning_replay") {
         return;
     }
+    plan_resume_close();
+}
+
+fn plan_resume_close() {
     let lab = Lab::new();
     fs::write(lab.work().join("note.txt"), "alpha\nbeta\n").expect("workspace fixture");
-    let session = lab.start("plan");
+    // Read-only keeps the configured registry's tools that cannot write.
+    fs::create_dir_all(lab.work().join(".pi")).expect("settings dir");
+    fs::write(
+        lab.work().join(".pi/settings.json"),
+        r#"{"defaultTools":["read","bash","edit","write","grep","find","ls"]}"#,
+    )
+    .expect("configured registry");
+    let session = lab.start("read-only");
     let id = session.id().to_owned();
     let mut events = Vec::new();
     let report = thread::scope(|scope| {
@@ -192,7 +265,7 @@ fn fresh_plan_and_reasoning_replay() {
                 .map(|tool| tool["function"]["name"].as_str().expect("name")).collect::<Vec<_>>(),
                 ["read", "grep", "find", "ls"]);
             assert!(body["messages"].to_string().contains("Return one JSON value matching this JSON Schema."));
-            assert!(body["messages"].to_string().contains("Plan mode: inspect the project"));
+            assert!(!body["messages"].to_string().contains("Plan mode:"));
             start_stream(&mut first);
             delta(&mut first, json!({"content":"Looking", "reasoning_content":"inspect first", "tool_calls":[
                 {"index":0,"id":"read1","type":"function","function":{"name":"read","arguments":"{\"path\":"}},
@@ -274,6 +347,8 @@ fn fresh_plan_and_reasoning_replay() {
             let (mut wire, body) = request(&lab.router);
             assert!(body["messages"].to_string().contains("beta"));
             assert!(body["messages"].to_string().contains("inspect first"));
+            // A plain resume keeps the tools the transcript declares.
+            assert_eq!(tool_names(&body), ["read", "grep", "find", "ls"]);
             start_stream(&mut wire);
             delta(&mut wire, json!({"content":"retained"}));
             end(&mut wire, "stop");
@@ -289,6 +364,51 @@ fn fresh_plan_and_reasoning_replay() {
     let after = native_checkpoint(&lab.store.session_dir(&id));
     assert_eq!(before["NativeID"], after["NativeID"]);
     assert_ne!(after["NativeID"], after["ID"]);
+    // Explicit access on a continuation selects that turn's tools from the
+    // configured registry; a plain continuation then follows the transcript.
+    // Pi appends newly declared tools, so compare the sets.
+    let set = |names: Vec<String>| names.into_iter().collect::<std::collections::BTreeSet<_>>();
+    let configured = set(["read", "bash", "edit", "write", "grep", "find", "ls"]
+        .map(Into::into)
+        .into());
+    let read_only = set(["read", "grep", "find", "ls"].map(Into::into).into());
+    let full = continue_with(&lab, &id, false, Some(Access::Full), Some("full.txt"));
+    assert_eq!(set(full.1), configured);
+    assert_eq!(
+        fs::read_to_string(lab.work().join("full.txt")).expect("full write"),
+        "written"
+    );
+    assert_eq!(
+        set(continue_with(&lab, &id, false, None, None).1),
+        configured
+    );
+    let (branch, names) = continue_with(&lab, &id, true, Some(Access::ReadOnly), None);
+    assert_ne!(branch, id);
+    assert_eq!(set(names), read_only);
+    assert_eq!(
+        set(continue_with(&lab, &branch, false, None, None).1),
+        read_only
+    );
+    assert_eq!(
+        set(continue_with(&lab, &id, false, None, None).1),
+        configured
+    );
+    for session in [&id, &branch] {
+        let record = fs::read_to_string(lab.store.session_dir(session).join("session.json"))
+            .expect("record");
+        assert!(!record.contains("Access"), "{record}");
+    }
+    let workspace = lab.store.resume(
+        &id,
+        &ResumeRequest {
+            access: Some(Access::Workspace),
+            ..ResumeRequest::default()
+        },
+    );
+    assert_eq!(
+        workspace.expect_err("unsupported").to_string(),
+        "pi cannot honor access \"workspace\": it has no native setting that confines writes to the workdir; choose full or read-only"
+    );
     let close = lab.store.close(&id, WAIT).expect("local Pi close");
     assert!(!close.release_unconfirmed);
 }
@@ -320,7 +440,7 @@ fn workspace_prompt_lists_readable_skills_and_is_captured_on_resume() {
         .expect("UTF-8 fixture path")
         .replace('&', "&amp;");
 
-    let session = lab.start("plan");
+    let session = lab.start("read-only");
     let id = session.id().to_owned();
     let mut events = Vec::new();
     let captured = thread::scope(|scope| {
@@ -374,7 +494,8 @@ fn workspace_prompt_lists_readable_skills_and_is_captured_on_resume() {
                     name.strip_prefix("- ").expect("tool name")
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(offered, ["read", "grep", "find", "ls"]);
+            // Read-only narrows Pi's default registry without enabling tools.
+            assert_eq!(offered, ["read"]);
             assert_eq!(prompt_tools, offered);
 
             start_stream(&mut wire);
@@ -486,7 +607,7 @@ fn fresh_run_mutations_and_bash_isolation() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("run");
+    let session = lab.start("full");
     let dir = session.dir().to_owned();
     let mut events = Vec::new();
     let report = thread::scope(|scope| {
@@ -548,7 +669,7 @@ fn cancelled_full_observer_releases_http() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("run");
+    let session = lab.start("full");
     let cancel = CancelToken::new();
     let (mut observer, _receiver) = channel_observer(1, cancel.clone());
     let (started, ready) = mpsc::sync_channel(0);
@@ -609,7 +730,7 @@ fn redirect_does_not_forward_auth_or_error_body() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("run");
+    let session = lab.start("full");
     let report = thread::scope(|scope| {
         let peer = scope.spawn(|| {
             let (mut wire, _) = request(&lab.router);
@@ -632,7 +753,7 @@ fn steer_is_receipted_by_consumption_and_sealed() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("plan");
+    let session = lab.start("read-only");
     let steering = session.steering();
     assert!(!steering.steer("before").expect("inactive"));
     let (started, ready) = mpsc::sync_channel(0);
@@ -712,7 +833,7 @@ fn bash_group_stops_while_sync_observer_is_blocked() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("run");
+    let session = lab.start("full");
     let state = session.dir().to_owned();
     let cancel = CancelToken::new();
     let (start, started) = mpsc::sync_channel(0);
@@ -797,7 +918,7 @@ fn failed_history_after_effect_leaves_shared_pending_run() {
         return;
     }
     let lab = Lab::new();
-    let session = lab.start("run");
+    let session = lab.start("full");
     let dir = session.dir().to_owned();
     let id = session.id().to_owned();
     let report = thread::scope(|scope| {
@@ -886,7 +1007,7 @@ fn truncated_stream_after_settled_effect_keeps_fresh_prefix_for_manual_resume() 
     let lab = Lab::new();
 
     // A rejected write has a durable receipt but never entered mutation.
-    let bare = lab.start("run");
+    let bare = lab.start("full");
     let bare_id = bare.id().to_owned();
     let report = thread::scope(|scope| {
         let peer = scope.spawn(|| {
@@ -925,7 +1046,7 @@ fn truncated_stream_after_settled_effect_keeps_fresh_prefix_for_manual_resume() 
         SessionErrorKind::Closed
     );
 
-    let session = lab.start("run");
+    let session = lab.start("full");
     let id = session.id().to_owned();
     let effects = lab.work().join("effects.txt");
     let report = thread::scope(|scope| {
@@ -1018,7 +1139,7 @@ fn one_context_overflow_recovers_without_replaying_prompt_or_tools() {
         r#"{"compaction":{"enabled":true,"reserveTokens":100,"keepRecentTokens":1}}"#,
     )
     .expect("settings");
-    let session = lab.start("plan");
+    let session = lab.start("read-only");
     let id = session.id().to_owned();
     let parent = session.dir().to_owned();
     thread::scope(|scope| {
@@ -1083,7 +1204,7 @@ fn settled_import_repairs_orphans_only_on_the_wire_and_forks_complete_prefix() {
         return;
     }
     let lab = Lab::new();
-    let origin = lab.start("plan");
+    let origin = lab.start("read-only");
     let id = origin.id().to_owned();
     let parent = origin.dir().to_owned();
     thread::scope(|scope| {
@@ -1187,7 +1308,7 @@ fn imported_state_validation_precedes_any_router_work() {
         return;
     }
     let lab = Lab::new();
-    let origin = lab.start("plan");
+    let origin = lab.start("read-only");
     let id = origin.id().to_owned();
     let dir = origin.dir().to_owned();
     thread::scope(|scope| {
@@ -1287,7 +1408,7 @@ fn a_post_turn_context_limit_does_not_make_completed_delivery_uncertain() {
     }
     const CONTEXT_BUDGET: usize = 4 * 1024 * 1024;
     let lab = Lab::new();
-    let origin = lab.start("plan");
+    let origin = lab.start("read-only");
     let id = origin.id().to_owned();
     let dir = origin.dir().to_owned();
     thread::scope(|scope| {
@@ -1369,5 +1490,50 @@ fn a_post_turn_context_limit_does_not_make_completed_delivery_uncertain() {
             .close(&id, WAIT)
             .expect("close despite projection limit")
             .release_unconfirmed
+    );
+}
+
+// Run alone under the macOS allocator checker. Each cycle uses a fresh
+// store and loopback peer but shares the same process and allocator.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "release qualification on the trusted Mac"]
+fn retained_pi_resources() {
+    fn ps(args: &[&str]) -> String {
+        let output = Command::new("/bin/ps").args(args).output().expect("ps");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("ps output")
+    }
+
+    let pid = std::process::id().to_string();
+    let mut windows = Vec::new();
+    let mut baseline = None;
+    for _ in 0..4 {
+        let mut rss = Vec::new();
+        for _ in 0..3 {
+            plan_resume_close();
+            let fds = fs::read_dir("/dev/fd").expect("open descriptors").count();
+            let threads = ps(&["-M", "-p", &pid]).lines().skip(1).count();
+            let counts = (fds, threads);
+            assert_eq!(
+                *baseline.get_or_insert(counts),
+                counts,
+                "resources after close"
+            );
+            rss.push(
+                ps(&["-p", &pid, "-o", "rss="])
+                    .trim()
+                    .parse::<u64>()
+                    .expect("RSS in KiB"),
+            );
+        }
+        rss.sort_unstable();
+        windows.push(rss[1]);
+    }
+    println!("Pi post-close RSS medians (KiB): {windows:?}, descriptors and threads: {baseline:?}");
+    // Ignore warmup and small fluctuations from the allocator and test framework.
+    assert!(
+        !windows[1..].windows(2).all(|pair| pair[1] > pair[0] + 1024),
+        "retained RSS grew by over 1 MiB in successive three-cycle windows"
     );
 }

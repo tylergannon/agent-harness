@@ -1,6 +1,20 @@
 # Semantic index configuration
 
-## Token Cache
+## Rust application
+
+For a feature inventory or a design comparison, start with the [Rust feature list](rust-index/topics.md). Follow the evidence links and open the cited lines in the checkout. The [index entrypoint](rust-index/README.md) records the indexed revision and how to check for changes.
+
+| Setting | Value on Bob |
+| --- | --- |
+| Token cache | The local `dev` checkout at `/home/tyler/src/agent-harness` |
+| Remote source | [tylergannon/agent-harness](https://github.com/tylergannon/agent-harness) (Git) |
+| Initial sync | `git clone --branch dev https://github.com/tylergannon/agent-harness.git /home/tyler/src/agent-harness` |
+| Scope | Rust application, library, workflow example, consumers, fixtures, release tooling and the embedded Pi integration |
+| Semantic index | Available at `/home/tyler/src/agent-harness/docs/rust-index/README.md` |
+
+On another machine use the repository root as the source and `docs/rust-index/` beneath it as the index. The Rust references in the separate Mission Control cache include other projects. Use this checkout for claims about this application's features.
+
+## Mission Control token cache
 
 - **Remote source**: local materialization managed through Mission Control.
 - **Remote type**: `local`.
@@ -8,7 +22,7 @@
 - **Token cache scope**: pinned Agent Harness Go, upstream Pi, and Python HarnessRouter, plus Rust references for getlatentic/agent-harness, Pi Rust, async-openai, and clap. Go is the compatibility authority.
 - **Sync command**: use Mission Control’s Sources interface to restore a missing indexed revision.
 
-## Semantic Index
+## Mission Control semantic index
 
 - **Status**: Available
 - **Local path**: `/Users/tyler/Projects/agent-harness-token-cache/semantic-index`

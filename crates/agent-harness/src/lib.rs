@@ -36,6 +36,8 @@ pub mod selection;
 #[cfg(unix)]
 pub mod session;
 pub mod turn;
+#[cfg(unix)]
+pub mod workflow;
 
 /// Quotes a string as Go's `%q` verb does, as harness diagnostics do.
 pub use gotext::quote as go_quote;

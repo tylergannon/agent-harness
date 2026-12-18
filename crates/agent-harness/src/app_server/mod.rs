@@ -1,10 +1,10 @@
 //! Codex sessions on the shared `codex app-server` daemon, ported from Go's
 //! `codex` package.
 //!
-//! The daemon is machine-wide: other clients, Codex Desktop included, use
-//! it at the same time and it outlives this process. The library attaches
-//! to it, starting it only for a turn-capable operation when it is absent,
-//! and never stops or restarts it. One lazily dialed connection serves a
+//! By default the daemon belongs to Codex and may have unrelated clients.
+//! The adapter can start it for turn-capable operations but never stops it.
+//! With the optional supervisor, each operation holds a separate permit
+//! to a harness-owned server. One lazily dialed connection serves a
 //! [`crate::session::Store`] and its clones while any operation holds a
 //! lease; the last lease closes the socket and joins its driver. Idle
 //! retained sessions and stale steering handles hold no connection.
@@ -19,6 +19,7 @@
 mod daemon;
 mod project;
 mod rpc;
+mod supervisor;
 mod thread;
 mod turn;
 
@@ -33,9 +34,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::selection::Access;
 use crate::turn::{CancelToken, TurnError};
 pub(crate) use daemon::ConnectError;
 use rpc::{Connection, Limits};
+pub use supervisor::supervise;
 pub(crate) use thread::ThreadError;
 pub(crate) use turn::{SteerSlot, Turn};
 
@@ -78,57 +81,25 @@ impl Default for AppServerConfig {
     }
 }
 
-/// Codex's sandbox, with Go's numeric checkpoint ordinals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sandbox {
-    ReadOnly = 0,
-    WorkspaceWrite = 1,
-    FullAccess = 2,
-}
-
-impl Sandbox {
-    fn from_ordinal(n: u8) -> Option<Self> {
-        match n {
-            0 => Some(Self::ReadOnly),
-            1 => Some(Self::WorkspaceWrite),
-            2 => Some(Self::FullAccess),
-            _ => None,
-        }
-    }
-
-    fn native(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read-only",
-            Self::WorkspaceWrite => "workspace-write",
-            Self::FullAccess => "danger-full-access",
-        }
-    }
-
-    /// The turn-level policy, which also applies to an already-loaded
-    /// thread.
-    fn policy(self, workdir: &str) -> Value {
-        match self {
-            Self::ReadOnly => json!({"type": "readOnly"}),
-            Self::WorkspaceWrite => {
-                json!({"type": "workspaceWrite", "writableRoots": [workdir], "networkAccess": false})
-            }
-            Self::FullAccess => json!({"type": "dangerFullAccess"}),
-        }
-    }
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
+/// Adds the native approval and sandbox settings for `access`, if given,
+/// to `thread/start`, `thread/resume` or `thread/fork` parameters.
+fn insert_access(params: &mut Map<String, Value>, access: Option<Access>) {
+    let Some(access) = access else {
+        return;
+    };
+    let sandbox = match access {
+        Access::ReadOnly => "read-only",
+        Access::Workspace => "workspace-write",
+        Access::Full => "danger-full-access",
+    };
+    params.insert("approvalPolicy".into(), "never".into());
+    params.insert("sandbox".into(), sandbox.into());
 }
 
 /// The native checkpoint, Go's `savedSession`, with two optional fields Go
 /// ignores: the daemon scope and the last admitted turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Checkpoint {
-    #[serde(rename = "CommonPolicy", default, skip_serializing_if = "is_false")]
-    pub(crate) common_policy: bool,
-    #[serde(rename = "Sandbox", default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox: Option<u8>,
     #[serde(rename = "ID")]
     pub(crate) id: String,
     #[serde(rename = "Model")]
@@ -184,12 +155,11 @@ impl Default for Tuning {
 #[derive(Debug, Clone)]
 struct Owned {
     workdir: String,
-    sandbox: Sandbox,
-    common: bool,
 }
 
 #[derive(Debug, Default)]
 struct Pool {
+    endpoint: Option<PathBuf>,
     conn: Option<Arc<Connection>>,
     connecting: bool,
     codex_home: String,
@@ -200,6 +170,7 @@ struct Pool {
 /// The connection pool shared by a store and its clones.
 #[derive(Debug)]
 pub(crate) struct Client {
+    supervisor: Option<PathBuf>,
     config: AppServerConfig,
     tuning: Tuning,
     pool: Mutex<Pool>,
@@ -216,7 +187,7 @@ pub(crate) struct Live {
 
 /// One operation's hold on the pooled connection.
 #[derive(Debug)]
-pub(crate) struct Lease(Arc<Client>);
+pub(crate) struct Lease(Arc<Client>, Mutex<Option<supervisor::Permit>>);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -241,7 +212,24 @@ impl Client {
     }
 
     pub(crate) fn tuned(config: AppServerConfig, tuning: Tuning) -> Arc<Self> {
+        Self::configured(config, tuning, None)
+    }
+
+    pub(crate) fn local() -> Arc<Self> {
+        Self::configured(
+            AppServerConfig::default(),
+            Tuning::default(),
+            supervisor::installed(),
+        )
+    }
+
+    fn configured(
+        config: AppServerConfig,
+        tuning: Tuning,
+        supervisor: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            supervisor,
             config,
             tuning,
             pool: Mutex::new(Pool::default()),
@@ -255,7 +243,7 @@ impl Client {
 
     pub(crate) fn lease(self: &Arc<Self>) -> Lease {
         self.pool().users += 1;
-        Lease(Arc::clone(self))
+        Lease(Arc::clone(self), Mutex::new(None))
     }
 
     /// Whether this client holds a connection, for tests.
@@ -280,10 +268,26 @@ impl Lease {
         cancel: &CancelToken,
     ) -> Result<Live, ConnectError> {
         let client = &self.0;
+        // Admission precedes pool lookup, even on a warm cloned Store.
+        // Recovery keeps the same permit while this generation is alive.
+        let endpoint = if let Some(dir) = &client.supervisor {
+            let mut permit = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(current) = permit.as_mut().filter(|p| p.alive()) {
+                Some(current.socket.clone())
+            } else {
+                let grant = supervisor::acquire(dir, start, deadline, cancel)?;
+                let socket = grant.socket.clone();
+                *permit = Some(grant);
+                Some(socket)
+            }
+        } else {
+            None
+        };
         let mut pool = client.pool();
         loop {
             check_budget(deadline, cancel).map_err(|e| ConnectError::Failed(e.to_string()))?;
             if let Some(conn) = &pool.conn
+                && pool.endpoint == endpoint
                 && conn.dead().is_none()
             {
                 return Ok(Live {
@@ -310,13 +314,17 @@ impl Lease {
         if let Some(old) = old {
             old.shutdown("replaced");
         }
-        let connected = daemon::connect(
-            &client.config,
-            start,
-            client.tuning.limits,
-            deadline,
-            cancel,
-        );
+        let connected = if let Some(socket) = &endpoint {
+            daemon::dial(socket, client.tuning.limits, deadline, cancel, None)
+        } else {
+            daemon::connect(
+                &client.config,
+                start,
+                client.tuning.limits,
+                deadline,
+                cancel,
+            )
+        };
         let mut pool = client.pool();
         pool.connecting = false;
         client.changed.notify_all();
@@ -326,6 +334,7 @@ impl Lease {
             codex_home: connected.codex_home,
             generation: pool.generation + 1,
         };
+        pool.endpoint = endpoint;
         pool.conn = Some(Arc::clone(&live.conn));
         pool.codex_home.clone_from(&live.codex_home);
         pool.generation = live.generation;
@@ -333,91 +342,45 @@ impl Lease {
     }
 }
 
-/// The app-server route for one session and mode.
+/// The app-server route for one session.
 #[derive(Debug)]
 pub(crate) struct AppServer {
     client: Arc<Client>,
     /// Keeps the shared connection while this open handle lives.
     _scope: Lease,
-    mode: String,
-    sandbox: Sandbox,
+    /// The access for this invocation's thread. Resumed and forked threads
+    /// without it keep whatever Codex holds for them.
+    access: Option<Access>,
 }
 
-/// Why a checkpoint cannot be used.
-pub(crate) const PERMISSIONS_DIFFER: &str =
-    "codex: session permissions differ from saved checkpoint";
-
 impl AppServer {
-    /// Go's `NewForMode`, or the legacy sandbox when `mode` is empty.
-    pub(crate) fn new(
-        client: Arc<Client>,
-        mode: &str,
-        legacy_sandbox: &str,
-    ) -> Result<Self, String> {
-        let sandbox = match mode {
-            crate::session::MODE_RUN => Sandbox::FullAccess,
-            crate::session::MODE_PLAN => Sandbox::ReadOnly,
-            "" => match legacy_sandbox {
-                "read-only" => Sandbox::ReadOnly,
-                "workspace-write" => Sandbox::WorkspaceWrite,
-                "danger-full-access" => Sandbox::FullAccess,
-                other => {
-                    return Err(format!("unknown Codex sandbox {}", crate::go_quote(other)));
-                }
-            },
-            other => {
-                return Err(format!(
-                    "codex: invalid execution mode {}",
-                    crate::go_quote(other)
-                ));
-            }
-        };
-        Ok(Self {
+    pub(crate) fn new(client: Arc<Client>, access: Option<Access>) -> Self {
+        Self {
             _scope: client.lease(),
             client,
-            mode: mode.to_owned(),
-            sandbox,
-        })
-    }
-
-    fn common(&self) -> bool {
-        !self.mode.is_empty()
+            access,
+        }
     }
 
     fn owned(&self, workdir: &str) -> Owned {
         Owned {
             workdir: workdir.to_owned(),
-            sandbox: self.sandbox,
-            common: self.common(),
         }
     }
 
-    /// Go's `LoadSession` permission check, plus the native identity.
-    pub(crate) fn validate(&self, saved: &Checkpoint, closing: bool) -> Result<(), String> {
+    /// Go's `LoadSession` identity checks.
+    pub(crate) fn validate(saved: &Checkpoint) -> Result<(), String> {
         if saved.id.trim().is_empty() {
             return Err("codex: resume session id is blank".to_owned());
         }
         if !Path::new(&saved.workdir).is_absolute() {
             return Err("codex: checkpoint workspace is not absolute".to_owned());
         }
-        if let Some(n) = saved.sandbox
-            && Sandbox::from_ordinal(n).is_none()
-        {
-            return Err(format!("codex: unknown checkpoint sandbox {n}"));
-        }
-        if !closing
-            && (saved.common_policy != self.common()
-                || (!saved.common_policy && saved.sandbox.is_some_and(|s| s != self.sandbox as u8)))
-        {
-            return Err(PERMISSIONS_DIFFER.to_owned());
-        }
         Ok(())
     }
 
     fn checkpoint(&self, id: String, model: &str, effort: &str, workdir: &str) -> Checkpoint {
         Checkpoint {
-            common_policy: self.common(),
-            sandbox: Some(self.sandbox as u8),
             id,
             model: model.to_owned(),
             effort: effort.to_owned(),
@@ -425,22 +388,6 @@ impl AppServer {
             codex_home: String::new(),
             turn: String::new(),
         }
-    }
-
-    /// Go's `setCodingConfig`: in common mode, disable everything but the
-    /// shell tool, naming configured MCP servers and plugins without
-    /// copying their commands or credentials.
-    fn coding_config(
-        &self,
-        live: &Live,
-        params: &mut Map<String, Value>,
-        deadline: Instant,
-        cancel: &CancelToken,
-    ) -> Result<(), String> {
-        if !self.common() {
-            return Ok(());
-        }
-        thread::coding_config(live, params, deadline, cancel)
     }
 
     /// Checks the daemon scope recorded with a checkpoint.
@@ -479,11 +426,8 @@ impl AppServer {
         let mut params = Map::new();
         params.insert("threadId".into(), parent.id.clone().into());
         params.insert("cwd".into(), parent.workdir.clone().into());
-        params.insert("approvalPolicy".into(), "never".into());
-        params.insert("sandbox".into(), self.sandbox.native().into());
         params.insert("experimentalRawEvents".into(), true.into());
-        self.coding_config(&live, &mut params, deadline, &cancel)
-            .map_err(ThreadError::Definite)?;
+        insert_access(&mut params, self.access);
         let reply = thread::call_thread(&live, "thread/fork", params, deadline, &cancel)?;
         let id = thread::thread_id(&reply).map_err(ThreadError::Uncertain)?;
         if id == parent.id {

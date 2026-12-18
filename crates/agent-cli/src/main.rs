@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_harness::config::{self, HomeError};
-use agent_harness::selection::{self, Request};
+use agent_harness::selection::{self, Access, Request};
 use agent_harness::turn::OutputSchema;
 use agent_harness::{Error, go_quote};
 
@@ -98,7 +98,11 @@ fn run(args: &[String], env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Resu
         return write(out, HELP);
     }
     if opt.version {
-        return write(out, &format!("agent {}\n", env!("CARGO_PKG_VERSION")));
+        let version = env!("CARGO_PKG_VERSION");
+        return match option_env!("AGENT_DEV_BUILD") {
+            Some(build) => write(out, &format!("agent {version}-dev.{build}\n")),
+            None => write(out, &format!("agent {version}\n")),
+        };
     }
     execute(&opt, env, out, cancel)
 }
@@ -112,11 +116,23 @@ fn request(opt: &Options) -> Request {
         router: opt.router.clone(),
         api_key_env: opt.api_key_env.clone(),
         effort: given("effort", &opt.effort),
-        mode: given("mode", &opt.mode),
+        access: given("access", &opt.access),
         harness_args: given("harness-args", &opt.harness_args),
-        policy: opt.policy.clone(),
-        policy_flags: opt.policy_flags(),
     }
+}
+
+/// The access given for one continuation, if any. It is sent for that
+/// invocation only and never saved, so omitting it sends no override.
+fn continuation_access(opt: &Options) -> Result<Option<Access>, String> {
+    if !opt.is_set("access") {
+        return Ok(None);
+    }
+    Access::parse(&opt.access).map(Some).ok_or_else(|| {
+        format!(
+            "invalid --access {} (choose full, workspace or read-only)",
+            go_quote(&opt.access)
+        )
+    })
 }
 
 fn caller(env: &Env) -> &'static str {
@@ -136,6 +152,7 @@ fn execute(opt: &Options, env: &Env, out: &mut dyn Write, cancel: &Cancel) -> Re
         "role",
         "router",
         "api-key-env",
+        "access",
     ] {
         if opt.is_set(name) && opt.string(name).trim().is_empty() {
             return Err(format!("--{name} requires a value"));
@@ -261,15 +278,10 @@ fn preflight(opt: &Options, env: &Env) -> Result<(), String> {
         return Err(format!("invalid session ID {}", go_quote(id)));
     }
     if !fresh {
-        if let Some(flag) = opt.policy_flags().first() {
-            return Err(format!(
-                "--{} applies to new sessions; resume retains the saved permissions",
-                flag.name()
-            ));
-        }
+        continuation_access(opt)?;
         if opt.is_set("harness-args") {
             return Err(
-                "--harness-args applies to new sessions; resume retains the saved arguments"
+                "--harness-args applies to new sessions; resume leaves native options to the provider"
                     .to_owned(),
             );
         }

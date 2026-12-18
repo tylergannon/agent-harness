@@ -8,6 +8,10 @@ publish.workspace = true
 repository.workspace = true
 license = "MIT"
 
+[[example]]
+name = "sprint_plan"
+test = true
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -32,8 +36,10 @@ regex = "1"
 globset = "0.4"
 ignore = "0.4"
 
+rustix = { version = "1.1.6", features = ["process"] }
 command-fds.workspace = true
 nix = { workspace = true, features = ["dir"] }
+schemars.workspace = true
 socket2 = "0.6.5"
 tungstenite.workspace = true
 yaml_serde = "=0.10.7"

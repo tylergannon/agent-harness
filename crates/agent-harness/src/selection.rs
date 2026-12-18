@@ -1,100 +1,42 @@
 //! Fresh model selection: provider, transport, model, effort, mode, and Pi
 //! router, with the provenance of each choice.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::catalog;
-use crate::config::{UserConfig, valid_provider, validate_name};
+use crate::config::{ToolFilter, UserConfig, valid_provider, validate_name};
 use crate::gotext::{push_json_string, quote};
 use crate::router::Router;
 
-/// A legacy permission flag. Each applies only to its own provider and
-/// selects the legacy transport for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PolicyFlag {
-    /// `--agy-mode`
-    AgyMode,
-    /// `--agy-sandbox`
-    AgySandbox,
-    /// `--agy-skip-tool-approval`
-    AgySkipToolApproval,
-    /// `--claude-permission`
-    ClaudePermission,
-    /// `--claude-text-only`
-    ClaudeTextOnly,
-    /// `--codex-sandbox`
-    CodexSandbox,
-    /// `--pi-tools`
-    PiTools,
+/// Filesystem access for a session's native tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Ordinary coding with the account's authority.
+    Full,
+    /// Writes confined to the workdir and native scratch space.
+    Workspace,
+    /// No edits to user files.
+    ReadOnly,
 }
 
-impl PolicyFlag {
-    /// Every legacy flag.
-    pub const ALL: [Self; 7] = [
-        Self::AgyMode,
-        Self::AgySandbox,
-        Self::AgySkipToolApproval,
-        Self::ClaudePermission,
-        Self::ClaudeTextOnly,
-        Self::CodexSandbox,
-        Self::PiTools,
-    ];
-
-    /// The flag name without dashes.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::AgyMode => "agy-mode",
-            Self::AgySandbox => "agy-sandbox",
-            Self::AgySkipToolApproval => "agy-skip-tool-approval",
-            Self::ClaudePermission => "claude-permission",
-            Self::ClaudeTextOnly => "claude-text-only",
-            Self::CodexSandbox => "codex-sandbox",
-            Self::PiTools => "pi-tools",
+impl Access {
+    /// Parses `full`, `workspace` or `read-only`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "full" => Some(Self::Full),
+            "workspace" => Some(Self::Workspace),
+            "read-only" => Some(Self::ReadOnly),
+            _ => None,
         }
     }
 
-    /// The provider the flag requires.
-    pub fn provider(self) -> &'static str {
+    /// The setting's name.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::AgyMode | Self::AgySandbox | Self::AgySkipToolApproval => "agy",
-            Self::ClaudePermission | Self::ClaudeTextOnly => "claude",
-            Self::CodexSandbox => "codex",
-            Self::PiTools => "pi",
-        }
-    }
-}
-
-/// Legacy native permissions. The defaults match the Go flag defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy {
-    /// Codex sandbox: read-only, workspace-write, or danger-full-access.
-    pub codex_sandbox: String,
-    /// Claude permission mode.
-    pub claude_permission: String,
-    /// Disable Claude tools.
-    pub claude_text_only: bool,
-    /// Pi tools: none, default, or a comma-separated allowlist.
-    pub pi_tools: String,
-    /// Antigravity mode: empty, plan, auto, or accept-edits.
-    pub agy_mode: String,
-    /// Enable the Antigravity sandbox.
-    pub agy_sandbox: bool,
-    /// Skip Antigravity tool approval.
-    pub agy_skip_tool_approval: bool,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            codex_sandbox: "read-only".to_owned(),
-            claude_permission: "default".to_owned(),
-            claude_text_only: false,
-            pi_tools: "none".to_owned(),
-            agy_mode: String::new(),
-            agy_sandbox: false,
-            agy_skip_tool_approval: false,
+            Self::Full => "full",
+            Self::Workspace => "workspace",
+            Self::ReadOnly => "read-only",
         }
     }
 }
@@ -114,14 +56,10 @@ pub struct Request {
     pub api_key_env: String,
     /// `--effort`, which counts as given even when empty.
     pub effort: Option<String>,
-    /// `--mode`
-    pub mode: Option<String>,
+    /// `--access`
+    pub access: Option<String>,
     /// `--harness-args`, unsplit.
     pub harness_args: Option<String>,
-    /// Legacy permission values.
-    pub policy: Policy,
-    /// The legacy permission flags that were given.
-    pub policy_flags: BTreeSet<PolicyFlag>,
 }
 
 /// A resolved fresh selection and where each choice came from.
@@ -143,14 +81,16 @@ pub struct Selection {
     pub role: String,
     /// The detected caller.
     pub caller: String,
-    /// `run` or `plan`; empty for a legacy-permission session.
-    pub mode: String,
+    /// Filesystem access.
+    pub access: Access,
+    /// The setting that chose the access.
+    pub access_source: String,
+    /// The role's tool filter.
+    pub tools: ToolFilter,
     /// The Pi router, for Pi selections.
     pub router: Option<Router>,
-    /// Native arguments for Codex exec or Antigravity run sessions.
+    /// Native arguments for full-access Codex exec, Claude or Antigravity.
     pub harness_args: Vec<String>,
-    /// Legacy permission values.
-    pub policy: Policy,
 }
 
 /// A selection the harness rejects. The text matches Go.
@@ -320,6 +260,25 @@ impl Resolver<'_> {
             ),
             _ => (String::new(), String::new()),
         };
+        let role_access = role.map_or("", |r| r.access.as_str());
+        let (access, access_source) = if let Some(access) = &req.access {
+            (access.as_str(), "--access".to_owned())
+        } else if !role_access.is_empty() {
+            (role_access, format!("roles[{}].access", quote(&req.role)))
+        } else if !cfg.access.is_empty() {
+            (cfg.access.as_str(), "access".to_owned())
+        } else {
+            ("full", "built-in".to_owned())
+        };
+        let access = Access::parse(access).ok_or_else(|| {
+            self.attributed(
+                &access_source,
+                format!(
+                    "invalid --access {} (choose full, workspace or read-only)",
+                    quote(access)
+                ),
+            )
+        })?;
         let mut selection = Selection {
             provider: model.provider,
             transport: String::new(),
@@ -329,10 +288,11 @@ impl Resolver<'_> {
             effort_source,
             role: req.role.clone(),
             caller: caller.to_owned(),
-            mode: String::new(),
+            access,
+            access_source,
+            tools: role.map(|r| r.tools.clone()).unwrap_or_default(),
             router,
             harness_args: Vec::new(),
-            policy: req.policy.clone(),
         };
         configure_fresh(&mut selection, req)?;
         validate_effort(&selection).map_err(|e| self.attributed(&selection.effort_source, e))?;
@@ -370,69 +330,30 @@ impl Resolver<'_> {
     }
 }
 
-fn valid_mode(mode: &str) -> bool {
-    mode == "run" || mode == "plan"
-}
-
 fn configure_fresh(s: &mut Selection, req: &Request) -> Result<(), SelectionError> {
-    if let Some(mode) = &req.mode
-        && !valid_mode(mode)
-    {
-        return err(format!(
-            "invalid --mode {} (choose run or plan)",
-            quote(mode)
-        ));
-    }
-    let mut legacy = false;
-    for flag in &req.policy_flags {
-        if flag.provider() != s.provider {
-            return err(format!(
-                "--{} requires --provider {}",
-                flag.name(),
-                flag.provider()
-            ));
-        }
-        if req.mode.is_some() || req.harness_args.is_some() {
-            return err(format!(
-                "--{} cannot be combined with --mode or --harness-args",
-                flag.name()
-            ));
-        }
-        legacy = true;
-    }
     s.transport = match s.provider.as_str() {
-        "codex" if legacy => "codex-app-server".to_owned(),
         "codex" => "codex-exec".to_owned(),
         "codex-app-server" | "claude" | "pi" | "agy" => s.provider.clone(),
         other => return Err(provider_choice_error(other)),
     };
     if let Some(raw) = &req.harness_args {
-        match s.transport.as_str() {
-            "codex-exec" | "agy" => {}
-            "codex-app-server" => {
-                return err("--harness-args requires Codex exec; use --provider codex");
-            }
-            _ => {
-                return err(format!(
-                    "--harness-args is not supported for {}",
-                    s.provider
-                ));
-            }
+        if !matches!(s.transport.as_str(), "codex-exec" | "claude" | "agy") {
+            return err(format!(
+                "--harness-args is not supported for {}; use codex, claude or agy",
+                s.transport
+            ));
         }
-        if req.mode.as_deref() == Some("plan") {
-            return err("--harness-args is available only in run mode");
+        if s.access != Access::Full {
+            return err(format!(
+                "--harness-args requires full access ({} selected {})",
+                s.access_source,
+                s.access.as_str()
+            ));
         }
         s.harness_args =
             split_harness_args(raw).map_err(|e| SelectionError(format!("--harness-args: {e}")))?;
     }
-    if !legacy {
-        s.mode = req
-            .mode
-            .clone()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "run".to_owned());
-    }
-    Ok(())
+    s.check_support()
 }
 
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -474,85 +395,43 @@ fn validate_effort(s: &Selection) -> Result<(), String> {
     }
 }
 
-const PI_TOOLS: [&str; 7] = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-
 impl Selection {
-    /// Checks what the native adapter would reject when constructed:
-    /// reserved native arguments and legacy permission values. No session
-    /// or process is created.
+    /// Rejects access or a tool filter the selected route cannot honor,
+    /// naming the route and the setting.
+    pub fn check_support(&self) -> Result<(), SelectionError> {
+        let route = self.transport.as_str();
+        let source = &self.access_source;
+        if self.access == Access::Workspace && matches!(route, "pi" | "agy" | "claude") {
+            return err(format!(
+                "{route} cannot honor access \"workspace\" from {source}: it has no native setting that confines writes to the workdir; choose full or read-only"
+            ));
+        }
+        if self.access == Access::ReadOnly && route == "agy" {
+            return err(format!(
+                "agy cannot honor access \"read-only\" from {source}: its native modes do not enforce read-only; choose full"
+            ));
+        }
+        let Some((kind, names)) = self.tools.list() else {
+            return Ok(());
+        };
+        let setting = format!("roles[{}].tools.{kind}", quote(&self.role));
+        match route {
+            "pi" => Ok(()),
+            "claude" => check_claude_tools(&setting, kind, names).map_err(SelectionError),
+            _ => err(format!(
+                "{route} cannot honor {setting}: it has no native tool selector"
+            )),
+        }
+    }
+
+    /// Checks what the native adapter would reject when constructed, such
+    /// as native arguments that override settings the session owns. No
+    /// session or process is created.
     pub fn check_native(&self) -> Result<(), SelectionError> {
         validate_effort(self).map_err(SelectionError)?;
-        let p = &self.policy;
-        let common = !self.mode.is_empty();
-        match self.transport.as_str() {
-            "codex-exec" => {
-                for arg in &self.harness_args {
-                    if matches!(arg.as_str(), "--" | "resume" | "fork" | "review") {
-                        return err(format!(
-                            "Codex exec argument {} conflicts with Agent Harness session routing; use --flag=value when passing it as an option value",
-                            quote(arg)
-                        ));
-                    }
-                }
-            }
-            "codex" | "codex-app-server" if !common => {
-                if !matches!(
-                    p.codex_sandbox.as_str(),
-                    "read-only" | "workspace-write" | "danger-full-access"
-                ) {
-                    return err(format!("unknown Codex sandbox {}", quote(&p.codex_sandbox)));
-                }
-            }
-            "claude" if !common => {
-                if !matches!(
-                    p.claude_permission.as_str(),
-                    "default" | "acceptEdits" | "plan" | "bypassPermissions" | "dontAsk" | "auto"
-                ) {
-                    return err(format!(
-                        "unknown Claude permission mode {}",
-                        quote(&p.claude_permission)
-                    ));
-                }
-            }
-            "pi" if !common => {
-                if p.pi_tools != "default" && p.pi_tools != "none" {
-                    for name in p.pi_tools.split(',') {
-                        if !PI_TOOLS.contains(&name) {
-                            return err(format!("unknown Pi tool {}", quote(name)));
-                        }
-                    }
-                }
-            }
-            "agy" if common => {
-                if self.mode == "plan" && !self.harness_args.is_empty() {
-                    return err("agy: plan mode cannot use native arguments");
-                }
-                for arg in &self.harness_args {
-                    let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
-                    if let Some(rest) = name.strip_prefix('-') {
-                        let rest = rest.strip_prefix('-').unwrap_or(rest);
-                        if matches!(rest, "conversation" | "resume" | "r" | "continue" | "c") {
-                            return err(format!(
-                                "agy: native argument {name} overrides the retained conversation identity; use agent --resume"
-                            ));
-                        }
-                    }
-                }
-            }
-            "agy" => {
-                if !matches!(p.agy_mode.as_str(), "" | "plan" | "auto" | "accept-edits") {
-                    return err(format!("unknown Antigravity mode {}", quote(&p.agy_mode)));
-                }
-            }
-            "codex" | "codex-app-server" | "claude" | "pi" => {}
-            other => {
-                return err(format!(
-                    "unknown retained provider transport {}",
-                    quote(other)
-                ));
-            }
-        }
-        Ok(())
+        self.check_support()?;
+        check_harness_args(&self.transport, &self.harness_args, !self.tools.is_empty())
+            .map_err(SelectionError)
     }
 
     /// The `--explain` document: one JSON object and a newline, encoded as
@@ -569,11 +448,24 @@ impl Selection {
             ("effortSource", &self.effort_source),
             ("role", &self.role),
             ("caller", &self.caller),
-            ("mode", &self.mode),
         ] {
             if !value.is_empty() {
                 member(&mut out, name, value);
             }
+        }
+        member(&mut out, "access", self.access.as_str());
+        member(&mut out, "accessSource", &self.access_source);
+        if let Some((kind, names)) = self.tools.list() {
+            out.push_str(",\"tools\":{");
+            push_json_string(&mut out, kind);
+            out.push_str(":[");
+            for (i, name) in names.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, name);
+            }
+            out.push_str("]}");
         }
         if let Some(r) = &self.router {
             out.push_str(",\"router\":{");
@@ -692,6 +584,202 @@ impl fmt::Display for HarnessArgsError {
 }
 
 impl std::error::Error for HarnessArgsError {}
+
+/// Rejects Claude tool names its native lists would not treat as exact
+/// names: rule or list syntax, `default` in an allow list, which `--tools`
+/// reads as every built-in tool, and MCP tools in an allow list, which
+/// `--strict-mcp-config` would drop rather than keep.
+pub fn check_claude_tools(setting: &str, kind: &str, names: &[String]) -> Result<(), String> {
+    for name in names {
+        let literal = name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !literal {
+            return Err(format!(
+                "claude cannot honor {setting}: {} is not an exact tool name",
+                quote(name)
+            ));
+        }
+        if kind == "allow" && name == "default" {
+            return Err(format!(
+                "claude cannot honor {setting}: --tools reads \"default\" as every built-in tool, not one tool"
+            ));
+        }
+        if kind == "allow" && name.starts_with("mcp__") {
+            return Err(format!(
+                "claude cannot honor {setting}: it cannot keep MCP tool {} while selecting built-in tools",
+                quote(name)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Native options each route owns for the session, by transport. An
+/// argument naming one, as `--name`, `--name=value` or `-c key=...` for
+/// Codex configuration keys, is rejected.
+const OWNED_OPTIONS: [(&str, &[&str]); 3] = [
+    (
+        "codex-exec",
+        &[
+            "-s",
+            "--sandbox",
+            "-C",
+            "--cd",
+            "-m",
+            "--model",
+            "--json",
+            "--output-schema",
+            "--full-auto",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-a",
+            "--ask-for-approval",
+        ],
+    ),
+    (
+        "claude",
+        &[
+            "-p",
+            "--print",
+            "--output-format",
+            "--input-format",
+            "--model",
+            "--effort",
+            "--permission-mode",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--settings",
+            "--setting-sources",
+            "--json-schema",
+            "-r",
+            "--resume",
+            "-c",
+            "--continue",
+            "--session-id",
+            "--fork-session",
+            "--restricted",
+        ],
+    ),
+    (
+        "agy",
+        &[
+            "p",
+            "print",
+            "prompt",
+            "prompt-interactive",
+            "i",
+            "output-format",
+            "input-format",
+            "new-project",
+            "project",
+            "remote-agent",
+            "remote-control",
+            "json-schema",
+            "model",
+            "effort",
+            "mode",
+            "sandbox",
+            "settings",
+            "print-timeout",
+        ],
+    ),
+];
+
+/// Native options that select tools, rejected when a role filter is set.
+const TOOL_OPTIONS: [(&str, &[&str]); 1] = [(
+    "claude",
+    &[
+        "--tools",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ],
+)];
+
+/// Codex configuration keys the session owns.
+const CODEX_OWNED_KEYS: [&str; 4] = [
+    "sandbox_mode",
+    "approval_policy",
+    "model",
+    "model_reasoning_effort",
+];
+
+/// Rejects native arguments that would redirect session routing or
+/// override a setting the session owns, including a selected tool filter.
+pub fn check_harness_args(transport: &str, args: &[String], filtered: bool) -> Result<(), String> {
+    let listed = |table: &[(&str, &[&str])], name: &str| {
+        table
+            .iter()
+            .any(|(route, names)| *route == transport && names.contains(&name))
+    };
+    let mut config_value = false;
+    for arg in args {
+        if transport == "codex-exec" {
+            let value = if config_value {
+                Some(arg.as_str())
+            } else if let Some(value) = arg.strip_prefix("--config=") {
+                Some(value)
+            } else {
+                // An attached short value: -ckey=value or -c=key=value.
+                arg.strip_prefix("-c")
+                    .filter(|v| !v.is_empty() && !arg.starts_with("--"))
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
+            };
+            if let Some(value) = value {
+                config_value = false;
+                let key = value.split_once('=').map_or(value, |(k, _)| k).trim();
+                if CODEX_OWNED_KEYS.contains(&key) {
+                    return Err(format!(
+                        "Codex exec argument -c {key} overrides a setting the session owns"
+                    ));
+                }
+                continue;
+            }
+            if matches!(arg.as_str(), "--" | "resume" | "fork" | "review") {
+                return Err(format!(
+                    "Codex exec argument {} conflicts with Agent Harness session routing; use --flag=value when passing it as an option value",
+                    quote(arg)
+                ));
+            }
+            config_value = matches!(arg.as_str(), "-c" | "--config");
+        }
+        if arg == "--" {
+            return Err(format!(
+                "{transport}: native argument -- would turn the options the session owns into operands"
+            ));
+        }
+        let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
+        let key = match (transport, name.strip_prefix('-')) {
+            // Antigravity parses Go flags: one or two dashes name the same flag.
+            ("agy", Some(rest)) => rest.strip_prefix('-').unwrap_or(rest),
+            ("agy", None) => continue,
+            // A short option may carry its value attached, as -mVALUE.
+            (_, Some(rest)) if !rest.starts_with('-') && rest.len() > 1 => {
+                name.get(..2).unwrap_or(name)
+            }
+            _ => name,
+        };
+        if transport == "agy" && matches!(key, "conversation" | "resume" | "r" | "continue" | "c") {
+            return Err(format!(
+                "agy: native argument {name} overrides the retained conversation identity; use agent --resume"
+            ));
+        }
+        if listed(&OWNED_OPTIONS, key) {
+            return Err(format!(
+                "{transport}: native argument {name} overrides a setting the session owns"
+            ));
+        }
+        if filtered && listed(&TOOL_OPTIONS, key) {
+            return Err(format!(
+                "{transport}: native argument {name} overrides the role's tool filter"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The pattern for session IDs: `session_` and 32 lower-case hex digits.
 pub fn valid_session_id(id: &str) -> bool {
@@ -814,15 +902,17 @@ mod tests {
         assert_eq!(s.provider, "codex");
         assert_eq!(s.transport, "codex-exec");
         assert_eq!(s.source, "default");
-        assert_eq!(s.mode, "run");
+        assert_eq!(
+            (s.access, s.access_source.as_str()),
+            (Access::Full, "built-in")
+        );
         assert!(
             s.explanation_json()
                 .starts_with(r#"{"provider":"codex","transport":"codex-exec","model":""#)
         );
-        assert!(
-            s.explanation_json()
-                .ends_with("\"caller\":\"shell\",\"mode\":\"run\"}\n")
-        );
+        assert!(s.explanation_json().ends_with(
+            "\"caller\":\"shell\",\"access\":\"full\",\"accessSource\":\"built-in\"}\n"
+        ));
     }
 
     #[test]
@@ -898,14 +988,6 @@ mod tests {
         assert_eq!(
             e(Request {
                 model: "sol".into(),
-                policy_flags: [PolicyFlag::ClaudeTextOnly].into(),
-                ..Request::default()
-            }),
-            "--claude-text-only requires --provider claude"
-        );
-        assert_eq!(
-            e(Request {
-                model: "sol".into(),
                 harness_args: Some("exec resume".into()),
                 ..Request::default()
             }),
@@ -913,31 +995,236 @@ mod tests {
         );
         assert_eq!(
             e(Request {
-                provider: "codex".into(),
-                policy: Policy {
-                    codex_sandbox: "x".into(),
-                    ..Policy::default()
-                },
-                policy_flags: [PolicyFlag::CodexSandbox].into(),
+                model: "sol".into(),
+                access: Some("plan".into()),
                 ..Request::default()
             }),
-            r#"unknown Codex sandbox "x""#
+            r#"invalid --access "plan" (choose full, workspace or read-only)"#
+        );
+        assert_eq!(
+            e(Request {
+                provider: "pi".into(),
+                access: Some("workspace".into()),
+                ..Request::default()
+            }),
+            r#"pi cannot honor access "workspace" from --access: it has no native setting that confines writes to the workdir; choose full or read-only"#
+        );
+        assert_eq!(
+            e(Request {
+                model: "sol".into(),
+                access: Some("read-only".into()),
+                harness_args: Some("--search".into()),
+                ..Request::default()
+            }),
+            "--harness-args requires full access (--access selected read-only)"
+        );
+        assert_eq!(
+            e(Request {
+                provider: "codex-app-server".into(),
+                harness_args: Some("--search".into()),
+                ..Request::default()
+            }),
+            "--harness-args is not supported for codex-app-server; use codex, claude or agy"
+        );
+        assert_eq!(
+            e(Request {
+                model: "sol".into(),
+                harness_args: Some("--sandbox read-only".into()),
+                ..Request::default()
+            }),
+            "codex-exec: native argument --sandbox overrides a setting the session owns"
+        );
+        assert_eq!(
+            e(Request {
+                model: "sol".into(),
+                harness_args: Some("-c sandbox_mode=read-only".into()),
+                ..Request::default()
+            }),
+            "Codex exec argument -c sandbox_mode overrides a setting the session owns"
+        );
+        assert_eq!(
+            e(Request {
+                model: "sonnet".into(),
+                harness_args: Some("--permission-mode=plan".into()),
+                ..Request::default()
+            }),
+            "claude: native argument --permission-mode overrides a setting the session owns"
+        );
+        assert_eq!(
+            e(Request {
+                provider: "agy".into(),
+                harness_args: Some("-conversation=x".into()),
+                ..Request::default()
+            }),
+            "agy: native argument -conversation overrides the retained conversation identity; use agent --resume"
+        );
+    }
+
+    fn roles() -> UserConfig {
+        UserConfig::parse(
+            br#"{"default":"sol","access":"workspace","providers":{"pi":"deepseek-flash","codex":"gpt-5.5","agy":"gemini-3-pro"},"roles":{
+                "reviewer":{"access":"read-only"},
+                "reader":{"model":"sonnet","access":"full","tools":{"allow":["Read","Grep"]}},
+                "quiet":{"tools":{"deny":["bash"]}},
+                "lister":{"access":"read-only","tools":{"allow":["Read"]}}}}"#,
+        )
+        .expect("config")
+    }
+
+    fn pick(cfg: &UserConfig, req: Request) -> Result<Selection, String> {
+        resolve(&req, cfg, "shell", path()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn access_precedence_is_flag_role_config_builtin() {
+        let cfg = roles();
+        let access = |access: Option<&str>, role: &str| {
+            let s = pick(
+                &cfg,
+                Request {
+                    access: access.map(Into::into),
+                    role: role.into(),
+                    ..Request::default()
+                },
+            )
+            .expect("selects");
+            (s.access.as_str(), s.access_source)
+        };
+        assert_eq!(
+            access(Some("full"), "reviewer"),
+            ("full", "--access".into())
+        );
+        assert_eq!(
+            access(None, "reviewer"),
+            ("read-only", r#"roles["reviewer"].access"#.into())
+        );
+        assert_eq!(access(None, ""), ("workspace", "access".into()));
+        let s = pick(
+            &UserConfig::default(),
+            Request {
+                model: "sol".into(),
+                ..Request::default()
+            },
+        )
+        .expect("built-in");
+        assert_eq!(
+            (s.access, s.access_source.as_str()),
+            (Access::Full, "built-in")
+        );
+        // A role without a model inherits the next model setting.
+        let s = pick(
+            &cfg,
+            Request {
+                role: "reviewer".into(),
+                ..Request::default()
+            },
+        )
+        .expect("inherits");
+        assert_eq!(s.source, "default");
+    }
+
+    #[test]
+    fn role_tool_filters_follow_native_selectors() {
+        let cfg = roles();
+        let s = pick(
+            &cfg,
+            Request {
+                role: "reader".into(),
+                ..Request::default()
+            },
+        )
+        .expect("claude allow");
+        assert_eq!(s.provider, "claude");
+        assert!(s.explanation_json().ends_with(
+            r#""access":"full","accessSource":"roles[\"reader\"].access","tools":{"allow":["Read","Grep"]}}
+"#
+        ));
+        let quiet = |provider: &str| {
+            pick(
+                &cfg,
+                Request {
+                    role: "quiet".into(),
+                    provider: provider.into(),
+                    access: Some("full".into()),
+                    ..Request::default()
+                },
+            )
+            .map(|s| s.tools.apply(&["read", "bash", "edit", "write"]))
+        };
+        assert_eq!(quiet("pi").expect("pi deny"), ["read", "edit", "write"]);
+        assert_eq!(
+            quiet("codex").expect_err("codex"),
+            r#"codex-exec cannot honor roles["quiet"].tools.deny: it has no native tool selector"#
+        );
+        assert_eq!(
+            quiet("agy").expect_err("agy"),
+            r#"agy cannot honor roles["quiet"].tools.deny: it has no native tool selector"#
+        );
+        assert_eq!(
+            pick(
+                &cfg,
+                Request {
+                    role: "lister".into(),
+                    provider: "pi".into(),
+                    ..Request::default()
+                },
+            )
+            .map(|s| s.tools.apply(&["read", "grep"])),
+            Ok(vec![])
+        );
+        let claude = |kind: &str, name: &str| {
+            check_claude_tools(kind, kind, &[name.to_string()]).map_err(|e| e.replace(kind, "S"))
+        };
+        assert_eq!(claude("allow", "Read"), Ok(()));
+        assert_eq!(
+            claude("allow", "default"),
+            Err(r#"claude cannot honor S: --tools reads "default" as every built-in tool, not one tool"#.into())
+        );
+        assert_eq!(claude("deny", "mcp__docs__search"), Ok(()));
+        assert_eq!(
+            claude("deny", "Bash(git:*)"),
+            Err(r#"claude cannot honor S: "Bash(git:*)" is not an exact tool name"#.into())
+        );
+        assert_eq!(
+            claude("allow", "mcp__docs__search"),
+            Err(r#"claude cannot honor S: it cannot keep MCP tool "mcp__docs__search" while selecting built-in tools"#.into())
         );
     }
 
     #[test]
-    fn legacy_selects_app_server_without_mode() {
-        let s = select(&Request {
-            provider: "codex".into(),
-            policy_flags: [PolicyFlag::CodexSandbox].into(),
-            ..Request::default()
-        })
-        .expect("legacy");
+    fn rejects_owned_native_options_in_every_spelling() {
+        let check = |route: &str, args: &[&str], filtered: bool| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            check_harness_args(route, &args, filtered)
+        };
         assert_eq!(
-            (s.transport.as_str(), s.mode.as_str()),
-            ("codex-app-server", "")
+            check("codex-exec", &["--profile=x", "-c", "a=1"], false),
+            Ok(())
         );
-        assert!(!s.explanation_json().contains("\"mode\""));
+        for args in [
+            &["-mgpt"][..],
+            &["-csandbox_mode=x"],
+            &["-c=model=x"],
+            &["--"],
+        ] {
+            assert!(check("codex-exec", args, false).is_err(), "{args:?}");
+        }
+        for args in [&["-rabc"][..], &["-p"], &["--"], &["--settings={}"]] {
+            assert!(check("claude", args, false).is_err(), "{args:?}");
+        }
+        assert_eq!(check("claude", &["--mcp-config=m.json"], false), Ok(()));
+        assert_eq!(
+            check("claude", &["--mcp-config=m.json"], true),
+            Err("claude: native argument --mcp-config overrides the role's tool filter".into())
+        );
+        assert_eq!(
+            check("agy", &["--"], false),
+            Err(
+                "agy: native argument -- would turn the options the session owns into operands"
+                    .into()
+            )
+        );
+        assert!(check("agy", &["-mode=plan"], false).is_err());
     }
 
     #[test]

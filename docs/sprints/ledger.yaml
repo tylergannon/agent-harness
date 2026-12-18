@@ -53,3 +53,59 @@ sprints:
     chapter: CHAPTER-0001
     created: "2026-12-10T05:51:06+00:00"
     updated: "2026-12-10T05:58:51+00:00"
+  - id: SPRINT-0010
+    title: Config-first permissions for the agent CLI
+    status: abandoned
+    created: "2026-12-10T17:40:53+00:00"
+    updated: "2026-12-10T21:04:01+00:00"
+  - id: SPRINT-0011
+    title: A compiled sprint planner with Scope
+    status: done
+    created: "2026-12-10T18:23:58+00:00"
+    updated: "2026-12-10T21:55:46+00:00"
+  - id: SPRINT-0012
+    title: Native permissions for the agent CLI
+    status: done
+    created: "2026-12-10T21:04:01+00:00"
+    updated: "2026-12-10T22:33:46+00:00"
+  - id: SPRINT-0013
+    title: Fan-out for Rust workflows
+    status: done
+    created: "2026-12-12T03:57:07+00:00"
+    updated: "2026-12-12T04:35:28+00:00"
+  - id: SPRINT-0014
+    title: Typed JSON for the Zig harness
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-13T20:44:00Z"
+    updated: "2026-12-13T21:01:29Z"
+  - id: SPRINT-0015
+    title: Thin Zig decoder benchmark on seeded random answers, with common-case-first experiments toward a new default decoder
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-14T05:18:29.533385822Z"
+    updated: "2026-12-14T05:40:56.267735668Z"
+  - id: SPRINT-0016
+    title: Build the comptime shape-specialized Zig JSON codec
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-14T19:15:50.105024714Z"
+    updated: "2026-12-14T20:39:13Z"
+  - id: SPRINT-0017
+    title: "What should the generated Zig JSON reader remember?"
+    created: "2026-12-15T01:03:21.551060609Z"
+    updated: "2026-12-16T19:21:37Z"
+    status: done
+    chapter: CHAPTER-0002
+  - id: SPRINT-0018
+    title: Clean-sheet generated Zig JSON codec
+    created: "2026-12-16T19:21:37Z"
+    updated: "2026-12-16T22:43:15Z"
+    status: done
+    chapter: CHAPTER-0002
+  - id: SPRINT-0019
+    title: "Zig 0.17.1 Vertical Slice 1: Core Library, Store, Codex CLI & Single-Process CLI"
+    created: "2026-12-17T01:02:52Z"
+    updated: "2026-12-17T02:30:00Z"
+    status: done
+    chapter: CHAPTER-0002

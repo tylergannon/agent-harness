@@ -344,7 +344,35 @@ pub(crate) fn connect(
         }
         socket = start_locked(config, &socket, deadline, cancel).map_err(ConnectError::Failed)?;
     }
-    let conn = Connection::open(&socket, limits, deadline, cancel).map_err(|e| {
+    dial(&socket, limits, deadline, cancel, None)
+}
+
+pub(super) fn version(
+    config: &AppServerConfig,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> Result<String, String> {
+    let out = run_codex(config, &["--version"], deadline, cancel)?;
+    if out.ok
+        && let Some(version) = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .strip_prefix("codex-cli ")
+        && !version.is_empty()
+        && !version.contains(char::is_whitespace)
+    {
+        return Ok(version.to_owned());
+    }
+    Err(format!("cannot determine Codex version ({})", out.exit))
+}
+
+pub(super) fn dial(
+    socket: &Path,
+    limits: Limits,
+    deadline: Instant,
+    cancel: &CancelToken,
+    expected_version: Option<&str>,
+) -> Result<Connected, ConnectError> {
+    let conn = Connection::open(socket, limits, deadline, cancel).map_err(|e| {
         ConnectError::Failed(format!(
             "codex: dial app-server daemon at {}: {e}",
             socket.display()
@@ -365,6 +393,12 @@ pub(crate) fn connect(
         .map_err(|e| e.to_string())
         .and_then(|reply| {
             check_budget(deadline, cancel).map_err(|e| e.to_string())?;
+            if let Some(version) = expected_version {
+                let agent = reply["userAgent"].as_str().unwrap_or_default();
+                if agent.split_whitespace().next() != Some(&format!("agent-harness/{version}")) {
+                    return Err(format!("expected Codex {version}, got {agent:?}"));
+                }
+            }
             conn.notify("initialized", json!({}))
                 .map_err(|e| e.to_string())?;
             Ok(reply

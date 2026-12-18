@@ -1,0 +1,2 @@
+decision: The standalone CLI owns its session lock and run records. The adapters persist and restore native identity. Detaching after a turn retains the native conversation for a later process.
+decision: Pi checkpoints reference a separate native history file. The CLI supplies a private session storage parent under its state root so native history survives system temporary-directory cleanup. Go callers keep control of both the checkpoint path and native storage.

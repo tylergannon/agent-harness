@@ -67,20 +67,71 @@ pub struct UserConfig {
     pub roles: BTreeMap<String, RoleConfig>,
     /// Native model pins by family (`aliases`).
     pub aliases: BTreeMap<String, String>,
+    /// The default filesystem access (`access`), empty for built-in `full`.
+    pub access: String,
     /// The default Pi router name (`router`).
     pub router: String,
     /// Named Pi routers (`routers`).
     pub routers: BTreeMap<String, Router>,
 }
 
-/// A named model and optional effort.
+/// A named selection. Empty fields inherit the next setting.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleConfig {
     /// The model shorthand or native ID.
     pub model: String,
     /// The native reasoning effort, empty for the provider default.
     pub effort: String,
+    /// Filesystem access, empty to inherit.
+    pub access: String,
+    /// Narrows the harness's tools by exact native name.
+    pub tools: ToolFilter,
 }
+
+/// A role's tool filter: at most one of an allow list, which intersects
+/// the available tools, or a deny list, which subtracts from them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ToolFilter {
+    /// Exact native names to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
+    /// Exact native names to remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny: Option<Vec<String>>,
+}
+
+impl ToolFilter {
+    /// Whether the filter leaves the tools unchanged.
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_none() && self.deny.is_none()
+    }
+
+    /// The setting name and its names, if a filter is set.
+    pub fn list(&self) -> Option<(&'static str, &[String])> {
+        match (&self.allow, &self.deny) {
+            (Some(names), _) => Some(("allow", names)),
+            (None, Some(names)) => Some(("deny", names)),
+            (None, None) => None,
+        }
+    }
+
+    /// Applies the filter to the available tools, keeping their order.
+    pub fn apply<'a>(&self, available: &[&'a str]) -> Vec<&'a str> {
+        available
+            .iter()
+            .copied()
+            .filter(|name| match self.list() {
+                Some(("allow", names)) => names.iter().any(|n| n == name),
+                Some((_, names)) => !names.iter().any(|n| n == name),
+                None => true,
+            })
+            .collect()
+    }
+}
+
+/// The filesystem access levels.
+pub const ACCESS: [&str; 3] = ["full", "workspace", "read-only"];
 
 /// The providers a selection may name.
 pub const PROVIDERS: [&str; 5] = ["codex", "codex-app-server", "claude", "agy", "pi"];
@@ -187,6 +238,16 @@ pub(crate) fn validate_name(field: &str, name: &str) -> Result<(), ValidationErr
     Ok(())
 }
 
+fn validate_access(field: &str, access: &str) -> Result<(), ValidationError> {
+    if access.is_empty() || ACCESS.contains(&access) {
+        Ok(())
+    } else {
+        Err(ValidationError(format!(
+            "{field} must be full, workspace or read-only"
+        )))
+    }
+}
+
 impl UserConfig {
     /// The starter configuration written by [`create`].
     pub fn starter() -> Self {
@@ -247,11 +308,28 @@ impl UserConfig {
         }
         for (name, role) in &self.roles {
             validate_name("role name", name)?;
-            validate_name(&format!("roles[{}].model", quote(name)), &role.model)?;
+            let field = |key: &str| format!("roles[{}].{key}", quote(name));
+            if !role.model.is_empty() {
+                validate_name(&field("model"), &role.model)?;
+            }
             if !role.effort.is_empty() {
-                validate_name(&format!("roles[{}].effort", quote(name)), &role.effort)?;
+                validate_name(&field("effort"), &role.effort)?;
+            }
+            validate_access(&field("access"), &role.access)?;
+            if role.tools.allow.is_some() && role.tools.deny.is_some() {
+                return Err(ValidationError(format!(
+                    "{} may set allow or deny, not both",
+                    field("tools")
+                )));
+            }
+            if let Some((key, names)) = role.tools.list() {
+                let field = field(&format!("tools.{key}"));
+                for tool in names {
+                    validate_name(&field, tool)?;
+                }
             }
         }
+        validate_access("access", &self.access)?;
         if !self.default.is_empty() {
             validate_name("default", &self.default)?;
         }
@@ -485,6 +563,25 @@ mod tests {
             r#"router "missing" has no entry in routers"#
         );
         assert!(UserConfig::parse(br#"{"router":"diffusion","default":""}"#).is_ok());
+        assert_eq!(
+            invalid(r#"{"access":"write"}"#),
+            "access must be full, workspace or read-only"
+        );
+        assert_eq!(
+            invalid(r#"{"roles":{"r":{"tools":{"allow":["Read"],"deny":["Bash"]}}}}"#),
+            r#"roles["r"].tools may set allow or deny, not both"#
+        );
+        let sprint = UserConfig::parse(
+            br#"{"access":"workspace","roles":{"reviewer":{"access":"read-only"},"reader":{"model":"sonnet","access":"full","tools":{"allow":["Read","Grep"]}}}}"#,
+        )
+        .expect("sprint example");
+        assert_eq!(sprint.roles["reviewer"].model, "");
+        assert_eq!(
+            sprint.roles["reader"]
+                .tools
+                .apply(&["Bash", "Grep", "Read"]),
+            ["Grep", "Read"]
+        );
     }
 
     #[test]

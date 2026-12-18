@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Install the per-user macOS supervisor job from its shipped template."""
+
+import argparse
+import filecmp
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    home = Path.home()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--supervisor", type=Path, default=home / ".local/bin/codex-supervisor",
+                        help="path to the standalone codex-supervisor executable")
+    args = parser.parse_args()
+    if sys.platform != "darwin" or os.getuid() == 0:
+        sys.exit("Run as the logged-in macOS user.")
+
+    executable = args.supervisor.expanduser().absolute()
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        sys.exit(f"Install codex-supervisor first. No executable at {executable}")
+    supervisor = home / ".agent/supervisor"
+    codex = supervisor / "codex"
+    if not codex.is_symlink() or not codex.is_file() or not os.access(codex, os.X_OK):
+        sys.exit(f"Link the native Codex executable at {codex} first.")
+    metadata = supervisor.lstat()
+    if supervisor.is_symlink() or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        sys.exit(f"Use a private, user-owned (0700) directory at {supervisor}.")
+
+    template = Path(__file__).resolve().with_name("com.tylergannon.agent-supervisor.plist.in")
+    job = plistlib.loads(template.read_bytes())
+    # Background App Activity uses the filename for this unbundled LaunchAgent.
+    installed = Path(job["ProgramArguments"][0].replace("@HOME@", str(home)))
+    job["ProgramArguments"][0] = str(installed)
+    env = job["EnvironmentVariables"]
+    env["HOME"] = str(home)
+    env["PATH"] = env["PATH"].replace("@HOME@", str(home))
+
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{job['Label']}"
+    launchctl = "/bin/launchctl"
+    if subprocess.run([launchctl, "print", domain], stdout=subprocess.DEVNULL).returncode:
+        sys.exit("Run within a logged-in macOS GUI session.")
+    directory = home / "Library/LaunchAgents"
+    destination = directory / f"{job['Label']}.plist"
+    loaded = subprocess.run([launchctl, "print", target], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL).returncode == 0
+    if loaded:
+        if (destination.is_file() and plistlib.loads(destination.read_bytes()) == job
+                and installed.is_file() and filecmp.cmp(executable, installed, shallow=False)):
+            print(f"LaunchAgent already registered. Check with launchctl print {target}")
+            return
+        sys.exit(f"After active turns finish, run launchctl bootout {target} and retry.")
+
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=installed.parent, prefix=".codex-supervisor-") as temporary:
+        staging = Path(temporary) / installed.name
+        shutil.copyfile(executable, staging)
+        staging.chmod(0o755)
+        staging.replace(installed)
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".agent-supervisor-") as temporary:
+        staging = Path(temporary) / destination.name
+        staging.write_bytes(plistlib.dumps(job))
+        staging.chmod(0o644)
+        subprocess.run(["/usr/bin/plutil", "-lint", staging], check=True, stdout=subprocess.DEVNULL)
+        # Publish a complete plist before registering it with launchd.
+        staging.replace(destination)
+    subprocess.run([launchctl, "bootstrap", domain, str(destination)], check=True)
+    print(f"Registered LaunchAgent. Check with launchctl print {target}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

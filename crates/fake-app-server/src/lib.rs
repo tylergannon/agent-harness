@@ -272,7 +272,7 @@ impl Fake {
         match method.as_str() {
             "initialize" => reply(
                 &w,
-                json!({"codexHome": "/fake/codex-home", "userAgent": "fake"}),
+                json!({"codexHome": "/fake/codex-home", "userAgent": "agent-harness/0.177.4 (fixture)"}),
             ),
             "config/read" => reply(
                 &w,

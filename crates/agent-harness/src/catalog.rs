@@ -1,8 +1,6 @@
 //! The offline model catalog: family shorthands and native model IDs.
 //!
-//! `catalog/go-catalog.json` is exported from the pinned Go harness with
-//! `tools/catalog-export/export.sh`, which reads only the exported
-//! `modelcatalog` accessors. The file records that provenance.
+//! The embedded data is generated from the shared model snapshot.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +10,7 @@ use serde::Deserialize;
 
 use crate::gotext::quote;
 
-const CATALOG_JSON: &str = include_str!("../catalog/go-catalog.json");
+const CATALOG_JSON: &str = include_str!("../catalog/models.json");
 
 /// A provider-native model selection.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -45,6 +43,7 @@ pub struct Provenance {
 struct ExportedCatalog {
     source: Provenance,
     families: Vec<ExportedFamily>,
+    pi_fallbacks: Vec<PiFallback>,
 }
 
 #[derive(Deserialize)]
@@ -70,8 +69,18 @@ struct Family {
     versions: BTreeMap<String, Model>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PiFallback {
+    pub id: String,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+    pub vision: bool,
+}
+
 struct Catalog {
     provenance: Provenance,
+    pi_fallbacks: Vec<PiFallback>,
     families: BTreeMap<String, Family>,
 }
 
@@ -109,12 +118,17 @@ fn catalog() -> &'static Catalog {
             .collect();
         Catalog {
             provenance: exported.source,
+            pi_fallbacks: exported.pi_fallbacks,
             families,
         }
     })
 }
 
-/// Returns the provenance of the embedded catalog.
+pub(crate) fn pi_fallback(id: &str) -> Option<&'static PiFallback> {
+    catalog().pi_fallbacks.iter().find(|model| model.id == id)
+}
+
+/// Returns the provenance of the Go baseline for the embedded catalog.
 pub fn provenance() -> &'static Provenance {
     &catalog().provenance
 }
@@ -330,9 +344,9 @@ mod tests {
     fn provenance_is_pinned() {
         assert_eq!(
             provenance().commit,
-            "ba037125f8fc0b9edf81c5d40245c9078fce58b8"
+            "f95cbfe626e60d25b74a05b9f74bbd0dce65decb"
         );
-        assert_eq!(provenance().package, "modelcatalog");
+        assert_eq!(provenance().package, "go/modelcatalog");
         assert!(families().any(|f| f == "sonnet"));
     }
 
@@ -362,6 +376,12 @@ mod tests {
             ok("diffusion/deepseek-4.1-flash", "pi")
         );
         assert_eq!(route("o3-mini", "", &[]), ok("o3-mini", "codex"));
+        assert_eq!(route("astra", "", &[]), ok("gpt-6.3-astra", "codex"));
+        assert_eq!(
+            route("astra-6.3", "codex-app-server", &[]),
+            ok("gpt-6.3-astra", "codex-app-server")
+        );
+        assert_eq!(route("astra-6.2", "", &[]), ok("gpt-6.2-astra", "codex"));
         assert_eq!(
             route("gpt-6-sol", "codex-app-server", &[]),
             ok("gpt-6-sol", "codex-app-server")

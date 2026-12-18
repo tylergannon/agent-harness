@@ -121,13 +121,7 @@ fn sessions_in_one_store_share_a_connection_steer_fork_and_close() {
     );
 
     let report = store
-        .resume(
-            &held_id,
-            &ResumeRequest {
-                mode: Some("plan".into()),
-                ..ResumeRequest::default()
-            },
-        )
+        .resume(&held_id, &ResumeRequest::default())
         .expect("resume")
         .run_turn("review", None, &mut quiet, &CancelToken::new());
     assert_eq!(answer(&report), "hello <world>");
