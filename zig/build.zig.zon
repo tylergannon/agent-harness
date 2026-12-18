@@ -2,6 +2,16 @@
     .name = .agent_harness,
     .fingerprint = 0xef27534e19326b9f,
     .version = "0.1.0-dev",
+    .dependencies = .{
+        .clap = .{
+            .url = "https://github.com/Hejsil/zig-clap/archive/16536116d63546662a96e7b8d6111334704206dc.tar.gz",
+            .hash = "clap-0.13.0-oBajB4XpAQDFFwkiIozDJLhwuw9fNbXmKCDt9auWzzWr",
+        },
+        .json = .{
+            .url = "https://github.com/tylergannon/json.zig/archive/916c208db364ab22761739002fc92336bed5ecc4.tar.gz",
+            .hash = "json-0.1.0-SXzS3WM3BwA6tHeEiK3sX-fpMYFIiPfSpIrJNGFd4-3I",
+        },
+    },
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tests.zig", "proofs.zig", "tests", "experiments", "fixtures", "bench.zig" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tests" },
 }

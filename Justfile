@@ -24,39 +24,6 @@ zig-watch: zig-pin
 zig-check: zig-pin
     cd zig && exec zig build check --summary all
 
-# Run a longer stream of Zig JSON cases and mutations.
-zig-fuzz: zig-pin
-    cd zig && exec zig build fuzz --summary all
-
-# Measure prepared Zig JSON answers in ReleaseFast.
-zig-bench: zig-pin
-    cd zig && exec zig build bench -Doptimize=ReleaseFast
-
-# Compare our Zig codec head-to-head against lalinsky/json.zig (if cached) and std.json.
-zig-bench-compare: zig-pin
-    #!/usr/bin/env bash
-    set -euo pipefail
-    lalinsky="${LALINSKY_JSON_ZIG:-}"
-    if [ -z "$lalinsky" ]; then
-        common_root="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
-        for cfg in ".agents/token-cache.local.json" "$common_root/.agents/token-cache.local.json"; do
-            if [ -f "$cfg" ]; then
-                cache_root="$(jq -r '.cache_root // empty' "$cfg")"
-                candidate="$(ls -dt "$cache_root"/repos/cdc32698f93174822d745019/*/src/json.zig 2>/dev/null | head -n 1 || true)"
-                if [ -n "$candidate" ] && [ -f "$candidate" ]; then
-                    lalinsky="$candidate"
-                    break
-                fi
-            fi
-        done
-    fi
-    cd zig
-    if [ -n "$lalinsky" ]; then
-        exec zig build bench-compare -Doptimize=ReleaseFast "-Dlalinsky=$lalinsky"
-    else
-        exec zig build bench-compare -Doptimize=ReleaseFast
-    fi
-
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: (smoke "fixture")
 

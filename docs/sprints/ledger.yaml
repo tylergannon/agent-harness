@@ -103,3 +103,9 @@ sprints:
     updated: "2026-12-16T22:43:15Z"
     status: done
     chapter: CHAPTER-0002
+  - id: SPRINT-0019
+    title: "Zig 0.17.1 Vertical Slice 1: Core Library, Store, Codex CLI & Single-Process CLI"
+    created: "2026-12-17T01:02:52Z"
+    updated: "2026-12-17T02:30:00Z"
+    status: done
+    chapter: CHAPTER-0002

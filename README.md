@@ -14,23 +14,23 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Ru
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
 | **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
-| Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | — |
-| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | — |
+| Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
+| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`); app-server, Claude, and Antigravity planned |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
-| Stream turn events and cancel a turn | Yes | Yes | — |
-| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) (raw schema deferred) |
+| Stream turn events and cancel a turn | Yes | Yes | Synchronous `EventObserver`, `WakePipe`, and signal/timeout/stdin-EOF cancellation |
+| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) and inline `--output-schema` JSON validation |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
-| Resume and close sessions across invocations | Yes | Yes | — |
+| Resume and close sessions across invocations | Yes | Yes | Single-dir session store (`owner.lock`, `session.json`, `events.jsonl`) with `--resume` and non-destructive `--close` |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
-| Control agent access | Run and plan modes | Access levels and role tool filters | — |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per-invocation access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
 
 ## Zig
 
-Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed [Codec(T)](zig/README.md#typed-json-answers) generates a decoder, declaration-order encoder (union discriminator first), owned struct-shape validator, and closed JSON Schema writer (with `$defs`/`$ref` for recursive types) directly from Zig types. The caller supplies a complete answer and owns the decoded storage. Provider integration, embedded Pi, workflows, and the Zig CLI are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed surface includes [Codec(T)](zig/README.md#typed-json-answers) (comptime decoder, declaration-order encoder with union discriminator first, owned struct-shape validator, and closed JSON Schema writer with `$defs`/`$ref`), `~/.agent/config.json` with `--create-config` and `--explain`, a private single-directory session store (`owner.lock`, `session.json`, `events.jsonl`), Linux in-process POSIX process supervision, the Codex CLI (`codex-exec`) route, the public `Store`/`Session` API, and a single-process static `agent` CLI with OSC 7501 status reporting. Codex app-server, Claude Code, Antigravity, embedded Pi, forking/steering, and parallel workflows are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 
