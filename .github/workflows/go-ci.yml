@@ -27,6 +27,7 @@ jobs:
           toolchain=$(awk '$1 == "go" { print "go" $2; exit }' go.mod)
           test -n "$toolchain"
           printf 'GOTOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+      - run: go run ./internal/modelcataloggen check ..
       - run: go vet ./...
       - run: go test -race ./...
       - run: go install ./cmd/agent && "$(go env GOPATH)/bin/agent" --help

@@ -1,4 +1,4 @@
-//! Offline 16-family model catalog matching `crates/agent-harness/catalog/go-catalog.json`.
+//! Offline model catalog generated from the shared snapshot.
 //!
 //! Pure Zig, zero heap allocation for all static lookups and model resolution.
 //! Returned `Model` slices borrow either static comptime literals from the
@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const codec = @import("codec");
+const generated = @import("catalog_gen.zig");
 const types = @import("types.zig");
 
 pub const Provider = types.Provider;
@@ -19,9 +20,9 @@ pub const Provenance = struct {
 };
 
 pub const provenance: Provenance = .{
-    .repository = "https://github.com/tylergannon/agent-harness-go",
-    .commit = "ba037125f8fc0b9edf81c5d40245c9078fce58b8",
-    .package = "modelcatalog",
+    .repository = generated.repository,
+    .commit = generated.commit,
+    .package = generated.package,
 };
 
 /// Starter default shorthand model for shell invocations.
@@ -122,147 +123,11 @@ pub const ResolveFailure = struct {
     }
 };
 
-/// All 16 built-in model families in sorted alphabetical order, matching
-/// `crates/agent-harness/catalog/go-catalog.json`.
-pub const families: []const Family = &.{
-    .{
-        .name = "astra",
-        .latest = "6.3",
-        .members = &.{
-            .{ .version = "6", .provider = .codex, .id = "gpt-6-astra" },
-            .{ .version = "6.2", .provider = .codex, .id = "gpt-6.2-astra" },
-            .{ .version = "6.3", .provider = .codex, .id = "gpt-6.3-astra" },
-        },
-    },
-    .{
-        .name = "deepseek-flash",
-        .latest = "4.1",
-        .members = &.{
-            .{ .version = "4.1", .provider = .pi, .id = "diffusion/deepseek-4.1-flash" },
-        },
-    },
-    .{
-        .name = "fable",
-        .latest = "5.2",
-        .members = &.{
-            .{ .version = "5", .provider = .claude, .id = "claude-fable-5" },
-            .{ .version = "5.1", .provider = .claude, .id = "claude-fable-5-1" },
-            .{ .version = "5.2", .provider = .claude, .id = "claude-fable-5-2" },
-        },
-    },
-    .{
-        .name = "flash",
-        .latest = "3.8",
-        .members = &.{
-            .{ .version = "3.6", .provider = .agy, .id = "gemini-3.6-flash-medium", .historical = true },
-            .{ .version = "3.7", .provider = .agy, .id = "gemini-3.7-flash-medium", .historical = true },
-            .{ .version = "3.8", .provider = .agy, .id = "gemini-3.8-flash-medium", .historical = true },
-        },
-    },
-    .{
-        .name = "glm",
-        .latest = "5.3",
-        .members = &.{
-            .{ .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3" },
-        },
-    },
-    .{
-        .name = "glm-flash",
-        .latest = "5.3",
-        .members = &.{
-            .{ .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3-flash" },
-        },
-    },
-    .{
-        .name = "glm-vision",
-        .latest = "5.3",
-        .members = &.{
-            .{ .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3-vision" },
-        },
-    },
-    .{
-        .name = "gpt",
-        .latest = "6.2",
-        .members = &.{
-            .{ .version = "5.6", .provider = .codex, .id = "gpt-5.6-sol" },
-            .{ .version = "6", .provider = .codex, .id = "gpt-6-sol" },
-            .{ .version = "6.1", .provider = .codex, .id = "gpt-6.1-sol" },
-            .{ .version = "6.2", .provider = .codex, .id = "gpt-6.2-sol" },
-        },
-    },
-    .{
-        .name = "haiku",
-        .latest = "5.5",
-        .members = &.{
-            .{ .version = "4.5", .provider = .claude, .id = "claude-haiku-4-5" },
-            .{ .version = "5.5", .provider = .claude, .id = "claude-haiku-5-5" },
-        },
-    },
-    .{
-        .name = "luna",
-        .latest = "6",
-        .members = &.{
-            .{ .version = "5.6", .provider = .codex, .id = "gpt-5.6-luna" },
-            .{ .version = "6", .provider = .codex, .id = "gpt-6-luna" },
-        },
-    },
-    .{
-        .name = "neon",
-        .latest = "4",
-        .members = &.{
-            .{ .version = "4", .provider = .agy, .id = "gemini-4-neon-low" },
-        },
-    },
-    .{
-        .name = "opus",
-        .latest = "5.5",
-        .members = &.{
-            .{ .version = "4.5", .provider = .claude, .id = "claude-opus-4-5" },
-            .{ .version = "4.6", .provider = .claude, .id = "claude-opus-4-6" },
-            .{ .version = "4.7", .provider = .claude, .id = "claude-opus-4-7" },
-            .{ .version = "4.8", .provider = .claude, .id = "claude-opus-4-8" },
-            .{ .version = "5", .provider = .claude, .id = "claude-opus-5" },
-            .{ .version = "5.5", .provider = .claude, .id = "claude-opus-5-5" },
-        },
-    },
-    .{
-        .name = "pro",
-        .latest = "3.1",
-        .members = &.{
-            .{ .version = "3.1", .provider = .agy, .id = "gemini-3.1-pro-high", .historical = true },
-        },
-    },
-    .{
-        .name = "sol",
-        .latest = "6.2",
-        .members = &.{
-            .{ .version = "5.6", .provider = .codex, .id = "gpt-5.6-sol" },
-            .{ .version = "6", .provider = .codex, .id = "gpt-6-sol" },
-            .{ .version = "6.1", .provider = .codex, .id = "gpt-6.1-sol" },
-            .{ .version = "6.2", .provider = .codex, .id = "gpt-6.2-sol" },
-        },
-    },
-    .{
-        .name = "sonnet",
-        .latest = "5.5",
-        .members = &.{
-            .{ .version = "4.6", .provider = .claude, .id = "claude-sonnet-4-6" },
-            .{ .version = "5", .provider = .claude, .id = "claude-sonnet-5" },
-            .{ .version = "5.5", .provider = .claude, .id = "claude-sonnet-5-5" },
-        },
-    },
-    .{
-        .name = "terra",
-        .latest = "6.1",
-        .members = &.{
-            .{ .version = "5.6", .provider = .codex, .id = "gpt-5.6-terra" },
-            .{ .version = "6.1", .provider = .codex, .id = "gpt-6.1-terra" },
-        },
-    },
-};
+/// All built-in model families in sorted alphabetical order.
+pub const families: []const Family = generated.families(Family);
 
 comptime {
-    if (families.len != 16) @compileError("expected exactly 16 catalog families");
+    if (families.len == 0) @compileError("catalog has no families");
     for (families, 0..) |fam, i| {
         if (fam.name.len == 0) @compileError("empty family name");
         if (fam.members.len == 0) @compileError("family has no members");

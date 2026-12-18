@@ -30,7 +30,7 @@ func Families() []string {
 	return names
 }
 
-var versions, latest = indexFamilies(append(slices.Clone(generatedFamilies), antigravityFamilies...))
+var versions, latest = indexFamilies(generatedFamilies)
 
 func indexFamilies(entries []familyVersion) (map[string]map[string]Model, map[string]Model) {
 	versions := map[string]map[string]Model{}

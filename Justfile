@@ -276,3 +276,14 @@ qualify sha:
     fi
     mv "$report" "$records/$tree.txt"
     echo "Qualification checks passed. Promotion PR evidence: $records/$tree.txt"
+
+# Reproduce catalog artifacts using only the checked-in snapshot.
+catalog-generate:
+    cd go && GOWORK=off go run ./internal/modelcataloggen generate ..
+
+catalog-check:
+    cd go && GOWORK=off go run ./internal/modelcataloggen check ..
+
+# Refresh the shared snapshot and all its consumers together.
+catalog-refresh:
+    cd go && GOWORK=off go run ./internal/modelcataloggen refresh ..

@@ -1,8 +1,8 @@
 {
   "source": {
-    "repository": "https://github.com/tylergannon/agent-harness-go",
-    "commit": "ba037125f8fc0b9edf81c5d40245c9078fce58b8",
-    "package": "modelcatalog"
+    "repository": "https://github.com/tylergannon/agent-harness",
+    "commit": "f95cbfe626e60d25b74a05b9f74bbd0dce65decb",
+    "package": "go/modelcatalog"
   },
   "families": [
     {
@@ -294,6 +294,44 @@
           "id": "gpt-6.1-terra"
         }
       ]
+    }
+  ],
+  "pi_fallbacks": [
+    {
+      "id": "deepseek-4.1-flash",
+      "context_window": 1048576,
+      "max_output_tokens": 262144,
+      "vision": true
+    },
+    {
+      "id": "glm-5.3",
+      "context_window": 524288,
+      "max_output_tokens": 131072,
+      "vision": true
+    },
+    {
+      "id": "glm-5.3-flash",
+      "context_window": 524288,
+      "max_output_tokens": 163840,
+      "vision": true
+    },
+    {
+      "id": "glm-5.3-vision",
+      "context_window": 524288,
+      "max_output_tokens": 131072,
+      "vision": true
+    },
+    {
+      "id": "inkling-2-small",
+      "context_window": 1000000,
+      "max_output_tokens": 65536,
+      "vision": true
+    },
+    {
+      "id": "muse-spark-open",
+      "context_window": 524288,
+      "max_output_tokens": 131072,
+      "vision": true
     }
   ]
 }

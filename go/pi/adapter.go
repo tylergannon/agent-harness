@@ -3,8 +3,6 @@
 // subprocess is started.
 package pi
 
-//go:generate go run ./internal/modelcatalog
-
 import (
 	"context"
 	"crypto/rand"

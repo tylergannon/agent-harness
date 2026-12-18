@@ -84,7 +84,7 @@ fn typed_selection_carries_dispatch_inputs() {
     assert_eq!(pi.router, Some(Router::diffusion()));
     assert_eq!(
         catalog::provenance().commit,
-        "ba037125f8fc0b9edf81c5d40245c9078fce58b8"
+        "f95cbfe626e60d25b74a05b9f74bbd0dce65decb"
     );
 }
 
