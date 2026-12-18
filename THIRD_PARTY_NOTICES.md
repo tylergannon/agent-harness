@@ -2,8 +2,8 @@
 
 ## Agent Harness Go
 
-The model catalog in `crates/agent-harness/catalog/go-catalog.json` is exported from
-`github.com/tylergannon/agent-harness-go` at commit
+The model catalog in `catalog/models.json` (`crates/agent-harness/catalog/models.json`)
+originated from `github.com/tylergannon/agent-harness-go` at commit
 `ba037125f8fc0b9edf81c5d40245c9078fce58b8` (package `modelcatalog`). The
 configuration, selection, mode, and router rules in `crates/agent-harness` are
 ported from the same revision (`cmd/agent`, `modelcatalog`, `pi/router.go`,

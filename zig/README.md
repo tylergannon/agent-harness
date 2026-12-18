@@ -31,6 +31,12 @@ Objects are closed. Tagged unions encode the discriminator first and remaining p
 
 For the codec implementation, full API reference, tests, fuzzing, and cross-platform benchmarks (Linux x86_64 and Apple Silicon), see [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) and its [benchmark report](https://github.com/tylergannon/json.zig/blob/main/docs/benchmarks.md).
 
+## Per-turn access
+
+Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, and callers pass each turn’s resolved access explicitly to `Session.runTurn`.
+
+On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly on every invocation.
+
 ## Development on Bob
 
 Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.

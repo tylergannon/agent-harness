@@ -1,0 +1,87 @@
+name: Sync dev to main
+run-name: Sync dev to main (${{ github.event.client_payload.request || 'manual' }})
+
+on:
+  repository_dispatch:
+    types: [sync-dev]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  sync:
+    name: Realign refs/heads/dev to main
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Mint sync-dev GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.SYNC_DEV_APP_ID }}
+          private-key: ${{ secrets.SYNC_DEV_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify dev tree matches main and reset refs/heads/dev
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          EXPECTED_MAIN: ${{ github.event.client_payload.main }}
+          EXPECTED_DEV: ${{ github.event.client_payload.dev }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev
+
+          main_sha=$(git rev-parse refs/remotes/origin/main)
+          dev_sha=$(git rev-parse refs/remotes/origin/dev)
+
+          if [ -n "${EXPECTED_MAIN:-}" ] && [ "$main_sha" != "$EXPECTED_MAIN" ]; then
+            echo "Refusing sync: origin/main moved ($main_sha != expected $EXPECTED_MAIN)." >&2
+            exit 1
+          fi
+          if [ -n "${EXPECTED_DEV:-}" ] && [ "$dev_sha" != "$EXPECTED_DEV" ]; then
+            echo "Refusing sync: origin/dev moved ($dev_sha != expected $EXPECTED_DEV)." >&2
+            exit 1
+          fi
+
+          if [ "$dev_sha" = "$main_sha" ]; then
+            echo "origin/dev already matches origin/main ($main_sha)."
+            exit 0
+          fi
+
+          main_tree=$(git rev-parse "${main_sha}^{tree}")
+          dev_tree=$(git rev-parse "${dev_sha}^{tree}")
+
+          if ! git merge-base --is-ancestor "$dev_sha" "$main_sha" && [ "$dev_tree" != "$main_tree" ]; then
+            echo "Refusing sync: origin/dev ($dev_sha, tree $dev_tree) has changes outside origin/main ($main_sha, tree $main_tree)." >&2
+            echo "Preserve pending dev commits on a topic branch and bring them back via PR after realignment." >&2
+            exit 1
+          fi
+
+          live_dev=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq '.object.sha')
+          if [ "$live_dev" != "$dev_sha" ]; then
+            echo "Refusing sync: refs/heads/dev changed during verification ($live_dev != $dev_sha)." >&2
+            exit 1
+          fi
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/dev" \
+            -f "sha=${main_sha}" \
+            -F "force=true" >/dev/null
+
+          updated_dev=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq '.object.sha')
+          if [ "$updated_dev" != "$main_sha" ]; then
+            echo "Expected refs/heads/dev to equal $main_sha after update, got $updated_dev." >&2
+            exit 1
+          fi
+
+          echo "Synced refs/heads/dev from $dev_sha to $main_sha (tree $main_tree)."
