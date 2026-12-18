@@ -1,6 +1,6 @@
 package openai
 
-import "github.com/tylergannon/agent-harness-go/internal/pi/model"
+import "github.com/tylergannon/agent-harness/go/internal/pi/model"
 
 // Typed message accessors used by message conversion. They accept both value
 // and pointer forms, as internal/pi/model does.

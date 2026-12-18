@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Small 2x2 red PNG image (base64) - generated with ImageMagick.

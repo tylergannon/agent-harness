@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 const maxEventBytes = 32 << 20

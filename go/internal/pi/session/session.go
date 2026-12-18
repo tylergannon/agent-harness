@@ -18,12 +18,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/agent"
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
-	"github.com/tylergannon/agent-harness-go/internal/pi/history"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/resources"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/agent"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/history"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/resources"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 // ScopedModel is one model available to model cycling.

@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/modelcatalog"
-	"github.com/tylergannon/agent-harness-go/pi"
+	"github.com/tylergannon/agent-harness/go/modelcatalog"
+	"github.com/tylergannon/agent-harness/go/pi"
 )
 
 type explanation struct {

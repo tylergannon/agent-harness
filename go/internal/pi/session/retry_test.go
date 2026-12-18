@@ -5,9 +5,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 func TestAutoRetryRecovers(t *testing.T) {

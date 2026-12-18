@@ -3,7 +3,7 @@ package readtools
 import (
 	"encoding/json"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // desc attaches a JSON-Schema description to a schema node.

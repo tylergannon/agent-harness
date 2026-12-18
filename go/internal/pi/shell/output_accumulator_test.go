@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
 )
 
 func TestOutputAccumulatorSmallSnapshot(t *testing.T) {

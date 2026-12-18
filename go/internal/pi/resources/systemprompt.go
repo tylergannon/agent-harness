@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // ContextFile is a project instruction file injected into the system prompt.

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // ModelsStoreEntry is one provider's persisted catalog (pi ModelsStoreEntry).

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 	claudeagent "github.com/tylergannon/claude-agent-sdk-go"
 )
 

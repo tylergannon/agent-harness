@@ -4,9 +4,9 @@ import (
 	"context"
 	"slices"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/agent"
-	"github.com/tylergannon/agent-harness-go/internal/pi/history"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/agent"
+	"github.com/tylergannon/agent-harness/go/internal/pi/history"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Fork creates an independent session with a deep snapshot of the current

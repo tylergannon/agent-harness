@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Assistant-call retry and provider-error classification, ported from pi

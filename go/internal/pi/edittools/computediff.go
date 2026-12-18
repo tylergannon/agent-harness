@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
 )
 
 // EditDiffResult is the rendered diff for edits that were not applied.

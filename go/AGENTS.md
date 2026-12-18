@@ -40,34 +40,19 @@ a built binary against an authenticated provider. It starts a session, runs
 the printed continuation command in another process, validates a JSON answer,
 closes the session, and verifies that it stays closed.
 
-## Publish releases
+## Publish the Go module
 
-Tag a qualified commit on `main` with `vMAJOR.MINOR.PATCH`. The
-[release workflow](.github/workflows/release.yml) tests and packages Linux
-amd64 and arm64 on GitHub-hosted runners. The `agent-harness-managed-macos`
-scale set on Amritanandamayi signs and notarizes the macOS arm64 binary using
-a temporary keychain. The publisher uploads all three archives and
-`checksums.txt`, then updates the cask in
-[homebrew-agent-harness](https://github.com/tylergannon/homebrew-agent-harness)
-using the released macOS checksum.
+Run the checks above from `go/`. After the PR lands, tag the checked revision
+with `go/vMAJOR.MINOR.PATCH`. The `go/` tag prefix matches the module's
+location in the repository. Run
+`go mod download github.com/tylergannon/agent-harness/go@vMAJOR.MINOR.PATCH`
+outside the checkout to verify publication.
 
-The `release` environment is restricted to version tags. It holds the Apple
-signing settings used by the workflow and a write deploy key scoped to the
-tap. The Apple settings were provisioned from Doppler `gimbal/stg`. Refresh
-the environment's Apple secrets when the shared signing material rotates.
-Pull-request CI runs on GitHub-hosted runners.
-
-If publication fails, rerun failed jobs while the workflow artifacts are
-available. To rebuild an existing tag, use
-`gh workflow run release.yml --ref vMAJOR.MINOR.PATCH`. Publication preserves
-already uploaded archive bytes and keeps the cask at the newest published
-version. Set `-f publish=false` for qualification without publication.
+The [standalone repository](https://github.com/tylergannon/agent-harness-go)
+hosts the earlier signed binary releases and their publishing workflow.
 
 ## Refresh the model catalog
 
-The daily [catalog workflow](.github/workflows/refresh-pi-catalog.yml) runs
-`go generate ./pi` with the catalog environment's Diffusion credential.
-It leaves Git unchanged if the data is current. Otherwise it tests and
-commits only `modelcatalog/families_gen.go` and `pi/diffusion_models_gen.go`. It does not create model-review
-PRs or tag binary releases. Invalid input and failing tests leave main
-unchanged.
+From `go/`, run `go generate ./pi` with `DIFFUSION_API_KEY` set. Review the
+changes to `modelcatalog/families_gen.go` and `pi/diffusion_models_gen.go`,
+then run `go test ./...` before submitting the refresh to `dev`.

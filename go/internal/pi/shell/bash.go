@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // BashToolSnippet is the prompt snippet bash contributes, pi's

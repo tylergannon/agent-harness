@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
 )
 
 // ProjectTrustStoreEntry is one trust decision and the path it applies to.

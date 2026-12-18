@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
 )
 
 // stripBOM removes a leading UTF-8 byte-order mark.

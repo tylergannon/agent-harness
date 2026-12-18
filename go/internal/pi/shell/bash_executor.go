@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
 )
 
 // BashExecutorOptions are the per-execution controls for

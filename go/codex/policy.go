@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 // NewForMode selects the CLI coding policy and keeps the native tool inventory

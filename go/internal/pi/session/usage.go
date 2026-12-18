@@ -3,7 +3,7 @@ package session
 import (
 	"sort"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // This file ports core/usage-totals.ts at upstream pin d6af72e1.

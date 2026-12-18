@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
 )
 
 type savedSession struct {

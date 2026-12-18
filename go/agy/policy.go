@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go"
+	"github.com/tylergannon/agent-harness/go"
 )
 
 // NewForMode applies the common run or plan policy to each native turn.

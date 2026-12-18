@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // grepPromptSnippet mirrors pi's grepToolSystemPromptContribution.

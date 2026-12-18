@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/agent"
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
-	"github.com/tylergannon/agent-harness-go/internal/pi/history"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/resources"
+	"github.com/tylergannon/agent-harness/go/internal/pi/agent"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/history"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/resources"
 )
 
 // This file ports sdk.ts, agent-session-services.ts and the runtime assembly

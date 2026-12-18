@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/tylergannon/agent-harness-go/pi"
+	"github.com/tylergannon/agent-harness/go/pi"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
-	"github.com/tylergannon/agent-harness-go/modelcatalog"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/modelcatalog"
 )
 
 type userConfig struct {

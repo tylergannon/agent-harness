@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
 )
 
 func TestExecutorForkHistorySurvivesParentClose(t *testing.T) {

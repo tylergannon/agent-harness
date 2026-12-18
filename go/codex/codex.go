@@ -35,7 +35,7 @@ import (
 	"sync"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 var errTurnInterrupted = errors.New("codex: the turn was interrupted")

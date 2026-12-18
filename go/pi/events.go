@@ -8,9 +8,9 @@ import (
 	"slices"
 	"sync"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/session"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/session"
 )
 
 // turn projects one native run's events into Gimbal agent events and records

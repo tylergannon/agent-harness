@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 // The Chat Completions streaming entry points, ported from

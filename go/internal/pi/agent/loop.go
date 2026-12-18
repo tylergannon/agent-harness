@@ -8,8 +8,8 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 // This file ports packages/agent/src/agent-loop.ts. The loop works on

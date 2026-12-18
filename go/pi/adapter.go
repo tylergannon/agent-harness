@@ -20,12 +20,12 @@ import (
 	"strings"
 	"sync"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
-	"github.com/tylergannon/agent-harness-go/internal/pi/history"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/providers/openai"
-	"github.com/tylergannon/agent-harness-go/internal/pi/session"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/history"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/providers/openai"
+	"github.com/tylergannon/agent-harness/go/internal/pi/session"
 )
 
 const providerName = string(config.ProviderDiffusion)

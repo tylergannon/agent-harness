@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 func executeEdit(t *testing.T, tool model.AgentTool, path string, edits ...Edit) (model.AgentToolResult, error) {

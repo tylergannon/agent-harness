@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
 )
 
 const localID = "codex-exec"

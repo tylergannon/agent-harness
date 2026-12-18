@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 // Request parameter building, ported from openai-completions.ts buildParams

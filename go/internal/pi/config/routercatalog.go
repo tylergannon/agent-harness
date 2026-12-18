@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // ProviderDiffusion is the provider id of the Diffusion Router.

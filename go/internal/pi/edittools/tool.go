@@ -1,6 +1,6 @@
 package edittools
 
-import "github.com/tylergannon/agent-harness-go/internal/pi/model"
+import "github.com/tylergannon/agent-harness/go/internal/pi/model"
 
 // preferStrictToolSampling is pi's inlined `{type: "json_schema", strict:
 // "prefer"}` on the built-in edit and write definitions. A fresh value is

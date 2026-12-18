@@ -1,4 +1,4 @@
-module github.com/tylergannon/agent-harness-go
+module github.com/tylergannon/agent-harness/go
 
 go 1.27.2
 

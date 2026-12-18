@@ -7,13 +7,13 @@ import (
 	"slices"
 	"strings"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/agy"
-	"github.com/tylergannon/agent-harness-go/claude"
-	"github.com/tylergannon/agent-harness-go/codex"
-	"github.com/tylergannon/agent-harness-go/internal/codexexec"
-	pitools "github.com/tylergannon/agent-harness-go/internal/pi/session"
-	"github.com/tylergannon/agent-harness-go/pi"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/agy"
+	"github.com/tylergannon/agent-harness/go/claude"
+	"github.com/tylergannon/agent-harness/go/codex"
+	"github.com/tylergannon/agent-harness/go/internal/codexexec"
+	pitools "github.com/tylergannon/agent-harness/go/internal/pi/session"
+	"github.com/tylergannon/agent-harness/go/pi"
 	claudeagent "github.com/tylergannon/claude-agent-sdk-go"
 )
 

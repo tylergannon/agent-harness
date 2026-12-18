@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
 )
 
 func writeSkill(t *testing.T, dir, name, description string) string {

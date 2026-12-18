@@ -3,7 +3,7 @@ package wire
 import (
 	"regexp"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Context-overflow detection, ported from pi packages/ai/src/utils/overflow.ts

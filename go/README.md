@@ -7,27 +7,20 @@ JSON answer. The Go API also streams provider events as they arrive.
 
 ## Install
 
-On Apple silicon, install the signed and notarized binary with Homebrew.
+With Go 1.27.2 or newer, install from the module or from the `go/` directory
+in a local checkout.
 
 ```sh
-brew install --cask tylergannon/agent-harness/agent-harness
-```
-
-The [GitHub releases](https://github.com/tylergannon/agent-harness-go/releases)
-provide `agent` for Linux (amd64 and arm64) and macOS (arm64), with SHA-256
-checksums. Extract the archive for your platform and put `agent` on your
-`PATH`.
-
-With Go 1.27.2 or newer, install from the module or from a local checkout.
-
-```sh
-go install github.com/tylergannon/agent-harness-go/cmd/agent@latest
-# In this checkout
+go install github.com/tylergannon/agent-harness/go/cmd/agent@latest
+# From go/ in this checkout
 go install ./cmd/agent
 ```
 
 Go installs to `GOBIN`, or to `$(go env GOPATH)/bin` when `GOBIN` is unset.
 Run `agent --version` and `agent --help` to check the installation.
+
+Earlier Linux and signed macOS binaries are available in the
+[standalone repository's releases](https://github.com/tylergannon/agent-harness-go/releases).
 
 ## Run a prompt
 
@@ -147,7 +140,7 @@ that variable. Close requires no key and makes no router request.
 ## Use the Go library
 
 ```sh
-go get github.com/tylergannon/agent-harness-go
+go get github.com/tylergannon/agent-harness/go
 ```
 
 Each provider implements `harness.Adapter` and owns its native session,
@@ -162,8 +155,8 @@ import (
     "fmt"
     "time"
 
-    "github.com/tylergannon/agent-harness-go"
-    "github.com/tylergannon/agent-harness-go/codex"
+    "github.com/tylergannon/agent-harness/go"
+    "github.com/tylergannon/agent-harness/go/codex"
 )
 
 func ask(ctx context.Context, model, directory, prompt string) (text string, err error) {

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 func mustAppendMessage(t *testing.T, session *SessionManager, message model.AgentMessage) string {

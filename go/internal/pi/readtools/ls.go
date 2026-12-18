@@ -11,8 +11,8 @@ import (
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // lsPromptSnippet mirrors pi's lsToolSystemPromptContribution.

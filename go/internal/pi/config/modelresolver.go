@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // ValidThinkingLevels is the set of thinking-level suffixes accepted in a

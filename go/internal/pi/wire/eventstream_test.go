@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 func waitForWaiters(t *testing.T, stream *EventStream[int, int], n int) {

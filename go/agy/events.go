@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 type envelope struct {

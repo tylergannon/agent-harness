@@ -1,8 +1,8 @@
 package session
 
 import (
-	"github.com/tylergannon/agent-harness-go/internal/pi/compact"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/compact"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // EventType is the discriminator for a session event. Agent loop events keep

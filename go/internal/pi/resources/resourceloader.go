@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
 )
 
 // ExtensionPath is one resource path supplied by an extension.

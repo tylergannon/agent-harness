@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Settings is one scope's settings object. It is deliberately a plain map so

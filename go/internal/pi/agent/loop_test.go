@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 func testUsage() model.Usage { return model.Usage{} }

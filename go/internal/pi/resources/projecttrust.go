@@ -3,7 +3,7 @@ package resources
 import (
 	"context"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
 )
 
 // ProjectTrustContext is the host surface used to ask the user about project

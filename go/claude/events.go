@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 // projector consumes Claude Code's raw JSON before the SDK parser. Stream

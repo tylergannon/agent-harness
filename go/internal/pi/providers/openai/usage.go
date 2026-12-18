@@ -1,6 +1,6 @@
 package openai
 
-import "github.com/tylergannon/agent-harness-go/internal/pi/model"
+import "github.com/tylergannon/agent-harness/go/internal/pi/model"
 
 // Chunk usage parsing and cost calculation, ported from openai-completions.ts
 // parseChunkUsage and pi models.ts calculateCost (upstream d6af72e1).

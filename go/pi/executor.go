@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
-	"github.com/tylergannon/agent-harness-go/internal/pi/history"
-	"github.com/tylergannon/agent-harness-go/internal/pi/session"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/pi/history"
+	"github.com/tylergannon/agent-harness/go/internal/pi/session"
 )
 
 type savedSession struct {

@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 	claudeagent "github.com/tylergannon/claude-agent-sdk-go"
 )
 

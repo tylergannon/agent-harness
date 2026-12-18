@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 func newMemory(t *testing.T, cwd string) *SessionManager {

@@ -6,7 +6,7 @@ import (
 
 	claudeagent "github.com/tylergannon/claude-agent-sdk-go"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
 )
 
 type savedSession struct {

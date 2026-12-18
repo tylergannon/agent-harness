@@ -1,7 +1,7 @@
 package wire
 
 import (
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Simple request option building, ported from pi

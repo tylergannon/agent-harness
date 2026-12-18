@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/session"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/session"
 )
 
 func TestProjectedEventsUseGimbalCompatibleNativeRefs(t *testing.T) {

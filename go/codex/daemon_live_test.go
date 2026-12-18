@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 // TestRunTurnAfterRedialResumesThread proves finding 1's fix live: killing

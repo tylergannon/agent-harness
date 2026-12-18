@@ -6,8 +6,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // WriteOperations are the file operations the write tool performs.

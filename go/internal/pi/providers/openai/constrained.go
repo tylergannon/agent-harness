@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // Constrained-sampling helpers used by convertTools, ported from pi

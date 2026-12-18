@@ -1,10 +1,10 @@
 package session
 
 import (
-	"github.com/tylergannon/agent-harness-go/internal/pi/edittools"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/readtools"
-	"github.com/tylergannon/agent-harness-go/internal/pi/shell"
+	"github.com/tylergannon/agent-harness/go/internal/pi/edittools"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/readtools"
+	"github.com/tylergannon/agent-harness/go/internal/pi/shell"
 )
 
 // This file ports core/tools/index.ts and core/tools/tool-definition-wrapper.ts

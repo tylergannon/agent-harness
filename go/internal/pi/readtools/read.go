@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // readPromptSnippet and readPromptGuidelines mirror pi's

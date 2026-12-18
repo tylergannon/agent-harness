@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
 )
 
 // OutputAccumulatorOptions mirrors pi's OutputAccumulatorOptions. A zero

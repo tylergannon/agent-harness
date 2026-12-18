@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/config"
+	"github.com/tylergannon/agent-harness/go/internal/pi/config"
 )
 
 // PromptTemplate is a slash-command prompt loaded from a markdown file.

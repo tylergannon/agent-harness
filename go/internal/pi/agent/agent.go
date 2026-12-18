@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // This file ports packages/agent/src/agent.ts: a stateful wrapper around the

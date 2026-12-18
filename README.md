@@ -9,12 +9,12 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Rust implementation and Zig package live here today, and the existing [Go implementation](https://github.com/tylergannon/agent-harness-go) will move here. **Zig 0.17.1 is the leading ("tip") implementation** and is planned to become the distributed `agent` CLI once qualified with best-in-class capability and memory characteristics; Go and Rust remain supported. All three share product knowledge and make independent feature and release decisions.
+This repository is the shared home of Agent Harness in Go, Rust, and Zig. **Zig 0.17.1 is the leading ("tip") implementation** and is planned to become the distributed `agent` CLI once qualified with best-in-class capability and memory characteristics. Go and Rust remain supported. All three share product knowledge and make independent feature and release decisions.
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
-| **Current version** | [v0.5.0](https://github.com/tylergannon/agent-harness-go/releases/tag/v0.5.0) released | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
-| Headless library and CLI | [Go API](https://github.com/tylergannon/agent-harness-go/blob/v0.5.0/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
+| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
+| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`); app-server, Claude, and Antigravity planned |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
@@ -27,6 +27,10 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Ru
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
+
+## Go
+
+The [Go implementation](go/README.md) provides the `github.com/tylergannon/agent-harness/go` library and the `agent` CLI.
 
 ## Zig
 

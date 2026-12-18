@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 const (

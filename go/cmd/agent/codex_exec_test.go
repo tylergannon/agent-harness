@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
 )
 
 func TestCodexExecRetainedTurn(t *testing.T) {

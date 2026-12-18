@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
+	harness "github.com/tylergannon/agent-harness/go"
 )
 
 func TestNativeTurnHistoryReconciliationLive(t *testing.T) {

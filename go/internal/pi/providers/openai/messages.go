@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
-	"github.com/tylergannon/agent-harness-go/internal/pi/wire"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/wire"
 )
 
 // convertMessages ports openai-completions.ts convertMessages: it transforms

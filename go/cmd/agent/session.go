@@ -18,10 +18,10 @@ import (
 	"sync"
 	"time"
 
-	harness "github.com/tylergannon/agent-harness-go"
-	"github.com/tylergannon/agent-harness-go/internal/checkpoint"
-	"github.com/tylergannon/agent-harness-go/internal/sessionlock"
-	"github.com/tylergannon/agent-harness-go/pi"
+	harness "github.com/tylergannon/agent-harness/go"
+	"github.com/tylergannon/agent-harness/go/internal/checkpoint"
+	"github.com/tylergannon/agent-harness/go/internal/sessionlock"
+	"github.com/tylergannon/agent-harness/go/pi"
 )
 
 type session struct {

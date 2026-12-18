@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // findPromptSnippet mirrors pi's findToolSystemPromptContribution.

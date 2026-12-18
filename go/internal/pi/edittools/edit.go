@@ -11,8 +11,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/tylergannon/agent-harness-go/internal/pi/files"
-	"github.com/tylergannon/agent-harness-go/internal/pi/model"
+	"github.com/tylergannon/agent-harness/go/internal/pi/files"
+	"github.com/tylergannon/agent-harness/go/internal/pi/model"
 )
 
 // utf8BOM is the decoded UTF-8 byte order mark, split off before matching and
