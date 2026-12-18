@@ -24,13 +24,13 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. The Ru
 | Resume and close sessions across invocations | Yes | Yes | — |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | — |
-| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
+| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | [`workflow`](zig/README.md#offline-workflow-rehearsal) (offline scripted rehearsal & exhaustive `fanOut`) |
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
 
 ## Zig
 
-Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed [Codec(T)](zig/README.md#typed-json-answers) generates a decoder, declaration-order encoder (union discriminator first), owned struct-shape validator, and closed JSON Schema writer (with `$defs`/`$ref` for recursive types) directly from Zig types. The caller supplies a complete answer and owns the decoded storage. Provider integration, embedded Pi, workflows, and the Zig CLI are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
+Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. Its landed [Codec(T)](zig/README.md#typed-json-answers) generates a decoder, declaration-order encoder (union discriminator first), owned struct-shape validator, and closed JSON Schema writer (with `$defs`/`$ref` for recursive types) directly from Zig types, and its [workflow package](zig/README.md#offline-workflow-rehearsal) supports offline scripted rehearsal of compiled ordinary-Zig workflows (including the [sprint-review example](zig/examples/sprint_review.zig)). Provider integration, embedded Pi, live workflows, and the Zig CLI are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md) and the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md). The [Zig development notes](zig/README.md) cover the pinned compiler, how to find worked examples, and our rules for ownership and parallel work.
 
 ## Rust
 

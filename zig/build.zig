@@ -33,6 +33,97 @@ fn addSuiteRun(
     return run_tests;
 }
 
+const workflow_scenarios = .{
+    .{ "two-author", 0, "SCENARIO=two-author STATUS=ok CRITICS=2 EDITOR_STARTS=1" },
+    .{ "three-author", 0, "SCENARIO=three-author STATUS=ok CRITICS=3 EDITOR_STARTS=1" },
+    .{ "repair", 0, "SCENARIO=repair STATUS=ok CRITICS=2 EDITOR_STARTS=1" },
+    .{ "plain-prose", 0, "SCENARIO=plain-prose STATUS=ok CRITICS=2 EDITOR_STARTS=1" },
+    .{ "coverage-reject", 1, "SCENARIO=coverage-reject STATUS=invalid_output CRITICS=3 EDITOR_STARTS=0" },
+    .{ "critic-failures", 1, "SCENARIO=critic-failures STATUS=provider_error CRITICS=2 EDITOR_STARTS=0" },
+    .{ "uncertain", 1, "SCENARIO=uncertain STATUS=uncertain CRITICS=2 EDITOR_STARTS=0" },
+};
+
+fn addWorkflowChecks(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    codec_mod: *std.Build.Module,
+    workflow_mod: *std.Build.Module,
+    step: *std.Build.Step,
+) *std.Build.Step.Compile {
+    const wf_tests_mod = b.createModule(.{
+        .root_source_file = b.path("workflow/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    wf_tests_mod.addImport("codec", codec_mod);
+    const wf_tests = b.addTest(.{ .root_module = wf_tests_mod });
+    step.dependOn(&b.addRunArtifact(wf_tests).step);
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sprint_review.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    exe_mod.addImport("workflow", workflow_mod);
+    exe_mod.addImport("codec", codec_mod);
+
+    const example_tests_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sprint_review.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    example_tests_mod.addImport("workflow", workflow_mod);
+    example_tests_mod.addImport("codec", codec_mod);
+    const example_tests = b.addTest(.{ .root_module = example_tests_mod });
+    step.dependOn(&b.addRunArtifact(example_tests).step);
+
+    const example_import_mod = b.createModule(.{
+        .root_source_file = b.path("examples/sprint_review.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    example_import_mod.addImport("workflow", workflow_mod);
+    example_import_mod.addImport("codec", codec_mod);
+
+    const wf_integration_mod = b.createModule(.{
+        .root_source_file = b.path("tests/workflow_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    wf_integration_mod.addImport("workflow", workflow_mod);
+    wf_integration_mod.addImport("codec", codec_mod);
+    wf_integration_mod.addImport("sprint_review", example_import_mod);
+    const wf_integration_tests = b.addTest(.{ .root_module = wf_integration_mod });
+    step.dependOn(&b.addRunArtifact(wf_integration_tests).step);
+
+    const exe = b.addExecutable(.{
+        .name = "sprint-review",
+        .root_module = exe_mod,
+    });
+
+    inline for (workflow_scenarios) |sc| {
+        const scenario_name, const expected_code, const expected_stdout = sc;
+        const run_sc = b.addRunArtifact(exe);
+        run_sc.addArg(scenario_name);
+        run_sc.expectExitCode(expected_code);
+        run_sc.expectStdOutMatch(expected_stdout);
+        step.dependOn(&run_sc.step);
+    }
+
+    return exe;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -42,6 +133,25 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+
+    const workflow_mod = b.addModule("workflow", .{
+        .root_source_file = b.path("workflow/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    workflow_mod.addImport("codec", codec_mod);
+
+    const sprint_review_mod = b.addModule("sprint_review", .{
+        .root_source_file = b.path("examples/sprint_review.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = false,
+    });
+    sprint_review_mod.addImport("workflow", workflow_mod);
+    sprint_review_mod.addImport("codec", codec_mod);
 
     const fixtures_mod = b.createModule(.{
         .root_source_file = b.path("experiments/fixtures/root.zig"),
@@ -72,6 +182,14 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run_tests.step);
         test_all.dependOn(&run_tests.step);
     }
+
+    const sprint_review_exe = addWorkflowChecks(b, target, optimize, codec_mod, workflow_mod, test_all);
+    const install_sprint_review = b.addInstallArtifact(sprint_review_exe, .{});
+    const run_sprint_review = b.addRunArtifact(sprint_review_exe);
+    run_sprint_review.addPassthruArgs();
+    const sprint_review_step = b.step("sprint-review", "Build and run the compiled sprint-review offline rehearsal example");
+    sprint_review_step.dependOn(&install_sprint_review.step);
+    sprint_review_step.dependOn(&run_sprint_review.step);
 
     // Default `zig build` runs the Debug test suite (keeps `just zig-watch` fast and useful).
     b.getInstallStep().dependOn(test_all);
@@ -113,6 +231,16 @@ pub fn build(b: *std.Build) void {
             );
             check_step.dependOn(&run_tests.step);
         }
+
+        const mode_workflow = b.createModule(.{
+            .root_source_file = b.path("workflow/root.zig"),
+            .target = target,
+            .optimize = mode,
+            .link_libc = false,
+            .single_threaded = false,
+        });
+        mode_workflow.addImport("codec", mode_codec);
+        _ = addWorkflowChecks(b, target, mode, mode_codec, mode_workflow, check_step);
     }
 
     // `zig build fuzz` runs fuzz + adversarial suites in ReleaseSafe.

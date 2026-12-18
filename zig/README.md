@@ -29,6 +29,12 @@ The input stays immutable until decode returns. Returned slices live in a single
 
 Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order ([src/encode.zig](src/encode.zig), [src/schema.zig](src/schema.zig)). Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the implemented Sprint 0018 codec design.
 
+## Offline workflow rehearsal
+
+The `workflow` module ([workflow/root.zig](workflow/root.zig)) lets ordinary Zig workflow functions run offline against a compile-time duck-typed `ScriptDriver` with scoped lexical context, lazy scope-owned sessions, schema-free plain prose and `Codec(T)` typed turns, bounded wire-validation correction, exhaustive parallel `fanOut` with structured cancellation, and caller-owned `Inspection` evidence. Run the compiled [sprint-review example](examples/sprint_review.zig) with `cd zig && zig build sprint-review -- two-author` (or `three-author`, `repair`, `plain-prose`, `coverage-reject`, `critic-failures`, `uncertain`); `just zig-check` runs all workflow unit, integration, and scenario checks in both `Debug` and `ReleaseSafe`.
+
+**Honest rehearsal boundary:** `ScriptDriver` intercepts only operations routed through the workflow driver boundary. Because workflows remain ordinary Zig code, direct filesystem, process, or network calls inside workflow code are not sandboxed by the driver; workflow examples isolate external side effects during offline rehearsal.
+
 ## Performance & Benchmarks
 
 Every decoded value lives in a single descending-alignment block allocated from `result_allocator` (**0 allocations / 0 remaps** for fixed shapes, **1 allocation / 0 remaps** for every dynamic shape — compared with up to 2,514 allocations and 14–58 remaps in element-wise decoders). Packing 1,000 `Report` objects into one unreset arena (`slab_1000`) retains **272.5 KiB** (`1,000 / 0` allocs/remaps) vs `lalinsky/json.zig`'s **624.0 KiB** (`13,000 / 2,000`) — **2.29× less retained RAM** (and less than `std.json`'s `292.4 KiB`).
