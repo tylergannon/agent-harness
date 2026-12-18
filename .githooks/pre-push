@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+remote_name="${1:-origin}"
+zero="0000000000000000000000000000000000000000"
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+    [ -n "${remote_ref:-}" ] || continue
+    case "$remote_ref" in
+        refs/heads/main)
+            echo "BLOCKED: Direct pushes to main ($remote_name) are forbidden. Open a qualified PR and squash-merge on GitHub." >&2
+            exit 1
+            ;;
+        refs/heads/dev)
+            if [ "${AGENT_HARNESS_ALLOW_SYNC_DEV_PUSH:-0}" = "1" ]; then
+                main_oid=$(git rev-parse --verify refs/remotes/origin/main 2>/dev/null || true)
+                if [ -n "$main_oid" ] && [ "$local_oid" = "$main_oid" ] && [ "$remote_oid" != "$zero" ]; then
+                    main_tree=$(git rev-parse "${main_oid}^{tree}")
+                    remote_tree=$(git rev-parse "${remote_oid}^{tree}" 2>/dev/null || true)
+                    if git merge-base --is-ancestor "$remote_oid" "$main_oid" 2>/dev/null || [ "$remote_tree" = "$main_tree" ]; then
+                        continue
+                    fi
+                fi
+                echo "BLOCKED: AGENT_HARNESS_ALLOW_SYNC_DEV_PUSH=1 only permits an exact post-promotion main->dev tree-matched sync." >&2
+                exit 1
+            fi
+            echo "BLOCKED: Direct pushes to dev ($remote_name) are forbidden. Push a topic branch and use 'just pr-open' and 'just pr-merge'." >&2
+            exit 1
+            ;;
+    esac
+done

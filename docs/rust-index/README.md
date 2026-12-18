@@ -25,7 +25,7 @@ The lookup searches declaration lines, test names, CLI flags, fixture case names
 
 ## Scope and maintenance
 
-The source corpus is the checked-out repository. Coverage includes all tracked files in `crates/`, `consumers/` and `tools/catalog-export/`, build and qualification files, and the vendored Pi code relevant to the embedded loop and router. Other upstream providers, unconnected dependency features, old design proposals, and Go and Zig implementations sit outside this inventory. The [separate reference cache](../SEMANTIC-INDEX.md) is useful for comparisons.
+The source corpus is the checked-out repository. Coverage includes all tracked files in `crates/` and `consumers/`, build and qualification files, and the vendored Pi code relevant to the embedded loop and router. Other upstream providers, unconnected dependency features, old design proposals, and Go and Zig implementations sit outside this inventory. The [separate reference cache](../SEMANTIC-INDEX.md) is useful for comparisons.
 
 This is static evidence. Test citations describe what the tests check. They do not record a fresh test run, authenticated session or release. Check the notes about Claude user settings on resume, Pi shell limits and qualification workflow paths before relying on comments alone.
 
@@ -33,7 +33,7 @@ Run `python3 docs/rust-index/.semantic-index/check.py` from the repository root.
 
 ## Coverage and retrieval results
 
-The 16 evidence pages cite 124 distinct files, including all 76 files in the application, consumer and catalog-export directories. The checker found 62 Rust files there. It can locate 224 test functions, 266 CLI cases and all 20 documented long flags. It also checks for the names of the library’s public function, constant, struct, enum and module declarations. These checks establish coverage of files and names. They cannot prove every behavior is described correctly.
+The 16 evidence pages cite 124 distinct files, including the application and consumer directories. The checker found 62 Rust files there. It can locate 224 test functions, 266 CLI cases and all 20 documented long flags. It also checks for the names of the library’s public function, constant, struct, enum and module declarations. These checks establish coverage of files and names. They cannot prove every behavior is described correctly.
 
 Two independent Astra 6.3 readers chose one evidence page per question using only the entrypoint and feature list. The first matched 25 of 26 expected pages. Router selection led to runtime credential handling. After clarifying the link labels and connecting both pages, the second reader matched 26 of 26. See [blind routing results](.semantic-index/benchmarks/blind-routing.json) and [questions](.semantic-index/evals.jsonl).
 
