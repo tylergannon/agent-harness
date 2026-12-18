@@ -1,0 +1,11 @@
+sprints:
+  - id: SPRINT-0001
+    title: Unify Agent Harness CLI configuration
+    status: done
+    created: "2026-12-08T21:17:54+00:00"
+    updated: "2026-12-08T21:49:58+00:00"
+  - id: SPRINT-0002
+    title: Make model selection easy
+    status: done
+    created: "2026-12-09T18:44:51+00:00"
+    updated: "2026-12-09T19:23:10+00:00"
