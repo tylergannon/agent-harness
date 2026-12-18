@@ -89,7 +89,7 @@ Run `agent --help` for working-directory selection, session forking, live steeri
 
 ### Development
 
-Target `dev` for normal PRs and local installs. The following commands and promotion checks apply to Rust. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
+Target `dev` for normal PRs and local installs. Run `just install-hooks` once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees, then use `just worktree-new`, `just pr-open`, `just pr-merge`, and `just sync-dev-ff` (or `just install-dev` when Rust files changed) for ordinary work. The following commands and promotion checks apply to Rust. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
 
 ```sh
 git switch dev
@@ -116,7 +116,7 @@ The host needs the pinned Rust toolchain, Just, Python 3, jq, the macOS allocato
 | Live behavior | The local release executable reads a random value, recalls it after the file is removed, preserves native session identity, and closes on Codex CLI, Codex app-server, Claude, Antigravity and Pi. An unavailable provider leaves the candidate pending. |
 | Resource use | Twelve synthetic Pi start/resume/close cycles share one process. A change in post-close descriptor or thread count, a rise of more than 1 MiB in each successive three-cycle RSS median after warmup, or an allocator leak fails the run. The report records three startup RSS samples and post-close RSS. Review a reproducible jump against the last qualified main measurement from the same host before merging. The [earlier measurements](docs/sprints/SPRINT-0009.md#memory-and-lifetime) provide context for the first run. |
 
-The recipe prints the path to a short report in the repository’s shared Git directory. Include it in the promotion PR. Verify that its SHA is still the PR head before squash-merging. If the head changes, qualify again. After merging, verify that the squash commit has the candidate’s tree and run `just sync-dev` from a clean `dev` checkout. It resets local and remote `dev` with a lease and verifies that both match `main`. If pending work arrived, preserve it on a topic branch and restore it through a PR after the reset.
+The recipe prints the path to a short report in the repository’s shared Git directory. Include it in the promotion PR. Verify that its SHA is still the PR head before squash-merging. If the head changes, qualify again. After merging, verify that the squash commit has the candidate’s tree and run `just sync-dev` from a clean `dev` checkout. It dispatches the protected `sync-dev` workflow on `main` to realign `origin/dev` when its tree matches `main`, resets local `dev`, and verifies that all three refs match. If pending work arrived, preserve it on a topic branch and restore it through a PR after the reset.
 
 An owner can dispatch CI and security checks on the new `main` revision. A release requires passing checks and triaged security findings for its exact commit, plus verification of the binaries that will be published.
 

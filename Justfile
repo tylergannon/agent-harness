@@ -133,8 +133,276 @@ resources:
     grep -Eq 'test result: ok\. 1 passed' "$log"
     grep -Eq '0 leaks for 0 total leaked bytes' "$log"
 
+[private]
+verify-hooks:
+    #!/bin/sh
+    set -eu
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    case "$common_dir" in
+        */.git) expected="${common_dir%/.git}/.githooks" ;;
+        *) echo "Unexpected git-common-dir: $common_dir" >&2; exit 1 ;;
+    esac
+    actual=$(git config --get core.hooksPath 2>/dev/null || true)
+    if [ "$actual" != "$expected" ]; then
+        echo "Git hooks are not configured (expected core.hooksPath=$expected, got '${actual:-<unset>}')." >&2
+        echo "Run 'just install-hooks' first." >&2
+        exit 1
+    fi
+    for hook in pre-push pre-commit pre-merge-commit pre-rebase post-merge; do
+        if [ ! -x "$expected/$hook" ]; then
+            echo "Missing executable hook: $expected/$hook" >&2
+            exit 1
+        fi
+    done
+
+# Configure tracked Git hooks across the main checkout and all linked worktrees.
+install-hooks:
+    #!/bin/sh
+    set -eu
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    case "$common_dir" in
+        */.git) expected="${common_dir%/.git}/.githooks" ;;
+        *) echo "Unexpected git-common-dir: $common_dir" >&2; exit 1 ;;
+    esac
+    if [ ! -d "$expected" ]; then
+        echo "Missing hooks directory: $expected" >&2
+        echo "Ensure .githooks/ is present in the main checkout before running install-hooks." >&2
+        exit 1
+    fi
+    for hook in pre-push pre-commit pre-merge-commit pre-rebase post-merge; do
+        if [ ! -x "$expected/$hook" ]; then
+            echo "Missing executable hook: $expected/$hook" >&2
+            exit 1
+        fi
+    done
+    git config --local core.hooksPath "$expected"
+    git config --local branch.autoSetupMerge false
+
+    override_found=0
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                wt="${line#worktree }"
+                wt_git_dir=$(git -C "$wt" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+                if [ -n "$wt_git_dir" ] && [ -f "$wt_git_dir/config.worktree" ]; then
+                    wt_override=$(git config --file "$wt_git_dir/config.worktree" --get core.hooksPath 2>/dev/null || true)
+                    if [ -n "$wt_override" ] && [ "$wt_override" != "$expected" ]; then
+                        echo "Worktree override conflicts with $expected: $wt ($wt_git_dir/config.worktree -> core.hooksPath=$wt_override)" >&2
+                        override_found=1
+                    fi
+                fi
+                ;;
+        esac
+    done <<EOF
+    $(git worktree list --porcelain)
+    EOF
+    if [ "$override_found" -ne 0 ]; then
+        exit 1
+    fi
+    echo "Configured core.hooksPath=$expected and branch.autoSetupMerge=false."
+
+# Create a fresh task worktree branched off origin/dev without tracking dev.
+worktree-new branch path="":
+    #!/bin/sh
+    set -eu
+    branch="$1"
+    path="${2:-}"
+    case "$branch" in
+        ""|dev|main)
+            echo "Provide a topic branch name (not dev or main)." >&2
+            exit 1
+            ;;
+    esac
+    git fetch origin dev --prune
+    echo "Open PRs targeting dev:"
+    gh pr list --state open --base dev || true
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    case "$common_dir" in
+        */.git) main_root="${common_dir%/.git}" ;;
+        *) echo "Unexpected git-common-dir: $common_dir" >&2; exit 1 ;;
+    esac
+    if [ -n "$path" ]; then
+        target_path="$path"
+    else
+        slug=$(printf '%s' "$branch" | tr '/' '-')
+        target_path="$(dirname "$main_root")/$(basename "$main_root")-$slug"
+    fi
+    git worktree add --no-track -b "$branch" "$target_path" origin/dev
+    echo "Created worktree $target_path on branch $branch at origin/dev ($(git rev-parse --short origin/dev))."
+
+# Push the current topic branch and open (or show) its PR targeting dev.
+pr-open title body_file="": verify-hooks
+    #!/bin/sh
+    set -eu
+    title="$1"
+    body_file="${2:-}"
+    branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    case "$branch" in
+        ""|dev|main)
+            echo "Run pr-open from a committed topic branch (not dev, main, or detached HEAD)." >&2
+            exit 1
+            ;;
+    esac
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "Working tree has uncommitted changes. Commit or clean them before opening a PR." >&2
+        exit 1
+    fi
+    git fetch origin dev --prune
+    ahead=$(git rev-list --count origin/dev..HEAD)
+    if [ "$ahead" -eq 0 ]; then
+        echo "Branch '$branch' has no commits ahead of origin/dev." >&2
+        exit 1
+    fi
+    git push -u origin "HEAD:refs/heads/$branch"
+    existing=$(gh pr list --head "$branch" --base dev --state open --json number,url --jq '.[0] | if . then "\(.number) \(.url)" else "" end')
+    if [ -n "$existing" ]; then
+        echo "Open PR already exists for $branch -> dev: #$existing"
+    else
+        if [ -n "$body_file" ]; then
+            if [ ! -f "$body_file" ]; then
+                echo "Body file not found: $body_file" >&2
+                exit 1
+            fi
+            gh pr create --base dev --head "$branch" --title "$title" --body-file "$body_file"
+        else
+            gh pr create --base dev --head "$branch" --title "$title" --fill
+        fi
+    fi
+    echo "Open PRs targeting dev:"
+    gh pr list --state open --base dev
+
+# Squash-merge a PR into dev (worktree-safe) and verify the single-parent squash commit on origin/dev.
+pr-merge pr="": verify-hooks
+    #!/bin/sh
+    set -eu
+    repo=tylergannon/agent-harness
+    pr="${1:-}"
+    if [ -z "$pr" ]; then
+        branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+        case "$branch" in
+            ""|dev|main)
+                echo "Pass a PR number or run pr-merge from the PR's topic branch." >&2
+                exit 1
+                ;;
+        esac
+        pr=$(gh pr list --head "$branch" --base dev --state open --json number --jq '.[0].number // empty')
+        if [ -z "$pr" ]; then
+            echo "No open PR targeting dev found for branch '$branch'." >&2
+            exit 1
+        fi
+    fi
+
+    meta=$(gh pr view "$pr" --json number,url,state,isDraft,baseRefName,headRefName,headRefOid)
+    pr_num=$(printf '%s' "$meta" | jq -r '.number')
+    pr_url=$(printf '%s' "$meta" | jq -r '.url')
+    pr_state=$(printf '%s' "$meta" | jq -r '.state')
+    pr_draft=$(printf '%s' "$meta" | jq -r '.isDraft')
+    base_ref=$(printf '%s' "$meta" | jq -r '.baseRefName')
+    head_ref=$(printf '%s' "$meta" | jq -r '.headRefName')
+    head_oid=$(printf '%s' "$meta" | jq -r '.headRefOid')
+
+    if [ "$pr_state" != "OPEN" ]; then
+        echo "PR #$pr_num is not OPEN (state: $pr_state)." >&2
+        exit 1
+    fi
+    if [ "$pr_draft" != "false" ]; then
+        echo "PR #$pr_num is still a draft. Mark it ready before merging." >&2
+        exit 1
+    fi
+    if [ "$base_ref" != "dev" ]; then
+        echo "PR #$pr_num targets '$base_ref', not 'dev'. Use the reviewed promotion flow for main." >&2
+        exit 1
+    fi
+    if [ -z "$head_oid" ] || [ "$head_oid" = "null" ]; then
+        echo "Could not resolve headRefOid for PR #$pr_num." >&2
+        exit 1
+    fi
+
+    gh pr merge "$pr_num" --squash --match-head-commit "$head_oid"
+
+    gh api -X DELETE "repos/$repo/git/refs/heads/$head_ref" >/dev/null 2>&1 || true
+    if gh api "repos/$repo/git/ref/heads/$head_ref" --silent 2>/dev/null; then
+        echo "Warning: remote branch '$head_ref' still exists on origin; delete it manually if needed." >&2
+    fi
+
+    after=$(gh pr view "$pr_num" --json number,url,state,baseRefName,headRefName,mergedAt,mergeCommit)
+    after_state=$(printf '%s' "$after" | jq -r '.state')
+    after_base=$(printf '%s' "$after" | jq -r '.baseRefName')
+    merged_at=$(printf '%s' "$after" | jq -r '.mergedAt')
+    merge_oid=$(printf '%s' "$after" | jq -r '.mergeCommit.oid // empty')
+
+    if [ "$after_state" != "MERGED" ] || [ "$after_base" != "dev" ] || [ -z "$merge_oid" ]; then
+        echo "Post-merge verification failed for PR #$pr_num (state=$after_state, base=$after_base, mergeCommit=$merge_oid)." >&2
+        exit 1
+    fi
+
+    git fetch origin dev --prune
+    origin_dev=$(git rev-parse origin/dev)
+    if ! git merge-base --is-ancestor "$merge_oid" origin/dev; then
+        echo "Verified merge commit $merge_oid is not an ancestor of origin/dev ($origin_dev)." >&2
+        exit 1
+    fi
+    parent_count=$(git rev-list --parents -n 1 "$merge_oid" | awk '{print NF - 1}')
+    if [ "$parent_count" -ne 1 ]; then
+        echo "Expected 1-parent squash commit for $merge_oid, found $parent_count parents." >&2
+        exit 1
+    fi
+
+    rust_changed=0
+    while IFS= read -r changed_path; do
+        case "$changed_path" in
+            crates/*|consumers/*|third_party/pi-rust/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|catalog/*)
+                rust_changed=1
+                break
+                ;;
+        esac
+    done <<EOF
+    $(git diff-tree --no-commit-id --name-only -r "$merge_oid")
+    EOF
+    if [ "$rust_changed" -eq 1 ]; then
+        next_sync="just install-dev"
+    else
+        next_sync="just sync-dev-ff"
+    fi
+
+    common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+    main_root="${common_dir%/.git}"
+    top_dir=$(git rev-parse --path-format=absolute --show-toplevel)
+
+    echo "Merged PR #$pr_num: $pr_url"
+    echo "State:       MERGED ($merged_at)"
+    echo "Base <- Head: dev <- $head_ref"
+    echo "Squash SHA:  $merge_oid (1 parent, verified on origin/dev $origin_dev)"
+    echo "Next (root): cd $main_root && $next_sync"
+    if [ "$top_dir" != "$main_root" ]; then
+        echo "Cleanup:     cd $main_root && git worktree remove $top_dir && git branch -D $head_ref"
+    else
+        echo "Cleanup:     git branch -D $head_ref"
+    fi
+
+# Fast-forward the clean root dev checkout to origin/dev without rebuilding Rust.
+sync-dev-ff: verify-hooks
+    #!/bin/sh
+    set -eu
+    if [ "$(git branch --show-current)" != dev ] || [ -n "$(git status --porcelain)" ]; then
+        echo "Run this from the clean root checkout on dev." >&2
+        exit 1
+    fi
+    git fetch origin dev --prune
+    ahead=$(git rev-list --count origin/dev..HEAD)
+    if [ "$ahead" -ne 0 ]; then
+        echo "Local dev has $ahead commit(s) not on origin/dev. Move them to a topic branch and open a PR." >&2
+        exit 1
+    fi
+    git merge --ff-only origin/dev
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/dev)" ]; then
+        echo "Local dev does not match origin/dev." >&2
+        exit 1
+    fi
+    echo "Local dev fast-forwarded to origin/dev ($(git rev-parse --short HEAD))."
+
 # Fast-forward the root dev checkout and install its Rust executables on PATH.
-install-dev:
+install-dev: verify-hooks
     #!/bin/sh
     set -eu
 
@@ -143,7 +411,12 @@ install-dev:
         exit 1
     fi
 
-    git fetch origin dev
+    git fetch origin dev --prune
+    ahead=$(git rev-list --count origin/dev..HEAD)
+    if [ "$ahead" -ne 0 ]; then
+        echo "Local dev has $ahead commit(s) not on origin/dev. Move them to a topic branch and open a PR." >&2
+        exit 1
+    fi
     git merge --ff-only origin/dev
     if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/dev)" ]; then
         echo "Local dev does not match origin/dev." >&2
@@ -169,12 +442,13 @@ install-dev:
         *) echo "Expected codex-supervisor dev build $build, got $version" >&2; exit 1 ;;
     esac
 
-# Realign dev after a reviewed squash promotion.
-sync-dev:
-    #!/bin/sh
-    set -eu
+# Realign dev after a reviewed squash promotion via the protected sync-dev workflow on main.
+sync-dev: verify-hooks
+    #!/usr/bin/env bash
+    set -euo pipefail
+    repo=tylergannon/agent-harness
 
-    if [ "$(git branch --show-current)" != dev ] || [ -n "$(git status --porcelain)" ]; then
+    if [[ $(git branch --show-current) != dev || -n $(git status --porcelain) ]]; then
         echo "Run this from a clean dev worktree." >&2
         exit 1
     fi
@@ -187,18 +461,54 @@ sync-dev:
 
     for dev in "$local_dev" "$remote_dev"; do
         if ! git merge-base --is-ancestor "$dev" "$main" &&
-            [ "$(git rev-parse "$dev^{tree}")" != "$main_tree" ]; then
+            [[ $(git rev-parse "$dev^{tree}") != "$main_tree" ]]; then
             echo "dev has changes outside main. Integrate main while preserving pending work." >&2
             exit 1
         fi
     done
 
-    git push --force-with-lease="refs/heads/dev:$remote_dev" origin "$main:refs/heads/dev"
-    git reset --keep "$main"
+    if [[ $remote_dev != "$main" ]]; then
+        gh api "repos/$repo/contents/.github/workflows/sync-dev.yml?ref=$main" --silent || {
+            echo "Install .github/workflows/sync-dev.yml on main before dispatching sync-dev." >&2
+            exit 1
+        }
+        request=$(uuidgen 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())')
+        title="Sync dev to main ($request)"
+        gh api "repos/$repo/dispatches" \
+            -f event_type=sync-dev \
+            -f "client_payload[request]=$request" \
+            -f "client_payload[main]=$main" \
+            -f "client_payload[dev]=$remote_dev"
+        run_id=
+        for ((i=0; i<60; i++)); do
+            run_id=$(gh run list -R "$repo" -w sync-dev.yml -e repository_dispatch --limit 40 --json databaseId,displayTitle |
+                jq -r --arg title "$title" '.[] | select(.displayTitle==$title) | .databaseId')
+            [[ -z $run_id ]] || break
+            sleep 3
+        done
+        [[ -n $run_id ]] || { echo "No hosted sync-dev run found for $request." >&2; exit 1; }
+        url="https://github.com/$repo/actions/runs/$run_id"
+        echo "Hosted dev sync: $url"
+        if ! gh run watch -R "$repo" "$run_id" --exit-status --compact --interval 5; then
+            echo "Hosted sync-dev workflow failed: $url" >&2
+            exit 1
+        fi
+        [[ $(gh run view -R "$repo" "$run_id" --json headSha --jq .headSha) == "$main" ]] || {
+            echo "Hosted sync-dev workflow ran from a different main revision ($url)." >&2
+            exit 1
+        }
+    fi
+
     git fetch origin refs/heads/main:refs/remotes/origin/main refs/heads/dev:refs/remotes/origin/dev
+    if [[ $(git rev-parse refs/remotes/origin/dev) != "$main" ]]; then
+        echo "origin/dev does not match origin/main ($main) after sync-dev." >&2
+        exit 1
+    fi
+    git reset --keep "$main"
     for ref in HEAD origin/main origin/dev; do
         test "$(git rev-parse "$ref")" = "$main" || { echo "$ref moved during sync." >&2; exit 1; }
     done
+    echo "Synced HEAD, origin/dev, and origin/main to $main."
 
 # Qualify the exact dev head using protected workflows and trusted local provider logins.
 qualify sha:

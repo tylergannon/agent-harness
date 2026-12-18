@@ -11,7 +11,7 @@ INDEX = Path(__file__).resolve().parents[1]
 ROOT = INDEX.parents[1]
 META = INDEX / ".semantic-index"
 REV = "8bbae0de60278b6d6d04f7ed143f19548d0dbe63"
-CORE = ["crates", "consumers", "tools/catalog-export"]
+CORE = ["crates", "consumers"]
 SUPPORT = ["Cargo.toml", "Cargo.lock", "Justfile", "rust-toolchain.toml",
            "README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
            ".github/workflows", ".pre-commit-config.yaml", "third_party/pi-rust"]

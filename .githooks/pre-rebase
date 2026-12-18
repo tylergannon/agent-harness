@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+current=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+target="${2:-$current}"
+target="${target#refs/heads/}"
+case "$target" in
+    dev|main)
+        echo "BLOCKED: Rebasing '$target' is forbidden." >&2
+        exit 1
+        ;;
+esac
