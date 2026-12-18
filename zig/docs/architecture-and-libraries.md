@@ -7,20 +7,21 @@ This document defines the high-level Zig architecture, verified third-party libr
 ## 1. Strategic Direction & Parity Policy
 
 - **Zig 0.17.1 is the leading ("tip") implementation.** Go and Rust remain supported in this repository, while active forward development centers on Zig. Once Zig reaches best-in-class capability, qualification, and memory characteristics, it will become the distributed `agent` CLI.
-- **Nuanced feature parity with the union of Go and Rust.** Zig matches product capabilities, `~/.agent/config.json`, provider wire protocols (Codex CLI JSONL, Codex app-server UDS WebSocket JSON-RPC, Claude Code, Antigravity `agy`, and embedded Pi Chat Completions + Diffusion `/models`), and clean JSON contracts — discriminator first, remaining fields in declaration order (already implemented in [encode.zig](../src/encode.zig#L46-L113) and [schema.zig](../src/schema.zig#L55-L90)).
+- **Nuanced feature parity with the union of Go and Rust.** Zig matches product capabilities, `~/.agent/config.json`, provider wire protocols (Codex CLI JSONL, Codex app-server UDS WebSocket JSON-RPC, Claude Code, Antigravity `agy`, and embedded Pi Chat Completions + Diffusion `/models`), and clean JSON contracts — discriminator first, remaining fields in declaration order (provided by [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig)).
 - **Zero quirk-for-quirk Go or Rust parity.** Do not port `pflag` parsing quirks, Go `%q` formatting, legacy `--mode` flags, or internal Go/Rust transcript, diff, or session-store layouts. Design idiomatic Zig 0.17.1 APIs directly around `std.Io` and the [three ownership and concurrency promises](../README.md#three-promises).
-- **Owned typed validation via `Codec(T)`.** Typed Zig structs are validated and decoded directly by our comptime shape-specialized [Codec(T)](../src/root.zig) (landed in Sprints 0014–0018) — never through a third-party JSON Schema validator. Runtime validation against arbitrary user-supplied CLI `--output-schema` strings is optional and deferred (see `h0rv/jsonschema.zig` below).
+- **Owned typed validation via `Codec(T)`.** Typed Zig structs are validated and decoded directly by our comptime shape-specialized [`Codec(T)`](https://github.com/tylergannon/json.zig) (extracted into `tylergannon/json.zig` and re-exported via `agent.codec` in [root.zig](../src/root.zig)) — never through a third-party JSON Schema validator. Runtime validation against arbitrary user-supplied CLI `--output-schema` strings is optional and deferred (see `h0rv/jsonschema.zig` below).
 
 ## 2. Verified Zig 0.17.1 Library Stack
 
 All candidates below were empirically compiled and tested on Bob with `/usr/bin/zig 0.17.1`, including a unified 9-test zero-leak smoke suite (`std.testing.allocator` + `std.testing.io`, 0 leaks).
 
-Our adopted external Zig dependency stack is just **two** packages: **`lalinsky/dusty`** (`ac5e6c0`) and **`Hejsil/zig-clap`** (`0.13.0` / `1653611`). Matching upstream Pi, embedded Pi's `grep` and `find` tools shell out to `rg` (`rg --json`, decoded directly with `Codec(T)`) and `fd` on `PATH` — keeping Zig dependencies minimal with zero retained search RSS in-process.
+Our adopted external Zig dependency stack is just **three** packages: our extracted codec **`tylergannon/json.zig`**, **`lalinsky/dusty`** (`ac5e6c0`), and **`Hejsil/zig-clap`** (`0.13.0` / `1653611`). Matching upstream Pi, embedded Pi's `grep` and `find` tools shell out to `rg` (`rg --json`, decoded directly with `Codec(T)`) and `fd` on `PATH` — keeping Zig dependencies minimal with zero retained search RSS in-process.
 
 ### Adopted & Optional Dependencies
 
 | Library | Pin (Tag / Commit) | License | Zig 0.17.1 Status | Transitive Deps | Key Empirical Caveats | Role |
 | --- | --- | --- | --- | --- | --- | --- |
+| [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) | Pinned in [build.zig.zon](../build.zig.zon) | MIT | **PASS** — comptime `Codec(T)` + `Map(V)` + JSON Schema writer (0 leaks) | None (pure Zig) | Extracted from Sprints 0014–0018; imported as `@import("codec")` and re-exported as `agent.codec`. | **ADOPT** — shared typed JSON codec and schema writer for `agent-harness` and `z-kit`. |
 | [`lalinsky/dusty`](https://github.com/lalinsky/dusty) | `ac5e6c0` (`v0.6.0`+) | MIT | **PASS** — 547/547 (`-Dtls=ztls -Dcompression=true`), smoke PASS (0 leaks: SSE stream, `max_redirects=0`, UDS WebSocket) | Vendored C `llhttp` (~12.2k LOC, **`link_libc = true` always**); lazy `ztls v0.3.2` (MIT, pulls `aws/aws-lc v5.15.0` C/asm `libcrypto`, Apache-2.0/ISC/OpenSSL); lazy `zlib.zig v0.1.0` (MIT, vendored C zlib); optional vendored `nghttp2` (off). **`zio` NOT required** (`std.Io`-native). | Commits binaries to `link_libc = true`. `-Dtls=custom` remains available if avoiding AWS-LC later. No automatic `HTTP_PROXY`/`HTTPS_PROXY` interception (avoids surprise proxy leaks). | **ADOPT** — unified HTTP/1.1, HTTPS, SSE, WebSocket, and Unix-socket layer for both `agent-harness` and `z-kit` (behind thin domain adapters). |
 | [`Hejsil/zig-clap`](https://github.com/Hejsil/zig-clap) | **`0.13.0`** (`1653611`) — **NOT `main`** | MIT | **PASS** on `0.13.0` (0 leaks); **`main` (`dd42665`) FAILS** on `0.17.1` (`0.18.0-dev` `b.package`) | None (pure Zig) | Keep pinned to `0.13.0` while on Zig `0.17.1`. | **ADOPT** — CLI flags and subcommand parsing. |
 | [`h0rv/jsonschema.zig`](https://github.com/h0rv/jsonschema.zig) | `d7fa765` (`v0.3.0`+) | MIT | **PASS** — 1299/1299 assertions + smoke PASS (0 leaks) | None (pure Zig) | Draft 2020-12 runtime validator. Unnecessary for typed structs (`Codec(T)` owns that). | **OPTIONAL / DEFER** — only if CLI `--output-schema` later validates arbitrary runtime schema strings locally. |
@@ -53,7 +54,7 @@ Our adopted external Zig dependency stack is just **two** packages: **`lalinsky/
 
 ### Shared Zig 0.17.1 Building Blocks
 
-1. **`Codec(T)` ([zig/src/](../src/root.zig)):** Shared typed JSON encoder/decoder/schema writer. In `z-kit`, directly serves manifest, environment, remote, dev-IPC, MCP server, and `+server` JSON APIs; `codec.Diagnostic` path errors map directly to SvelteKit's validation errors, and its comptime struct-walk pattern blueprints `z-kit`'s `devalue` and TypeScript binding generator.
+1. **`Codec(T)` ([`tylergannon/json.zig`](https://github.com/tylergannon/json.zig)):** Shared typed JSON encoder/decoder/schema writer (re-exported via `agent.codec`). In `z-kit`, directly serves manifest, environment, remote, dev-IPC, MCP server, and `+server` JSON APIs; `codec.Diagnostic` path errors map directly to SvelteKit's validation errors, and its comptime struct-walk pattern blueprints `z-kit`'s `devalue` and TypeScript binding generator.
 2. **JSON-RPC 2.0 framing:** Codex app-server WebSocket JSON-RPC (`agent-harness`) and stdio MCP server (`z-kit`).
 3. **SSE client/server helpers:** Line-buffered SSE event parser (`agent-harness` Pi) and `: keep-alive` heartbeat writer (`z-kit` `query.live`).
 4. **Process-group lifecycle & Unix-socket IPC:** Managing Codex/Claude/Antigravity/bash child processes (`agent-harness`) and Vite/app/prerender workers (`z-kit dev`/build).
@@ -101,7 +102,7 @@ Every module upholds the [three promises](../README.md#three-promises): allocate
 
 ```text
 zig/src/
-  codec/          # Landed in zig/src/*.zig (Sprints 0014–0018); move under codec/ as harness grows
+  # Codec(T) lives in external dependency tylergannon/json.zig (imported as "codec", re-exported as agent.codec)
   config.zig      # ~/.agent/config.json (Codec(T): default, aliases, roles, routers), access, --explain
   store.zig       # ~/.agent/sessions/<id>/ (0700): owner.lock (flock), atomic session.json, linear events.jsonl
   steer_sock.zig  # Per-session UDS steer.sock (0600, sun_path >96B steer.addr fallback) + Codec(SteerRequest/Response)

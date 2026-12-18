@@ -4,7 +4,7 @@
 
 ## Typed JSON answers
 
-Use `codec.Codec(T)` for one complete answer. `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its [public API](src/codec/root.zig) has five operations (`decode`, `decodeWithWorkspace`, `encode`, `encodeWithOptions`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
+Typed JSON decoding, encoding, struct-shape validation, and JSON Schema generation are provided by [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) (imported internally as `@import("codec")` and re-exported as `agent.codec`). `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its public API has five operations (`decode`, `decodeWithWorkspace`, `encode`, `encodeWithOptions`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
 
 ```zig
 const codec = @import("codec");
@@ -27,21 +27,9 @@ Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `v
 
 The input stays immutable until decode returns. Returned slices live in a single exact aligned block from `result_allocator` (zero allocations for fixed shapes and zero-byte results; `errdefer` reclaims the single block on pass-2 wire errors, which also rewinds `ArenaAllocator` and `FixedBufferAllocator`).
 
-Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order ([src/codec/encode.zig](src/codec/encode.zig), [src/codec/schema.zig](src/codec/schema.zig)). Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`). See [SPRINT-0018-proposed-architecture.md](docs/SPRINT-0018-proposed-architecture.md) for the implemented Sprint 0018 codec design.
+Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order. Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`).
 
-## Performance & Benchmarks
-
-Every decoded value lives in a single descending-alignment block allocated from `result_allocator` (**0 allocations / 0 remaps** for fixed shapes, **1 allocation / 0 remaps** for every dynamic shape — compared with up to 2,514 allocations and 14–58 remaps in element-wise decoders). Packing 1,000 `Report` objects into one unreset arena (`slab_1000`) retains **272.5 KiB** (`1,000 / 0` allocs/remaps) vs `lalinsky/json.zig`'s **624.0 KiB** (`13,000 / 2,000`) — **2.29× less retained RAM** (and less than `std.json`'s `292.4 KiB`).
-
-On [Apple M4 with macOS](docs/performance-notes.md#apple-m4-on-macos), NEON scanning and short enum matching raised decode throughput by **15.2% for fixed structs** and **24.7% for small answers** over the previous codec. Against Lalinsky, the updated codec was faster on **12/17** comparable decodes, **14/16** strict encodes and **16/16** trusted encodes.
-
-For the previous codec, the Linux comparison used a quiet AMD Ryzen 7 255 (Zen 4) with Zig `0.17.1` in `ReleaseFast` mode.
-
-- **Decode:** **17/17 clean sweep** vs `lalinsky/json.zig` on both `-Dcpu=native` (AVX2) and portable `-Dcpu=x86_64` (16B SSE2) — e.g. `fixed_struct` **2,494 MB/s** (**3.29×**), `raw_utf8_prose` **4,821 MB/s** (**2.60×**), `api_list_1000` **2,050 MB/s** (**1.45×** warm arena / **1.85×** cold `smp_allocator`), `numeric_array` **1,589 MB/s** (**1.95×**), `wide64_shuffled` **1,309 MB/s** (**1.97×**), and `typical_report` **1,353 MB/s** (**1.40×**).
-- **Encode — Strict UTF-8 (default `C.encode`):** **15/16 wins** on `-Dcpu=native` (**12/12** on all warm-buffer workloads, including `raw_utf8_prose` at **11,147 MB/s = 1.10×** even while validating RFC 3629 UTF-8 against `lalinsky`'s unvalidated copy, `ascii_prose` **17,231 MB/s = 2.10×**, `typical_report` **5,049 MB/s = 1.64×**, `api_list_1000` **4,809 MB/s = 1.94×**) and **14/16 wins** on portable `-Dcpu=x86_64`.
-- **Encode — Trusted UTF-8 (`C.encodeWithOptions(..., .{ .validate_utf8 = false })`, apples-to-apples with `lalinsky`):** **16/16 clean sweep** on both `-Dcpu=native` (**1.21×–2.36×**) and portable `-Dcpu=x86_64` (**1.24×–1.95×**) — including `raw_utf8_prose` at **23,900 MB/s** (**2.36×** native / **16,523 MB/s = 1.60×** `x86_64`), `stream_256_raw_utf8_prose` at **16,598 MB/s** (**1.80×** native / **13,094 MB/s = 1.42×** `x86_64`), `ascii_prose` **19,062 MB/s** (**2.32×**), and `typical_report` **6,293 MB/s** (**2.05×**).
-
-See the [performance report](docs/performance-notes.md) for the macOS and Linux tables, methodology, verification gates and reproduction commands.
+For the codec implementation, full API reference, tests, fuzzing, and cross-platform benchmarks (Linux x86_64 and Apple Silicon), see [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) and its [benchmark report](https://github.com/tylergannon/json.zig/blob/main/docs/benchmarks.md).
 
 ## Development on Bob
 
@@ -50,12 +38,9 @@ Use Bob’s native `x86_64-linux` environment for Zig development, including edi
 Run these recipes from the repository root. Each checks the active compiler against the pin.
 
 - `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
-- `just zig-check` runs all codec suites (unit/contract, compile-fail, fuzz, adversarial) plus fixture tests in both `Debug` and `ReleaseSafe`.
-- `just zig-fuzz` runs the randomized stability and adversarial suites in `ReleaseSafe`.
-- `just zig-bench` times five prepared workloads in `ReleaseFast`.
-- `just zig-bench-compare` runs the head-to-head `ReleaseFast` benchmark against `lalinsky/json.zig` (auto-discovered from the local token cache or `LALINSKY_JSON_ZIG`) and `std.json`.
+- `just zig-check` runs all Zig harness test suites in both `Debug` and `ReleaseSafe`.
 
-These checks need no external checkout, credentials or network.
+These checks need no external checkout, credentials or network once dependencies are cached.
 
 Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
 
