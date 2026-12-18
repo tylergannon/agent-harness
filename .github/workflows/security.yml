@@ -1,6 +1,11 @@
 name: Security checks
 
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
   repository_dispatch:
     types: [security]
   schedule:
@@ -22,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - name: Audit lockfile with cargo-audit 0.23.0
         working-directory: ${{ runner.temp }}
@@ -44,6 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - name: Scan commits reachable from this revision with Gitleaks 8.30.1
         working-directory: ${{ runner.temp }}
@@ -64,6 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - name: Audit workflow files with zizmor 1.33.1
         working-directory: ${{ runner.temp }}

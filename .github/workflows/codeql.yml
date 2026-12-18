@@ -1,6 +1,11 @@
 name: CodeQL analysis
 
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
   repository_dispatch:
     types: [security]
   schedule:
@@ -24,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -31,4 +37,6 @@ jobs:
           build-mode: none
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
+          ref: ${{ inputs.candidate && 'refs/heads/dev' || github.ref }}
+          sha: ${{ inputs.candidate || github.sha }}
           category: '/language:${{ matrix.language }}'
