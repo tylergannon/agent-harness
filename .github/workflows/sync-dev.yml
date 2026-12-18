@@ -17,12 +17,71 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Fetch GitHub App credentials from Doppler
+        id: doppler
+        shell: bash
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          DOPPLER_TOKEN=$(printf '%s' "${DOPPLER_TOKEN:-}" | tr -d '\r\n')
+          if [ -z "$DOPPLER_TOKEN" ]; then
+            echo "Missing DOPPLER_TOKEN secret." >&2
+            exit 1
+          fi
+          case "$DOPPLER_TOKEN" in
+            *\"*|*\\*)
+              echo "Invalid DOPPLER_TOKEN format." >&2
+              exit 1
+              ;;
+            dp.st.*)
+              doppler_url="https://api.doppler.com/v3/configs/config/secrets/download?format=json"
+              ;;
+            *)
+              doppler_url="https://api.doppler.com/v3/configs/config/secrets/download?project=agent-harness&config=stg&format=json"
+              ;;
+          esac
+
+          payload=$(
+            printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$DOPPLER_TOKEN" |
+              curl --fail --silent --show-error --proto '=https' --tlsv1.2 --max-time 30 --retry 3 --config - "$doppler_url"
+          )
+
+          app_id=$(printf '%s' "$payload" | jq -r '.SYNC_DEV_APP_ID // empty' | tr -d '\r\n')
+          private_key=$(printf '%s' "$payload" | jq -r '.SYNC_DEV_APP_PRIVATE_KEY // empty' | tr -d '\r')
+          unset payload
+
+          if ! [[ "$app_id" =~ ^[0-9]+$ ]]; then
+            echo "SYNC_DEV_APP_ID from Doppler is missing or not numeric." >&2
+            exit 1
+          fi
+          if [ -z "$private_key" ] || ! grep -q 'BEGIN .*PRIVATE KEY' <<< "$private_key"; then
+            echo "SYNC_DEV_APP_PRIVATE_KEY from Doppler is missing or not a PEM private key." >&2
+            exit 1
+          fi
+
+          printf '::add-mask::%s\n' "$app_id"
+          while IFS= read -r key_line; do
+            if [ -n "$key_line" ]; then
+              printf '::add-mask::%s\n' "$key_line"
+            fi
+          done <<< "$private_key"
+
+          delimiter="ghadelim_$(openssl rand -hex 16)"
+          {
+            printf 'app-id=%s\n' "$app_id"
+            printf 'private-key<<%s\n' "$delimiter"
+            printf '%s\n' "$private_key"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Mint sync-dev GitHub App token
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.SYNC_DEV_APP_ID }}
-          private-key: ${{ secrets.SYNC_DEV_APP_PRIVATE_KEY }}
+          app-id: ${{ steps.doppler.outputs.app-id }}
+          private-key: ${{ steps.doppler.outputs.private-key }}
           permission-contents: write
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
