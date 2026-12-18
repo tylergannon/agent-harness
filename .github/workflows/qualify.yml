@@ -28,21 +28,21 @@ jobs:
 
   ci:
     needs: candidate
-    uses: ./.github/workflows/ci.yml
+    uses: $/.github/workflows/ci.yml
     with:
       candidate: ${{ needs.candidate.outputs.sha }}
     permissions:
       contents: read
   security:
     needs: candidate
-    uses: ./.github/workflows/security.yml
+    uses: $/.github/workflows/security.yml
     with:
       candidate: ${{ needs.candidate.outputs.sha }}
     permissions:
       contents: read
   codeql:
     needs: candidate
-    uses: ./.github/workflows/codeql.yml
+    uses: $/.github/workflows/codeql.yml
     with:
       candidate: ${{ needs.candidate.outputs.sha }}
     permissions:
