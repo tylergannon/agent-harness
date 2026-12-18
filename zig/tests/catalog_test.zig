@@ -1,4 +1,4 @@
-//! Wave 1C: 16-family offline catalog resolution & go-catalog parity tests.
+//! Offline catalog resolution and native CLI adapter tests.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,143 +20,19 @@ fn expectResolved(
     try testing.expectEqual(expected_provider, m.provider);
 }
 
-test "catalog: provenance and all 16 sorted families match go-catalog.json" {
-    try testing.expectEqualStrings("https://github.com/tylergannon/agent-harness-go", catalog.provenance.repository);
-    try testing.expectEqualStrings("ba037125f8fc0b9edf81c5d40245c9078fce58b8", catalog.provenance.commit);
-    try testing.expectEqualStrings("modelcatalog", catalog.provenance.package);
-
-    const expected_names = [_][]const u8{
-        "astra",
-        "deepseek-flash",
-        "fable",
-        "flash",
-        "glm",
-        "glm-flash",
-        "glm-vision",
-        "gpt",
-        "haiku",
-        "luna",
-        "neon",
-        "opus",
-        "pro",
-        "sol",
-        "sonnet",
-        "terra",
-    };
-    try testing.expectEqual(expected_names.len, catalog.families.len);
-    for (expected_names, catalog.families) |expected_name, fam| {
-        try testing.expectEqualStrings(expected_name, fam.name);
-        try testing.expect(catalog.findFamily(expected_name) != null);
+test "catalog: generated members are reachable through public lookups" {
+    try testing.expectEqualStrings("https://github.com/tylergannon/agent-harness", catalog.provenance.repository);
+    for (catalog.families) |fam| {
+        const latest = catalog.family(fam.name, "") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(fam.latest, latest.version);
+        for (fam.members) |member| {
+            const model = catalog.family(fam.name, member.version) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(member.id, model.id);
+            try testing.expectEqual(member.historical, model.historical);
+        }
     }
     try testing.expect(catalog.findFamily("nonexistent") == null);
     try testing.expectEqual(@as(usize, 0), catalog.members("nonexistent").len);
-}
-
-test "catalog: every family latest and versioned member matches go-catalog.json" {
-    const Case = struct {
-        family: []const u8,
-        version: []const u8,
-        provider: catalog.Provider,
-        id: []const u8,
-        historical: bool = false,
-    };
-
-    const all_members = [_]Case{
-        // astra (latest 6.3)
-        .{ .family = "astra", .version = "6", .provider = .codex, .id = "gpt-6-astra" },
-        .{ .family = "astra", .version = "6.2", .provider = .codex, .id = "gpt-6.2-astra" },
-        .{ .family = "astra", .version = "6.3", .provider = .codex, .id = "gpt-6.3-astra" },
-        // deepseek-flash (latest 4.1)
-        .{ .family = "deepseek-flash", .version = "4.1", .provider = .pi, .id = "diffusion/deepseek-4.1-flash" },
-        // fable (latest 5.2)
-        .{ .family = "fable", .version = "5", .provider = .claude, .id = "claude-fable-5" },
-        .{ .family = "fable", .version = "5.1", .provider = .claude, .id = "claude-fable-5-1" },
-        .{ .family = "fable", .version = "5.2", .provider = .claude, .id = "claude-fable-5-2" },
-        // flash (latest 3.8, all historical)
-        .{ .family = "flash", .version = "3.6", .provider = .agy, .id = "gemini-3.6-flash-medium", .historical = true },
-        .{ .family = "flash", .version = "3.7", .provider = .agy, .id = "gemini-3.7-flash-medium", .historical = true },
-        .{ .family = "flash", .version = "3.8", .provider = .agy, .id = "gemini-3.8-flash-medium", .historical = true },
-        // glm (latest 5.3)
-        .{ .family = "glm", .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3" },
-        // glm-flash (latest 5.3)
-        .{ .family = "glm-flash", .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3-flash" },
-        // glm-vision (latest 5.3)
-        .{ .family = "glm-vision", .version = "5.3", .provider = .pi, .id = "diffusion/glm-5.3-vision" },
-        // gpt (latest 6.2)
-        .{ .family = "gpt", .version = "5.6", .provider = .codex, .id = "gpt-5.6-sol" },
-        .{ .family = "gpt", .version = "6", .provider = .codex, .id = "gpt-6-sol" },
-        .{ .family = "gpt", .version = "6.1", .provider = .codex, .id = "gpt-6.1-sol" },
-        .{ .family = "gpt", .version = "6.2", .provider = .codex, .id = "gpt-6.2-sol" },
-        // haiku (latest 5.5)
-        .{ .family = "haiku", .version = "4.5", .provider = .claude, .id = "claude-haiku-4-5" },
-        .{ .family = "haiku", .version = "5.5", .provider = .claude, .id = "claude-haiku-5-5" },
-        // luna (latest 6)
-        .{ .family = "luna", .version = "5.6", .provider = .codex, .id = "gpt-5.6-luna" },
-        .{ .family = "luna", .version = "6", .provider = .codex, .id = "gpt-6-luna" },
-        // neon (latest 4)
-        .{ .family = "neon", .version = "4", .provider = .agy, .id = "gemini-4-neon-low" },
-        // opus (latest 5.5)
-        .{ .family = "opus", .version = "4.5", .provider = .claude, .id = "claude-opus-4-5" },
-        .{ .family = "opus", .version = "4.6", .provider = .claude, .id = "claude-opus-4-6" },
-        .{ .family = "opus", .version = "4.7", .provider = .claude, .id = "claude-opus-4-7" },
-        .{ .family = "opus", .version = "4.8", .provider = .claude, .id = "claude-opus-4-8" },
-        .{ .family = "opus", .version = "5", .provider = .claude, .id = "claude-opus-5" },
-        .{ .family = "opus", .version = "5.5", .provider = .claude, .id = "claude-opus-5-5" },
-        // pro (latest 3.1, historical)
-        .{ .family = "pro", .version = "3.1", .provider = .agy, .id = "gemini-3.1-pro-high", .historical = true },
-        // sol (latest 6.2)
-        .{ .family = "sol", .version = "5.6", .provider = .codex, .id = "gpt-5.6-sol" },
-        .{ .family = "sol", .version = "6", .provider = .codex, .id = "gpt-6-sol" },
-        .{ .family = "sol", .version = "6.1", .provider = .codex, .id = "gpt-6.1-sol" },
-        .{ .family = "sol", .version = "6.2", .provider = .codex, .id = "gpt-6.2-sol" },
-        // sonnet (latest 5.5)
-        .{ .family = "sonnet", .version = "4.6", .provider = .claude, .id = "claude-sonnet-4-6" },
-        .{ .family = "sonnet", .version = "5", .provider = .claude, .id = "claude-sonnet-5" },
-        .{ .family = "sonnet", .version = "5.5", .provider = .claude, .id = "claude-sonnet-5-5" },
-        // terra (latest 6.1)
-        .{ .family = "terra", .version = "5.6", .provider = .codex, .id = "gpt-5.6-terra" },
-        .{ .family = "terra", .version = "6.1", .provider = .codex, .id = "gpt-6.1-terra" },
-    };
-
-    var total_catalog_members: usize = 0;
-    for (catalog.families) |fam| total_catalog_members += fam.members.len;
-    try testing.expectEqual(all_members.len, total_catalog_members);
-
-    for (all_members) |c| {
-        const m = catalog.family(c.family, c.version).?;
-        try testing.expectEqualStrings(c.family, m.family);
-        try testing.expectEqualStrings(c.version, m.version);
-        try testing.expectEqual(c.provider, m.provider);
-        try testing.expectEqualStrings(c.id, m.id);
-        try testing.expectEqual(c.historical, m.historical);
-    }
-
-    // Verify each family's latest member.
-    const latest_cases = [_]struct { []const u8, []const u8, catalog.Provider, []const u8, bool }{
-        .{ "astra", "6.3", .codex, "gpt-6.3-astra", false },
-        .{ "deepseek-flash", "4.1", .pi, "diffusion/deepseek-4.1-flash", false },
-        .{ "fable", "5.2", .claude, "claude-fable-5-2", false },
-        .{ "flash", "3.8", .agy, "gemini-3.8-flash-medium", true },
-        .{ "glm", "5.3", .pi, "diffusion/glm-5.3", false },
-        .{ "glm-flash", "5.3", .pi, "diffusion/glm-5.3-flash", false },
-        .{ "glm-vision", "5.3", .pi, "diffusion/glm-5.3-vision", false },
-        .{ "gpt", "6.2", .codex, "gpt-6.2-sol", false },
-        .{ "haiku", "5.5", .claude, "claude-haiku-5-5", false },
-        .{ "luna", "6", .codex, "gpt-6-luna", false },
-        .{ "neon", "4", .agy, "gemini-4-neon-low", false },
-        .{ "opus", "5.5", .claude, "claude-opus-5-5", false },
-        .{ "pro", "3.1", .agy, "gemini-3.1-pro-high", true },
-        .{ "sol", "6.2", .codex, "gpt-6.2-sol", false },
-        .{ "sonnet", "5.5", .claude, "claude-sonnet-5-5", false },
-        .{ "terra", "6.1", .codex, "gpt-6.1-terra", false },
-    };
-    for (latest_cases) |lc| {
-        const m = catalog.family(lc[0], "").?;
-        try testing.expectEqualStrings(lc[1], m.version);
-        try testing.expectEqual(lc[2], m.provider);
-        try testing.expectEqualStrings(lc[3], m.id);
-        try testing.expectEqual(lc[4], m.historical);
-    }
 }
 
 test "catalog: real ~/.agent/config.json and starter-config.json entries resolve cleanly" {

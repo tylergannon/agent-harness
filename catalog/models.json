@@ -1,0 +1,754 @@
+{
+  "version": 1,
+  "sha256": "ba7e87814a39596dd9c97f466bd0d8961dad1a40f972d25d6d0c11b725c41ea4",
+  "source": {
+    "repository": "https://github.com/tylergannon/agent-harness",
+    "commit": "f95cbfe626e60d25b74a05b9f74bbd0dce65decb",
+    "package": "go/modelcatalog"
+  },
+  "sources": [
+    "https://models.dev/api.json",
+    "https://router.diffusion.io/v1/models"
+  ],
+  "families": [
+    {
+      "name": "astra",
+      "latest": "6.3",
+      "members": [
+        {
+          "version": "6",
+          "provider": "codex",
+          "id": "gpt-6-astra"
+        },
+        {
+          "version": "6.2",
+          "provider": "codex",
+          "id": "gpt-6.2-astra"
+        },
+        {
+          "version": "6.3",
+          "provider": "codex",
+          "id": "gpt-6.3-astra"
+        }
+      ]
+    },
+    {
+      "name": "deepseek-flash",
+      "latest": "4.1",
+      "members": [
+        {
+          "version": "4.1",
+          "provider": "pi",
+          "id": "diffusion/deepseek-4.1-flash"
+        }
+      ]
+    },
+    {
+      "name": "fable",
+      "latest": "5.2",
+      "members": [
+        {
+          "version": "5",
+          "provider": "claude",
+          "id": "claude-fable-5"
+        },
+        {
+          "version": "5.1",
+          "provider": "claude",
+          "id": "claude-fable-5-1"
+        },
+        {
+          "version": "5.2",
+          "provider": "claude",
+          "id": "claude-fable-5-2"
+        }
+      ]
+    },
+    {
+      "name": "flash",
+      "latest": "3.8",
+      "members": [
+        {
+          "version": "3.6",
+          "provider": "agy",
+          "id": "gemini-3.6-flash-medium",
+          "historical": true
+        },
+        {
+          "version": "3.7",
+          "provider": "agy",
+          "id": "gemini-3.7-flash-medium",
+          "historical": true
+        },
+        {
+          "version": "3.8",
+          "provider": "agy",
+          "id": "gemini-3.8-flash-medium",
+          "historical": true
+        }
+      ]
+    },
+    {
+      "name": "glm",
+      "latest": "5.3",
+      "members": [
+        {
+          "version": "5.3",
+          "provider": "pi",
+          "id": "diffusion/glm-5.3"
+        }
+      ]
+    },
+    {
+      "name": "glm-flash",
+      "latest": "5.3",
+      "members": [
+        {
+          "version": "5.3",
+          "provider": "pi",
+          "id": "diffusion/glm-5.3-flash"
+        }
+      ]
+    },
+    {
+      "name": "glm-vision",
+      "latest": "5.3",
+      "members": [
+        {
+          "version": "5.3",
+          "provider": "pi",
+          "id": "diffusion/glm-5.3-vision"
+        }
+      ]
+    },
+    {
+      "name": "gpt",
+      "latest": "6.2",
+      "members": [
+        {
+          "version": "5.6",
+          "provider": "codex",
+          "id": "gpt-5.6-sol"
+        },
+        {
+          "version": "6",
+          "provider": "codex",
+          "id": "gpt-6-sol"
+        },
+        {
+          "version": "6.1",
+          "provider": "codex",
+          "id": "gpt-6.1-sol"
+        },
+        {
+          "version": "6.2",
+          "provider": "codex",
+          "id": "gpt-6.2-sol"
+        }
+      ]
+    },
+    {
+      "name": "haiku",
+      "latest": "5.5",
+      "members": [
+        {
+          "version": "4.5",
+          "provider": "claude",
+          "id": "claude-haiku-4-5"
+        },
+        {
+          "version": "5.5",
+          "provider": "claude",
+          "id": "claude-haiku-5-5"
+        }
+      ]
+    },
+    {
+      "name": "luna",
+      "latest": "6",
+      "members": [
+        {
+          "version": "5.6",
+          "provider": "codex",
+          "id": "gpt-5.6-luna"
+        },
+        {
+          "version": "6",
+          "provider": "codex",
+          "id": "gpt-6-luna"
+        }
+      ]
+    },
+    {
+      "name": "neon",
+      "latest": "4",
+      "members": [
+        {
+          "version": "4",
+          "provider": "agy",
+          "id": "gemini-4-neon-low"
+        }
+      ]
+    },
+    {
+      "name": "opus",
+      "latest": "5.5",
+      "members": [
+        {
+          "version": "4.5",
+          "provider": "claude",
+          "id": "claude-opus-4-5"
+        },
+        {
+          "version": "4.6",
+          "provider": "claude",
+          "id": "claude-opus-4-6"
+        },
+        {
+          "version": "4.7",
+          "provider": "claude",
+          "id": "claude-opus-4-7"
+        },
+        {
+          "version": "4.8",
+          "provider": "claude",
+          "id": "claude-opus-4-8"
+        },
+        {
+          "version": "5",
+          "provider": "claude",
+          "id": "claude-opus-5"
+        },
+        {
+          "version": "5.5",
+          "provider": "claude",
+          "id": "claude-opus-5-5"
+        }
+      ]
+    },
+    {
+      "name": "pro",
+      "latest": "3.1",
+      "members": [
+        {
+          "version": "3.1",
+          "provider": "agy",
+          "id": "gemini-3.1-pro-high",
+          "historical": true
+        }
+      ]
+    },
+    {
+      "name": "sol",
+      "latest": "6.2",
+      "members": [
+        {
+          "version": "5.6",
+          "provider": "codex",
+          "id": "gpt-5.6-sol"
+        },
+        {
+          "version": "6",
+          "provider": "codex",
+          "id": "gpt-6-sol"
+        },
+        {
+          "version": "6.1",
+          "provider": "codex",
+          "id": "gpt-6.1-sol"
+        },
+        {
+          "version": "6.2",
+          "provider": "codex",
+          "id": "gpt-6.2-sol"
+        }
+      ]
+    },
+    {
+      "name": "sonnet",
+      "latest": "5.5",
+      "members": [
+        {
+          "version": "4.6",
+          "provider": "claude",
+          "id": "claude-sonnet-4-6"
+        },
+        {
+          "version": "5",
+          "provider": "claude",
+          "id": "claude-sonnet-5"
+        },
+        {
+          "version": "5.5",
+          "provider": "claude",
+          "id": "claude-sonnet-5-5"
+        }
+      ]
+    },
+    {
+      "name": "terra",
+      "latest": "6.1",
+      "members": [
+        {
+          "version": "5.6",
+          "provider": "codex",
+          "id": "gpt-5.6-terra"
+        },
+        {
+          "version": "6.1",
+          "provider": "codex",
+          "id": "gpt-6.1-terra"
+        }
+      ]
+    }
+  ],
+  "models": {
+    "agy": {
+      "gemini-3.1-pro-high": {},
+      "gemini-3.6-flash-medium": {},
+      "gemini-3.7-flash-medium": {},
+      "gemini-3.8-flash-medium": {},
+      "gemini-4-neon-low": {}
+    },
+    "claude": {
+      "claude-fable-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 10,
+          "output": 50
+        }
+      },
+      "claude-fable-5-1": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 10,
+          "output": 50
+        }
+      },
+      "claude-fable-5-2": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 8,
+          "output": 40
+        }
+      },
+      "claude-haiku-4-5": {
+        "context_window": 200000,
+        "max_output_tokens": 64000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 1,
+          "output": 5
+        }
+      },
+      "claude-haiku-5-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 0.1,
+          "output": 0.5
+        }
+      },
+      "claude-opus-4-5": {
+        "context_window": 200000,
+        "max_output_tokens": 64000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 25
+        }
+      },
+      "claude-opus-4-6": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 25
+        }
+      },
+      "claude-opus-4-7": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 25
+        }
+      },
+      "claude-opus-4-8": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 25
+        }
+      },
+      "claude-opus-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 25
+        }
+      },
+      "claude-opus-5-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 4,
+          "output": 20
+        }
+      },
+      "claude-sonnet-4-6": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 3,
+          "output": 15
+        }
+      },
+      "claude-sonnet-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 10
+        }
+      },
+      "claude-sonnet-5-5": {
+        "context_window": 1000000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 10
+        }
+      }
+    },
+    "codex": {
+      "gpt-5.6-luna": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 0.2,
+          "output": 1.2
+        }
+      },
+      "gpt-5.6-sol": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 5,
+          "output": 30
+        }
+      },
+      "gpt-5.6-terra": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 12
+        }
+      },
+      "gpt-6-astra": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 10,
+          "output": 50
+        }
+      },
+      "gpt-6-luna": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 0.1,
+          "output": 0.5
+        }
+      },
+      "gpt-6-sol": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 10
+        }
+      },
+      "gpt-6.1-sol": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 10
+        }
+      },
+      "gpt-6.1-terra": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 1,
+          "output": 5
+        }
+      },
+      "gpt-6.2-astra": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 8,
+          "output": 40
+        }
+      },
+      "gpt-6.2-sol": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 2,
+          "output": 10
+        }
+      },
+      "gpt-6.3-astra": {
+        "context_window": 1050000,
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "capabilities": [
+          "attachment",
+          "reasoning",
+          "structured_output",
+          "tool_call",
+          "vision"
+        ],
+        "price_per_million_tokens": {
+          "input": 8,
+          "output": 40
+        }
+      }
+    },
+    "pi": {
+      "diffusion/deepseek-4.1-flash": {
+        "context_window": 1048576,
+        "max_output_tokens": 262144,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      },
+      "diffusion/glm-5.3": {
+        "context_window": 524288,
+        "max_output_tokens": 131072,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      },
+      "diffusion/glm-5.3-flash": {
+        "context_window": 524288,
+        "max_output_tokens": 163840,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      },
+      "diffusion/glm-5.3-vision": {
+        "context_window": 524288,
+        "max_output_tokens": 131072,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      },
+      "diffusion/inkling-2-small": {
+        "context_window": 1000000,
+        "max_output_tokens": 65536,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      },
+      "diffusion/muse-spark-open": {
+        "context_window": 524288,
+        "max_output_tokens": 131072,
+        "capabilities": [
+          "chat",
+          "vision"
+        ]
+      }
+    }
+  }
+}

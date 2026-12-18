@@ -13,10 +13,13 @@ func TestFamilyResolution(t *testing.T) {
 	}
 	previousVersions, previousLatest := versions, latest
 	t.Cleanup(func() { versions, latest = previousVersions, previousLatest })
-	versions, latest = indexFamilies(append([]familyVersion{
+	versions, latest = indexFamilies([]familyVersion{
 		{family: "sonnet", version: "4.6", native: "claude-sonnet-4-6", provider: "claude"},
 		{family: "deepseek-flash", version: "4.1", native: "diffusion/deepseek-4.1-flash", provider: "pi"},
-	}, antigravityFamilies...))
+		{family: "neon", version: "4", native: "gemini-4-neon-low", provider: "agy"},
+		{family: "flash", version: "3.8", native: "gemini-3.8-flash-medium", provider: "agy", historical: true},
+		{family: "pro", version: "3.1", native: "gemini-3.1-pro-high", provider: "agy", historical: true},
+	})
 	pins := map[string]string{"sonnet": "claude-sonnet-4-5"}
 	for _, tc := range []struct{ name, route, id, provider string }{
 		{"sonnet", "", "claude-sonnet-4-5", "claude"},

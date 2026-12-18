@@ -9,6 +9,8 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
+Go, Rust, and Zig build their offline model tables from the [shared catalog](catalog/README.md).
+
 This repository is the shared home of Agent Harness in Go, Rust, and Zig. **Zig 0.17.1 is the leading ("tip") implementation** and is planned to become the distributed `agent` CLI once qualified with best-in-class capability and memory characteristics. Go and Rust remain supported. All three share product knowledge and make independent feature and release decisions.
 
 | Capability | Go | Rust | Zig |

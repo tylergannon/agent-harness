@@ -56,6 +56,7 @@ hosts the earlier signed binary releases and their publishing workflow.
 
 ## Refresh the model catalog
 
-From `go/`, run `go generate ./pi` with `DIFFUSION_API_KEY` set. Review the
-changes to `modelcatalog/families_gen.go` and `pi/diffusion_models_gen.go`,
-then run `go test ./...` before submitting the refresh to `dev`.
+From the repository root, run `just catalog-refresh` with
+`DIFFUSION_API_KEY` set. Review [the shared snapshot and projections](../catalog/README.md)
+before submitting the refresh to `dev`. Run `just catalog-check` and the affected
+implementations' checks.

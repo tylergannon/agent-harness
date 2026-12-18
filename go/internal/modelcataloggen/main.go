@@ -1,4 +1,4 @@
-// Command modelcatalog refreshes model family pointers and Pi fallback limits.
+// Command modelcataloggen refreshes and projects the shared offline catalog.
 package main
 
 import (
@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/format"
 	"io"
 	"net/http"
 	"os"
@@ -14,86 +13,54 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
-
-func main() {
-	key := os.Getenv("DIFFUSION_API_KEY")
-	if key == "" {
-		fmt.Fprintln(os.Stderr, "DIFFUSION_API_KEY is required")
-		os.Exit(1)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
-	defer cancel()
-	if err := generate(ctx, key, ".", fetch); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
 
 const (
 	catalogURL   = "https://models.dev/api.json"
 	diffusionURL = "https://router.diffusion.io/v1/models"
 )
 
-func generate(ctx context.Context, key, dir string, download func(context.Context, string, string) ([]byte, error)) error {
-	raw, err := download(ctx, diffusionURL, key)
-	if err != nil {
-		return err
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	models, err := decodeDiffusion(raw)
-	if err != nil {
-		return err
-	}
-	raw, err = download(ctx, catalogURL, "")
-	if err != nil {
-		return err
-	}
-	ids, err := decodeNative(raw)
-	if err != nil {
-		return err
-	}
-	for _, m := range models {
-		ids["diffusion"] = append(ids["diffusion"], m.ID)
-	}
-	members, err := resolveAliases(ids)
-	if err != nil {
-		return err
-	}
-	limits, err := renderLimits(models)
-	if err != nil {
-		return err
-	}
-	aliases, err := renderAliases(members)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "diffusion_models_gen.go"), limits, 0644); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "../modelcatalog/families_gen.go"), aliases, 0644)
 }
 
-func decodeNative(raw []byte) (map[string][]string, error) {
-	var catalog map[string]struct {
-		Models map[string]struct {
-			ID string `json:"id"`
-		} `json:"models"`
+func run(args []string) error {
+	if len(args) != 2 {
+		return fmt.Errorf("usage: modelcataloggen (generate|check|refresh) ROOT")
 	}
-	if err := json.Unmarshal(raw, &catalog); err != nil {
-		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
+	mode, root := args[0], args[1]
+	snapshotPath := filepath.Join(root, "catalog/models.json")
+	data, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		return err
 	}
-	ids := map[string][]string{}
-	for _, provider := range []string{"anthropic", "openai"} {
-		for _, m := range catalog[provider].Models {
-			if m.ID != "" {
-				ids[provider] = append(ids[provider], m.ID)
-			}
+	var snapshot snapshot
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&snapshot); err != nil {
+		return fmt.Errorf("decode snapshot: %w", err)
+	}
+	switch mode {
+	case "refresh":
+		key := os.Getenv("DIFFUSION_API_KEY")
+		if key == "" {
+			return fmt.Errorf("DIFFUSION_API_KEY is required")
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+		defer cancel()
+		if err := refresh(ctx, key, &snapshot, fetch); err != nil {
+			return err
+		}
+	case "generate", "check":
+	default:
+		return fmt.Errorf("unknown catalog operation %q", mode)
 	}
-	return ids, nil
+	return writeCatalog(root, snapshot, mode == "check")
 }
 
 type diffusionModel struct {
@@ -149,7 +116,7 @@ func fetchOnce(ctx context.Context, url, bearer string) ([]byte, error) {
 	return raw, nil
 }
 
-// decode returns the priced rows and every model ID per provider, priced or not.
+// decodeDiffusion validates chat rows before they can replace offline data.
 func decodeDiffusion(raw []byte) ([]diffusionModel, error) {
 	var input diffusionCatalog
 	if err := json.Unmarshal(raw, &input); err != nil {
@@ -157,7 +124,7 @@ func decodeDiffusion(raw []byte) ([]diffusionModel, error) {
 	}
 	var chat []diffusionModel
 	for _, m := range input.Data {
-		if !slices.Contains(m.Capabilities, "chat") {
+		if !slices.Contains(m.Capabilities, "chat") && !slices.Contains(m.Capabilities, "openai_chat") {
 			continue
 		}
 		if m.ID == "" || m.ContextWindow <= 0 || m.MaxInputTokens <= 0 || m.MaxOutputTokens <= 0 {
@@ -165,10 +132,15 @@ func decodeDiffusion(raw []byte) ([]diffusionModel, error) {
 		}
 		chat = append(chat, m)
 	}
+	sort.Slice(chat, func(i, j int) bool { return chat[i].ID < chat[j].ID })
+	for i := 1; i < len(chat); i++ {
+		if chat[i-1].ID == chat[i].ID {
+			return nil, fmt.Errorf("duplicate diffusion model %q", chat[i].ID)
+		}
+	}
 	if len(chat) == 0 {
 		return nil, fmt.Errorf("diffusion catalog lists no chat models")
 	}
-	sort.Slice(chat, func(i, j int) bool { return chat[i].ID < chat[j].ID })
 	return chat, nil
 }
 
@@ -239,42 +211,3 @@ func resolveAliases(ids map[string][]string) ([]alias, error) {
 	})
 	return members, nil
 }
-
-// renderAliases writes each family's versions. The package derives the
-// unversioned alias from the newest one, so nothing here names "latest".
-func renderAliases(members []alias) ([]byte, error) {
-	var out bytes.Buffer
-	out.WriteString("// Code generated by modelcatalog; DO NOT EDIT.\n\n")
-	out.WriteString("package modelcatalog\n\n")
-	out.WriteString("var generatedFamilies = []familyVersion{\n")
-	for _, m := range members {
-		fmt.Fprintf(&out, "\t{family: %s, provider: %s, version: %s, native: %s},\n",
-			quote(m.Family), quote(m.Provider), quote(m.Version), quote(m.Native))
-	}
-	out.WriteString("}\n")
-	return formatted(&out)
-}
-
-func renderLimits(models []diffusionModel) ([]byte, error) {
-	var out bytes.Buffer
-	out.WriteString("// Code generated by modelcatalog; DO NOT EDIT.\n\n")
-	out.WriteString("package pi\n\n")
-	out.WriteString("// diffusionLimits are the router's advertised limits, used when its live\n// catalog omits a model Gimbal names.\n")
-	out.WriteString("var diffusionLimits = map[string]diffusionLimit{\n")
-	for _, m := range models {
-		fmt.Fprintf(&out, "\t%s: {contextWindow: %d, maxTokens: %d, vision: %t},\n",
-			quote(m.ID), m.ContextWindow, m.MaxOutputTokens, slices.Contains(m.Capabilities, "vision"))
-	}
-	out.WriteString("}\n")
-	return formatted(&out)
-}
-
-func formatted(out *bytes.Buffer) ([]byte, error) {
-	source, err := format.Source(out.Bytes())
-	if err != nil {
-		return nil, fmt.Errorf("format generated source: %w", err)
-	}
-	return source, nil
-}
-
-func quote(value string) string { return strconv.Quote(value) }

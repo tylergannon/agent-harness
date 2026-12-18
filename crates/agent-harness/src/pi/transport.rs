@@ -349,24 +349,15 @@ fn catalog_model(bytes: &[u8], endpoint: &str, id: &str) -> Result<Model, String
     if !usable {
         return Err("pi: parse model catalog: router catalog has no models".into());
     }
-    // Pin fallback data from pi/diffusion_models_gen.go. A present catalog entry
-    // takes precedence even when it reports zero limits.
-    if !present && let Some((window, output)) = fallback_limits(id) {
-        model.context_window = window;
-        model.max_tokens = output;
-        model.input.push("image".into());
+    // A present catalog entry takes precedence even when it reports zero limits.
+    if !present && let Some(fallback) = crate::catalog::pi_fallback(id) {
+        model.context_window = fallback.context_window;
+        model.max_tokens = fallback.max_output_tokens;
+        if fallback.vision {
+            model.input.push("image".into());
+        }
     }
     Ok(model)
-}
-
-fn fallback_limits(id: &str) -> Option<(u64, u64)> {
-    match id {
-        "deepseek-4.1-flash" => Some((1_048_576, 262_144)),
-        "glm-5.3" | "glm-5.3-vision" | "muse-spark-open" => Some((524_288, 131_072)),
-        "glm-5.3-flash" => Some((524_288, 163_840)),
-        "inkling-2-small" => Some((1_000_000, 65_536)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
