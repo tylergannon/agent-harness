@@ -98,6 +98,7 @@ zig/src/
     tape.zig           # TapeDriver(Fallback): .strict / .overlay_script / KISS .branch_live (no git policing)
     script.zig         # Test/rehearsal-only ScriptDriver (order-independent matching + .holdUntilCancelled; zero release bloat)
     shape.zig          # Trace-to-ShapeGraph projector (graph.json, z-kit aligned) + Mermaid/ASCII emitters
+    cov.zig            # -Dcoverage pure-Zig -ffuzz -fllvm SanitizerCoverage line counters & cov.bin OR-merge
     rex.zig            # Optional Rex rev 41 CLI adapter (detached blocks, rex cp file harvest, >60s reconcile, gc)
     promise_loop.zig   # Layered: adaptive planner loop (Plan + backlog.md + task_scope.localText())
     service.zig        # Layered: scope-owned foreground PGID, $ENV_FILE readiness, exit watcher, LIFO teardown
@@ -112,6 +113,6 @@ zig/src/
    - Pin `zig-clap` `0.13.0`; implement `config.zig`, single-dir `store.zig` (`owner.lock` `O_CLOEXEC`, atomic `session.json`, linear `events.jsonl`, `queue/`), `steer_sock.zig`, unified `--session`/`--steer` + `--prompt-file`/`--output-schema`/`--result-file` CLI with OSC 7501 `REX_BLOCK` seam, `transport/proc.zig`, `session.zig` (`runTurn(io)`, cancel-protected bounded `close`) and `codex_cli.zig`.
    - Complete remaining native routes (`transport/ws_unix.zig` + `codex_app.zig`, `claude.zig`, `antigravity.zig`) and embedded Pi (`transport/http_sse.zig` + `providers/pi/`).
 3. **Track B (Workflow Engine — starts immediately in parallel, zero throwaway Rust-CLI bridge):**
-   - Build and unit-test pure-Zig `workflow/{scope,spill,roles,group,fan_out,cmd,driver,record,script,tape,shape}.zig` (plus layered `promise_loop`, `service`, `supervise`) directly on `Codec(T)` + `std.Io` right now, unblocking `$0` rehearsals and Z-Boy `graph.json` fixtures immediately.
+   - Build and unit-test pure-Zig `workflow/{scope,spill,roles,group,fan_out,cmd,driver,record,script,tape,shape,cov}.zig` (plus layered `promise_loop`, `service`, `supervise`) directly on `Codec(T)` + `std.Io` right now, unblocking `$0` rehearsals, `-Dcoverage` completeness proofs and Z-Boy `graph.json` fixtures immediately.
    - As soon as Track A’s first native Zig route (`codex_cli.zig`) and CLI land, wire `LiveDriver`, `workflow/rex.zig` and the compiled sprint planner directly onto native Zig `session.zig` and the Zig `agent` CLI—zero throwaway subprocess bridge to delete later.
 4. **Independent Qualification & CLI Handoff:** Qualify fixture + live suites across all five routes, workflow rehearsals/tapes and Rex distribution on Bob and macOS; measure retained RSS/handles/worker lifetimes; establish Zig release/install paths and transition the distributed `agent` CLI to Zig.

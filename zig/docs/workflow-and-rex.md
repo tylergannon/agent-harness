@@ -237,6 +237,22 @@ flowchart TD
     Handoff --> Rev1
 ```
 
+### 2.4 Proving Workflows & Observed Graph Completeness (Compiled Examples + `-ffuzz -fllvm` Coverage)
+
+Beyond `zig test`, we prove workflows using **real compiled example executables** (`zig build-exe`) driven against fixture tapes in `TapeDriver(.strict)` mode (e.g., `./sprint_example --tape fixtures/happy`, `--tape fixtures/fix_loop`, `--tape fixtures/quorum_cancel`):
+
+- **End-to-end binary proof:** Exercises real CLI wiring, role bindings, `Run` recording, `ShapeGraph` output, and every workflow branch in the actual executable — forcing alternate branches cheaply by cloning/overriding a recorded transcript at a branch point.
+- **Pure-Zig machine-code coverage (`cov.zig`, ~60–80 LOC, gated behind `-Dcoverage`):** Zig `0.17.1` does not emit Clang/rustc `__llvm_covmap`/`profraw` sections, so we avoid `kcov`, `llvm-cov`, and `link_libc` completely by reusing Zig's native LLVM `SanitizerCoverage` instrumentation (matching Zig `0.17.1`'s `fuzzer.zig` and `std.debug.Coverage`):
+  1. Compile the example binary with **`-ffuzz -fllvm`** (passing `-fllvm` explicitly so Debug builds on `x86_64-linux` use LLVM rather than the self-hosted backend).
+  2. Export the four tiny SanitizerCoverage stubs gated behind `-Dcoverage`: `export threadlocal var __sancov_lowest_stack: usize = 0;` and no-op `export fn`s for `__sanitizer_cov_trace_pc_indir`, `__sanitizer_cov_8bit_counters_init`, and `__sanitizer_cov_pcs_init`.
+  3. At process exit, read the linker-delimited 1:1 sections (on ELF/Linux: `__start___sancov_cntrs..__stop___sancov_cntrs` and `__start___sancov_pcs1..__stop___sancov_pcs1`; on Mach-O/macOS: `\x01section$start$__DATA$__sancov_cntrs..` / `__sancov_pcs1`), unslide PCs via `std.debug.getSelfDebugInfo().getModuleSlide(io, addr)` (ignoring LLVM's `addr == 1` placeholders), and resolve `(file, line)` via `std.debug.Coverage`.
+  4. **Bitwise-OR merging across runs:** Because the unslid PC table is identical across invocations of the same binary, merging coverage across `N` `--tape` runs is a single bitwise-OR of the `[]u8` counter array into `cov.bin`, filtered and aggregated to **workflow-file line coverage** (avoiding false noise from `try` `OutOfMemory` error-return edges while catching every unhit `if`/`else`/`while`/`for`/`switch`/`break` body).
+- **Completeness & complexity gate (~120 LOC combined):** Pairing the `run.jsonl` → `graph.json` observed transition union (normalizing ordinals and emitting directed edges `A → B` between adjacent workflow operations tagged by scenario) with the `-ffuzz` line-coverage gate proves no hidden workflow branch was omitted from `graph.json` and reports:
+  ```text
+  workflow.zig: 100% lines covered across N scenarios -> graph.json (V nodes, E edges)
+  ```
+  The scenario count `N` serves as an honest cyclomatic-complexity proxy discouraging unnecessary branching. *(Honest caveat: line/basic-block coverage proves every node and every `if`/`else` arm ran, though two independent sequential `if`s with no workflow step between them do not force all 4 cross-product combinations — by design, every emitted edge stays grounded in a real run with zero combinatorial solver.)*
+
 ---
 
 ## 3. Core & Layered Primitives Blueprint
@@ -503,13 +519,14 @@ pub const ShapeGraph = struct {
 | **Core — Concurrency & commands** | `group.zig`, `fan_out.zig`, `cmd.zig` (`cmd` + `check`) | ~520–670 |
 | **Core — Comptime 6-op `Driver` stack** | `driver.zig`, `record.zig`, `tape.zig`, test-only `script.zig` | ~560–720 |
 | **Core — Shape projector & emitters** | `shape.zig` (`graph.json`, Mermaid, ASCII) | ~220–300 |
+| **Core — Pure-Zig `-Dcoverage` gate** | `cov.zig` (`-ffuzz -fllvm` sancov counters, `cov.bin` OR-merge, line coverage) | ~60–80 |
 | **Core — Optional Rex adapter & CLI glue** | `rex.zig`, workflow CLI glue | ~610–810 |
-| **Core Subtotal** | **Pure Zig `0.17.1`, zero `link_libc`, zero AST/UI/daemon bloat** | **~2,530–3,280** |
+| **Core Subtotal** | **Pure Zig `0.17.1`, zero `link_libc`, zero AST/UI/daemon bloat** | **~2,590–3,360** |
 | **Layered — Adaptive `PromiseLoop`** | `promise_loop.zig` (`Scope` + `Plan` + `backlog.md` + `localText()`) | ~150–200 |
 | **Layered — Scope-owned `Service`** | `service.zig` (`PGID`, `$ENV_FILE`, exit watcher, LIFO teardown) | ~120–180 |
 | **Layered — Pluggable supervision** | `supervise.zig` (turn-event observer + screener + `session.steer`) | ~100–150 |
-| **Total (Core + Layered)** | **~3.6–4.8% of Gimbal's 79,600 hand-prod LOC** | **~2,900–3,810** |
+| **Total (Core + Layered)** | **~3.7–4.9% of Gimbal's 79,600 hand-prod LOC** | **~2,960–3,890** |
 
 **Zero-throwaway Parallel Track A + Track B split:**
 - **Track A (Core Harness):** Pure-Zig `config.zig`, `store.zig` (`owner.lock` `O_CLOEXEC`, `session.json`, `events.jsonl`, `steer.sock`, `queue/`), unified `--session`/`--steer` + `--fork`/`--close` + `--prompt-file`/`--output-schema`/`--result-file` CLI, pure-Zig `transport/` (`proc.zig`, `http_sse.zig`, `ws_unix.zig`), `session.zig`, 5 routes and embedded Pi.
-- **Track B (Parallel right now — zero throwaway Rust-CLI bridge):** Build and unit-test `workflow/{scope,spill,roles,group,fan_out,cmd,driver,record,script,tape,shape}.zig` (and layered `promise_loop`/`service`/`supervise`) immediately against `Codec(T)` + `std.Io` (unblocking `$0` rehearsals and Z-Boy `graph.json` fixtures right away), then wire `LiveDriver`, `workflow/rex.zig` and the compiled sprint planner straight onto Track A's native Zig `session.zig` and Zig `agent` CLI once Track A's first route (`codex-cli`) lands.
+- **Track B (Parallel right now — zero throwaway Rust-CLI bridge):** Build and unit-test `workflow/{scope,spill,roles,group,fan_out,cmd,driver,record,script,tape,shape,cov}.zig` (and layered `promise_loop`/`service`/`supervise`) immediately against `Codec(T)` + `std.Io` (unblocking `$0` rehearsals, `-Dcoverage` completeness proofs, and Z-Boy `graph.json` fixtures right away), then wire `LiveDriver`, `workflow/rex.zig` and the compiled sprint planner straight onto Track A's native Zig `session.zig` and Zig `agent` CLI once Track A's first route (`codex-cli`) lands.
