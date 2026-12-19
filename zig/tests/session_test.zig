@@ -11,13 +11,16 @@ const testing = std.testing;
 const agent = @import("agent");
 const build_options = @import("build_options");
 
-const Store = agent.Store;
+const Store = agent.SessionStore;
 const Session = agent.Session;
 const config = agent.config;
 const store = agent.store;
 const codex_cli = agent.codex_cli;
 const proc = agent.proc;
 const types = agent.types;
+const event_stream = agent.event_stream;
+const EventStream = agent.EventStream;
+const EventEnvelope = agent.EventEnvelope;
 
 // ============================================================================
 // Test harness & helpers
@@ -193,7 +196,7 @@ fn readDiskEvents(
     io: std.Io,
     gpa: std.mem.Allocator,
     session_dir_path: []const u8,
-) !struct { arena: std.heap.ArenaAllocator, events: []types.Event } {
+) !struct { arena: std.heap.ArenaAllocator, events: []store.EventRow } {
     var dir = try std.Io.Dir.cwd().openDir(io, session_dir_path, .{ .iterate = true });
     defer dir.close(io);
 
@@ -204,14 +207,16 @@ fn readDiskEvents(
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    var list: std.ArrayList(types.Event) = .empty;
+    var ws: store.EventRowCodec.Workspace = .{};
+
+    var list: std.ArrayList(store.EventRow) = .empty;
 
     const trimmed = std.mem.trimEnd(u8, raw, "\n");
     if (trimmed.len > 0) {
         var it = std.mem.splitScalar(u8, trimmed, '\n');
         while (it.next()) |line| {
-            const ev = try store.EventCodec.decode(alloc, line, null);
-            try list.append(alloc, ev);
+            const row = try store.EventRowCodec.decodeWithWorkspace(alloc, &ws, line, null);
+            try list.append(alloc, row);
         }
     }
 
@@ -291,30 +296,18 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
     var sel = try resolveCodexSelection(gpa, .full, "high", "--enable web_search");
     defer sel.deinit();
 
-    // Capture events via Event.dupe(gpa) to prove retained copies survive turn teardown.
-    const RetainedObserver = struct {
-        gpa: std.mem.Allocator,
-        events: std.ArrayList(types.Event) = .empty,
-
-        fn deinit(self: *@This()) void {
-            for (self.events.items) |ev| ev.deinit(self.gpa);
-            self.events.deinit(self.gpa);
-        }
-
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const copy = try ev.dupe(self.gpa);
-            errdefer copy.deinit(self.gpa);
-            try self.events.append(self.gpa, copy);
-        }
-    };
-
-    var obs: RetainedObserver = .{ .gpa = gpa };
-    defer obs.deinit();
+    // Capture owned EventEnvelopes from EventStream to prove retained envelopes survive turn teardown.
+    var retained_envelopes: std.ArrayList(EventEnvelope) = .empty;
+    defer {
+        for (retained_envelopes.items) |*env| env.deinit(gpa);
+        retained_envelopes.deinit(gpa);
+    }
 
     // Turn 1: Start fresh session and run opening turn.
     var session_id: types.SessionId = undefined;
-    var expected_native_id: types.NativeId = undefined;
+    var expected_native_id: []u8 = undefined;
+    var has_expected_native_id = false;
+    defer if (has_expected_native_id) gpa.free(expected_native_id);
     var session_dir_path: []u8 = undefined;
     defer gpa.free(session_dir_path);
 
@@ -335,20 +328,50 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
         try testing.expect(sess.nativeId() == null);
         try testing.expect(!sess.isResumable());
 
+        var ev_buf: [32]EventEnvelope = undefined;
+        var stream = EventStream.init(gpa, &ev_buf);
+        defer stream.deinit(io);
+
+        const DrainTask = struct {
+            fn run(
+                task_io: std.Io,
+                task_gpa: std.mem.Allocator,
+                st: *EventStream,
+                out: *std.ArrayList(EventEnvelope),
+            ) !void {
+                while (true) {
+                    var env = st.next(task_io) catch |err| switch (err) {
+                        error.Closed => break,
+                        error.Canceled => return err,
+                    };
+                    errdefer env.deinit(task_gpa);
+                    try out.append(task_gpa, env);
+                }
+            }
+        };
+
+        var drain_fut = try io.concurrent(DrainTask.run, .{ io, gpa, &stream, &retained_envelopes });
+
         var meta: agent.TurnMeta = .{};
-        var report = try sess.runTurn(io, gpa, .{
+        var report = sess.runTurn(io, gpa, .{
             .prompt = "first prompt",
-            .observer = .{ .context = &obs, .onEvent = RetainedObserver.onEvent },
+            .access = .full,
+            .events = &stream,
             .meta_out = &meta,
-        });
+        }) catch |err| {
+            _ = drain_fut.cancel(io) catch {};
+            return err;
+        };
         defer report.deinit();
+        try drain_fut.await(io);
 
         try testing.expectEqual(@as(u64, 1), meta.turn_number);
         try testing.expect(meta.exec_confirmed);
-        try testing.expectEqual(proc.StopReason.exited, meta.stop_reason.?);
+        try testing.expectEqual(agent.HarnessInterruption.none, meta.interruption);
         try testing.expect(report.resumable);
         try testing.expect(report.native_id != null);
-        expected_native_id = report.native_id.?;
+        expected_native_id = try gpa.dupe(u8, report.native_id.?);
+        has_expected_native_id = true;
 
         switch (report.outcome) {
             .completed => |c| {
@@ -364,14 +387,13 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
         }
     }
 
-    // Retained duped events survive completely after `sess.deinit()` and `report.deinit()`.
-    try testing.expectEqual(@as(usize, 4), obs.events.items.len);
-    try testing.expectEqualStrings("thread.started", obs.events.items[0].kind);
-    try testing.expectEqual(@as(u64, 1), obs.events.items[0].turn);
-    try testing.expectEqual(@as(u64, 1), obs.events.items[0].seq);
-    try testing.expectEqualStrings("turn.started", obs.events.items[1].kind);
-    try testing.expectEqualStrings("item.completed", obs.events.items[2].kind);
-    try testing.expectEqualStrings("turn.completed", obs.events.items[3].kind);
+    // Retained owned envelopes survive completely after `sess.deinit()` and `report.deinit()`.
+    try testing.expectEqual(@as(usize, 4), retained_envelopes.items.len);
+    try testing.expect(retained_envelopes.items[0].event == .session_bound);
+    try testing.expectEqualStrings(expected_native_id, retained_envelopes.items[0].event.session_bound.native_id);
+    try testing.expect(retained_envelopes.items[1].event == .step_started);
+    try testing.expect(retained_envelopes.items[2].event == .text_delta);
+    try testing.expect(retained_envelopes.items[3].event == .step_ended);
 
     // Verify durable `session.json` and `events.jsonl` on disk.
     {
@@ -380,15 +402,17 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
         try testing.expectEqual(types.Lifecycle.open, disk.record.lifecycle);
         try testing.expectEqual(types.TurnState.idle, disk.record.state);
         try testing.expectEqual(@as(u64, 1), disk.record.turn_count);
-        try testing.expectEqualStrings(&expected_native_id, disk.record.native_id.?);
-        try testing.expect(disk.record.rollout_relpath != null);
-        try testing.expect(std.mem.indexOf(u8, disk.record.rollout_relpath.?, "2026/12/09/rollout-") != null);
+        try testing.expectEqualStrings(expected_native_id, disk.record.native_id.?);
+        try testing.expect(disk.record.rolloutRelpath() != null);
+        try testing.expect(std.mem.indexOf(u8, disk.record.rolloutRelpath().?, "2026/12/09/rollout-") != null);
 
         var disk_ev = try readDiskEvents(io, gpa, session_dir_path);
         defer disk_ev.arena.deinit();
         try testing.expectEqual(@as(usize, 4), disk_ev.events.len);
-        try testing.expectEqualStrings("thread.started", disk_ev.events[0].kind);
-        try testing.expectEqualStrings("turn.completed", disk_ev.events[3].kind);
+        try testing.expectEqual(@as(u64, 1), disk_ev.events[0].turn);
+        try testing.expectEqual(@as(u64, 1), disk_ev.events[0].seq);
+        try testing.expect(disk_ev.events[0].event == .session_bound);
+        try testing.expect(disk_ev.events[3].event == .step_ended);
     }
 
     // Resume assertion conflict checks (must refuse without mutating session).
@@ -424,18 +448,18 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
         });
         defer sess.deinit(io);
 
-        var report = try sess.runTurn(io, gpa, .{ .prompt = "second prompt" });
+        var report = try sess.runTurn(io, gpa, .{ .prompt = "second prompt", .access = .full });
         defer report.deinit();
 
         try testing.expect(report.resumable);
-        try testing.expectEqualSlices(u8, &expected_native_id, &report.native_id.?);
+        try testing.expectEqualStrings(expected_native_id, report.native_id.?);
         switch (report.outcome) {
             .completed => |c| try testing.expectEqualStrings("answer 2", c.output),
             else => return error.TestUnexpectedResult,
         }
     }
 
-    // Turn 3 & Turn 4: Reopen and supply explicit per-turn access (`.@"read-only"` then default `.full`)
+    // Turn 3 & Turn 4: Reopen and supply explicit per-turn access (`.@"read-only"` then `.full`)
     // on the same handle to confirm no access state is retained across turns.
     {
         var sess = try s.resumeSession(io, gpa, &session_id, .{});
@@ -448,7 +472,7 @@ test "session: full lifecycle start, borrowed events + dupe retention, per-turn 
         defer rep3.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep3.outcome.kind());
 
-        var rep4 = try sess.runTurn(io, gpa, .{ .prompt = "fourth prompt" });
+        var rep4 = try sess.runTurn(io, gpa, .{ .prompt = "fourth prompt", .access = .full });
         defer rep4.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep4.outcome.kind());
     }
@@ -671,7 +695,7 @@ test "session: preflight rejection creates no session dir and triggers no dispat
         });
         defer sess.deinit(io);
 
-        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "hello" });
+        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "hello", .access = .full });
         defer rep1.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
 
@@ -681,6 +705,7 @@ test "session: preflight rejection creates no session dir and triggers no dispat
 
         var bad_schema_rep = try sess.runTurn(io, gpa, .{
             .prompt = "structured prompt",
+            .access = .full,
             .output_schema = "[1,2]",
         });
         defer bad_schema_rep.deinit();
@@ -689,7 +714,7 @@ test "session: preflight rejection creates no session dir and triggers no dispat
         try testing.expectEqual(@as(u64, 1), sess.record().turn_count);
         try testing.expectEqual(types.TurnState.idle, sess.record().state);
 
-        var blank_rep = try sess.runTurn(io, gpa, .{ .prompt = "  \n" });
+        var blank_rep = try sess.runTurn(io, gpa, .{ .prompt = "  \n", .access = .full });
         defer blank_rep.deinit();
         try testing.expectEqual(types.OutcomeKind.failed, blank_rep.outcome.kind());
         try testing.expect(blank_rep.resumable);
@@ -730,7 +755,7 @@ test "session: steer returns error.Unsupported and lock contention returns Sessi
     try testing.expectError(error.Unsupported, sess.steer(io, "change direction"));
 
     // Complete one turn so session is otherwise resumable.
-    var rep = try sess.runTurn(io, gpa, .{ .prompt = "initial" });
+    var rep = try sess.runTurn(io, gpa, .{ .prompt = "initial", .access = .workspace });
     defer rep.deinit();
     try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
 
@@ -770,74 +795,89 @@ test "session: checkpoint-before-dispatch, identity-before-observation, live str
     });
     defer sess.deinit(io);
 
-    const LiveObserver = struct {
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        sb: *const Sandbox,
-        session_dir: []const u8,
+    const LiveState = struct {
         verified_thread_checkpoint: bool = false,
         verified_turn_accepted: bool = false,
-        retained: std.ArrayList(types.Event) = .empty,
+        retained: std.ArrayList(EventEnvelope) = .empty,
 
-        fn deinit(self: *@This()) void {
-            for (self.retained.items) |ev| ev.deinit(self.gpa);
-            self.retained.deinit(self.gpa);
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            for (self.retained.items) |*env| env.deinit(alloc);
+            self.retained.deinit(alloc);
         }
 
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const copy = try ev.dupe(self.gpa);
-            errdefer copy.deinit(self.gpa);
-            try self.retained.append(self.gpa, copy);
+        fn run(
+            task_io: std.Io,
+            task_gpa: std.mem.Allocator,
+            sandbox: *const Sandbox,
+            session_dir: []const u8,
+            st: *EventStream,
+            state: *@This(),
+        ) !void {
+            while (true) {
+                var env = st.next(task_io) catch |err| switch (err) {
+                    error.Closed => break,
+                    error.Canceled => return err,
+                };
+                errdefer env.deinit(task_gpa);
 
-            if (std.mem.eql(u8, ev.kind, "thread.started")) {
-                // Verify `session.json` ALREADY holds `state = .running` AND captured `native_id`
-                // on disk BEFORE `thread.started` was delivered to us!
-                var disk = readDiskRecord(self.io, self.gpa, self.session_dir) catch return error.ObserverFailed;
-                defer disk.arena.deinit();
-                if (disk.record.state != .running) return error.ObserverFailed;
-                if (disk.record.active_turn == null) return error.ObserverFailed;
-                if (disk.record.native_id == null) return error.ObserverFailed;
-                if (std.mem.indexOf(u8, ev.data_json, disk.record.native_id.?) == null) return error.ObserverFailed;
+                switch (env.event) {
+                    .session_bound => |bound| {
+                        // Verify `session.json` ALREADY holds `state = .running` AND captured `native_id`
+                        // on disk BEFORE `session_bound` was forwarded to us!
+                        var disk = try readDiskRecord(task_io, task_gpa, session_dir);
+                        defer disk.arena.deinit();
+                        try testing.expectEqual(types.TurnState.running, disk.record.state);
+                        try testing.expect(disk.record.active_turn != null);
+                        try testing.expect(disk.record.native_id != null);
+                        try testing.expectEqualStrings(bound.native_id, disk.record.native_id.?);
 
-                // Verify `events.jsonl` ALREADY contains `thread.started`.
-                var disk_ev = readDiskEvents(self.io, self.gpa, self.session_dir) catch return error.ObserverFailed;
-                defer disk_ev.arena.deinit();
-                if (disk_ev.events.len < 1) return error.ObserverFailed;
-                if (!std.mem.eql(u8, disk_ev.events[0].kind, "thread.started")) return error.ObserverFailed;
-                self.verified_thread_checkpoint = true;
-            } else if (std.mem.eql(u8, ev.kind, "turn.started")) {
-                // Verify `active_turn.accepted == true` is persisted on disk.
-                var disk = readDiskRecord(self.io, self.gpa, self.session_dir) catch return error.ObserverFailed;
-                defer disk.arena.deinit();
-                if (disk.record.active_turn == null or !disk.record.active_turn.?.accepted) {
-                    return error.ObserverFailed;
+                        // Verify `events.jsonl` ALREADY contains `.session_bound`.
+                        var disk_ev = try readDiskEvents(task_io, task_gpa, session_dir);
+                        defer disk_ev.arena.deinit();
+                        try testing.expect(disk_ev.events.len >= 1);
+                        try testing.expect(disk_ev.events[0].event == .session_bound);
+                        state.verified_thread_checkpoint = true;
+                    },
+                    .step_started => {
+                        // Verify `active_turn.accepted == true` is persisted on disk.
+                        var disk = try readDiskRecord(task_io, task_gpa, session_dir);
+                        defer disk.arena.deinit();
+                        try testing.expect(disk.record.active_turn != null and disk.record.active_turn.?.accepted);
+                        state.verified_turn_accepted = true;
+                        // Unblock fake-codex `stream` mode so it proceeds to emit item.completed & turn.completed.
+                        try sandbox.writeCodexFile(task_io, task_gpa, "observed", "ok\n");
+                    },
+                    else => {},
                 }
-                self.verified_turn_accepted = true;
-                // Unblock fake-codex `stream` mode so it proceeds to emit item.completed & turn.completed.
-                self.sb.writeCodexFile(self.io, self.gpa, "observed", "ok\n") catch return error.ObserverFailed;
+                try state.retained.append(task_gpa, env);
             }
         }
     };
 
-    var obs: LiveObserver = .{
-        .io = io,
-        .gpa = gpa,
-        .sb = &sb,
-        .session_dir = sess.sessionDirPath(),
-    };
-    defer obs.deinit();
+    var ev_buf: [32]EventEnvelope = undefined;
+    var stream = EventStream.init(gpa, &ev_buf);
+    defer stream.deinit(io);
 
-    var rep = try sess.runTurn(io, gpa, .{
+    var live: LiveState = .{};
+    defer live.deinit(gpa);
+
+    var live_fut = try io.concurrent(LiveState.run, .{ io, gpa, &sb, sess.sessionDirPath(), &stream, &live });
+
+    var rep = sess.runTurn(io, gpa, .{
         .prompt = "stream test",
-        .observer = .{ .context = &obs, .onEvent = LiveObserver.onEvent },
-    });
+        .access = .full,
+        .events = &stream,
+    }) catch |err| {
+        _ = live_fut.cancel(io) catch {};
+        return err;
+    };
     defer rep.deinit();
+    try live_fut.await(io);
 
     try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
-    try testing.expect(obs.verified_thread_checkpoint);
-    try testing.expect(obs.verified_turn_accepted);
-    try testing.expectEqual(@as(usize, 4), obs.retained.items.len);
+    try testing.expect(live.verified_thread_checkpoint);
+    try testing.expect(live.verified_turn_accepted);
+    try testing.expectEqual(@as(usize, 4), live.retained.items.len);
 
     // Confirm fake-codex witnessed `observed` BEFORE exiting (true live streaming).
     const streamed = try sb.readCodexFile(io, gpa, "streamed");
@@ -881,6 +921,7 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
         var meta: agent.TurnMeta = .{};
         var rep = try sess.runTurn(io, gpa, .{
             .prompt = "hello",
+            .access = .full,
             .meta_out = &meta,
         });
         defer rep.deinit();
@@ -926,7 +967,7 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1" });
+            var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1", .access = .full });
             defer rep1.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
         }
@@ -943,7 +984,7 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
             var sess = try bad_store.resumeSession(io, gpa, &sid, .{});
             defer sess.deinit(io);
 
-            var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 bad bin" });
+            var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 bad bin", .access = .full });
             defer rep2.deinit();
             try testing.expectEqual(types.OutcomeKind.failed, rep2.outcome.kind());
             try testing.expect(rep2.resumable);
@@ -955,7 +996,7 @@ test "session: definite pre-exec SpawnFailed settles idle on fresh and resumed s
             var sess = try good_store.resumeSession(io, gpa, &sid, .{});
             defer sess.deinit(io);
 
-            var rep3 = try sess.runTurn(io, gpa, .{ .prompt = "turn 3 recovered" });
+            var rep3 = try sess.runTurn(io, gpa, .{ .prompt = "turn 3 recovered", .access = .full });
             defer rep3.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep3.outcome.kind());
             try testing.expect(rep3.resumable);
@@ -985,17 +1026,20 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
         defer s.deinit();
 
         var sid: types.SessionId = undefined;
-        var captured_nid: types.NativeId = undefined;
+        var captured_nid: []u8 = undefined;
+        var has_captured_nid = false;
+        defer if (has_captured_nid) gpa.free(captured_nid);
         {
             var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "crash after thread" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "crash after thread", .access = .full });
             defer rep.deinit();
             try testing.expect(!rep.resumable);
             try testing.expect(rep.native_id != null);
-            captured_nid = rep.native_id.?;
+            captured_nid = try gpa.dupe(u8, rep.native_id.?);
+            has_captured_nid = true;
             switch (rep.outcome) {
                 .uncertain => |u| {
                     try testing.expect(u.accepted);
@@ -1019,7 +1063,8 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
         archived.?.deinit(gpa);
     }
 
-    // 7b. crash-before-thread: native_id == null, state = uncertain, resume refused, close skips archive!
+    // 7b. crash-before-thread: native_id == null, state = uncertain, resume refused,
+    // close skips archive AND reports `release_confirmed == false` + warning (Sprint 0019 Bug 1 fix).
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1034,7 +1079,7 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "crash before thread" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "crash before thread", .access = .full });
             defer rep.deinit();
             try testing.expect(!rep.resumable);
             try testing.expect(rep.native_id == null);
@@ -1052,7 +1097,16 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
 
         var close_rep = try s.closeSession(io, gpa, &sid, .{});
         defer close_rep.deinit();
-        try testing.expect(close_rep.release_confirmed);
+        try testing.expect(!close_rep.already_closed);
+        try testing.expect(!close_rep.release_confirmed);
+        try testing.expect(close_rep.warning != null);
+
+        // Repeat close on closed uncertain `native_id == null` session is idempotent (`already_closed == true`).
+        var close_rep2 = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep2.deinit();
+        try testing.expect(close_rep2.already_closed);
+        try testing.expect(!close_rep2.release_confirmed);
+        try testing.expect(close_rep2.warning != null);
 
         // Archive was NOT called because native_id == null.
         const calls_after = try sb.readCodexFile(io, gpa, "calls");
@@ -1075,7 +1129,7 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "no rollout" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "no rollout", .access = .full });
             defer rep.deinit();
             try testing.expect(!rep.resumable);
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
@@ -1098,7 +1152,7 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1 ok" });
+            var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1 ok", .access = .full });
             defer rep1.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
         }
@@ -1108,7 +1162,7 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
             var sess = try s.resumeSession(io, gpa, &sid, .{});
             defer sess.deinit(io);
 
-            var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 unchanged" });
+            var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 unchanged", .access = .full });
             defer rep2.deinit();
             try testing.expect(!rep2.resumable);
             try testing.expectEqual(types.OutcomeKind.uncertain, rep2.outcome.kind());
@@ -1119,10 +1173,10 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
 }
 
 // ============================================================================
-// 8. Timeout, WakePipe cancel, and stdin_eof_fd cancel -> uncertain + refuse resume
+// 8. Timeout and std.Io cancellation -> uncertain + refuse resume
 // ============================================================================
 
-test "session: timeout, wake-pipe cancel, and stdin-eof cancel settle uncertain and refuse resume" {
+test "session: timeout and std.Io cancel settle uncertain and refuse resume" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1148,12 +1202,13 @@ test "session: timeout, wake-pipe cancel, and stdin-eof cancel settle uncertain 
             var meta: agent.TurnMeta = .{};
             var rep = try sess.runTurn(io, gpa, .{
                 .prompt = "timeout test",
+                .access = .full,
                 .timeout_ms = 120,
                 .meta_out = &meta,
             });
             defer rep.deinit();
 
-            try testing.expectEqual(proc.StopReason.timeout, meta.stop_reason.?);
+            try testing.expectEqual(agent.HarnessInterruption.timed_out, meta.interruption);
             try testing.expect(!rep.resumable);
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
         }
@@ -1161,7 +1216,7 @@ test "session: timeout, wake-pipe cancel, and stdin-eof cancel settle uncertain 
         try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
     }
 
-    // 8b. WakePipe cancellation triggered upon `turn.started` on `hang`.
+    // 8b. `std.Io` Future.cancel triggered upon `.step_started` on `hang`.
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1170,36 +1225,52 @@ test "session: timeout, wake-pipe cancel, and stdin-eof cancel settle uncertain 
         var s = try sb.makeStore(gpa);
         defer s.deinit();
 
-        var wake = try proc.WakePipe.init();
-        defer wake.deinit();
-
-        const CancelOnTurnStart = struct {
-            handle: proc.CancelHandle,
-            fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (std.mem.eql(u8, ev.kind, "turn.started")) {
-                    self.handle.trigger();
-                }
-            }
-        };
-        var cancel_obs: CancelOnTurnStart = .{ .handle = wake.handle() };
-
         var sid: types.SessionId = undefined;
         {
             var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
             defer sess.deinit(io);
             sid = sess.sessionId();
 
+            var ev_buf: [32]EventEnvelope = undefined;
+            var stream = EventStream.init(gpa, &ev_buf);
+            defer stream.deinit(io);
+
             var meta: agent.TurnMeta = .{};
-            var rep = try sess.runTurn(io, gpa, .{
-                .prompt = "cancel test",
-                .wake_fd = wake.read_fd,
-                .observer = .{ .context = &cancel_obs, .onEvent = CancelOnTurnStart.onEvent },
-                .meta_out = &meta,
-            });
+            const TurnTask = struct {
+                fn run(
+                    target: *Session,
+                    task_io: std.Io,
+                    task_gpa: std.mem.Allocator,
+                    st: *EventStream,
+                    meta_out: *agent.TurnMeta,
+                ) agent.SessionError!types.TurnReport {
+                    return target.runTurn(task_io, task_gpa, .{
+                        .prompt = "cancel test",
+                        .access = .full,
+                        .events = st,
+                        .meta_out = meta_out,
+                    });
+                }
+            };
+
+            var fut = try io.concurrent(TurnTask.run, .{ &sess, io, gpa, &stream, &meta });
+            var canceled = false;
+            while (true) {
+                var env = stream.next(io) catch |err| switch (err) {
+                    error.Closed => break,
+                    error.Canceled => return err,
+                };
+                defer env.deinit(gpa);
+                if (env.event == .step_started and !canceled) {
+                    canceled = true;
+                    break;
+                }
+            }
+            try testing.expect(canceled);
+            var rep = try fut.cancel(io);
             defer rep.deinit();
 
-            try testing.expectEqual(proc.StopReason.canceled, meta.stop_reason.?);
+            try testing.expectEqual(agent.HarnessInterruption.canceled, meta.interruption);
             try testing.expect(!rep.resumable);
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
         }
@@ -1207,77 +1278,51 @@ test "session: timeout, wake-pipe cancel, and stdin-eof cancel settle uncertain 
         try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
     }
 
-    // 8c. `stdin_eof_fd` pipe closed upon `turn.started` on `hang`.
-    {
-        var sb = try Sandbox.init(gpa, io);
-        defer sb.deinit(gpa);
-        try sb.writeCodexFile(io, gpa, "mode", "hang\n");
-
-        var s = try sb.makeStore(gpa);
-        defer s.deinit();
-
-        var eof_pipe = try proc.WakePipe.init();
-        defer eof_pipe.deinit();
-
-        const ClosePipeOnTurnStart = struct {
-            write_fd: *proc.fd_t,
-            fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (std.mem.eql(u8, ev.kind, "turn.started") and self.write_fd.* >= 0) {
-                    _ = std.os.linux.close(self.write_fd.*);
-                    self.write_fd.* = -1;
-                }
-            }
-        };
-        var eof_obs: ClosePipeOnTurnStart = .{ .write_fd = &eof_pipe.write_fd };
-
-        var sid: types.SessionId = undefined;
-        {
-            var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
-            defer sess.deinit(io);
-            sid = sess.sessionId();
-
-            var meta: agent.TurnMeta = .{};
-            var rep = try sess.runTurn(io, gpa, .{
-                .prompt = "stdin eof test",
-                .stdin_eof_fd = eof_pipe.read_fd,
-                .observer = .{ .context = &eof_obs, .onEvent = ClosePipeOnTurnStart.onEvent },
-                .meta_out = &meta,
-            });
-            defer rep.deinit();
-
-            try testing.expectEqual(proc.StopReason.stdin_eof, meta.stop_reason.?);
-            try testing.expect(!rep.resumable);
-            try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
-        }
-
-        try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
-    }
-
-    // 8d. Pre-triggered WakePipe fails pre-dispatch without mutating `session.json` or spawning child!
+    // 8c. Pre-canceled `std.Io` fails pre-dispatch without mutating `session.json` or spawning child!
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
 
         var s = try sb.makeStore(gpa);
         defer s.deinit();
-
-        var wake = try proc.WakePipe.init();
-        defer wake.deinit();
-        wake.trigger();
 
         var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
         defer sess.deinit(io);
 
+        var ready_buf: [1]u8 = undefined;
+        var ready_q: std.Io.Queue(u8) = .init(&ready_buf);
+        var hold_buf: [1]u8 = undefined;
+        var hold_q: std.Io.Queue(u8) = .init(&hold_buf);
+
         var meta: agent.TurnMeta = .{};
-        var rep = try sess.runTurn(io, gpa, .{
-            .prompt = "never dispatched",
-            .wake_fd = wake.read_fd,
-            .meta_out = &meta,
-        });
+        const PreCanceledTask = struct {
+            fn run(
+                target: *Session,
+                task_io: std.Io,
+                task_gpa: std.mem.Allocator,
+                ready: *std.Io.Queue(u8),
+                hold: *std.Io.Queue(u8),
+                meta_out: *agent.TurnMeta,
+            ) agent.SessionError!types.TurnReport {
+                ready.putOneUncancelable(task_io, 1) catch {};
+                _ = hold.getOne(task_io) catch |err| switch (err) {
+                    error.Canceled => task_io.recancel(),
+                    error.Closed => {},
+                };
+                return target.runTurn(task_io, task_gpa, .{
+                    .prompt = "never dispatched",
+                    .access = .full,
+                    .meta_out = meta_out,
+                });
+            }
+        };
+
+        var fut = try io.concurrent(PreCanceledTask.run, .{ &sess, io, gpa, &ready_q, &hold_q, &meta });
+        _ = try ready_q.getOne(io);
+        var rep = try fut.cancel(io);
         defer rep.deinit();
 
-        try testing.expectEqual(proc.StopReason.canceled, meta.stop_reason.?);
+        try testing.expectEqual(agent.HarnessInterruption.canceled, meta.interruption);
         try testing.expect(!meta.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.failed, rep.outcome.kind());
         try testing.expectEqual(@as(u64, 0), sess.record().turn_count);
@@ -1324,6 +1369,7 @@ test "session: valid structured output and invalid-answer keep session resumable
 
         var rep1 = try sess.runTurn(io, gpa, .{
             .prompt = "return json",
+            .access = .full,
             .output_schema = schema,
         });
         defer rep1.deinit();
@@ -1350,6 +1396,7 @@ test "session: valid structured output and invalid-answer keep session resumable
 
         var rep2 = try sess.runTurn(io, gpa, .{
             .prompt = "return valid json now",
+            .access = .full,
             .output_schema = schema,
         });
         defer rep2.deinit();
@@ -1397,7 +1444,7 @@ test "session: retained-output and retained-input complete cleanly in bounded ti
         defer sess.deinit(io);
 
         const t0 = std.Io.Clock.awake.now(io);
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "retained output test" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "retained output test", .access = .full });
         defer rep.deinit();
         const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0.nanoseconds, std.time.ns_per_ms);
 
@@ -1423,7 +1470,7 @@ test "session: retained-output and retained-input complete cleanly in bounded ti
         defer sess.deinit(io);
 
         const t0 = std.Io.Clock.awake.now(io);
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "retained input test" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "retained input test", .access = .full });
         defer rep.deinit();
         const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0.nanoseconds, std.time.ns_per_ms);
 
@@ -1463,7 +1510,7 @@ test "session: archive-fail persists closing and retries cleanly, native_id==nul
             sid = sess.sessionId();
             dir_path = try gpa.dupe(u8, sess.sessionDirPath());
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn before archive fail" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn before archive fail", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
         }
@@ -1538,7 +1585,7 @@ test "session: archive-fail persists closing and retries cleanly, native_id==nul
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "before workdir deletion" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "before workdir deletion", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
         }
@@ -1566,20 +1613,8 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
     var sel = try resolveCodexSelection(gpa, .full, null, null);
     defer sel.deinit();
 
-    const FaultInjector = struct {
-        sess: *Session,
-        hooks: *store.FaultHooks,
-
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (std.mem.eql(u8, ev.kind, "turn.completed")) {
-                self.sess.setFaultHooks(self.hooks);
-            }
-        }
-    };
-
-    // 12a. Pre-replace failure (`fail_replace = true`) -> degrades to `.uncertain`, disk stays `.running`,
-    // next resume recovers to `.uncertain` and refuses resume.
+    // 12a. Pre-replace failure (`fail_replace = true, settle_only = true`) -> degrades to `.uncertain`,
+    // disk stays `.running`, next resume recovers to `.uncertain` and refuses resume.
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1596,11 +1631,11 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
             sid = sess.sessionId();
             dir_path = try gpa.dupe(u8, sess.sessionDirPath());
 
-            var hooks: store.FaultHooks = .{ .fail_replace = true };
-            var inj: FaultInjector = .{ .sess = &sess, .hooks = &hooks };
+            var hooks: store.FaultHooks = .{ .fail_replace = true, .settle_only = true };
+            sess.setFaultHooks(&hooks);
             var rep = try sess.runTurn(io, gpa, .{
                 .prompt = "fail replace",
-                .observer = .{ .context = &inj, .onEvent = FaultInjector.onEvent },
+                .access = .full,
             });
             defer rep.deinit();
             sess.setFaultHooks(null);
@@ -1617,7 +1652,7 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
         try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
     }
 
-    // 12b. Post-replace `fsyncDir` failure (mask 0b01) -> fallback atomic `.uncertain` succeeds ->
+    // 12b. Post-replace `fsyncDir` failure (mask 0b01, settle_only = true) -> fallback atomic `.uncertain` succeeds ->
     // degrades to `.uncertain`, disk holds `.uncertain`, resume refused.
     {
         var sb = try Sandbox.init(gpa, io);
@@ -1635,11 +1670,11 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
             sid = sess.sessionId();
             dir_path = try gpa.dupe(u8, sess.sessionDirPath());
 
-            var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b01 };
-            var inj: FaultInjector = .{ .sess = &sess, .hooks = &hooks };
+            var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b01, .settle_only = true };
+            sess.setFaultHooks(&hooks);
             var rep = try sess.runTurn(io, gpa, .{
                 .prompt = "fail first dir sync",
-                .observer = .{ .context = &inj, .onEvent = FaultInjector.onEvent },
+                .access = .full,
             });
             defer rep.deinit();
             sess.setFaultHooks(null);
@@ -1656,7 +1691,7 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
         try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
     }
 
-    // 12c. Post-replace `fsyncDir` failure AND fallback `fsyncDir` failure (mask 0b11) ->
+    // 12c. Post-replace `fsyncDir` failure AND fallback `fsyncDir` failure (mask 0b11, settle_only = true) ->
     // returns `error.CheckpointFailed` (never silently returns `.uncertain` while `.idle` may be on disk).
     {
         var sb = try Sandbox.init(gpa, io);
@@ -1667,21 +1702,21 @@ test "session: P0 failed final checkpoint never silently leaves idle on disk" {
         var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
         defer sess.deinit(io);
 
-        var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b11 };
-        var inj: FaultInjector = .{ .sess = &sess, .hooks = &hooks };
+        var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b11, .settle_only = true };
+        sess.setFaultHooks(&hooks);
         try testing.expectError(error.CheckpointFailed, sess.runTurn(io, gpa, .{
             .prompt = "fail both dir syncs",
-            .observer = .{ .context = &inj, .onEvent = FaultInjector.onEvent },
+            .access = .full,
         }));
         sess.setFaultHooks(null);
     }
 }
 
 // ============================================================================
-// 13. Observer failure, partial-line, error-then-complete & unknown-event resilience
+// 13. Events write warning, partial-line, error-then-complete & unknown-event resilience
 // ============================================================================
 
-test "session: observer failure and partial-line settle uncertain; error-then-complete and unknown-event complete" {
+test "session: events.jsonl write failure warns without poisoning verdict; partial-line uncertain; error-then-complete and unknown-event complete" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1689,35 +1724,34 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
     var sel = try resolveCodexSelection(gpa, .full, null, null);
     defer sel.deinit();
 
-    // 13a. Observer returning error.ObserverFailed settles uncertain.
+    // 13a. `events.jsonl` write failure latches `storage_warning` and keeps draining until `error.Closed`
+    // without erasing `accepted` or poisoning a known `.completed` verdict.
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
         var s = try sb.makeStore(gpa);
         defer s.deinit();
 
-        const FailObserver = struct {
-            fn onEvent(_: *anyopaque, ev: types.Event) types.ObserverError!void {
-                if (std.mem.eql(u8, ev.kind, "turn.started")) return error.ObserverFailed;
-            }
-        };
-        var dummy: u8 = 0;
+        var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+        defer sess.deinit(io);
 
-        var sid: types.SessionId = undefined;
-        {
-            var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
-            defer sess.deinit(io);
-            sid = sess.sessionId();
+        var hooks: store.FaultHooks = .{ .fail_events_append = true };
+        sess.setFaultHooks(&hooks);
+        defer sess.setFaultHooks(null);
 
-            var rep = try sess.runTurn(io, gpa, .{
-                .prompt = "observer fails",
-                .observer = .{ .context = &dummy, .onEvent = FailObserver.onEvent },
-            });
-            defer rep.deinit();
-            try testing.expect(!rep.resumable);
-            try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
-        }
-        try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+        var meta: agent.TurnMeta = .{};
+        var rep = try sess.runTurn(io, gpa, .{
+            .prompt = "events write fails",
+            .access = .full,
+            .meta_out = &meta,
+        });
+        defer rep.deinit();
+
+        try testing.expect(meta.storage_warning);
+        try testing.expect(rep.resumable);
+        try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+        try testing.expectEqual(types.TurnState.idle, sess.record().state);
+        try testing.expect(sess.record().last_outcome.?.accepted);
     }
 
     // 13b. `partial-line` settles uncertain and refuses resume.
@@ -1734,7 +1768,7 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "partial line" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "partial line", .access = .full });
             defer rep.deinit();
             try testing.expect(!rep.resumable);
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
@@ -1753,21 +1787,21 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
         var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
         defer sess.deinit(io);
 
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "transient error" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "transient error", .access = .full });
         defer rep.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
         try testing.expect(rep.resumable);
 
         var evs = try readDiskEvents(io, gpa, sess.sessionDirPath());
         defer evs.arena.deinit();
-        var saw_error = false;
-        for (evs.events) |ev| {
-            if (std.mem.eql(u8, ev.kind, "error")) saw_error = true;
+        var saw_diagnostic = false;
+        for (evs.events) |row| {
+            if (row.event == .diagnostic) saw_diagnostic = true;
         }
-        try testing.expect(saw_error);
+        try testing.expect(saw_diagnostic);
     }
 
-    // 13d. `unknown-event` completes and preserves `custom.progress` verbatim in `events.jsonl`.
+    // 13d. `unknown-event` completes and preserves `custom.progress` verbatim in `events.jsonl` as `.raw_native`.
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1778,7 +1812,7 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
         var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
         defer sess.deinit(io);
 
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "unknown event" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "unknown event", .access = .full });
         defer rep.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
         try testing.expect(rep.resumable);
@@ -1786,10 +1820,15 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
         var evs = try readDiskEvents(io, gpa, sess.sessionDirPath());
         defer evs.arena.deinit();
         var saw_custom = false;
-        for (evs.events) |ev| {
-            if (std.mem.eql(u8, ev.kind, "custom.progress")) {
-                try testing.expect(std.mem.indexOf(u8, ev.data_json, "\"working\"") != null);
-                saw_custom = true;
+        for (evs.events) |row| {
+            switch (row.event) {
+                .raw_native => |rn| {
+                    if (std.mem.eql(u8, rn.kind, "custom.progress")) {
+                        try testing.expect(std.mem.indexOf(u8, rn.data_json, "\"working\"") != null);
+                        saw_custom = true;
+                    }
+                },
+                else => {},
             }
         }
         try testing.expect(saw_custom);
@@ -1797,11 +1836,11 @@ test "session: observer failure and partial-line settle uncertain; error-then-co
 }
 
 // ============================================================================
-// 14. Large-event (> 300 KiB) Event.dupe lifetime after scratch/buffer shrink,
-//     missing rollout pre-dispatch check, and beginTurn durability failure
+// 14. Large-event (> 96 KiB) EventEnvelope lifetime, missing rollout pre-dispatch check,
+//     and beginTurn durability failure
 // ============================================================================
 
-test "session: large-event Event.dupe survives buffer shrink, missing rollout fails pre-dispatch, beginTurn fault blocks spawn" {
+test "session: large-event EventEnvelope survives turn teardown, missing rollout fails pre-dispatch, beginTurn fault blocks spawn" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1810,7 +1849,7 @@ test "session: large-event Event.dupe survives buffer shrink, missing rollout fa
     defer sel.deinit();
 
     // 14a. > 96 KiB agent_message exceeds Fold's 64 KiB scratch retain limit (delivered via pass_env).
-    // Retained Event.dupe copies must remain byte-for-byte valid after scratch reset and session teardown.
+    // Retained EventEnvelopes must remain byte-for-byte valid after scratch reset and session teardown.
     {
         var sb = try Sandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1831,27 +1870,35 @@ test "session: large-event Event.dupe survives buffer shrink, missing rollout fa
         });
         defer s.deinit();
 
-        const DupeCatcher = struct {
-            gpa: std.mem.Allocator,
-            item_ev: ?types.Event = null,
-            done_ev: ?types.Event = null,
+        const Catcher = struct {
+            text_env: ?EventEnvelope = null,
+            done_env: ?EventEnvelope = null,
 
-            fn deinit(self: *@This()) void {
-                if (self.item_ev) |ev| ev.deinit(self.gpa);
-                if (self.done_ev) |ev| ev.deinit(self.gpa);
+            fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+                if (self.text_env) |*env| env.deinit(alloc);
+                if (self.done_env) |*env| env.deinit(alloc);
             }
 
-            fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (std.mem.eql(u8, ev.kind, "item.completed")) {
-                    self.item_ev = try ev.dupe(self.gpa);
-                } else if (std.mem.eql(u8, ev.kind, "turn.completed")) {
-                    self.done_ev = try ev.dupe(self.gpa);
+            fn run(task_io: std.Io, task_gpa: std.mem.Allocator, st: *EventStream, out: *@This()) !void {
+                while (true) {
+                    var env = st.next(task_io) catch |err| switch (err) {
+                        error.Closed => break,
+                        error.Canceled => return err,
+                    };
+                    if (env.event == .text_delta) {
+                        if (out.text_env) |*old| old.deinit(task_gpa);
+                        out.text_env = env;
+                    } else if (env.event == .step_ended) {
+                        if (out.done_env) |*old| old.deinit(task_gpa);
+                        out.done_env = env;
+                    } else {
+                        env.deinit(task_gpa);
+                    }
                 }
             }
         };
-        var catcher: DupeCatcher = .{ .gpa = gpa };
-        defer catcher.deinit();
+        var catcher: Catcher = .{};
+        defer catcher.deinit(gpa);
 
         var sid: types.SessionId = undefined;
         var rollout_rel: []u8 = undefined;
@@ -1862,24 +1909,34 @@ test "session: large-event Event.dupe survives buffer shrink, missing rollout fa
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{
+            var ev_buf: [32]EventEnvelope = undefined;
+            var stream = EventStream.init(gpa, &ev_buf);
+            defer stream.deinit(io);
+
+            var catch_fut = try io.concurrent(Catcher.run, .{ io, gpa, &stream, &catcher });
+
+            var rep = sess.runTurn(io, gpa, .{
                 .prompt = "large payload",
-                .observer = .{ .context = &catcher, .onEvent = DupeCatcher.onEvent },
-            });
+                .access = .full,
+                .events = &stream,
+            }) catch |err| {
+                _ = catch_fut.cancel(io) catch {};
+                return err;
+            };
             defer rep.deinit();
+            try catch_fut.await(io);
 
             switch (rep.outcome) {
                 .completed => |c| try testing.expectEqualStrings(big_answer, c.output),
                 else => return error.TestUnexpectedResult,
             }
-            rollout_rel = try gpa.dupe(u8, sess.record().rollout_relpath.?);
+            rollout_rel = try gpa.dupe(u8, sess.record().rolloutRelpath().?);
         }
 
-        // Verify duped large event survived subsequent turn.completed + session.deinit().
-        try testing.expect(catcher.item_ev != null);
-        try testing.expect(catcher.done_ev != null);
-        try testing.expectEqualStrings("item.completed", catcher.item_ev.?.kind);
-        try testing.expect(std.mem.indexOf(u8, catcher.item_ev.?.data_json, big_answer) != null);
+        // Verify retained large EventEnvelope survived subsequent step_ended + session.deinit().
+        try testing.expect(catcher.text_env != null);
+        try testing.expect(catcher.done_env != null);
+        try testing.expectEqualStrings(big_answer, catcher.text_env.?.event.text_delta.text);
 
         // 14b. Delete rollout from disk before resume -> runTurn fails pre-dispatch without incrementing turn_count or spawning!
         const rollout_full = try std.fs.path.join(gpa, &.{ sb.codex_home, "sessions", rollout_rel });
@@ -1894,7 +1951,7 @@ test "session: large-event Event.dupe survives buffer shrink, missing rollout fa
             var sess = try s.resumeSession(io, gpa, &sid, .{});
             defer sess.deinit(io);
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "missing rollout turn" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "missing rollout turn", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.failed, rep.outcome.kind());
             try testing.expect(rep.resumable);
@@ -1919,7 +1976,7 @@ test "session: large-event Event.dupe survives buffer shrink, missing rollout fa
 
         var hooks: store.FaultHooks = .{ .fail_replace = true };
         sess.setFaultHooks(&hooks);
-        try testing.expectError(error.IoError, sess.runTurn(io, gpa, .{ .prompt = "blocked by checkpoint" }));
+        try testing.expectError(error.IoError, sess.runTurn(io, gpa, .{ .prompt = "blocked by checkpoint", .access = .full }));
         sess.setFaultHooks(null);
 
         try testing.expectEqual(types.TurnState.idle, sess.record().state);
@@ -1972,9 +2029,9 @@ test "session: Store.initFromOptions, missing codex_home canonicalization, Effor
         });
         defer sess.deinit(io);
         sid = sess.sessionId();
-        try testing.expectEqualStrings(future_codex_home, sess.record().codex_home);
+        try testing.expectEqualStrings(future_codex_home, sess.record().codexHome().?);
 
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "create codex_home on fly" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "create codex_home on fly", .access = .full });
         defer rep.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
     }
@@ -1989,32 +2046,24 @@ test "session: Store.initFromOptions, missing codex_home canonicalization, Effor
 }
 
 // ============================================================================
-// 16. Wave 3C regression tests: observer OOM settlement, post-dispatch error,
+// 16. Regression tests: monotonic accepted on events write failure, post-dispatch error,
 //     invalid UTF-8 / oversized diagnostics, archive timeout stop_reason, bypass harness args
 // ============================================================================
 
-test "session: observer OOM after acceptance aborts child and durably settles uncertain on disk" {
+test "session: monotonic accepted preserved on uncertain crash even when events.jsonl write fails" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
 
     var sb = try Sandbox.init(gpa, io);
     defer sb.deinit(gpa);
+    try sb.writeCodexFile(io, gpa, "mode", "crash-after-thread\n");
 
     var s = try sb.makeStore(gpa);
     defer s.deinit();
 
     var sel = try resolveCodexSelection(gpa, .full, null, null);
     defer sel.deinit();
-
-    const OomObserver = struct {
-        fn onEvent(_: *anyopaque, ev: types.Event) types.ObserverError!void {
-            if (std.mem.eql(u8, ev.kind, "turn.started")) {
-                return error.OutOfMemory;
-            }
-        }
-    };
-    var dummy: u8 = 0;
 
     var sid: types.SessionId = undefined;
     var dir_path: []u8 = undefined;
@@ -2024,15 +2073,29 @@ test "session: observer OOM after acceptance aborts child and durably settles un
         sid = sess.sessionId();
         dir_path = try gpa.dupe(u8, sess.sessionDirPath());
 
-        try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
-            .prompt = "observer oom after turn.started",
-            .observer = .{ .context = &dummy, .onEvent = OomObserver.onEvent },
-        }));
+        // Inject events.jsonl append fault so the drain loop hits storage warning during the turn.
+        var hooks: store.FaultHooks = .{ .fail_events_append = true };
+        sess.setFaultHooks(&hooks);
+        defer sess.setFaultHooks(null);
+
+        var meta: agent.TurnMeta = .{};
+        var rep = try sess.runTurn(io, gpa, .{
+            .prompt = "crash after thread with events fault",
+            .access = .full,
+            .meta_out = &meta,
+        });
+        defer rep.deinit();
+
+        try testing.expect(meta.storage_warning);
         try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+        switch (rep.outcome) {
+            .uncertain => |u| try testing.expect(u.accepted),
+            else => return error.TestUnexpectedResult,
+        }
     }
     defer gpa.free(dir_path);
 
-    // Disk must hold `.uncertain` (NEVER stuck `.running`!), with accepted=true and native_id preserved.
+    // Disk must hold `.uncertain` with monotonic `accepted == true` and `native_id` preserved.
     var disk = try readDiskRecord(io, gpa, dir_path);
     defer disk.arena.deinit();
     try testing.expectEqual(types.TurnState.uncertain, disk.record.state);
@@ -2043,6 +2106,7 @@ test "session: observer OOM after acceptance aborts child and durably settles un
 
     // Subsequent resume is refused; close succeeds cleanly.
     try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+    try sb.writeCodexFile(io, gpa, "mode", "ok\n");
     var close_rep = try s.closeSession(io, gpa, &sid, .{});
     defer close_rep.deinit();
     try testing.expect(close_rep.release_confirmed);
@@ -2068,7 +2132,7 @@ test "session: post-dispatch transport error settles uncertain on resume and blo
         defer sess.deinit(io);
         sid = sess.sessionId();
 
-        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1" });
+        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1", .access = .full });
         defer rep1.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
     }
@@ -2089,7 +2153,7 @@ test "session: post-dispatch transport error settles uncertain on resume and blo
         var sess = try fault_store.resumeSession(io, gpa, &sid, .{});
         defer sess.deinit(io);
 
-        var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 post-exec poll failure" });
+        var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 post-exec poll failure", .access = .full });
         defer rep2.deinit();
         try testing.expect(!rep2.resumable);
         try testing.expectEqual(types.OutcomeKind.uncertain, rep2.outcome.kind());
@@ -2123,7 +2187,7 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "bad utf8 stderr" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "bad utf8 stderr", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
             try testing.expect(std.unicode.utf8ValidateSlice(rep.outcome.uncertain.reason));
@@ -2151,7 +2215,7 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "huge error event" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "huge error event", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
             try testing.expect(rep.outcome.uncertain.reason.len <= codex_cli.MAX_REASON_BYTES);
@@ -2177,7 +2241,7 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
             defer sess.deinit(io);
             sid = sess.sessionId();
 
-            var rep = try sess.runTurn(io, gpa, .{ .prompt = "complete before archive hang" });
+            var rep = try sess.runTurn(io, gpa, .{ .prompt = "complete before archive hang", .access = .full });
             defer rep.deinit();
             try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
         }
@@ -2214,7 +2278,7 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
     }
 }
 
-test "session: stateless per-turn access (never stored in session.json, defaults to full when omitted)" {
+test "session: stateless per-turn access (never stored in session.json, explicit per turn)" {
     if (!proc.is_linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2247,12 +2311,12 @@ test "session: stateless per-turn access (never stored in session.json, defaults
         try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
     }
 
-    // Turn 2: resume omitting `.access` -> defaults to `.full` (NOT turn 1's `.workspace`!).
+    // Turn 2: resume with explicit `.full` (NOT sticky to turn 1's `.workspace`).
     {
         var sess = try s.resumeSession(io, gpa, &session_id, .{});
         defer sess.deinit(io);
 
-        var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 default full" });
+        var rep = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 full", .access = .full });
         defer rep.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
     }

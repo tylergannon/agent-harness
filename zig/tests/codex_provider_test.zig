@@ -13,9 +13,9 @@ const proc = agent.proc;
 const types = agent.types;
 
 const sample_uuid_str = "01a25d32-e778-7f43-a411-59f248a668be";
-const sample_uuid: types.NativeId = sample_uuid_str.*;
+const sample_uuid: types.NativeId = sample_uuid_str;
 const other_uuid_str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
-const other_uuid: types.NativeId = other_uuid_str.*;
+const other_uuid: types.NativeId = other_uuid_str;
 
 // ============================================================================
 // Test helpers
@@ -482,7 +482,7 @@ test "codex_cli: pure Fold happy path, answer replacement, unknown events, and u
         const sr = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}");
         try testing.expectEqualStrings("thread.started", sr.kind);
         try testing.expect(sr.identity_captured);
-        try testing.expectEqualStrings(sample_uuid_str, &fold.native_id.?);
+        try testing.expectEqualStrings(sample_uuid_str, fold.nativeId().?);
         fold.resetScratch();
     }
 
@@ -787,7 +787,7 @@ test "codex_cli: findRollout recursive walk, cached statx fast path, move fallba
 // 5. End-to-end fake-codex integration tests
 // ============================================================================
 
-test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn access on resume, and archive" {
+test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on resume, and archive" {
     if (!proc.is_linux) return;
 
     const gpa = testing.allocator;
@@ -799,58 +799,56 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
     var parent_env = try buildParentEnvWithSecrets(gpa);
     defer parent_env.deinit();
 
-    // Track ordering: on_identity MUST fire before observer sees thread.started.
-    const OrderTracker = struct {
-        gpa: std.mem.Allocator,
-        identity_order: ?usize = null,
-        thread_event_order: ?usize = null,
-        step_counter: usize = 0,
-        captured_id: ?types.NativeId = null,
-        events: std.ArrayList(types.Event) = .empty,
+    var ring: [16]agent.EventEnvelope = undefined;
+    var stream = agent.EventStream.init(gpa, &ring);
+    defer stream.deinit(io);
 
-        fn deinit(self: *@This()) void {
-            for (self.events.items) |ev| ev.deinit(self.gpa);
-            self.events.deinit(self.gpa);
-        }
-
-        fn onIdentity(ctx: *anyopaque, nid: types.NativeId) codex.IdentityError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.step_counter += 1;
-            self.identity_order = self.step_counter;
-            self.captured_id = nid;
-        }
-
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.step_counter += 1;
-            if (std.mem.eql(u8, ev.kind, "thread.started")) {
-                self.thread_event_order = self.step_counter;
-            }
-            const owned = try ev.dupe(self.gpa);
-            errdefer owned.deinit(self.gpa);
-            try self.events.append(self.gpa, owned);
+    const Turn1Worker = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            w_io: std.Io,
+            sbox: *const TestSandbox,
+            penv: *const std.process.Environ.Map,
+            ev_stream: *agent.EventStream,
+        ) !codex.ProviderTurnResult {
+            defer ev_stream.close(w_io);
+            return codex.runTurn(alloc, w_io, .{
+                .program = build_options.fake_codex_bin,
+                .workdir = sbox.workdir,
+                .codex_home = sbox.codex_home,
+                .model = "gpt-6.2-sol",
+                .access = .full,
+                .effort = .medium,
+                .harness_args = &.{ "--enable", "test_feature" },
+                .prompt = "hello turn 1",
+                .parent_env = penv,
+                .events = ev_stream,
+            });
         }
     };
 
-    var tracker: OrderTracker = .{ .gpa = gpa };
-    defer tracker.deinit();
+    var fut = try io.concurrent(Turn1Worker.run, .{ gpa, io, &sb, &parent_env, &stream });
+    var fut_joined = false;
+    defer if (!fut_joined) {
+        stream.close(io);
+        var discarded = fut.cancel(io) catch null;
+        if (discarded) |*r| r.deinit();
+    };
+    const EventTag = std.meta.Tag(agent.Event);
+    var kinds: std.ArrayList(EventTag) = .empty;
+    defer kinds.deinit(gpa);
 
-    // Turn 1: fresh start with full access + medium effort.
-    var r1 = try codex.runTurn(gpa, io, .{
-        .program = build_options.fake_codex_bin,
-        .workdir = sb.workdir,
-        .codex_home = sb.codex_home,
-        .model = "gpt-6.2-sol",
-        .access = .full,
-        .effort = .medium,
-        .harness_args = &.{ "--enable", "test_feature" },
-        .prompt = "hello turn 1",
-        .parent_env = &parent_env,
-        .turn_number = 1,
-        .initial_seq = 1,
-        .on_identity = .{ .context = &tracker, .onIdentity = OrderTracker.onIdentity },
-        .observer = .{ .context = &tracker, .onEvent = OrderTracker.onEvent },
-    });
+    while (stream.next(io)) |env_val| {
+        var env = env_val;
+        defer env.deinit(gpa);
+        try kinds.append(gpa, std.meta.activeTag(env.event));
+    } else |err| switch (err) {
+        error.Closed => {},
+        error.Canceled => return err,
+    }
+
+    fut_joined = true;
+    var r1 = try fut.await(io);
     defer r1.deinit();
 
     try testing.expect(r1.exec_confirmed);
@@ -858,14 +856,11 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
     try testing.expectEqualStrings("answer 1", r1.outcome.completed.output);
     try testing.expect(r1.native_id != null);
     try testing.expect(r1.rollout_relpath != null);
-    try testing.expect(tracker.identity_order != null);
-    try testing.expect(tracker.thread_event_order != null);
-    try testing.expect(tracker.identity_order.? < tracker.thread_event_order.?);
-    try testing.expectEqual(@as(usize, 4), tracker.events.items.len);
-    try testing.expectEqualStrings("thread.started", tracker.events.items[0].kind);
-    try testing.expectEqualStrings("turn.started", tracker.events.items[1].kind);
-    try testing.expectEqualStrings("item.completed", tracker.events.items[2].kind);
-    try testing.expectEqualStrings("turn.completed", tracker.events.items[3].kind);
+    try testing.expectEqual(@as(usize, 4), kinds.items.len);
+    try testing.expectEqual(EventTag.session_bound, kinds.items[0]);
+    try testing.expectEqual(EventTag.step_started, kinds.items[1]);
+    try testing.expectEqual(EventTag.text_delta, kinds.items[2]);
+    try testing.expectEqual(EventTag.step_ended, kinds.items[3]);
 
     // Check usage math from fake-codex (input=10, cached=4, output=7, reasoning=2).
     const usage1 = r1.outcome.completed.usage.?;
@@ -894,8 +889,6 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
         .rollout_relpath = cached_rel,
         .prompt = "hello turn 2",
         .parent_env = &parent_env,
-        .turn_number = 2,
-        .initial_seq = r1.next_seq,
     });
     defer r2.deinit();
 
@@ -916,8 +909,6 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
         .rollout_relpath = r2.rollout_relpath,
         .prompt = "hello turn 3",
         .parent_env = &parent_env,
-        .turn_number = 3,
-        .initial_seq = r2.next_seq,
     });
     defer r3.deinit();
 
@@ -969,7 +960,7 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
         "model_reasoning_effort=\"medium\"",
         "resume",
         "--",
-        &nid,
+        nid,
         "-",
     }, argv2);
 
@@ -988,7 +979,7 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
         "approval_policy=never",
         "resume",
         "--",
-        &nid,
+        nid,
         "-",
     }, argv3);
 
@@ -1020,7 +1011,7 @@ test "codex_cli e2e: start, identity-before-observer, trace argv, per-turn acces
     try testing.expect(arch2.already_archived);
 }
 
-test "codex_cli e2e: live streaming delivery and Event.dupe survival across buffer reuse" {
+test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership across buffer reuse" {
     if (!proc.is_linux) return;
 
     const gpa = testing.allocator;
@@ -1031,57 +1022,60 @@ test "codex_cli e2e: live streaming delivery and Event.dupe survival across buff
 
     try sb.writeCodexFile(io, gpa, "mode", "stream");
 
-    const LiveObserver = struct {
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        codex_home: []const u8,
-        saved: std.ArrayList(types.Event) = .empty,
+    var ring: [16]agent.EventEnvelope = undefined;
+    var stream = agent.EventStream.init(gpa, &ring);
+    defer stream.deinit(io);
 
-        fn deinit(self: *@This()) void {
-            for (self.saved.items) |ev| ev.deinit(self.gpa);
-            self.saved.deinit(self.gpa);
-        }
-
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const owned = try ev.dupe(self.gpa);
-            errdefer owned.deinit(self.gpa);
-            try self.saved.append(self.gpa, owned);
-
-            if (std.mem.eql(u8, ev.kind, "turn.started")) {
-                // Signal fake-codex live while the child is still running!
-                const obs_path = std.fs.path.join(self.gpa, &.{ self.codex_home, "observed" }) catch return error.OutOfMemory;
-                defer self.gpa.free(obs_path);
-                const f = std.Io.Dir.cwd().createFile(self.io, obs_path, .{ .truncate = true }) catch return error.ObserverFailed;
-                f.close(self.io);
-            }
+    const StreamWorker = struct {
+        fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox, s: *agent.EventStream) !codex.ProviderTurnResult {
+            defer s.close(w_io);
+            return codex.runTurn(alloc, w_io, .{
+                .program = build_options.fake_codex_bin,
+                .workdir = sbox.workdir,
+                .codex_home = sbox.codex_home,
+                .model = "gpt-6.2-sol",
+                .access = .workspace,
+                .prompt = "stream live",
+                .events = s,
+            });
         }
     };
 
-    var obs: LiveObserver = .{
-        .gpa = gpa,
-        .io = io,
-        .codex_home = sb.codex_home,
+    var fut = try io.concurrent(StreamWorker.run, .{ gpa, io, &sb, &stream });
+    var fut_joined = false;
+    defer if (!fut_joined) {
+        stream.close(io);
+        var discarded = fut.cancel(io) catch null;
+        if (discarded) |*r| r.deinit();
     };
-    defer obs.deinit();
+    var saved: std.ArrayList(agent.EventEnvelope) = .empty;
+    defer {
+        for (saved.items) |*e| e.deinit(gpa);
+        saved.deinit(gpa);
+    }
 
-    var res = try codex.runTurn(gpa, io, .{
-        .program = build_options.fake_codex_bin,
-        .workdir = sb.workdir,
-        .codex_home = sb.codex_home,
-        .model = "gpt-6.2-sol",
-        .access = .workspace,
-        .prompt = "stream live",
-        .observer = .{ .context = &obs, .onEvent = LiveObserver.onEvent },
-    });
+    while (stream.next(io)) |env| {
+        const is_started = env.event == .step_started;
+        try saved.append(gpa, env);
+        if (is_started) {
+            // Signal fake-codex live while the child is still running!
+            try sb.writeCodexFile(io, gpa, "observed", "1\n");
+        }
+    } else |err| switch (err) {
+        error.Closed => {},
+        error.Canceled => return err,
+    }
+
+    fut_joined = true;
+    var res = try fut.await(io);
     defer res.deinit();
 
     try testing.expectEqual(types.OutcomeKind.completed, res.outcome.kind());
     const streamed = try sb.readCodexFile(io, gpa, "streamed");
     defer gpa.free(streamed);
     try testing.expectEqualStrings("yes\n", streamed);
-    try testing.expectEqual(@as(usize, 4), obs.saved.items.len);
-    try testing.expectEqualStrings("turn.completed", obs.saved.items[3].kind);
+    try testing.expectEqual(@as(usize, 4), saved.items.len);
+    try testing.expectEqual(std.meta.Tag(agent.Event).step_ended, std.meta.activeTag(saved.items[3].event));
 }
 
 test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-before-thread, turn-failed, partial-line -> uncertain" {
@@ -1161,7 +1155,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expect(r.outcome.uncertain.accepted);
         try testing.expect(r.native_id != null);
-        try testing.expectEqualStrings(&r.native_id.?, r.outcome.uncertain.request_id);
+        try testing.expectEqualStrings(r.native_id.?, r.outcome.uncertain.request_id);
         try testing.expect(std.mem.indexOf(u8, r.outcome.uncertain.reason, "simulated transport loss") != null);
     }
 
@@ -1476,33 +1470,47 @@ test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete 
         defer sb.deinit(gpa);
         try sb.writeCodexFile(io, gpa, "mode", "stderr-flood");
 
-        const DiagCheck = struct {
-            saw_diag: bool = false,
-            diag_len: usize = 0,
-            fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (std.mem.eql(u8, ev.kind, "codex.exec.diagnostic")) {
-                    self.saw_diag = true;
-                    self.diag_len = ev.data_json.len;
-                }
+        var ring: [16]agent.EventEnvelope = undefined;
+        var stream = agent.EventStream.init(gpa, &ring);
+        defer stream.deinit(io);
+
+        const FloodWorker = struct {
+            fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox, s: *agent.EventStream) !codex.ProviderTurnResult {
+                defer s.close(w_io);
+                return codex.runTurn(alloc, w_io, .{
+                    .program = build_options.fake_codex_bin,
+                    .workdir = sbox.workdir,
+                    .codex_home = sbox.codex_home,
+                    .model = "gpt-6.2-sol",
+                    .access = .full,
+                    .prompt = "flood stderr",
+                    .events = s,
+                });
             }
         };
-        var dc: DiagCheck = .{};
 
-        var r = try codex.runTurn(gpa, io, .{
-            .program = build_options.fake_codex_bin,
-            .workdir = sb.workdir,
-            .codex_home = sb.codex_home,
-            .model = "gpt-6.2-sol",
-            .access = .full,
-            .prompt = "flood stderr",
-            .observer = .{ .context = &dc, .onEvent = DiagCheck.onEvent },
-        });
+        var fut = try io.concurrent(FloodWorker.run, .{ gpa, io, &sb, &stream });
+        var saw_diag = false;
+        var diag_len: usize = 0;
+
+        while (stream.next(io)) |env_val| {
+            var env = env_val;
+            defer env.deinit(gpa);
+            if (env.event == .diagnostic) {
+                saw_diag = true;
+                diag_len = env.event.diagnostic.message.len;
+            }
+        } else |err| switch (err) {
+            error.Closed => {},
+            error.Canceled => return err,
+        }
+
+        var r = try fut.await(io);
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
-        try testing.expect(dc.saw_diag);
-        try testing.expect(dc.diag_len > 0);
-        try testing.expect(dc.diag_len <= codex.MAX_DIAGNOSTIC_BYTES * 2);
+        try testing.expect(saw_diag);
+        try testing.expect(diag_len > 0);
+        try testing.expect(diag_len <= codex.MAX_DIAGNOSTIC_BYTES);
     }
 }
 
@@ -1517,47 +1525,32 @@ test "codex_cli e2e: hang-ignore-term cancellation kills TERM-ignoring grandchil
     try sb.writeCodexFile(io, gpa, "mode", "hang-ignore-term");
     try sb.writeCodexFile(io, gpa, "retain_ms", "30000");
 
-    var wake = try proc.WakePipe.init();
-    defer wake.deinit();
-
-    // Background trigger thread waits for fake-codex to publish the grandchild PID, then triggers cancel.
-    const TriggerArgs = struct {
-        io: std.Io,
-        retained_path: []const u8,
-        handle: proc.CancelHandle,
-    };
     const retained_path = try std.fs.path.join(gpa, &.{ sb.codex_home, "retained" });
     defer gpa.free(retained_path);
 
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn run(args: TriggerArgs) void {
-            var attempts: usize = 0;
-            while (attempts < 200) : (attempts += 1) {
-                if (std.Io.Dir.cwd().access(args.io, args.retained_path, .{})) |_| {
-                    break;
-                } else |_| {}
-                args.io.sleep(.fromMilliseconds(15), .awake) catch {};
-            }
-            args.handle.trigger();
+    const HangWorker = struct {
+        fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox) !codex.ProviderTurnResult {
+            return codex.runTurn(alloc, w_io, .{
+                .program = build_options.fake_codex_bin,
+                .workdir = sbox.workdir,
+                .codex_home = sbox.codex_home,
+                .model = "gpt-6.2-sol",
+                .access = .full,
+                .prompt = "hang forever",
+                .interrupt_grace_ms = 150,
+                .canceled_drain_ms = 50,
+            });
         }
-    }.run, .{TriggerArgs{
-        .io = io,
-        .retained_path = retained_path,
-        .handle = wake.handle(),
-    }});
-    defer thread.join();
+    };
 
-    var r = try codex.runTurn(gpa, io, .{
-        .program = build_options.fake_codex_bin,
-        .workdir = sb.workdir,
-        .codex_home = sb.codex_home,
-        .model = "gpt-6.2-sol",
-        .access = .full,
-        .prompt = "hang forever",
-        .wake_fd = wake.read_fd,
-        .interrupt_grace_ms = 150,
-        .canceled_drain_ms = 50,
-    });
+    var fut = try io.concurrent(HangWorker.run, .{ gpa, io, &sb });
+    var attempts: usize = 0;
+    while (attempts < 200) : (attempts += 1) {
+        if (std.Io.Dir.cwd().access(io, retained_path, .{})) |_| break else |_| {}
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+
+    var r = try fut.cancel(io);
     defer r.deinit();
 
     try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
@@ -1611,49 +1604,7 @@ test "codex_cli e2e: archive native_id==null skips spawn and archive-fail return
     }
 }
 
-test "codex_cli e2e: on_identity checkpoint failure aborts before observer receives thread.started" {
-    if (!proc.is_linux) return;
-
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var sb = try TestSandbox.init(gpa, io);
-    defer sb.deinit(gpa);
-
-    const FailId = struct {
-        saw_thread_event: bool = false,
-
-        fn onIdentity(_: *anyopaque, _: types.NativeId) codex.IdentityError!void {
-            return error.CheckpointFailed;
-        }
-
-        fn onEvent(ctx: *anyopaque, ev: types.Event) types.ObserverError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (std.mem.eql(u8, ev.kind, "thread.started")) {
-                self.saw_thread_event = true;
-            }
-        }
-    };
-
-    var st: FailId = .{};
-    var r = try codex.runTurn(gpa, io, .{
-        .program = build_options.fake_codex_bin,
-        .workdir = sb.workdir,
-        .codex_home = sb.codex_home,
-        .model = "gpt-6.2-sol",
-        .access = .full,
-        .prompt = "fail checkpoint",
-        .on_identity = .{ .context = &st, .onIdentity = FailId.onIdentity },
-        .observer = .{ .context = &st, .onEvent = FailId.onEvent },
-    });
-    defer r.deinit();
-
-    try testing.expect(!st.saw_thread_event);
-    try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
-    try testing.expect(std.mem.indexOf(u8, r.outcome.uncertain.reason, "identity checkpoint failed") != null);
-}
-
-test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, observer error, duplicate-key output, and env-probe" {
+test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, duplicate-key output, and env-probe" {
     if (!proc.is_linux) return;
 
     const gpa = testing.allocator;
@@ -1714,58 +1665,43 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, ob
         try testing.expect(r.outcome.uncertain.accepted);
     }
 
-    // 3. pre-dispatch cancellation -> definite .failed without spawning fake-codex
+    // 3. pre-dispatch std.Io cancellation -> definite .failed without spawning fake-codex
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
 
-        var wake = try proc.WakePipe.init();
-        defer wake.deinit();
-        wake.trigger();
+        const PreCancelTask = struct {
+            fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox, ready: *std.atomic.Value(bool)) !codex.ProviderTurnResult {
+                ready.store(true, .release);
+                w_io.sleep(.fromSeconds(10), .awake) catch w_io.recancel();
+                return codex.runTurn(alloc, w_io, .{
+                    .program = build_options.fake_codex_bin,
+                    .workdir = sbox.workdir,
+                    .codex_home = sbox.codex_home,
+                    .model = "gpt-6.2-sol",
+                    .access = .full,
+                    .prompt = "canceled before launch",
+                });
+            }
+        };
 
-        var r = try codex.runTurn(gpa, io, .{
-            .program = build_options.fake_codex_bin,
-            .workdir = sb.workdir,
-            .codex_home = sb.codex_home,
-            .model = "gpt-6.2-sol",
-            .access = .full,
-            .prompt = "canceled before launch",
-            .wake_fd = wake.read_fd,
-        });
+        var ready = std.atomic.Value(bool).init(false);
+        var fut = try io.concurrent(PreCancelTask.run, .{ gpa, io, &sb, &ready });
+        while (!ready.load(.acquire)) {
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        try io.sleep(.fromMilliseconds(5), .awake);
+
+        var r = try fut.cancel(io);
         defer r.deinit();
         try testing.expect(!r.exec_confirmed);
+        try testing.expect(!r.dispatched);
         try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
         try testing.expectEqual(proc.StopReason.canceled, r.stop_reason.?);
         try testing.expect(!try sb.codexFileExists(io, gpa, "calls"));
     }
 
-    // 4. observer failure mid-stream -> uncertain with stop_reason == .observer_error
-    {
-        var sb = try TestSandbox.init(gpa, io);
-        defer sb.deinit(gpa);
-
-        const FailingObs = struct {
-            fn onEvent(_: *anyopaque, ev: types.Event) types.ObserverError!void {
-                if (std.mem.eql(u8, ev.kind, "turn.started")) return error.ObserverFailed;
-            }
-        };
-        var dummy: u8 = 0;
-
-        var r = try codex.runTurn(gpa, io, .{
-            .program = build_options.fake_codex_bin,
-            .workdir = sb.workdir,
-            .codex_home = sb.codex_home,
-            .model = "gpt-6.2-sol",
-            .access = .full,
-            .prompt = "observer fails",
-            .observer = .{ .context = &dummy, .onEvent = FailingObs.onEvent },
-        });
-        defer r.deinit();
-        try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
-        try testing.expectEqual(proc.StopReason.observer_error, r.stop_reason.?);
-    }
-
-    // 5. duplicate-key JSON answer with --output-schema -> .invalid_output
+    // 4. duplicate-key JSON answer with --output-schema -> .invalid_output
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -1874,7 +1810,7 @@ test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
     var sb = try TestSandbox.init(gpa, io);
     defer sb.deinit(gpa);
 
-    const nid = types.parseNativeId("22222222-3333-4444-8555-666666666666").?;
+    const nid = "22222222-3333-4444-8555-666666666666";
     const rel = "sessions/2026/12/09/rollout-2026-12-09T00-00-00-22222222-3333-4444-8555-666666666666.jsonl";
     try sb.writeCodexFile(io, gpa, rel, "{\"turn\":1}\n");
 
@@ -2028,7 +1964,7 @@ test "codex_cli: post-fork transport errors, retained partial line, invalid UTF-
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
-        const nid = types.parseNativeId("33333333-4444-4555-8666-777777777777").?;
+        const nid = "33333333-4444-4555-8666-777777777777";
         try sb.writeCodexFile(io, gpa, "sessions/2026/12/09/rollout-2026-12-09T00-00-00-33333333-4444-4555-8666-777777777777.jsonl", "{}\n");
         try sb.writeCodexFile(io, gpa, "archive_mode", "hang");
 

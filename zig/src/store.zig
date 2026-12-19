@@ -22,13 +22,20 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("types.zig");
+const event_stream = @import("event_stream.zig");
+const fs = @import("fs.zig");
 
 pub const is_linux = builtin.os.tag == .linux;
 
 pub const Lifecycle = types.Lifecycle;
 pub const TurnState = types.TurnState;
 pub const SessionId = types.SessionId;
-pub const NativeId = types.NativeId;
+pub const Continuation = types.Continuation;
+pub const DirSyncError = fs.DirSyncError;
+pub const AtomicWriteOptions = fs.AtomicWriteOptions;
+pub const AtomicWriteError = fs.AtomicWriteError;
+pub const fsyncDir = fs.fsyncDir;
+pub const writeFileAtomic = fs.writeFileAtomic;
 
 /// Canonical turn/request identifier: `"req_" ++ 32 lowercase hex`.
 pub const RequestId = [36]u8;
@@ -84,9 +91,8 @@ pub const SessionRecord = struct {
     model: []const u8,
     effort: ?types.Effort = null,
     workdir: []const u8,
-    codex_home: []const u8,
+    continuation: ?Continuation = null,
     native_id: ?[]const u8 = null,
-    rollout_relpath: ?[]const u8 = null,
     release_confirmed: bool = false,
     close_warning: ?[]const u8 = null,
     usage: ?types.Usage = null,
@@ -96,51 +102,36 @@ pub const SessionRecord = struct {
     last_outcome: ?LastOutcome = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
+
+    pub fn codexHome(self: SessionRecord) ?[]const u8 {
+        const cont = self.continuation orelse return null;
+        return switch (cont) {
+            .codex_exec => |c| c.codex_home,
+        };
+    }
+
+    pub fn rolloutRelpath(self: SessionRecord) ?[]const u8 {
+        const cont = self.continuation orelse return null;
+        return switch (cont) {
+            .codex_exec => |c| c.rollout_relpath,
+        };
+    }
+};
+
+/// One JSONL row persisted to `events.jsonl` via `Codec(EventRow)`.
+/// Persistence fields live here outside canonical `event_stream.Event`.
+pub const EventRow = struct {
+    turn: u64,
+    seq: u64,
+    /// RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"`.
+    ts_rfc3339: []const u8,
+    event: event_stream.Event,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 pub const SessionRecordCodec = codec.Codec(SessionRecord);
-pub const EventCodec = codec.Codec(types.Event);
-
-pub const DirSyncError = error{
-    UnsupportedPlatform,
-    InputOutput,
-    NoSpaceLeft,
-    DiskQuota,
-    AccessDenied,
-    ReadOnlyFileSystem,
-    BadFileDescriptor,
-    Unexpected,
-    Canceled,
-};
-
-pub const AtomicWriteOptions = struct {
-    permissions: std.Io.File.Permissions = FILE_PERMISSIONS,
-    /// `true` uses `af.replace(io)` (overwrites target atomically).
-    /// `false` uses `af.link(io)` (fails with `error.PathAlreadyExists` if target exists).
-    replace: bool = true,
-};
-
-pub const AtomicWriteError = error{
-    UnsupportedPlatform,
-    PathAlreadyExists,
-    AccessDenied,
-    PermissionDenied,
-    InputOutput,
-    NoSpaceLeft,
-    DiskQuota,
-    ReadOnlyFileSystem,
-    FileNotFound,
-    NotDir,
-    IsDir,
-    SymLinkLoop,
-    BadPathName,
-    NameTooLong,
-    SystemResources,
-    BadFileDescriptor,
-    OperationUnsupported,
-    Unexpected,
-    Canceled,
-};
+pub const EventRowCodec = codec.Codec(EventRow);
 
 pub const ConfinementError = error{
     UnsupportedPlatform,
@@ -194,12 +185,15 @@ pub const VerifiedStat = struct {
 /// Optional fault-injection hooks for deterministic crash/durability testing.
 /// Leave `null` in production.
 pub const FaultHooks = struct {
+    fail_events_append: bool = false,
     fail_events_sync: bool = false,
     fail_file_sync: bool = false,
     fail_replace: bool = false,
     /// Bitmask of `fsyncDir` calls to fail (bit 0 = 1st call, bit 1 = 2nd call, ...).
     /// Shifted right by 1 on each `fsyncDir` attempt.
     fail_dir_sync_mask: u8 = 0,
+    /// When true, faults only trigger during `settleTurn` (not `beginTurn`/`recordNativeIdentity`/`markTurnAccepted`).
+    settle_only: bool = false,
 
     fn shouldFailDirSync(self: *FaultHooks) bool {
         const fail = (self.fail_dir_sync_mask & 1) != 0;
@@ -208,137 +202,22 @@ pub const FaultHooks = struct {
     }
 };
 
-/// Real Linux directory `fsync`.
-/// Callers MUST open `dir` with `.iterate = true` so Linux does not open an `O_PATH`
-/// file descriptor (which would fail `fsync` with `EBADF`).
-pub fn fsyncDir(io: std.Io, dir: std.Io.Dir) DirSyncError!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    while (true) {
-        const rc = linux.fsync(dir.handle);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .INTR => {
-                try io.checkCancel();
-                continue;
-            },
-            .IO => return error.InputOutput,
-            .NOSPC => return error.NoSpaceLeft,
-            .DQUOT => return error.DiskQuota,
-            .ACCES, .PERM => return error.AccessDenied,
-            .ROFS => return error.ReadOnlyFileSystem,
-            .BADF, .INVAL => return error.BadFileDescriptor,
-            else => return error.Unexpected,
-        }
-    }
-}
-
-/// Shared atomic-write helper used by both `--create-config` (`.replace = false`)
-/// and `session.json` (`.replace = true`).
-///
-/// Sequence:
-/// 1. `dir.createFileAtomic(io, name, .{ .permissions = ..., .replace = ... })`
-/// 2. Immediate `defer af.deinit(io)` so temp files are always cleaned up on failure.
-/// 3. Write all bytes + flush.
-/// 4. `af.file.sync(io)`.
-/// 5. `af.replace(io)` (if `replace == true`) or `af.link(io)` (if `replace == false`).
-/// 6. `fsyncDir(io, dir)` (`dir` MUST be opened with `.iterate = true`).
-pub fn writeFileAtomic(
+fn writeAtomicWithFaults(
     io: std.Io,
     dir: std.Io.Dir,
     name: []const u8,
     data: []const u8,
-    options: AtomicWriteOptions,
-) AtomicWriteError!void {
-    var published = false;
-    return writeFileAtomicTracked(io, dir, name, data, options, &published, null);
-}
-
-fn writeFileAtomicTracked(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-    data: []const u8,
-    options: AtomicWriteOptions,
     published: *bool,
     faults: ?*FaultHooks,
 ) AtomicWriteError!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    published.* = false;
-
-    var af = dir.createFileAtomic(io, name, .{
-        .permissions = options.permissions,
-        .replace = options.replace,
-    }) catch |err| return mapAtomicError(err);
-    defer af.deinit(io);
-
-    var wbuf: [4096]u8 = undefined;
-    var w = af.file.writer(io, &wbuf);
-    w.interface.writeAll(data) catch |err| switch (err) {
-        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
-    };
-    w.interface.flush() catch |err| switch (err) {
-        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
-    };
-
-    if (faults) |f| {
-        if (f.fail_file_sync) return error.InputOutput;
-    }
-    af.file.sync(io) catch |err| return mapAtomicError(err);
-
-    if (faults) |f| {
-        if (f.fail_replace) return error.InputOutput;
-    }
-    if (options.replace) {
-        af.replace(io) catch |err| return mapAtomicError(err);
-    } else {
-        af.link(io) catch |err| return mapAtomicError(err);
-    }
-    published.* = true;
-
-    if (faults) |f| {
-        if (f.shouldFailDirSync()) return error.InputOutput;
-    }
-    fsyncDir(io, dir) catch |err| return mapDirSyncToAtomic(err);
-}
-
-fn mapDirSyncToAtomic(err: DirSyncError) AtomicWriteError {
-    return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
-        error.InputOutput => error.InputOutput,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.AccessDenied => error.AccessDenied,
-        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.BadFileDescriptor => error.BadFileDescriptor,
-        error.Unexpected => error.Unexpected,
-        error.Canceled => error.Canceled,
-    };
-}
-
-fn mapAtomicError(err: anyerror) AtomicWriteError {
-    return switch (err) {
-        error.PathAlreadyExists => error.PathAlreadyExists,
-        error.AccessDenied => error.AccessDenied,
-        error.PermissionDenied => error.PermissionDenied,
-        error.InputOutput, error.HardwareFailure => error.InputOutput,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.FileNotFound => error.FileNotFound,
-        error.NotDir => error.NotDir,
-        error.IsDir => error.IsDir,
-        error.SymLinkLoop => error.SymLinkLoop,
-        error.BadPathName => error.BadPathName,
-        error.NameTooLong => error.NameTooLong,
-        error.SystemResources,
-        error.ProcessFdQuotaExceeded,
-        error.SystemFdQuotaExceeded,
-        => error.SystemResources,
-        error.OperationUnsupported => error.OperationUnsupported,
-        error.Canceled => error.Canceled,
-        else => error.Unexpected,
-    };
+    return fs.writeFileAtomic(io, dir, name, data, .{
+        .permissions = FILE_PERMISSIONS,
+        .replace = true,
+        .published = published,
+        .fail_file_sync = if (faults) |f| f.fail_file_sync else false,
+        .fail_replace = if (faults) |f| f.fail_replace else false,
+        .fail_dir_sync = if (faults) |f| f.shouldFailDirSync() else false,
+    });
 }
 
 /// Returns `true` iff `name` matches `Dir.createFileAtomic`'s 16-lowercase-hex temporary file pattern.
@@ -714,7 +593,7 @@ pub const CreateSessionParams = struct {
     model: []const u8,
     effort: ?types.Effort = null,
     workdir: []const u8,
-    codex_home: []const u8,
+    continuation: ?Continuation = null,
 };
 
 pub const OpenMode = enum {
@@ -734,11 +613,13 @@ pub const SettleTurnParams = struct {
     reason: ?[]const u8 = null,
     usage: ?types.Usage = null,
     native_id: ?[]const u8 = null,
-    rollout_relpath: ?[]const u8 = null,
+    continuation: ?Continuation = null,
     /// Optional lifecycle transition during settlement (e.g., `.closed` on fresh pre-exec spawn failure).
     target_lifecycle: ?Lifecycle = null,
     /// Optional `release_confirmed` flag update paired with `target_lifecycle`.
     release_confirmed: ?bool = null,
+    /// Optional out-flag set to `true` if best-effort `events.jsonl` fsync failed during settlement.
+    events_sync_warning: ?*bool = null,
 };
 
 pub const SettleResult = union(enum) {
@@ -750,16 +631,6 @@ pub const SettleResult = union(enum) {
     degraded_to_uncertain: struct {
         reason: []const u8,
     },
-};
-
-pub const ReleaseOutcome = struct {
-    release_confirmed: bool,
-    warning: ?[]const u8 = null,
-};
-
-pub const ReleaseCallback = struct {
-    context: *anyopaque,
-    release: *const fn (ctx: *anyopaque, native_id: []const u8) ReleaseOutcome,
 };
 
 /// Durable session store rooted at `<state_root>`.
@@ -859,6 +730,10 @@ pub const Store = struct {
         var record_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer record_arena.deinit();
 
+        if (params.continuation) |cont| {
+            try validateContinuation(cont);
+        }
+
         const record = try cloneRecord(record_arena.allocator(), .{
             .version = SESSION_RECORD_VERSION,
             .id = &session_id,
@@ -871,9 +746,8 @@ pub const Store = struct {
             .model = params.model,
             .effort = params.effort,
             .workdir = params.workdir,
-            .codex_home = params.codex_home,
-            .native_id = null,
-            .rollout_relpath = null,
+            .continuation = params.continuation,
+            .native_id = if (params.continuation) |c| c.nativeId() else null,
             .release_confirmed = false,
             .close_warning = null,
             .usage = null,
@@ -991,8 +865,8 @@ pub const Store = struct {
                 };
                 if (decoded.version != SESSION_RECORD_VERSION) return error.CorruptSession;
                 if (!std.mem.eql(u8, decoded.id, &session_id)) return error.CorruptSession;
-                if (decoded.rollout_relpath) |rp| {
-                    if (!isSafeRelPath(rp)) return error.UnsafePath;
+                if (decoded.continuation) |cont| {
+                    try validateContinuation(cont);
                 }
                 break :blk decoded;
             };
@@ -1150,8 +1024,26 @@ pub const SessionHandle = struct {
         return self.record.active_turn.?;
     }
 
-    /// Persists captured provider native identity (`thread.started`) and optional cached
-    /// `rollout_relpath` durably to `session.json` BEFORE forwarding to observers.
+    /// Reverts a `beginTurn` intent when pre-spawn setup / worker admission fails
+    /// before any subprocess was forked, restoring `state = .idle` without poisoning the session.
+    pub fn abortUnstartedTurn(
+        self: *SessionHandle,
+        io: std.Io,
+        prev_last_turn_id: ?[]const u8,
+    ) StoreError!void {
+        if (self.record.state != .running) return;
+        const now_buf = nowRfc3339(io);
+        var next_record = self.record;
+        next_record.state = .idle;
+        next_record.turn_count -|= 1;
+        next_record.last_turn_id = prev_last_turn_id;
+        next_record.active_turn = null;
+        next_record.updated_at = &now_buf;
+        try self.persistRecordStrict(io, next_record);
+    }
+
+    /// Persists captured provider native identity (`session_bound`) and optional cached
+    /// `rollout_relpath` durably to `session.json` BEFORE appending to `events.jsonl`.
     pub fn recordNativeIdentity(
         self: *SessionHandle,
         io: std.Io,
@@ -1166,16 +1058,20 @@ pub const SessionHandle = struct {
         const now_buf = nowRfc3339(io);
         var next_record = self.record;
         next_record.native_id = native_id;
-        if (rollout_relpath) |rp| {
-            next_record.rollout_relpath = rp;
+        if (next_record.continuation) |*cont| {
+            switch (cont.*) {
+                .codex_exec => |*c| {
+                    c.thread_id = native_id;
+                    if (rollout_relpath) |rp| c.rollout_relpath = rp;
+                },
+            }
         }
         next_record.updated_at = &now_buf;
 
-        try self.syncEvents(io);
         try self.persistRecordStrict(io, next_record);
     }
 
-    /// Marks the currently active turn as accepted (`turn.started`) in `session.json`.
+    /// Marks the currently active turn as accepted (`step_started`) in `session.json`.
     pub fn markTurnAccepted(self: *SessionHandle, io: std.Io) StoreError!void {
         if (self.record.state != .running) return error.TurnNotRunning;
         var active = self.record.active_turn orelse return error.TurnNotRunning;
@@ -1190,7 +1086,7 @@ pub const SessionHandle = struct {
         try self.persistRecordStrict(io, next_record);
     }
 
-    /// Updates cached relative rollout path (`rollout_relpath`) durably in `session.json`.
+    /// Updates cached relative rollout path (`rollout_relpath`) inside `continuation` durably in `session.json`.
     pub fn updateRolloutRelpath(
         self: *SessionHandle,
         io: std.Io,
@@ -1200,17 +1096,22 @@ pub const SessionHandle = struct {
 
         const now_buf = nowRfc3339(io);
         var next_record = self.record;
-        next_record.rollout_relpath = rollout_relpath;
+        if (next_record.continuation) |*cont| {
+            switch (cont.*) {
+                .codex_exec => |*c| c.rollout_relpath = rollout_relpath,
+            }
+        }
         next_record.updated_at = &now_buf;
         try self.persistRecordStrict(io, next_record);
     }
 
-    /// Appends one typed `types.Event` to `events.jsonl` via linear positional write under lock.
-    pub fn appendEvent(self: *SessionHandle, io: std.Io, event: types.Event) StoreError!void {
+    /// Appends one typed `EventRow` (`{ turn, seq, ts_rfc3339, event }`) to `events.jsonl`
+    /// via linear positional write under lock.
+    pub fn appendEvent(self: *SessionHandle, io: std.Io, row: EventRow) StoreError!void {
         var out = std.Io.Writer.Allocating.init(self.gpa);
         defer out.deinit();
 
-        EventCodec.encode(&out.writer, event) catch |err| switch (err) {
+        EventRowCodec.encode(&out.writer, row) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => return error.InvalidEventLine,
         };
@@ -1221,6 +1122,9 @@ pub const SessionHandle = struct {
     /// Appends one single-line JSON record (without trailing `\n`) to `events.jsonl`
     /// using positional writes (`writePositionalAll`) at `self.events_offset`.
     pub fn appendEventLine(self: *SessionHandle, io: std.Io, json_line: []const u8) StoreError!void {
+        if (self.faults) |f| {
+            if (f.fail_events_append) return error.IoError;
+        }
         if (json_line.len > MAX_EVENT_LINE_BYTES) return error.EventTooLarge;
         if (std.mem.indexOfAny(u8, json_line, "\r\n") != null) return error.InvalidEventLine;
 
@@ -1245,8 +1149,12 @@ pub const SessionHandle = struct {
 
     /// Calls `fsync` on `events.jsonl` (milestones: checkpoint, identity capture, outcome settlement).
     pub fn syncEvents(self: *SessionHandle, io: std.Io) StoreError!void {
+        return self.syncEventsInternal(io, false);
+    }
+
+    fn syncEventsInternal(self: *SessionHandle, io: std.Io, is_settle: bool) StoreError!void {
         if (self.faults) |f| {
-            if (f.fail_events_sync) return error.IoError;
+            if (f.fail_events_sync and (!f.settle_only or is_settle)) return error.IoError;
         }
         self.events_file.sync(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -1287,8 +1195,8 @@ pub const SessionHandle = struct {
     ) StoreError!SettleResult {
         if (self.record.state != .running) return error.TurnNotRunning;
         if (params.target_state == .running) return error.TurnAlreadyRunning;
-        if (params.rollout_relpath) |rp| {
-            if (!isSafeRelPath(rp)) return error.UnsafePath;
+        if (params.continuation) |cont| {
+            try validateContinuation(cont);
         }
 
         const prev_cancel = io.swapCancelProtection(.blocked);
@@ -1302,12 +1210,10 @@ pub const SessionHandle = struct {
         };
         const now_buf = nowRfc3339(io);
 
-        // Step 1: sync events.jsonl before touching session.json.
-        self.syncEvents(io) catch {
-            // Disk still holds `state = .running` (conservative).
-            self.record.state = .uncertain;
-            self.record.active_turn = null;
-            return .{ .degraded_to_uncertain = .{ .reason = EVENTS_SYNC_FAILED_REASON } };
+        // Step 1: best-effort sync of `events.jsonl` before writing `session.json`.
+        // Sync failure latches a storage warning without overriding a known verdict to `.uncertain`.
+        self.syncEventsInternal(io, true) catch {
+            if (params.events_sync_warning) |w| w.* = true;
         };
 
         // Step 2: build candidate record in a fresh arena (strong exception safety).
@@ -1327,8 +1233,8 @@ pub const SessionHandle = struct {
         candidate_src.state = params.target_state;
         candidate_src.active_turn = null;
         candidate_src.updated_at = &now_buf;
+        if (params.continuation) |cont| candidate_src.continuation = cont;
         if (params.native_id) |nid| candidate_src.native_id = nid;
-        if (params.rollout_relpath) |rp| candidate_src.rollout_relpath = rp;
         candidate_src.usage = merged_usage;
         candidate_src.last_outcome = .{
             .turn = active.turn,
@@ -1351,12 +1257,11 @@ pub const SessionHandle = struct {
         defer self.gpa.free(encoded);
 
         var published = false;
-        if (writeFileAtomicTracked(
+        if (writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &published,
             self.faults,
         )) {
@@ -1391,8 +1296,8 @@ pub const SessionHandle = struct {
             fb_src.state = .uncertain;
             fb_src.active_turn = null;
             fb_src.updated_at = &now_buf;
+            if (params.continuation) |cont| fb_src.continuation = cont;
             if (params.native_id) |nid| fb_src.native_id = nid;
-            if (params.rollout_relpath) |rp| fb_src.rollout_relpath = rp;
             fb_src.last_outcome = .{
                 .turn = active.turn,
                 .request_id = active.request_id,
@@ -1408,12 +1313,11 @@ pub const SessionHandle = struct {
             defer self.gpa.free(fb_encoded);
 
             var fb_published = false;
-            if (writeFileAtomicTracked(
+            if (writeAtomicWithFaults(
                 io,
                 self.session_dir,
                 SESSION_JSON_NAME,
                 fb_encoded,
-                .{ .permissions = FILE_PERMISSIONS, .replace = true },
                 &fb_published,
                 self.faults,
             )) {
@@ -1445,8 +1349,8 @@ pub const SessionHandle = struct {
         fb_src.state = .uncertain;
         fb_src.active_turn = null;
         fb_src.updated_at = now_buf;
+        if (params.continuation) |cont| fb_src.continuation = cont;
         if (params.native_id) |nid| fb_src.native_id = nid;
-        if (params.rollout_relpath) |rp| fb_src.rollout_relpath = rp;
         fb_src.last_outcome = .{
             .turn = active.turn,
             .request_id = active.request_id,
@@ -1469,12 +1373,11 @@ pub const SessionHandle = struct {
         defer self.gpa.free(fb_encoded);
 
         var fb_published = false;
-        if (writeFileAtomicTracked(
+        if (writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             fb_encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &fb_published,
             self.faults,
         )) {
@@ -1535,65 +1438,6 @@ pub const SessionHandle = struct {
         try self.persistRecordStrict(io, next_record);
     }
 
-    /// Orchestrates non-destructive close (`open` -> `closing` -> optional provider release -> `closed`):
-    /// - If already `closed` and `release_confirmed == true`: skips release and returns `already_closed = true`.
-    /// - If `native_id == null`: skips `release_cb` and persists `closed`, `release_confirmed = true`.
-    /// - If `closing` or (`closed` with `!release_confirmed`): retries provider release cleanly.
-    /// - NEVER deletes the session directory or unlinks `owner.lock`.
-    pub fn closeWithRelease(
-        self: *SessionHandle,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        release_cb: ?ReleaseCallback,
-    ) StoreError!types.CloseReport {
-        var report_arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer report_arena.deinit();
-
-        if (self.record.lifecycle == .closed and self.record.release_confirmed) {
-            return .{
-                .arena = report_arena,
-                .session_id = self.session_id,
-                .already_closed = true,
-                .release_confirmed = true,
-                .warning = null,
-            };
-        }
-
-        try self.beginClose(io);
-
-        const outcome: ReleaseOutcome = if (self.record.native_id) |nid| blk: {
-            if (release_cb) |cb| {
-                break :blk cb.release(cb.context, nid);
-            } else {
-                break :blk .{
-                    .release_confirmed = false,
-                    .warning = "no provider release handler configured",
-                };
-            }
-        } else .{
-            // No native session was ever created: skip provider archive and confirm release.
-            .release_confirmed = true,
-            .warning = null,
-        };
-
-        // Duplicate any callback warning BEFORE `finishClose()` destroys `self.record_arena`,
-        // because the callback may return a slice borrowing `native_id` from the old record arena.
-        const duped_warning: ?[]const u8 = if (outcome.warning) |w|
-            try sanitizeBoundUtf8(report_arena.allocator(), w, MAX_CHECKPOINT_REASON_BYTES)
-        else
-            null;
-
-        try self.finishClose(io, outcome.release_confirmed, duped_warning);
-
-        return .{
-            .arena = report_arena,
-            .session_id = self.session_id,
-            .already_closed = false,
-            .release_confirmed = outcome.release_confirmed,
-            .warning = duped_warning,
-        };
-    }
-
     fn recoverCrashedRunning(self: *SessionHandle, io: std.Io) StoreError!void {
         const now_buf = nowRfc3339(io);
         const active = self.record.active_turn orelse ActiveTurn{
@@ -1628,15 +1472,18 @@ pub const SessionHandle = struct {
         const encoded = try encodeSessionRecord(self.gpa, cloned);
         defer self.gpa.free(encoded);
 
+        const active_faults: ?*FaultHooks = if (self.faults) |f|
+            (if (f.settle_only) null else f)
+        else
+            null;
         var published = false;
-        writeFileAtomicTracked(
+        writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &published,
-            self.faults,
+            active_faults,
         ) catch |err| return mapAtomicToStore(err);
 
         self.record_arena.deinit();
@@ -1848,25 +1695,13 @@ fn cloneOptSlice(alloc: std.mem.Allocator, opt: ?[]const u8) error{OutOfMemory}!
     return null;
 }
 
-fn cloneUsage(alloc: std.mem.Allocator, opt: ?types.Usage) error{OutOfMemory}!?types.Usage {
-    const u = opt orelse return null;
-    const entries = try alloc.alloc(codec.Map(types.ModelUsage).Entry, u.models.entries.len);
-    for (u.models.entries, 0..) |e, i| {
-        entries[i] = .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        };
-    }
-    return .{ .models = .{ .entries = entries } };
-}
-
 fn mergeUsage(
     alloc: std.mem.Allocator,
     existing_opt: ?types.Usage,
     delta_opt: ?types.Usage,
 ) StoreError!?types.Usage {
-    if (delta_opt == null) return try cloneUsage(alloc, existing_opt);
-    if (existing_opt == null) return try cloneUsage(alloc, delta_opt);
+    if (delta_opt == null) return try types.Usage.cloneOptional(alloc, existing_opt);
+    if (existing_opt == null) return try types.Usage.cloneOptional(alloc, delta_opt);
 
     const existing = existing_opt.?;
     const delta = delta_opt.?;
@@ -1911,6 +1746,21 @@ fn mergeUsage(
     return .{ .models = .{ .entries = try list.toOwnedSlice(alloc) } };
 }
 
+fn validateContinuation(cont: Continuation) StoreError!void {
+    switch (cont) {
+        .codex_exec => |c| {
+            if (c.rollout_relpath) |rp| {
+                if (!isSafeRelPath(rp)) return error.UnsafePath;
+            }
+        },
+    }
+}
+
+fn cloneContinuation(alloc: std.mem.Allocator, opt: ?Continuation) error{OutOfMemory}!?Continuation {
+    if (opt) |c| return try c.clone(alloc);
+    return null;
+}
+
 fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!SessionRecord {
     const active: ?ActiveTurn = if (src.active_turn) |a| .{
         .turn = a.turn,
@@ -1926,7 +1776,7 @@ fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!
         .accepted = o.accepted,
         .reason = try cloneOptSlice(alloc, o.reason),
         .finished_at = try alloc.dupe(u8, o.finished_at),
-        .usage = try cloneUsage(alloc, o.usage),
+        .usage = try types.Usage.cloneOptional(alloc, o.usage),
     } else null;
 
     return .{
@@ -1941,12 +1791,11 @@ fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!
         .model = try alloc.dupe(u8, src.model),
         .effort = src.effort,
         .workdir = try alloc.dupe(u8, src.workdir),
-        .codex_home = try alloc.dupe(u8, src.codex_home),
+        .continuation = try cloneContinuation(alloc, src.continuation),
         .native_id = try cloneOptSlice(alloc, src.native_id),
-        .rollout_relpath = try cloneOptSlice(alloc, src.rollout_relpath),
         .release_confirmed = src.release_confirmed,
         .close_warning = try cloneOptSlice(alloc, src.close_warning),
-        .usage = try cloneUsage(alloc, src.usage),
+        .usage = try types.Usage.cloneOptional(alloc, src.usage),
         .created_at = try alloc.dupe(u8, src.created_at),
         .updated_at = try alloc.dupe(u8, src.updated_at),
         .active_turn = active,

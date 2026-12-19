@@ -1,6 +1,6 @@
 # Agent Harness in Zig
 
-[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes, embedded Pi runtime, Phase 1 Rex remote execution, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our pure-Zig zero-libc dependency stack and three-layer architecture, and [workflow-and-rex.md](docs/workflow-and-rex.md) specifies the Layer-2 workflow API and Rex Phase 1 contract (with empirical preview observations in [rex-api-rev41-notes.md](docs/rex-api-rev41-notes.md)). The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the `AgentHarness`, `EventStream`, `SessionStore`, `Workflow`, `agent` CLI, provider routes, embedded Pi runtime, Phase 1 Rex remote execution, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our pure-Zig zero-libc dependency stack and component boundaries, and [workflow-and-rex.md](docs/workflow-and-rex.md) specifies the `Workflow` API and Rex Phase 1 contract (with empirical preview observations in [rex-api-rev41-notes.md](docs/rex-api-rev41-notes.md)). The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
 ## Typed JSON answers
 
@@ -33,7 +33,7 @@ For the codec implementation, full API reference, tests, fuzzing, and cross-plat
 
 ## Per-turn access
 
-Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, and callers pass each turn’s resolved access explicitly to `Session.runTurn`.
+Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, `AgentHarness.runTurn` / `runTurnTyped` require an explicit `access` field on `HarnessTurnRequest` (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
 
 On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly on every invocation.
 
@@ -66,7 +66,7 @@ Use Mission Control’s **Sources** page to add useful missing references and **
 
 Every Zig module in `agent-harness/zig` follows these hard architectural constraints alongside the [three promises](#three-promises):
 
-- **No VTable objects.** Never build `*anyopaque` + vtable structs or hand-rolled dynamic trait objects. Use a closed tagged union + `switch` for closed runtime dispatch (such as Layer 1's `Driver` union across providers + `tape`, and Layer 2's `Sink` union), and comptime duck typing only at outer substitution boundaries where genuinely needed.
+- **No VTable objects.** Never build `*anyopaque` + vtable structs or hand-rolled dynamic trait objects (`rg -n 'anyopaque' zig/src` stays at `0`). Use a closed tagged union + `switch` for closed runtime dispatch (`AgentHarness` over supported upstream AI harnesses), and comptime duck typing at outer substitution boundaries where genuinely needed (`Workflow`'s `Driver`: `LiveDriver`, `TapeDriver`, `RecordDriver`).
 - **Use `std.Io` by default.** Do not drop to raw OS syscalls (`std.os.linux.*`, raw `poll`, `wake_fd`, etc.) for anything Zig `0.17.1` `std.Io` already handles natively. Drop to OS syscalls only when genuinely needed for a kernel guarantee `std.Io` cannot express (such as Linux `PR_SET_PDEATHSIG` + `-pgid` supervision, `O_NOFOLLOW` confinement checks, or CLI `sigaction` self-pipe), isolate them at the platform edge, and never leak raw OS descriptors into public APIs.
 - **Pure Zig, zero `libc` on Linux, owned `Codec(T)` validation.** Keep zero C networking libraries and zero third-party JSON Schema validators.
 

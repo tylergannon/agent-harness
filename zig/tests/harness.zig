@@ -9,34 +9,22 @@ test "agent module declarations compile" {
     testing.refAllDecls(agent);
 }
 
-test "types: Event.dupe and deinit are leak-free and independent" {
-    var backing_ts = "2026-12-17T01:00:00Z".*;
-    var backing_kind = "item.completed".*;
-    var backing_data = "{\"text\":\"hello\"}".*;
-
-    const borrowed: agent.Event = .{
-        .turn = 1,
-        .seq = 42,
-        .ts_rfc3339 = &backing_ts,
-        .kind = &backing_kind,
-        .data_json = &backing_data,
+test "types: EventEnvelope owns per-event arena independently" {
+    var backing_text = "hello world".*;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const copied = try arena.allocator().dupe(u8, &backing_text);
+    var env: agent.EventEnvelope = .{
+        .arena = arena.state,
+        .event = .{ .text_delta = .{ .text = copied, .final = true } },
     };
+    defer env.deinit(testing.allocator);
 
-    const owned = try borrowed.dupe(testing.allocator);
-    defer owned.deinit(testing.allocator);
-
-    @memset(&backing_ts, 'X');
-    @memset(&backing_kind, 'Y');
-    @memset(&backing_data, 'Z');
-
-    try testing.expectEqual(@as(u64, 1), owned.turn);
-    try testing.expectEqual(@as(u64, 42), owned.seq);
-    try testing.expectEqualStrings("2026-12-17T01:00:00Z", owned.ts_rfc3339);
-    try testing.expectEqualStrings("item.completed", owned.kind);
-    try testing.expectEqualStrings("{\"text\":\"hello\"}", owned.data_json);
+    @memset(&backing_text, 'X');
+    try testing.expectEqualStrings("hello world", env.event.text_delta.text);
+    try testing.expect(env.event.text_delta.final);
 }
 
-test "types: SessionId and NativeId validators" {
+test "types: SessionId, NativeId, and Codex UUID validators" {
     const valid_sid = "session_0123456789abcdef0123456789abcdef";
     try testing.expect(agent.types.isValidSessionId(valid_sid));
     try testing.expect(agent.types.parseSessionId(valid_sid) != null);
@@ -44,11 +32,15 @@ test "types: SessionId and NativeId validators" {
     try testing.expect(!agent.types.isValidSessionId("session_short"));
     try testing.expect(!agent.types.isValidSessionId("badpref_0123456789abcdef0123456789abcdef"));
 
+    // Broadened provider-agnostic NativeId accepts any non-empty UTF-8 ID.
+    try testing.expect(agent.types.isValidNativeId("claude-session-abc"));
+    try testing.expect(!agent.types.isValidNativeId(""));
+
+    // 36-char UUID validation lives inside codex_cli.
     const valid_nid = "550e8400-e29b-41d4-a716-446655440000";
-    try testing.expect(agent.types.isValidNativeId(valid_nid));
-    try testing.expect(agent.types.parseNativeId(valid_nid) != null);
-    try testing.expect(!agent.types.isValidNativeId("550e8400e29b41d4a716446655440000"));
-    try testing.expect(!agent.types.isValidNativeId("550e8400-e29b-41d4-a716-44665544000g"));
+    try testing.expect(agent.codex_cli.isValidThreadId(valid_nid));
+    try testing.expect(!agent.codex_cli.isValidThreadId("550e8400e29b41d4a716446655440000"));
+    try testing.expect(!agent.codex_cli.isValidThreadId("550e8400-e29b-41d4-a716-44665544000g"));
 }
 
 test "types: TurnOutcome kind and Usage codec.Map basics" {
