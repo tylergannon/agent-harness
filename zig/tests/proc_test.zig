@@ -1,11 +1,15 @@
-//! Wave 1B: Linux fork/exec, closed fds 0..2, PDEATHSIG, waitid+SIGKILL teardown,
-//! std.Io cooperative cancellation (50 ms tick), retained-pipe drain, and 1,000-spawn FD stability tests.
+//! Portable process supervision tests over `os.ProcessGroup` + native `std.Io`:
+//! streaming, idle timeout (active vs silent), instant cancellation, PID-reuse-safe
+//! process-group SIGKILL teardown, bounded post-exit drain on grandchild-held pipes,
+//! and 1,000-spawn FD stability.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const agent = @import("agent");
 const proc = agent.proc;
+
+const is_linux = builtin.os.tag == .linux;
 
 fn countOpenFds(io: std.Io) !usize {
     var dir = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
@@ -48,37 +52,23 @@ fn threadCpuMs() u64 {
 // Pure unit tests (all platforms)
 // ============================================================================
 
-test "proc: remainingTimeoutMs clamping and sub-ms rounding" {
-    const now: std.Io.Timestamp = .{ .nanoseconds = 10_000_000_000 };
+test "proc: deadlineFromMs and computeDeadline pick earlier monotonic deadline" {
+    const io = testing.io;
+    const now = std.Io.Clock.awake.now(io);
+    const later = proc.deadlineFromMs(now, 5_000);
+    const sooner = proc.deadlineFromMs(now, 100);
 
-    // Infinite wait
-    try testing.expectEqual(@as(i32, -1), proc.remainingTimeoutMs(now, null));
-
-    // Expired / exact deadline
-    try testing.expectEqual(@as(i32, 0), proc.remainingTimeoutMs(now, now));
-    try testing.expectEqual(@as(i32, 0), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds - 1 }));
-    try testing.expectEqual(@as(i32, 0), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds - 5_000_000_000 }));
-
-    // Sub-millisecond positive remainders round up to 1 ms (never 0 ms busy-spin)
-    try testing.expectEqual(@as(i32, 1), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds + 1 }));
-    try testing.expectEqual(@as(i32, 1), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds + 500_000 }));
-    try testing.expectEqual(@as(i32, 1), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds + 1_000_000 }));
-    try testing.expectEqual(@as(i32, 2), proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds + 1_000_001 }));
-
-    // Huge future deadline (> maxInt(i32) ms) clamps safely without overflow
-    const hundred_years_ns: i96 = 100 * 365 * 24 * 3600 * @as(i96, std.time.ns_per_s);
-    try testing.expectEqual(
-        std.math.maxInt(i32),
-        proc.remainingTimeoutMs(now, .{ .nanoseconds = now.nanoseconds + hundred_years_ns }),
-    );
+    try testing.expect(proc.computeDeadline(io, null, null) == null);
+    try testing.expectEqual(sooner.nanoseconds, proc.computeDeadline(io, sooner, 5_000).?.nanoseconds);
+    try testing.expect(proc.computeDeadline(io, later, 100).?.nanoseconds < later.nanoseconds);
 }
 
 // ============================================================================
-// Linux process supervision tests
+// Process supervision tests
 // ============================================================================
 
 test "proc: normal stdout/stderr streaming, stdin, exit status, and zero leaks" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -128,7 +118,7 @@ test "proc: normal stdout/stderr streaming, stdin, exit status, and zero leaks" 
 }
 
 test "proc: bidirectional large stdin/stdout streaming and >256KiB line shrink" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -174,7 +164,7 @@ test "proc: bidirectional large stdin/stdout streaming and >256KiB line shrink" 
 }
 
 test "proc: large stdin to non-reading child tolerates EPIPE cleanly" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -195,7 +185,7 @@ test "proc: large stdin to non-reading child tolerates EPIPE cleanly" {
 }
 
 test "proc: partial final stdout line, line length cap, callback abort, and bounded stderr tail" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -263,7 +253,7 @@ test "proc: partial final stdout line, line length cap, callback abort, and boun
 }
 
 test "proc: env isolation, parent PATH resolution, cwd, InvalidArg, and child signal defaults" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -344,7 +334,7 @@ test "proc: env isolation, parent PATH resolution, cwd, InvalidArg, and child si
 }
 
 test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie or FD leak" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const linux = std.os.linux;
     const io = testing.io;
@@ -358,7 +348,7 @@ test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie o
         .argv = &.{"/nonexistent-wave1b-binary-12345"},
         .spawn_failure = &sf1,
     }, {}));
-    try testing.expectEqual(proc.SpawnStage.exec, sf1.stage);
+    try testing.expectEqual(proc.SpawnStage.execve, sf1.stage);
     try testing.expect(sf1.isNotFound());
 
     // PATH search ENOENT
@@ -368,7 +358,7 @@ test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie o
         .parent_path = "/bin:/usr/bin",
         .spawn_failure = &sf2,
     }, {}));
-    try testing.expectEqual(proc.SpawnStage.exec, sf2.stage);
+    try testing.expectEqual(proc.SpawnStage.execve, sf2.stage);
     try testing.expect(sf2.isNotFound());
 
     // Verify no leaked FDs and no unreaped zombie children
@@ -381,7 +371,7 @@ test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie o
 }
 
 test "proc: closed fds 0..2 collision-safe dup2" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const linux = std.os.linux;
     const io = testing.io;
@@ -423,7 +413,7 @@ test "proc: closed fds 0..2 collision-safe dup2" {
 }
 
 test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const linux = std.os.linux;
     const io = testing.io;
@@ -505,17 +495,18 @@ test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
     try testing.expect(waitPidGone(io, grandchild_pid, 2_000));
 }
 
-test "proc: std.Io cancellation reacts within 50 ms poll tick on unlimited deadline and drains cleanly" {
-    if (!proc.is_linux) return;
+test "proc: fast std.Io cancellation reacts well under 50 ms on unlimited-idle turn" {
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
 
     const RunTask = struct {
         fn run(alloc: std.mem.Allocator, task_io: std.Io) proc.RunError!proc.RunResult {
-            // Explicitly pass no deadline/timeout so `remainingTimeoutMs == -1` is exercised.
+            // Explicitly pass no idle_timeout_ms, deadline, or timeout_ms.
             return proc.run(alloc, task_io, .{
                 .argv = &.{ "/bin/sleep", "60" },
+                .idle_timeout_ms = null,
                 .deadline = null,
                 .timeout_ms = null,
                 .interrupt_grace_ms = 200,
@@ -533,12 +524,12 @@ test "proc: std.Io cancellation reacts within 50 ms poll tick on unlimited deadl
 
     try testing.expect(res.exec_confirmed);
     try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
-    // 50 ms active poll cap + graceful SIGTERM teardown on `/bin/sleep`.
-    try testing.expect(reaction_ms < 250);
+    // Instant std.Io cancellation (no 50 ms poll tick) + immediate SIGTERM on `/bin/sleep`.
+    try testing.expect(reaction_ms < 50);
 }
 
 test "proc: deadline timeout kills process group cleanly" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -559,7 +550,7 @@ test "proc: deadline timeout kills process group cleanly" {
 }
 
 test "proc: TERM-ignoring grandchild is killed by unconditional -pgid SIGKILL (no orphan survives)" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const linux = std.os.linux;
     const io = testing.io;
@@ -653,7 +644,7 @@ test "proc: TERM-ignoring grandchild is killed by unconditional -pgid SIGKILL (n
 }
 
 test "proc: retained-pipe descendant hits bounded post-exit drain without spinning CPU" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const linux = std.os.linux;
     const io = testing.io;
@@ -702,13 +693,12 @@ test "proc: retained-pipe descendant hits bounded post-exit drain without spinni
     // Bounded to ~250 ms (not hanging for 30 s or 5 s)
     try testing.expect(elapsed >= 200);
     try testing.expect(elapsed < 1_500);
-    // Dropping pidfd immediately prevents 100% CPU spin during post-exit drain!
-    try testing.expect(res.poll_iterations < 50);
+    // Event-driven std.Io drain never spins CPU while grandchild retains stdout/stderr open!
     try testing.expect(cpu_used < 100);
 }
 
 test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -735,7 +725,7 @@ test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
 }
 
 test "proc: dispatched flag preserves certainty across post-fork errors vs pre-exec SpawnFailed" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -751,11 +741,11 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
         try testing.expect(!dispatched);
     }
 
-    // 2. Post-fork failure before pidfd_open -> dispatched == true, child reaped, no FD leak.
+    // 2. Post-fork failure -> dispatched == true, child reaped, no FD leak.
     {
         var dispatched = false;
         const faults: proc.FaultHooks = .{ .fail_after_fork = true };
-        try testing.expectError(error.SystemResources, proc.run(gpa, io, .{
+        try testing.expectError(error.Unexpected, proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "sleep 5" },
             .dispatched = &dispatched,
             .faults = &faults,
@@ -784,7 +774,7 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
 }
 
 test "proc: continuous stdout/stderr flood cannot starve deadlines, std.Io cancel, or SIGKILL escalation" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -837,7 +827,7 @@ test "proc: continuous stdout/stderr flood cannot starve deadlines, std.Io cance
 }
 
 test "proc: retained-pipe drain deadline with unterminated stdout line sets has_partial_stdout_line" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -867,7 +857,7 @@ test "proc: retained-pipe drain deadline with unterminated stdout line sets has_
 }
 
 test "proc: pre-fork io.checkCancel() and pre-fork expired deadline return without spawning or leaking FDs" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -955,7 +945,7 @@ test "proc: pre-fork io.checkCancel() and pre-fork expired deadline return witho
 }
 
 test "proc: pumpStdout stops early on sink abort and on std.Io cancellation mid-burst" {
-    if (!proc.is_linux) return;
+    if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1043,6 +1033,127 @@ test "proc: pumpStdout stops early on sink abort and on std.Io cancellation mid-
         // Must stop right after line 1 instead of burning through the buffered 16-64 KiB burst!
         try testing.expectEqual(@as(usize, 1), lines_seen);
     }
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: active agent emitting stdout every ~60ms for ~500ms is NOT guillotined by 200ms idle_timeout_ms" {
+    if (!is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    const Counter = struct {
+        lines: usize = 0,
+        pub fn onLine(self: *@This(), _: []const u8) proc.LineError!void {
+            self.lines += 1;
+        }
+    };
+    var counter: Counter = .{};
+
+    const start = std.Io.Clock.awake.now(io);
+    var res = try proc.run(gpa, io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 9 ]; do echo tick-$i; /bin/sleep 0.06; i=$((i+1)); done; echo done",
+        },
+        .idle_timeout_ms = 200,
+    }, &counter);
+    defer res.deinit(gpa);
+    const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
+
+    try testing.expect(res.exec_confirmed);
+    try testing.expectEqual(proc.StopReason.exited, res.stop_reason);
+    try testing.expectEqual(proc.Term{ .exited = 0 }, res.term);
+    try testing.expectEqual(@as(usize, 10), counter.lines);
+    // Ran well past the 200ms idle threshold without ever timing out!
+    try testing.expect(elapsed >= 400);
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: silent/hung agent triggers idle_timeout with SIGINT -> SIGKILL escalation" {
+    if (!is_linux) return;
+
+    const linux = std.os.linux;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    const start = std.Io.Clock.awake.now(io);
+    var res = try proc.run(gpa, io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "trap '' INT; /bin/sleep 30",
+        },
+        .idle_timeout_ms = 150,
+        .graceful_signal = .int,
+        .interrupt_grace_ms = 100,
+        .canceled_drain_ms = 30,
+    }, {});
+    defer res.deinit(gpa);
+    const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
+
+    try testing.expect(res.exec_confirmed);
+    try testing.expectEqual(proc.StopReason.idle_timeout, res.stop_reason);
+    try testing.expectEqual(proc.Term{ .signal = @backingInt(linux.SIG.KILL) }, res.term);
+    try testing.expect(elapsed >= 200);
+    try testing.expect(elapsed < 1_500);
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: grandchild holding both stdout and stderr open finishes within post_exit_drain_ms without hanging" {
+    if (!is_linux) return;
+
+    const linux = std.os.linux;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    const PidCapture = struct {
+        gpid: ?linux.pid_t = null,
+        pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
+            if (self.gpid == null) {
+                const trimmed = std.mem.trim(u8, line, " \r\n");
+                self.gpid = std.fmt.parseInt(linux.pid_t, trimmed, 10) catch null;
+            }
+        }
+    };
+    var cap: PidCapture = .{};
+
+    const start = std.Io.Clock.awake.now(io);
+    var res = try proc.run(gpa, io, .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "echo err-before-exit >&2; /bin/sleep 5 & echo $!; exit 0",
+        },
+        .post_exit_drain_ms = 250,
+    }, &cap);
+    defer res.deinit(gpa);
+    const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
+
+    const gpid = cap.gpid orelse return error.TestExpectedEqual;
+    defer {
+        _ = linux.kill(gpid, .KILL);
+        _ = waitPidGone(io, gpid, 1_000);
+    }
+
+    try testing.expect(res.exec_confirmed);
+    try testing.expectEqual(proc.StopReason.exited, res.stop_reason);
+    try testing.expectEqual(proc.Term{ .exited = 0 }, res.term);
+    try testing.expect(res.post_exit_drain_timed_out);
+    try testing.expect(std.mem.indexOf(u8, res.stderr, "err-before-exit") != null);
+    // Bounded to ~250ms rather than hanging for grandchild's 5s sleep!
+    try testing.expect(elapsed >= 200);
+    try testing.expect(elapsed < 1_500);
 
     const fds_after = try countOpenFds(io);
     try testing.expectEqual(fds_before, fds_after);

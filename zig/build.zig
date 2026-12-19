@@ -2,14 +2,16 @@ const std = @import("std");
 
 const harness_suites = .{
     .{ "test-harness", "Run Wave 0 harness types, codec integration, and Linux syscall probes", "tests/harness.zig" },
+    .{ "test-os", "Run comptime OS platform layer (fs, ProcessGroup, SignalTrap, waitReadable) tests", "tests/os_test.zig" },
     .{ "test-catalog", "Run 16-family offline catalog tests", "tests/catalog_test.zig" },
     .{ "test-config", "Run config, starter, selection, and timeout tests", "tests/config_test.zig" },
     .{ "test-store", "Run private session store and durability tests", "tests/store_test.zig" },
-    .{ "test-proc", "Run Linux process supervision tests", "tests/proc_test.zig" },
+    .{ "test-proc", "Run portable process supervision tests", "tests/proc_test.zig" },
     .{ "test-event-stream", "Run EventStream ring buffer, backpressure, cancel, and leak tests", "tests/event_stream_test.zig" },
     .{ "test-agent-harness", "Run store-free AgentHarness, runTurnTyped, and cancel tests", "tests/agent_harness_test.zig" },
     .{ "test-codex-provider", "Run Codex CLI provider tests", "tests/codex_provider_test.zig" },
     .{ "test-session", "Run end-to-end Session API integration tests", "tests/session_test.zig" },
+    .{ "test-cli-args", "Run CLI argument parser inline tests", "src/cli/args.zig" },
     .{ "test-cli-rex", "Run OSC 7501 Rex status emitter inline tests", "src/cli/rex.zig" },
     .{ "test-cli-signals", "Run CLI POSIX signal watcher inline tests", "src/cli/signals.zig" },
     .{ "test-cli", "Run single-process CLI integration tests", "tests/cli_test.zig" },
@@ -17,6 +19,7 @@ const harness_suites = .{
 
 const ModeArtifacts = struct {
     codec_mod: *std.Build.Module,
+    clap_mod: *std.Build.Module,
     agent_mod: *std.Build.Module,
     agent_exe: *std.Build.Step.Compile,
     fake_codex_exe: *std.Build.Step.Compile,
@@ -84,6 +87,7 @@ fn buildModeArtifacts(
 
     return .{
         .codec_mod = codec_mod,
+        .clap_mod = clap_dep.module("clap"),
         .agent_mod = agent_mod,
         .agent_exe = agent_exe,
         .fake_codex_exe = fake_codex_exe,
@@ -105,6 +109,9 @@ fn addHarnessSuiteRun(
     });
     mod.addImport("agent", arts.agent_mod);
     mod.addImport("codec", arts.codec_mod);
+    if (std.mem.eql(u8, src_path, "src/cli/args.zig")) {
+        mod.addImport("clap", arts.clap_mod);
+    }
     mod.addOptions("build_options", arts.harness_opts);
 
     const tests = b.addTest(.{ .root_module = mod });

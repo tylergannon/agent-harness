@@ -8,8 +8,8 @@
 //!   - `events.jsonl`                  (0600, positional append under lock + torn-tail recovery)
 //!
 //! ## Platform support
-//! Linux is the qualified target (using `linux.statx`, `linux.fsync`, `linux.geteuid`).
-//! Non-Linux targets compile cleanly and return `error.UnsupportedPlatform`.
+//! Supports Linux and macOS via the comptime-bound `os.zig` platform layer
+//! (`statx`/`fstatat`, `fsync`/`F_FULLFSYNC`, `geteuid`).
 //!
 //! ## Single-process `O_CLOEXEC` lock contract
 //! `owner.lock` is always opened with `O_CLOEXEC` and locked exclusively with
@@ -19,13 +19,11 @@
 //! (`reason = "crashed_owner"`), refusing blind replay.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("types.zig");
 const event_stream = @import("event_stream.zig");
 const fs = @import("fs.zig");
-
-pub const is_linux = builtin.os.tag == .linux;
+const os = @import("os.zig");
 
 pub const Lifecycle = types.Lifecycle;
 pub const TurnState = types.TurnState;
@@ -134,18 +132,9 @@ pub const EventRow = struct {
 pub const SessionRecordCodec = codec.Codec(SessionRecord);
 pub const EventRowCodec = codec.Codec(EventRow);
 
-pub const ConfinementError = error{
-    UnsupportedPlatform,
-    UnsafePath,
-    FileNotFound,
-    AccessDenied,
-    NameTooLong,
-    SystemResources,
-    Unexpected,
-};
+pub const ConfinementError = os.StatError;
 
 pub const StoreError = error{
-    UnsupportedPlatform,
     MissingStateRoot,
     InvalidSessionId,
     SessionNotFound,
@@ -173,14 +162,26 @@ pub const VerifiedStat = struct {
     uid: u32,
     nlink: u32,
     size: u64,
-    dev_major: u32,
-    dev_minor: u32,
+    dev: u64,
     ino: u64,
+    is_dir: bool,
+    is_regular: bool,
 
     pub fn sameInode(a: VerifiedStat, b: VerifiedStat) bool {
-        return a.dev_major == b.dev_major and
-            a.dev_minor == b.dev_minor and
-            a.ino == b.ino;
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+
+    fn fromIdentity(id: os.FileIdentity) VerifiedStat {
+        return .{
+            .mode = @truncate(id.mode),
+            .uid = id.uid,
+            .nlink = id.nlink,
+            .size = id.size,
+            .dev = id.dev,
+            .ino = id.ino,
+            .is_dir = id.is_dir,
+            .is_regular = id.is_regular,
+        };
     }
 };
 
@@ -254,89 +255,32 @@ pub fn isSafeRelPath(relpath: []const u8) bool {
     return true;
 }
 
-/// Calls Linux `statx(dir.handle, name, AT.SYMLINK_NOFOLLOW, ...)` on a single path component.
+/// Queries metadata for a single direct child component under `dir` without following symlinks.
 pub fn statxPathNoFollow(dir: std.Io.Dir, name: []const u8) ConfinementError!VerifiedStat {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    var buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
-    if (name.len >= buf.len) return error.NameTooLong;
-    @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-
-    const linux = std.os.linux;
-    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(
-        dir.handle,
-        @ptrCast(&buf),
-        linux.AT.SYMLINK_NOFOLLOW,
-        .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true, .SIZE = true },
-        &stx,
-    );
-    return switch (linux.errno(rc)) {
-        .SUCCESS => statxToVerified(stx),
-        .NOENT => error.FileNotFound,
-        .NOTDIR, .LOOP => error.UnsafePath,
-        .ACCES, .PERM => error.AccessDenied,
-        .NAMETOOLONG => error.NameTooLong,
-        .NOMEM => error.SystemResources,
-        else => error.Unexpected,
-    };
+    return VerifiedStat.fromIdentity(try os.fs.statPathNoFollow(dir, name));
 }
 
-/// Calls Linux `statx(dir.handle, "", AT.EMPTY_PATH, ...)` on an already-open directory.
+/// Queries metadata for an already-open directory.
 pub fn statDir(dir: std.Io.Dir) ConfinementError!VerifiedStat {
-    return statxFd(dir.handle);
+    return VerifiedStat.fromIdentity(try os.fs.statDir(dir));
 }
 
-/// Calls Linux `statx(fd, "", AT.EMPTY_PATH, ...)` on an already-open file or directory descriptor.
-fn statxFd(fd: std.posix.fd_t) ConfinementError!VerifiedStat {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(
-        fd,
-        "",
-        linux.AT.EMPTY_PATH,
-        .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true, .SIZE = true },
-        &stx,
-    );
-    return switch (linux.errno(rc)) {
-        .SUCCESS => statxToVerified(stx),
-        .NOENT => error.FileNotFound,
-        .ACCES, .PERM => error.AccessDenied,
-        .NOMEM => error.SystemResources,
-        else => error.Unexpected,
-    };
+/// Queries metadata for an already-open file.
+fn statFile(file: std.Io.File) ConfinementError!VerifiedStat {
+    return VerifiedStat.fromIdentity(try os.fs.statFile(file));
 }
 
-fn statxToVerified(stx: std.os.linux.Statx) VerifiedStat {
-    return .{
-        .mode = stx.mode,
-        .uid = stx.uid,
-        .nlink = stx.nlink,
-        .size = stx.size,
-        .dev_major = stx.dev_major,
-        .dev_minor = stx.dev_minor,
-        .ino = stx.ino,
-    };
-}
-
-/// Verifies directory confinement: `S.IFDIR`, `uid == geteuid()`, and `mode & 0o077 == 0`.
-pub fn verifyPrivateDirStat(st: VerifiedStat) error{ UnsupportedPlatform, UnsafePath }!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    if ((st.mode & linux.S.IFMT) != linux.S.IFDIR) return error.UnsafePath;
-    if (st.uid != linux.geteuid()) return error.UnsafePath;
+/// Verifies directory confinement: directory type, `uid == currentUid()`, and `mode & 0o077 == 0`.
+pub fn verifyPrivateDirStat(st: VerifiedStat) error{UnsafePath}!void {
+    if (!st.is_dir) return error.UnsafePath;
+    if (st.uid != os.fs.currentUid()) return error.UnsafePath;
     if ((st.mode & 0o077) != 0) return error.UnsafePath;
 }
 
-/// Verifies regular-file confinement: `S.IFREG`, `uid == geteuid()`, `nlink == 1`, `mode & 0o077 == 0`.
-pub fn verifyPrivateFileStat(st: VerifiedStat) error{ UnsupportedPlatform, UnsafePath }!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    if ((st.mode & linux.S.IFMT) != linux.S.IFREG) return error.UnsafePath;
-    if (st.uid != linux.geteuid()) return error.UnsafePath;
+/// Verifies regular-file confinement: regular file type, `uid == currentUid()`, `nlink == 1`, `mode & 0o077 == 0`.
+pub fn verifyPrivateFileStat(st: VerifiedStat) error{UnsafePath}!void {
+    if (!st.is_regular) return error.UnsafePath;
+    if (st.uid != os.fs.currentUid()) return error.UnsafePath;
     if (st.nlink != 1) return error.UnsafePath;
     if ((st.mode & 0o077) != 0) return error.UnsafePath;
 }
@@ -357,13 +301,12 @@ pub fn openSyncableDir(
 
 /// Ensures a private (`0700`) direct child directory exists under `parent`,
 /// opens it with `.iterate = true, .follow_symlinks = false`, verifies confinement
-/// via `statx`, and `fsync`s `parent` if newly created.
+/// via `os.fs`, and `fsync`s `parent` if newly created.
 pub fn ensurePrivateDir(
     io: std.Io,
     parent: std.Io.Dir,
     name: []const u8,
 ) StoreError!std.Io.Dir {
-    if (!is_linux) return error.UnsupportedPlatform;
     if (!isSafeComponent(name)) return error.UnsafePath;
 
     var created = true;
@@ -384,14 +327,13 @@ pub fn ensurePrivateDir(
         };
         errdefer dir.close(io);
 
-        const post = statxFd(dir.handle) catch |err| return mapConfinementToStore(err);
+        const post = statDir(dir) catch |err| return mapConfinementToStore(err);
         try verifyPrivateDirStat(post);
         if (!pre.sameInode(post)) return error.UnsafePath;
 
         if (created) {
             fsyncDir(io, parent) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                error.UnsupportedPlatform => return error.UnsupportedPlatform,
                 else => return error.IoError,
             };
         }
@@ -404,7 +346,6 @@ fn openConfinedDir(
     parent: std.Io.Dir,
     name: []const u8,
 ) StoreError!std.Io.Dir {
-    if (!is_linux) return error.UnsupportedPlatform;
     if (!isSafeComponent(name)) return error.UnsafePath;
 
     const pre = statxPathNoFollow(parent, name) catch |err| return switch (err) {
@@ -424,7 +365,7 @@ fn openConfinedDir(
     };
     errdefer dir.close(io);
 
-    const post = statxFd(dir.handle) catch |err| return mapConfinementToStore(err);
+    const post = statDir(dir) catch |err| return mapConfinementToStore(err);
     try verifyPrivateDirStat(post);
     if (!pre.sameInode(post)) return error.UnsafePath;
     return dir;
@@ -440,7 +381,6 @@ fn createConfinedFile(
     dir: std.Io.Dir,
     name: []const u8,
 ) StoreError!ConfinedFile {
-    if (!is_linux) return error.UnsupportedPlatform;
     if (!isSafeComponent(name)) return error.UnsafePath;
 
     const file = dir.createFile(io, name, .{
@@ -456,7 +396,7 @@ fn createConfinedFile(
     };
     errdefer file.close(io);
 
-    const post = statxFd(file.handle) catch |err| return mapConfinementToStore(err);
+    const post = statFile(file) catch |err| return mapConfinementToStore(err);
     try verifyPrivateFileStat(post);
     return .{ .file = file, .stat = post };
 }
@@ -467,7 +407,6 @@ fn openConfinedFile(
     name: []const u8,
     mode: std.Io.Dir.OpenFileOptions.Mode,
 ) (StoreError || error{FileNotFound})!ConfinedFile {
-    if (!is_linux) return error.UnsupportedPlatform;
     if (!isSafeComponent(name)) return error.UnsafePath;
 
     const pre = statxPathNoFollow(dir, name) catch |err| return switch (err) {
@@ -488,7 +427,7 @@ fn openConfinedFile(
     };
     errdefer file.close(io);
 
-    const post = statxFd(file.handle) catch |err| return mapConfinementToStore(err);
+    const post = statFile(file) catch |err| return mapConfinementToStore(err);
     try verifyPrivateFileStat(post);
     if (!pre.sameInode(post)) return error.UnsafePath;
     return .{ .file = file, .stat = post };
@@ -496,7 +435,6 @@ fn openConfinedFile(
 
 fn mapConfinementToStore(err: ConfinementError) StoreError {
     return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
         error.UnsafePath => error.UnsafePath,
         error.FileNotFound => error.SessionNotFound,
         error.AccessDenied, error.NameTooLong, error.SystemResources, error.Unexpected => error.IoError,
@@ -674,8 +612,6 @@ pub const Store = struct {
         gpa: std.mem.Allocator,
         params: CreateSessionParams,
     ) StoreError!SessionHandle {
-        if (!is_linux) return error.UnsupportedPlatform;
-
         const session_id = if (params.session_id) |sid| blk: {
             if (!types.isValidSessionId(&sid)) return error.InvalidSessionId;
             break :blk sid;
@@ -704,7 +640,6 @@ pub const Store = struct {
         // Make the new session directory entry durable in `sessions/`.
         fsyncDir(io, sessions_dir) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.UnsupportedPlatform => return error.UnsupportedPlatform,
             else => return error.IoError,
         };
 
@@ -799,8 +734,6 @@ pub const Store = struct {
         id_str: []const u8,
         mode: OpenMode,
     ) StoreError!SessionHandle {
-        if (!is_linux) return error.UnsupportedPlatform;
-
         // Validate SessionId BEFORE touching the filesystem.
         const session_id = types.parseSessionId(id_str) orelse return error.InvalidSessionId;
 
@@ -1536,8 +1469,7 @@ fn openOrCreateStateRoot(
 /// Cleans up stale 16-lowercase-hex `createFileAtomic` temp files inside `session_dir`
 /// while holding the exclusive `owner.lock`. Never unlinks symlinks or directories.
 fn cleanupStaleAtomicTemps(io: std.Io, session_dir: std.Io.Dir) StoreError!usize {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
+    const uid = os.fs.currentUid();
 
     var total_removed: usize = 0;
     while (true) {
@@ -1552,8 +1484,8 @@ fn cleanupStaleAtomicTemps(io: std.Io, session_dir: std.Io.Dir) StoreError!usize
             if (!isAtomicTempName(entry.name)) continue;
             const st = statxPathNoFollow(session_dir, entry.name) catch continue;
             // Only unlink regular files owned by us; ignore symlinks/directories.
-            if ((st.mode & linux.S.IFMT) != linux.S.IFREG) continue;
-            if (st.uid != linux.geteuid()) continue;
+            if (!st.is_regular) continue;
+            if (st.uid != uid) continue;
 
             if (batch_len < batch.len) {
                 @memcpy(&batch[batch_len], entry.name);
@@ -1575,7 +1507,6 @@ fn cleanupStaleAtomicTemps(io: std.Io, session_dir: std.Io.Dir) StoreError!usize
     if (total_removed > 0) {
         fsyncDir(io, session_dir) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.UnsupportedPlatform => return error.UnsupportedPlatform,
             else => return error.IoError,
         };
     }
@@ -1717,7 +1648,6 @@ fn resolveSettleIdentity(
 
 fn mapAtomicToStore(err: AtomicWriteError) StoreError {
     return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
         error.Canceled => error.Canceled,
         error.SymLinkLoop => error.UnsafePath,
         else => error.IoError,

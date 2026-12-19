@@ -697,7 +697,7 @@ test "codex_cli: pure Fold rejects protocol violations, duplicate/wrong thread I
 // ============================================================================
 
 test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move fallback, and mutation detection" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -757,7 +757,7 @@ test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move
 // ============================================================================
 
 test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on resume, and archive" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -981,7 +981,7 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
 }
 
 test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership across buffer reuse" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1048,7 +1048,7 @@ test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership acros
 }
 
 test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-before-thread, turn-failed, partial-line -> uncertain" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1190,7 +1190,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
 }
 
 test "codex_cli e2e: diagnostic error-then-complete and unknown-event succeed" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1215,7 +1215,7 @@ test "codex_cli e2e: diagnostic error-then-complete and unknown-event succeed" {
 }
 
 test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing resume rollout)" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1274,7 +1274,7 @@ test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing r
 }
 
 test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and invalid_output resumable" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1367,7 +1367,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
 }
 
 test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete cleanly" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1484,7 +1484,7 @@ test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete 
 }
 
 test "codex_cli e2e: hang-ignore-term cancellation kills TERM-ignoring grandchild and settles uncertain" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1534,7 +1534,7 @@ test "codex_cli e2e: hang-ignore-term cancellation kills TERM-ignoring grandchil
 }
 
 test "codex_cli e2e: archive native_id==null skips spawn and archive-fail returns warning" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1574,7 +1574,7 @@ test "codex_cli e2e: archive native_id==null skips spawn and archive-fail return
 }
 
 test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, duplicate-key output, and env-probe" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1625,13 +1625,14 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "slow turn",
-            .timeout_ms = 120,
+            .idle_timeout_ms = 120,
             .interrupt_grace_ms = 100,
         });
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
-        try testing.expectEqual(proc.StopReason.timeout, r.stop_reason.?);
+        try testing.expectEqual(proc.StopReason.idle_timeout, r.stop_reason.?);
         try testing.expect(r.outcome.uncertain.accepted);
+        try testing.expect(std.mem.indexOf(u8, r.outcome.uncertain.reason, "inactivity") != null);
     }
 
     // 3. pre-dispatch std.Io cancellation -> definite .failed without spawning fake-codex
@@ -1772,7 +1773,7 @@ test "codex_cli: Fold rejects out-of-order item.completed before turn.started an
 }
 
 test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -1795,7 +1796,7 @@ test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
 }
 
 test "codex_cli: post-fork transport errors, retained partial line, invalid UTF-8/oversized diagnostics, bypass harness args, and archive timeout" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2193,34 +2194,31 @@ test "codex_cli: Fold.stepIntoEvent OOM fallback preserves fold state" {
     }
 }
 
-test "codex_cli: pre-fork expired deadline returns definite .failed with .timeout (not .uncertain) and findRolloutCancelable propagates Canceled" {
-    if (!proc.is_linux) return;
+test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .idle_timeout (not .uncertain) and findRolloutCancelable propagates Canceled" {
+    if (builtin.os.tag != .linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // 1. Pre-fork expired deadline -> definite .failed + stop_reason == .timeout, never spawns fake-codex.
+    // 1. Pre-fork zero idle_timeout_ms -> definite .failed + stop_reason == .idle_timeout, never spawns fake-codex.
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
 
-        const past = std.Io.Timestamp{
-            .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - 10 * std.time.ns_per_ms,
-        };
         var r = try codex.runTurn(gpa, io, .{
             .program = build_options.fake_codex_bin,
             .workdir = sb.workdir,
             .codex_home = sb.codex_home,
             .model = "gpt-6.2-sol",
             .access = .full,
-            .prompt = "expired deadline turn",
-            .deadline = past,
+            .prompt = "zero idle timeout turn",
+            .idle_timeout_ms = 0,
         });
         defer r.deinit();
 
         try testing.expect(!r.dispatched);
         try testing.expect(!r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
-        try testing.expectEqual(@as(?proc.StopReason, .timeout), r.stop_reason);
+        try testing.expectEqual(@as(?proc.StopReason, .idle_timeout), r.stop_reason);
         try testing.expect(!try sb.codexFileExists(io, gpa, "calls"));
     }
 

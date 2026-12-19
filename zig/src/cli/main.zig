@@ -13,7 +13,6 @@
 //!    `3` uncertain, `4` completed invalid output).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 const args_mod = @import("args.zig");
 const signals = @import("signals.zig");
@@ -202,7 +201,6 @@ fn runClose(
     if (sigs.exitCode()) |code| return code;
 
     const close_res = runCloseWithSignals(gpa, io, &store, c.session_id, .{
-        .timeout_ms = c.timeout_ms,
         .parent_env = env,
         .parent_path = env.get("PATH"),
     }, &sigs);
@@ -348,7 +346,7 @@ fn runFresh(
         selection.access,
         f.select.access,
         f.output_schema,
-        f.timeout_ms,
+        f.idle_timeout_ms,
         f.cancel_on_stdin_eof,
     );
 }
@@ -470,7 +468,7 @@ fn runResume(
         turn_access,
         r.access,
         r.output_schema,
-        r.timeout_ms,
+        r.idle_timeout_ms,
         r.cancel_on_stdin_eof,
     );
 }
@@ -487,7 +485,7 @@ fn executeTurn(
     access: agent.Access,
     explicit_access: ?agent.Access,
     output_schema: ?[]const u8,
-    timeout_ms: u64,
+    idle_timeout_ms: u64,
     cancel_on_stdin_eof: bool,
 ) u8 {
     rex_rep.report(io, .working);
@@ -508,7 +506,7 @@ fn executeTurn(
         .prompt = prompt,
         .access = access,
         .output_schema = output_schema,
-        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
         .parent_env = env,
         .parent_path = env.get("PATH"),
         .meta_out = &meta,
@@ -650,45 +648,13 @@ fn watchStdinEofTask(io: std.Io) StdinWatchResult {
             error.EndOfStream => return .eof,
             error.Canceled => return .canceled,
             error.WouldBlock => {
-                waitStdinReadable(io, stdin_file.handle) catch |werr| switch (werr) {
-                    error.Canceled => return .canceled,
-                    error.ReadFailed => return .read_error,
-                };
+                const ready = agent.os.waitReadable(io, stdin_file) catch return .canceled;
+                if (!ready) return .read_error;
                 continue;
             },
             else => return .read_error,
         };
         if (n == 0) continue;
-    }
-}
-
-/// Waits for an inherited `O_NONBLOCK` stdin pipe to become readable or hang up
-/// without mutating `O_NONBLOCK` on the shared open file description and without busy-spinning.
-fn waitStdinReadable(io: std.Io, fd: std.Io.File.Handle) error{ Canceled, ReadFailed }!void {
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        while (true) {
-            try io.checkCancel();
-            var pfd = [1]linux.pollfd{.{
-                .fd = fd,
-                .events = linux.POLL.IN,
-                .revents = 0,
-            }};
-            // Bounded 50 ms poll tick so cooperative std.Io cancellation is observed promptly.
-            const rc = linux.poll(&pfd, 1, 50);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc == 0) continue;
-                    const rev = pfd[0].revents;
-                    if ((rev & linux.POLL.NVAL) != 0) return error.ReadFailed;
-                    if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) return;
-                },
-                .INTR => continue,
-                else => return error.ReadFailed,
-            }
-        }
-    } else {
-        try io.sleep(.fromMilliseconds(50), .awake);
     }
 }
 

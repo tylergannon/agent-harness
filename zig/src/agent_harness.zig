@@ -60,8 +60,8 @@ pub const TurnRequest = struct {
     access: Access,
     /// Optional raw inline JSON Schema string (native forwarding + JSON syntax check).
     output_schema: ?[]const u8 = null,
-    deadline: ?std.Io.Timestamp = null,
-    timeout_ms: ?u64 = null,
+    /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
+    idle_timeout_ms: ?u64 = null,
     parent_env: ?*const std.process.Environ.Map = null,
     parent_path: ?[]const u8 = null,
 };
@@ -263,8 +263,7 @@ pub const AgentHarness = union(enum) {
                     .parent_path = req.parent_path orelse c.parent_path,
                     .pass_env = c.pass_env,
                     .events = events,
-                    .deadline = req.deadline,
-                    .timeout_ms = req.timeout_ms,
+                    .idle_timeout_ms = req.idle_timeout_ms,
                     .graceful_signal = c.graceful_signal,
                     .interrupt_grace_ms = c.interrupt_grace_ms,
                     .post_exit_drain_ms = c.post_exit_drain_ms,
@@ -519,7 +518,7 @@ fn mapStopReason(sr: ?codex_cli.StopReason) Interruption {
     return switch (r) {
         .exited => .none,
         .canceled => .canceled,
-        .timeout => .timed_out,
+        .timeout, .idle_timeout => .timed_out,
         .protocol_error => .protocol_error,
         .stdout_line_too_long => .stdout_line_too_long,
     };

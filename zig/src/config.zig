@@ -1,5 +1,5 @@
 //! User configuration (`~/.agent/config.json`), atomic starter config creation,
-//! fresh selection & preflight validation, `--explain` JSON, and `--timeout` parsing.
+//! fresh selection & preflight validation, `--explain` JSON, and `--idle-timeout` parsing.
 //!
 //! Ownership contract (Three Promises):
 //! - `LoadedConfig` and `Selection` each own an `ArenaAllocator` backed by the
@@ -31,9 +31,9 @@ pub const diffusion_url: []const u8 = "https://router.diffusion.io/v1";
 /// Built-in Diffusion router credential environment variable name.
 pub const diffusion_api_key_env: []const u8 = "DIFFUSION_API_KEY";
 
-/// Default turn timeout (`20m` = 1200 seconds).
-pub const default_timeout_seconds: u64 = 20 * 60;
-pub const default_timeout: std.Io.Duration = std.Io.Duration.fromSeconds(@intCast(default_timeout_seconds));
+/// Default turn inactivity timeout (`10m` = 600 seconds).
+pub const default_idle_timeout_seconds: u64 = 10 * 60;
+pub const default_idle_timeout: std.Io.Duration = std.Io.Duration.fromSeconds(@intCast(default_idle_timeout_seconds));
 
 /// Human summary printed alongside `--create-config`.
 pub const created_summary: []const u8 =
@@ -1704,11 +1704,11 @@ pub fn checkHarnessArgs(
 }
 
 // ---------------------------------------------------------------------------
-// --timeout parser
+// --idle-timeout parser
 // ---------------------------------------------------------------------------
 
-/// Parses a positive turn timeout: integer seconds (`300`) or suffix `s`, `m`, `h`
-/// (`300s`, `20m`, `1h`). Rejects zero, signs, fractions, spaces, compound durations,
+/// Parses a positive turn inactivity timeout: integer seconds (`60`) or suffix `s`, `m`, `h`
+/// (`60s`, `10m`, `1h`). Rejects zero, signs, fractions, spaces, compound durations,
 /// unknown suffixes, and `i64` second overflow.
 pub fn parseTimeout(raw: []const u8) TimeoutError!std.Io.Duration {
     if (raw.len == 0) return error.InvalidTimeout;
@@ -1741,9 +1741,9 @@ pub fn parseTimeout(raw: []const u8) TimeoutError!std.Io.Duration {
 
 pub fn timeoutErrorMessage(err: TimeoutError) []const u8 {
     return switch (err) {
-        error.InvalidTimeout => "invalid --timeout (expected positive integer with optional s, m, or h suffix, e.g. 300s, 20m, 1h)",
-        error.NonPositiveTimeout => "--timeout must be greater than zero",
-        error.TimeoutOverflow => "--timeout exceeds supported duration range",
+        error.InvalidTimeout => "invalid --idle-timeout (expected positive integer with optional s, m, or h suffix, e.g. 60s, 10m, 1h)",
+        error.NonPositiveTimeout => "--idle-timeout must be greater than zero",
+        error.TimeoutOverflow => "--idle-timeout exceeds supported duration range",
     };
 }
 

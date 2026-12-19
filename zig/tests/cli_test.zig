@@ -701,6 +701,9 @@ test "cli: --help, -h, --version, -v" {
         defer res.deinit(gpa);
         try testing.expectEqual(@as(?u8, 0), res.exit_code);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "Usage:") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stdout, "--idle-timeout") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stdout, "default 10m") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stdout, "--max-duration") == null);
         try testing.expect(std.mem.indexOf(u8, res.stdout, "--cancel-on-stdin-eof") != null);
         try testing.expectEqualStrings("", res.stderr);
     }
@@ -881,9 +884,10 @@ test "cli: flag conflicts, unsupported --fork, legacy --mode, and preflight reje
         .{ .args = &.{ "--create-config", "hi" }, .expect_err_substr = "no other options" },
         .{ .args = &.{ "--explain", "hi" }, .expect_err_substr = "--explain" },
         .{ .args = &.{ "--explain", "--output-schema", "{}" }, .expect_err_substr = "--explain" },
-        .{ .args = &.{ "--explain", "--timeout", "10s" }, .expect_err_substr = "--explain" },
+        .{ .args = &.{ "--explain", "--idle-timeout", "10s" }, .expect_err_substr = "--explain" },
         .{ .args = &.{ "--close", valid_sid, "hi" }, .expect_err_substr = "no prompt" },
         .{ .args = &.{ "--close", valid_sid, "--model", "sol" }, .expect_err_substr = "cannot be combined" },
+        .{ .args = &.{ "--close", valid_sid, "--idle-timeout", "10s" }, .expect_err_substr = "cannot be combined" },
         .{ .args = &.{ "--close", "bad_id" }, .expect_err_substr = "invalid session ID" },
         .{ .args = &.{ "--resume", "bad_id", "hi" }, .expect_err_substr = "invalid session ID" },
         .{ .args = &.{ "--resume", valid_sid, "--role", "missing-role", "hi" }, .expect_err_substr = "missing roles[\"missing-role\"]" },
@@ -893,8 +897,10 @@ test "cli: flag conflicts, unsupported --fork, legacy --mode, and preflight reje
         .{ .args = &.{ "--provider", "bogus", "hi" }, .expect_err_substr = "invalid --provider" },
         .{ .args = &.{ "--access", "yolo", "hi" }, .expect_err_substr = "invalid --access" },
         .{ .args = &.{ "--effort", "extreme", "hi" }, .expect_err_substr = "invalid --effort" },
-        .{ .args = &.{ "--timeout", "0s", "hi" }, .expect_err_substr = "greater than zero" },
-        .{ .args = &.{ "--timeout", "5ms", "hi" }, .expect_err_substr = "invalid --timeout" },
+        .{ .args = &.{ "--idle-timeout", "0s", "hi" }, .expect_err_substr = "greater than zero" },
+        .{ .args = &.{ "--idle-timeout", "5ms", "hi" }, .expect_err_substr = "invalid --idle-timeout" },
+        .{ .args = &.{ "--timeout", "10s", "hi" }, .expect_err_substr = "Invalid argument" },
+        .{ .args = &.{ "--max-duration", "10s", "hi" }, .expect_err_substr = "Invalid argument" },
         .{ .args = &.{ "--provider", "claude", "--model", "sonnet", "hi" }, .expect_err_substr = "not supported for execution" },
         .{ .args = &.{ "--provider", "pi", "--model", "deepseek-flash", "hi" }, .expect_err_substr = "not supported for execution" },
         .{ .args = &.{ "--provider", "codex", "--model", "sol", "--workdir", "/nonexistent/path/sprint19", "hi" }, .expect_err_substr = "invalid workdir" },
@@ -1245,7 +1251,7 @@ test "cli: --output-schema valid, invalid_schema (fresh & resume), and resumable
     }
 }
 
-test "cli: --timeout exits 124, settles uncertain, prints --close, and reaps child group" {
+test "cli: --idle-timeout exits 124, settles uncertain, prints --close, and reaps child group" {
     if (!is_linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1264,15 +1270,16 @@ test "cli: --timeout exits 124, settles uncertain, prints --close, and reaps chi
         "codex",
         "--model",
         "sol",
-        "--timeout",
+        "--idle-timeout",
         "1s",
-        "hang until timeout",
+        "hang until idle timeout",
     });
     defer res.deinit(gpa);
 
     try testing.expectEqual(@as(?u8, 124), res.exit_code);
     try testing.expectEqualStrings("", res.stdout);
     const sid = extractSessionId(res.stderr) orelse return error.MissingSessionId;
+    try testing.expect(std.mem.indexOf(u8, res.stderr, "inactivity") != null);
     try testing.expect(std.mem.indexOf(u8, res.stderr, "--close ") != null);
     try testing.expect(std.mem.indexOf(u8, res.stderr, sid) != null);
 
@@ -1850,7 +1857,7 @@ test "cli: regular-file stdout/stderr redirection (1>out.txt 2>err.txt) preserve
     try testing.expect(std.mem.indexOf(u8, err_bytes, sid) != null);
 }
 
-test "cli: --close timeout exits 124 (exit-code precedence)" {
+test "cli: --close rejects --idle-timeout and uses default archive timeout automatically" {
     if (!is_linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1860,7 +1867,7 @@ test "cli: --close timeout exits 124 (exit-code precedence)" {
 
     var env = try sb.baseEnv(gpa);
     defer env.deinit();
-    try sb.writeCodexFile(io, gpa, "answer", "close timeout turn ok");
+    try sb.writeCodexFile(io, gpa, "answer", "close default archive ok");
 
     var r1 = try runAgent(gpa, io, &env, sb.workdir, &.{
         "--state-dir",
@@ -1869,25 +1876,35 @@ test "cli: --close timeout exits 124 (exit-code precedence)" {
         "codex",
         "--model",
         "sol",
-        "start before archive timeout",
+        "start before close",
     });
     defer r1.deinit(gpa);
     try testing.expectEqual(@as(?u8, 0), r1.exit_code);
     const sid = extractSessionId(r1.stderr) orelse return error.MissingSessionId;
 
-    // Make archive hang and close with --timeout 1s -> must exit 124!
-    try sb.writeCodexFile(io, gpa, "archive_mode", "hang\n");
+    // --idle-timeout is rejected on --close with exit 2.
+    var bad = try runAgent(gpa, io, &env, sb.workdir, &.{
+        "--state-dir",
+        sb.state_dir,
+        "--close",
+        sid,
+        "--idle-timeout",
+        "1s",
+    });
+    defer bad.deinit(gpa);
+    try testing.expectEqual(@as(?u8, 2), bad.exit_code);
+    try testing.expect(std.mem.indexOf(u8, bad.stderr, "--close cannot be combined with --idle-timeout") != null);
+
+    // Plain --close succeeds using DEFAULT_ARCHIVE_TIMEOUT_MS automatically.
     var rc = try runAgent(gpa, io, &env, sb.workdir, &.{
         "--state-dir",
         sb.state_dir,
         "--close",
         sid,
-        "--timeout",
-        "1s",
     });
     defer rc.deinit(gpa);
-    try testing.expectEqual(@as(?u8, 124), rc.exit_code);
-    try testing.expect(std.mem.indexOf(u8, rc.stderr, "timed out") != null);
+    try testing.expectEqual(@as(?u8, 0), rc.exit_code);
+    try testing.expect(std.mem.indexOf(u8, rc.stderr, "Closed session ") != null);
 }
 
 test "cli: per-invocation access resolution (--access > --role > config > full), stateless session.json, and stderr --access hint" {
