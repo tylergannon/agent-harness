@@ -1,6 +1,6 @@
-//! Wave 3A: End-to-end `Store` + `Session` integration tests against `fake-codex`.
-//! Covers full lifecycle, preflight rejections, borrowed events & `Event.dupe` lifetime,
-//! lock contention, steering seam, pre-exec vs post-exec outcomes, crash/timeout/cancel
+//! Wave 3A: End-to-end `SessionStore` + `Session` integration tests against `fake-codex`.
+//! Covers full lifecycle, preflight rejections, Owned-PULL `EventStream` & `EventEnvelope`
+//! lifetime, lock contention, steering seam, pre-exec vs post-exec outcomes, crash/timeout/cancel
 //! uncertainty, structured output & `invalid-answer`, `retained-output`/`retained-input`,
 //! P0 failed-final-checkpoint safety, retryable `archive-fail`, `native_id == null` close,
 //! deleted-workdir close, and strict env isolation with 0 memory leaks.
@@ -282,7 +282,7 @@ test "session: public declarations compile" {
 // 2. Full lifecycle: start -> observe & dupe -> resume (plain & override) -> assertions -> close
 // ============================================================================
 
-test "session: full lifecycle start, borrowed events + dupe retention, per-turn access on resume, and close" {
+test "session: full lifecycle start, EventStream envelope retention, per-turn access on resume, and close" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -774,7 +774,7 @@ test "session: steer returns error.Unsupported and lock contention returns Sessi
 // 5. Checkpoint-before-dispatch, identity-before-observation & live streaming
 // ============================================================================
 
-test "session: checkpoint-before-dispatch, identity-before-observation, live stream, and Event.dupe" {
+test "session: checkpoint-before-dispatch, identity-before-observation, live stream, and EventEnvelope retention" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1263,6 +1263,7 @@ test "session: timeout and std.Io cancel settle uncertain and refuse resume" {
                 defer env.deinit(gpa);
                 if (env.event == .step_started and !canceled) {
                     canceled = true;
+                    stream.close(io);
                     break;
                 }
             }
@@ -1986,10 +1987,10 @@ test "session: large-event EventEnvelope survives turn teardown, missing rollout
 }
 
 // ============================================================================
-// 15. Store.initFromOptions, missing CODEX_HOME canonicalization, EffortAssertion, Store.open
+// 15. SessionStore.initFromOptions, missing CODEX_HOME canonicalization, EffortAssertion, SessionStore.open
 // ============================================================================
 
-test "session: Store.initFromOptions, missing codex_home canonicalization, EffortAssertion.fromRaw, and Store.open" {
+test "session: SessionStore.initFromOptions, missing codex_home canonicalization, EffortAssertion.fromRaw, and SessionStore.open" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -2425,4 +2426,712 @@ test "session: stateless per-turn access (never stored in session.json, explicit
         try testing.expect(argvContains(argv4, "approval_policy=never"));
         try testing.expect(argvContains(argv4, "resume"));
     }
+}
+
+// ============================================================================
+// 17. Mid-turn OOM settlement preserves `accepted` and `native_id` on disk
+// ============================================================================
+
+const SessionOomTrigger = enum {
+    on_running_identity,
+    on_running_accepted,
+};
+
+const OneShotSessionOomAllocator = struct {
+    child: std.mem.Allocator,
+    trigger: SessionOomTrigger,
+    target_session: ?*const Session = null,
+    triggered: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn shouldFail(self: *@This()) bool {
+        const sess = self.target_session orelse return false;
+        if (self.triggered.load(.acquire)) return false;
+        const rec = sess.record();
+        const ready = switch (self.trigger) {
+            .on_running_identity => rec.state == .running,
+            .on_running_accepted => rec.state == .running and rec.native_id != null and sess.handle.events_offset > 0,
+        };
+        if (!ready) return false;
+        return self.triggered.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.shouldFail()) return null;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "session: mid-turn OOM preserves captured TurnReport native_id and accepted on disk" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    // 17a. OOM inside `recordNativeIdentity` (before `native_id` is written to disk):
+    // `defer` cancels `turn_fut` and captures `TurnReport` so `errdefer` settles `.uncertain`
+    // with `native_id` and `continuation` preserved on disk!
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "hang\n");
+        try sb.writeCodexFile(io, gpa, "retain_ms", "15000\n");
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        var oom: OneShotSessionOomAllocator = .{
+            .child = gpa,
+            .trigger = .on_running_identity,
+        };
+
+        var sid: types.SessionId = undefined;
+        var dir_path: ?[]u8 = null;
+        defer if (dir_path) |p| gpa.free(p);
+        {
+            var sess = try s.start(io, oom.allocator(), .{
+                .selection = &sel,
+                .workdir = sb.workdir,
+            });
+            defer sess.deinit(io);
+            sid = sess.sessionId();
+            dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+
+            oom.target_session = &sess;
+            defer oom.target_session = null;
+
+            try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
+                .prompt = "oom on recordNativeIdentity",
+                .access = .full,
+                .timeout_ms = 5000,
+            }));
+            try testing.expect(oom.triggered.load(.acquire));
+            try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+        }
+
+        var disk = try readDiskRecord(io, gpa, dir_path.?);
+        defer disk.arena.deinit();
+        try testing.expectEqual(types.TurnState.uncertain, disk.record.state);
+        try testing.expect(disk.record.active_turn == null);
+        try testing.expect(disk.record.native_id != null);
+        try testing.expect(disk.record.continuation != null);
+        try testing.expect(disk.record.continuation.?.nativeId() != null);
+        try testing.expectEqualStrings(disk.record.native_id.?, disk.record.continuation.?.nativeId().?);
+
+        try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+        try sb.writeCodexFile(io, gpa, "mode", "ok\n");
+        var close_rep = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep.deinit();
+        try testing.expect(close_rep.release_confirmed);
+    }
+
+    // 17b. OOM inside `markTurnAccepted` (after `step_started` observed):
+    // `errdefer` cancels `turn_fut` and settles `.uncertain` preserving BOTH `accepted == true`
+    // and `native_id` on disk!
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "hang\n");
+        try sb.writeCodexFile(io, gpa, "retain_ms", "15000\n");
+
+        var s = try sb.makeStore(gpa);
+        defer s.deinit();
+
+        var oom: OneShotSessionOomAllocator = .{
+            .child = gpa,
+            .trigger = .on_running_accepted,
+        };
+
+        var sid: types.SessionId = undefined;
+        var dir_path: ?[]u8 = null;
+        defer if (dir_path) |p| gpa.free(p);
+        {
+            var sess = try s.start(io, oom.allocator(), .{
+                .selection = &sel,
+                .workdir = sb.workdir,
+            });
+            defer sess.deinit(io);
+            sid = sess.sessionId();
+            dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+
+            oom.target_session = &sess;
+            defer oom.target_session = null;
+
+            try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
+                .prompt = "oom on markTurnAccepted",
+                .access = .full,
+                .timeout_ms = 5000,
+            }));
+            try testing.expect(oom.triggered.load(.acquire));
+            try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+        }
+
+        var disk = try readDiskRecord(io, gpa, dir_path.?);
+        defer disk.arena.deinit();
+        try testing.expectEqual(types.TurnState.uncertain, disk.record.state);
+        try testing.expect(disk.record.active_turn == null);
+        try testing.expect(disk.record.native_id != null);
+        try testing.expect(disk.record.last_outcome != null);
+        try testing.expect(disk.record.last_outcome.?.accepted);
+
+        try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+        try sb.writeCodexFile(io, gpa, "mode", "ok\n");
+        var close_rep = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep.deinit();
+        try testing.expect(close_rep.release_confirmed);
+    }
+}
+
+// ============================================================================
+// 18. Identity persistence failure aborts child immediately & withholds session_bound
+// ============================================================================
+
+test "session: recordNativeIdentity failure aborts child immediately without persisting or forwarding session_bound" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    try sb.writeCodexFile(io, gpa, "mode", "hang\n");
+    try sb.writeCodexFile(io, gpa, "retain_ms", "15000\n");
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var sid: types.SessionId = undefined;
+    var dir_path: []u8 = undefined;
+    var forwarded_count: usize = 0;
+    var forwarded_session_bound: bool = false;
+
+    {
+        var sess = try s.start(io, gpa, .{
+            .selection = &sel,
+            .workdir = sb.workdir,
+        });
+        defer sess.deinit(io);
+        sid = sess.sessionId();
+        dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+
+        // Bit 0 (`beginTurn`) = 0 (succeeds); bit 1 (`recordNativeIdentity`) = 1 (fails);
+        // bit 2 (`settleTurn`) = 0 (succeeds).
+        var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b010 };
+        sess.setFaultHooks(&hooks);
+        defer sess.setFaultHooks(null);
+
+        var ev_buf: [16]EventEnvelope = undefined;
+        var stream = EventStream.init(gpa, &ev_buf);
+        defer stream.deinit(io);
+
+        const CountTask = struct {
+            fn run(
+                task_io: std.Io,
+                task_gpa: std.mem.Allocator,
+                st: *EventStream,
+                total_out: *usize,
+                bound_out: *bool,
+            ) void {
+                while (true) {
+                    var env = st.next(task_io) catch break;
+                    defer env.deinit(task_gpa);
+                    total_out.* += 1;
+                    if (env.event == .session_bound) bound_out.* = true;
+                }
+            }
+        };
+
+        var drain_fut = try io.concurrent(CountTask.run, .{ io, gpa, &stream, &forwarded_count, &forwarded_session_bound });
+
+        const t0 = std.Io.Clock.awake.now(io);
+        var rep = sess.runTurn(io, gpa, .{
+            .prompt = "fail identity persist",
+            .access = .full,
+            .events = &stream,
+        }) catch |err| {
+            _ = drain_fut.cancel(io);
+            return err;
+        };
+        defer rep.deinit();
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0.nanoseconds, std.time.ns_per_ms);
+        drain_fut.await(io);
+
+        // Child must be canceled immediately instead of waiting for 15s hang.
+        try testing.expect(elapsed_ms < 2500);
+        try testing.expect(!rep.resumable);
+        switch (rep.outcome) {
+            .uncertain => |u| try testing.expect(std.mem.indexOf(u8, u.reason, "identity") != null),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
+    }
+    defer gpa.free(dir_path);
+
+    // Caller stream MUST NOT have observed `.session_bound` (nor any subsequent events).
+    try testing.expect(!forwarded_session_bound);
+    try testing.expectEqual(@as(usize, 0), forwarded_count);
+
+    // `events.jsonl` MUST NOT contain `.session_bound`.
+    {
+        var disk_ev = try readDiskEvents(io, gpa, dir_path);
+        defer disk_ev.arena.deinit();
+        try testing.expectEqual(@as(usize, 0), disk_ev.events.len);
+    }
+
+    // `session.json` settled `.uncertain` and subsequent resume is refused.
+    {
+        var disk = try readDiskRecord(io, gpa, dir_path);
+        defer disk.arena.deinit();
+        try testing.expectEqual(types.TurnState.uncertain, disk.record.state);
+    }
+    try testing.expectError(error.SessionUncertain, s.resumeSession(io, gpa, &sid, .{}));
+}
+
+// ============================================================================
+// 19. markTurnAccepted failure surfaces storage_warning without dropping verdict
+// ============================================================================
+
+test "session: markTurnAccepted failure surfaces meta.storage_warning while preserving completed turn" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var sess = try s.start(io, gpa, .{
+        .selection = &sel,
+        .workdir = sb.workdir,
+    });
+    defer sess.deinit(io);
+
+    // Bit 0 (`beginTurn`) = 0; bit 1 (`recordNativeIdentity`) = 0;
+    // bit 2 (`markTurnAccepted`) = 1 (fails); bit 3 (`settleTurn`) = 0.
+    var hooks: store.FaultHooks = .{ .fail_dir_sync_mask = 0b100 };
+    sess.setFaultHooks(&hooks);
+    defer sess.setFaultHooks(null);
+
+    var meta: agent.TurnMeta = .{};
+    var rep = try sess.runTurn(io, gpa, .{
+        .prompt = "markTurnAccepted fault",
+        .access = .full,
+        .meta_out = &meta,
+    });
+    defer rep.deinit();
+
+    try testing.expect(meta.storage_warning);
+    try testing.expect(rep.resumable);
+    try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+    try testing.expectEqual(types.TurnState.idle, sess.record().state);
+
+    var disk_ev = try readDiskEvents(io, gpa, sess.sessionDirPath());
+    defer disk_ev.arena.deinit();
+    try testing.expectEqual(@as(usize, 4), disk_ev.events.len);
+}
+
+// ============================================================================
+// 20. Cancel during findRollout returns .canceled, not missing-rollout .failed
+// ============================================================================
+
+test "session: cancel during resumed findRollout returns canceled interruption instead of missing rollout" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var sid: types.SessionId = undefined;
+    {
+        var sess = try s.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
+        defer sess.deinit(io);
+        sid = sess.sessionId();
+
+        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1 before cancel", .access = .full });
+        defer rep1.deinit();
+        try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
+    }
+
+    var sess = try s.resumeSession(io, gpa, &sid, .{});
+    defer sess.deinit(io);
+
+    var ready_buf: [1]u8 = undefined;
+    var ready_q: std.Io.Queue(u8) = .init(&ready_buf);
+    var hold_buf: [1]u8 = undefined;
+    var hold_q: std.Io.Queue(u8) = .init(&hold_buf);
+
+    var meta: agent.TurnMeta = .{};
+    const CanceledResumeTask = struct {
+        fn run(
+            target: *Session,
+            task_io: std.Io,
+            task_gpa: std.mem.Allocator,
+            ready: *std.Io.Queue(u8),
+            hold: *std.Io.Queue(u8),
+            meta_out: *agent.TurnMeta,
+        ) agent.SessionError!types.TurnReport {
+            ready.putOneUncancelable(task_io, 1) catch {};
+            _ = hold.getOne(task_io) catch |err| switch (err) {
+                error.Canceled => task_io.recancel(),
+                error.Closed => {},
+            };
+            return target.runTurn(task_io, task_gpa, .{
+                .prompt = "canceled during findRollout",
+                .access = .full,
+                .meta_out = meta_out,
+            });
+        }
+    };
+
+    var fut = try io.concurrent(CanceledResumeTask.run, .{ &sess, io, gpa, &ready_q, &hold_q, &meta });
+    _ = try ready_q.getOne(io);
+    var rep = try fut.cancel(io);
+    defer rep.deinit();
+
+    try testing.expectEqual(agent.HarnessInterruption.canceled, meta.interruption);
+    try testing.expect(!meta.exec_confirmed);
+    try testing.expect(rep.resumable);
+    try testing.expectEqual(@as(u64, 1), sess.record().turn_count);
+    try testing.expectEqual(types.TurnState.idle, sess.record().state);
+    switch (rep.outcome) {
+        .failed => |f| {
+            try testing.expect(std.mem.indexOf(u8, f.reason, "canceled") != null);
+            try testing.expect(std.mem.indexOf(u8, f.reason, "missing") == null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const calls = try sb.readCodexFile(io, gpa, "calls");
+    defer gpa.free(calls);
+    try testing.expectEqual(@as(usize, 1), countLines(calls));
+}
+
+// ============================================================================
+// 21. Cancel during drain preserves teardown stderr diagnostics
+// ============================================================================
+
+test "session: cancel during drain persists and forwards teardown stderr diagnostics" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    const script_path = try std.fs.path.join(gpa, &.{ sb.root, "cancel_stderr_codex.sh" });
+    defer gpa.free(script_path);
+    const script_body =
+        "#!/bin/sh\n" ++
+        "printf '{\"type\":\"thread.started\",\"thread_id\":\"00000000-0000-4000-8000-000000000042\"}\\n'\n" ++
+        "printf '{\"type\":\"turn.started\"}\\n'\n" ++
+        "printf 'teardown-stderr-on-cancel\\n' >&2\n" ++
+        "exec /bin/sleep 30\n";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, script_path, .{
+            .truncate = true,
+            .permissions = .fromMode(0o755),
+        });
+        defer f.close(io);
+        try f.writeStreamingAll(io, script_body);
+    }
+
+    var s = try Store.init(gpa, sb.state_root, .{
+        .program = script_path,
+        .codex_home = sb.codex_home,
+        .parent_env = &sb.parent_env,
+        .interrupt_grace_ms = 100,
+        .canceled_drain_ms = 50,
+    });
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var sess = try s.start(io, gpa, .{
+        .selection = &sel,
+        .workdir = sb.workdir,
+    });
+    defer sess.deinit(io);
+
+    var ev_buf: [16]EventEnvelope = undefined;
+    var stream = EventStream.init(gpa, &ev_buf);
+    defer stream.deinit(io);
+
+    var started_buf: [1]u8 = undefined;
+    var started_q: std.Io.Queue(u8) = .init(&started_buf);
+
+    var saw_forwarded_diag = false;
+    const ConsumerTask = struct {
+        fn run(
+            task_io: std.Io,
+            task_gpa: std.mem.Allocator,
+            st: *EventStream,
+            started: *std.Io.Queue(u8),
+            diag_out: *bool,
+        ) void {
+            var notified = false;
+            while (true) {
+                var env = st.next(task_io) catch break;
+                defer env.deinit(task_gpa);
+                switch (env.event) {
+                    .step_started => if (!notified) {
+                        notified = true;
+                        started.putOneUncancelable(task_io, 1) catch {};
+                    },
+                    .diagnostic => |d| {
+                        if (std.mem.indexOf(u8, d.message, "teardown-stderr-on-cancel") != null) {
+                            diag_out.* = true;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    };
+
+    const TurnTask = struct {
+        fn run(
+            target: *Session,
+            task_io: std.Io,
+            task_gpa: std.mem.Allocator,
+            st: *EventStream,
+            meta_out: *agent.TurnMeta,
+        ) agent.SessionError!types.TurnReport {
+            return target.runTurn(task_io, task_gpa, .{
+                .prompt = "cancel with stderr diag",
+                .access = .full,
+                .events = st,
+                .meta_out = meta_out,
+            });
+        }
+    };
+
+    var meta: agent.TurnMeta = .{};
+    var consumer_fut = try io.concurrent(ConsumerTask.run, .{ io, gpa, &stream, &started_q, &saw_forwarded_diag });
+    var turn_fut = io.concurrent(TurnTask.run, .{ &sess, io, gpa, &stream, &meta }) catch |err| {
+        stream.close(io);
+        consumer_fut.await(io);
+        return err;
+    };
+
+    _ = try started_q.getOne(io);
+    var rep = try turn_fut.cancel(io);
+    defer rep.deinit();
+    consumer_fut.await(io);
+
+    try testing.expectEqual(agent.HarnessInterruption.canceled, meta.interruption);
+    try testing.expect(!rep.resumable);
+    try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
+    try testing.expect(saw_forwarded_diag);
+
+    var disk_ev = try readDiskEvents(io, gpa, sess.sessionDirPath());
+    defer disk_ev.arena.deinit();
+    var saw_disk_diag = false;
+    for (disk_ev.events) |row| {
+        switch (row.event) {
+            .diagnostic => |d| {
+                if (std.mem.indexOf(u8, d.message, "teardown-stderr-on-cancel") != null) {
+                    saw_disk_diag = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(saw_disk_diag);
+}
+
+// ============================================================================
+// 22. Two-allocator EventStream forwarding (DebugAllocator + smp_allocator)
+// ============================================================================
+
+test "session: two-allocator opts.events forwarding satisfies EventEnvelope owner guard" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    const runTwoAllocCheck = struct {
+        fn exec(
+            check_io: std.Io,
+            sb: *const Sandbox,
+            turn_gpa: std.mem.Allocator,
+            stream_gpa: std.mem.Allocator,
+        ) !void {
+            var s = try sb.makeStore(turn_gpa);
+            defer s.deinit();
+
+            var sel = try resolveCodexSelection(turn_gpa, .full, null, null);
+            defer sel.deinit();
+
+            var sess = try s.start(check_io, turn_gpa, .{
+                .selection = &sel,
+                .workdir = sb.workdir,
+            });
+            defer sess.deinit(check_io);
+
+            var ev_buf: [16]EventEnvelope = undefined;
+            var stream = EventStream.init(stream_gpa, &ev_buf);
+            defer stream.deinit(check_io);
+
+            var received: usize = 0;
+            var owner_ok = true;
+            const DrainTask = struct {
+                fn run(
+                    task_io: std.Io,
+                    alloc: std.mem.Allocator,
+                    st: *EventStream,
+                    count_out: *usize,
+                    ok_out: *bool,
+                ) void {
+                    while (true) {
+                        var env = st.next(task_io) catch break;
+                        if (!env.matchesOwner(alloc)) ok_out.* = false;
+                        env.deinit(alloc);
+                        count_out.* += 1;
+                    }
+                }
+            };
+
+            var drain_fut = try check_io.concurrent(DrainTask.run, .{ check_io, stream_gpa, &stream, &received, &owner_ok });
+            var rep = sess.runTurn(check_io, turn_gpa, .{
+                .prompt = "two allocators",
+                .access = .full,
+                .events = &stream,
+            }) catch |err| {
+                _ = drain_fut.cancel(check_io);
+                return err;
+            };
+            defer rep.deinit();
+            drain_fut.await(check_io);
+
+            try testing.expectEqual(types.OutcomeKind.completed, rep.outcome.kind());
+            try testing.expect(owner_ok);
+            try testing.expectEqual(@as(usize, 4), received);
+        }
+    }.exec;
+
+    // 22a. DebugAllocator for SessionStore/Session/runTurn + smp_allocator for EventStream.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+        {
+            errdefer _ = dbg.deinit();
+            try runTwoAllocCheck(io, &sb, dbg.allocator(), std.heap.smp_allocator);
+        }
+        try testing.expectEqual(std.heap.Check.ok, dbg.deinit());
+    }
+
+    // 22b. smp_allocator for SessionStore/Session/runTurn + DebugAllocator for EventStream.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var dbg: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+        {
+            errdefer _ = dbg.deinit();
+            try runTwoAllocCheck(io, &sb, std.heap.smp_allocator, dbg.allocator());
+        }
+        try testing.expectEqual(std.heap.Check.ok, dbg.deinit());
+    }
+}
+
+// ============================================================================
+// 23. Second Session.close() idempotency on same handle for uncertain native_id == null
+// ============================================================================
+
+test "session: second Session.close() on same handle is idempotent for uncertain native_id == null" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    try sb.writeCodexFile(io, gpa, "mode", "crash-before-thread\n");
+
+    var s = try sb.makeStore(gpa);
+    defer s.deinit();
+
+    var sel = try resolveCodexSelection(gpa, .full, null, null);
+    defer sel.deinit();
+
+    var sess = try s.start(io, gpa, .{
+        .selection = &sel,
+        .workdir = sb.workdir,
+    });
+    defer sess.deinit(io);
+
+    var rep = try sess.runTurn(io, gpa, .{
+        .prompt = "crash before thread",
+        .access = .full,
+    });
+    defer rep.deinit();
+    try testing.expectEqual(types.OutcomeKind.uncertain, rep.outcome.kind());
+    try testing.expect(rep.native_id == null);
+
+    const calls_before = try sb.readCodexFile(io, gpa, "calls");
+    defer gpa.free(calls_before);
+    const count_before = countLines(calls_before);
+
+    var close1 = try sess.close(io, gpa, .{});
+    defer close1.deinit();
+    try testing.expect(!close1.already_closed);
+    try testing.expect(!close1.release_confirmed);
+    try testing.expect(close1.warning != null);
+    try testing.expectEqual(types.Lifecycle.closed, sess.record().lifecycle);
+
+    // Second close directly on the same handle must return `already_closed == true` without archiving.
+    var close2 = try sess.close(io, gpa, .{});
+    defer close2.deinit();
+    try testing.expect(close2.already_closed);
+    try testing.expect(!close2.release_confirmed);
+    try testing.expect(close2.warning != null);
+    try testing.expectEqualStrings(close1.warning.?, close2.warning.?);
+
+    const calls_after = try sb.readCodexFile(io, gpa, "calls");
+    defer gpa.free(calls_after);
+    try testing.expectEqual(count_before, countLines(calls_after));
 }

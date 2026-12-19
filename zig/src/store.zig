@@ -31,6 +31,8 @@ pub const Lifecycle = types.Lifecycle;
 pub const TurnState = types.TurnState;
 pub const SessionId = types.SessionId;
 pub const Continuation = types.Continuation;
+pub const mergeUsage = types.mergeUsage;
+pub const sanitizeBoundUtf8 = types.sanitizeBoundUtf8;
 pub const DirSyncError = fs.DirSyncError;
 pub const AtomicWriteOptions = fs.AtomicWriteOptions;
 pub const AtomicWriteError = fs.AtomicWriteError;
@@ -40,7 +42,7 @@ pub const writeFileAtomic = fs.writeFileAtomic;
 /// Canonical turn/request identifier: `"req_" ++ 32 lowercase hex`.
 pub const RequestId = [36]u8;
 
-pub const SESSION_RECORD_VERSION: u32 = 1;
+pub const SESSION_RECORD_VERSION: u32 = 2;
 pub const MAX_SESSION_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_EVENT_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHECKPOINT_REASON_BYTES: usize = 4 * 1024;
@@ -53,7 +55,6 @@ pub const SESSION_JSON_NAME: []const u8 = "session.json";
 pub const EVENTS_JSONL_NAME: []const u8 = "events.jsonl";
 
 pub const CRASHED_OWNER_REASON: []const u8 = "crashed_owner";
-pub const EVENTS_SYNC_FAILED_REASON: []const u8 = "events_sync_failed";
 pub const CHECKPOINT_WRITE_FAILED_REASON: []const u8 = "checkpoint_write_failed";
 pub const CHECKPOINT_DIR_SYNC_FAILED_REASON: []const u8 = "checkpoint_dir_sync_failed";
 pub const CHECKPOINT_ENCODE_FAILED_REASON: []const u8 = "checkpoint_encode_failed";
@@ -152,6 +153,7 @@ pub const StoreError = error{
     SessionBusy,
     LockUnsupported,
     UnsafePath,
+    UnsupportedVersion,
     CorruptSession,
     SessionClosed,
     SessionUncertain,
@@ -282,8 +284,13 @@ pub fn statxPathNoFollow(dir: std.Io.Dir, name: []const u8) ConfinementError!Ver
     };
 }
 
+/// Calls Linux `statx(dir.handle, "", AT.EMPTY_PATH, ...)` on an already-open directory.
+pub fn statDir(dir: std.Io.Dir) ConfinementError!VerifiedStat {
+    return statxFd(dir.handle);
+}
+
 /// Calls Linux `statx(fd, "", AT.EMPTY_PATH, ...)` on an already-open file or directory descriptor.
-pub fn statxFd(fd: std.posix.fd_t) ConfinementError!VerifiedStat {
+fn statxFd(fd: std.posix.fd_t) ConfinementError!VerifiedStat {
     if (!is_linux) return error.UnsupportedPlatform;
     const linux = std.os.linux;
     var stx: linux.Statx = std.mem.zeroes(linux.Statx);
@@ -674,6 +681,10 @@ pub const Store = struct {
             break :blk sid;
         } else try generateSessionId(io);
 
+        if (params.continuation) |cont| {
+            try validateContinuation(cont);
+        }
+
         var state_dir = try openOrCreateStateRoot(io, self.state_root, true);
         defer state_dir.close(io);
 
@@ -729,10 +740,6 @@ pub const Store = struct {
 
         var record_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer record_arena.deinit();
-
-        if (params.continuation) |cont| {
-            try validateContinuation(cont);
-        }
 
         const record = try cloneRecord(record_arena.allocator(), .{
             .version = SESSION_RECORD_VERSION,
@@ -861,13 +868,11 @@ pub const Store = struct {
                     null,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.CorruptSession,
+                    else => return classifyDecodeError(gpa, raw_json),
                 };
-                if (decoded.version != SESSION_RECORD_VERSION) return error.CorruptSession;
+                if (decoded.version != SESSION_RECORD_VERSION) return error.UnsupportedVersion;
                 if (!std.mem.eql(u8, decoded.id, &session_id)) return error.CorruptSession;
-                if (decoded.continuation) |cont| {
-                    try validateContinuation(cont);
-                }
+                try validateRecordIdentity(decoded);
                 break :blk decoded;
             };
 
@@ -1050,7 +1055,7 @@ pub const SessionHandle = struct {
         native_id: []const u8,
         rollout_relpath: ?[]const u8,
     ) StoreError!void {
-        if (native_id.len == 0) return error.CorruptSession;
+        if (!types.isValidNativeId(native_id)) return error.CorruptSession;
         if (rollout_relpath) |rp| {
             if (!isSafeRelPath(rp)) return error.UnsafePath;
         }
@@ -1087,19 +1092,21 @@ pub const SessionHandle = struct {
     }
 
     /// Updates cached relative rollout path (`rollout_relpath`) inside `continuation` durably in `session.json`.
+    /// Returns `error.CorruptSession` without rewriting `session.json` when `continuation == null`.
     pub fn updateRolloutRelpath(
         self: *SessionHandle,
         io: std.Io,
         rollout_relpath: []const u8,
     ) StoreError!void {
         if (!isSafeRelPath(rollout_relpath)) return error.UnsafePath;
+        if (self.record.continuation == null) return error.CorruptSession;
 
         const now_buf = nowRfc3339(io);
         var next_record = self.record;
-        if (next_record.continuation) |*cont| {
-            switch (cont.*) {
-                .codex_exec => |*c| c.rollout_relpath = rollout_relpath,
-            }
+        switch (next_record.continuation.?) {
+            .codex_exec => {
+                next_record.continuation.?.codex_exec.rollout_relpath = rollout_relpath;
+            },
         }
         next_record.updated_at = &now_buf;
         try self.persistRecordStrict(io, next_record);
@@ -1180,7 +1187,9 @@ pub const SessionHandle = struct {
     /// Final turn settlement (`running -> idle` or `running -> uncertain`) under cancel protection
     /// with P0 failed-final-checkpoint safety (§3.4):
     ///
-    /// - Failure BEFORE `af.replace` runs (events sync / write / flush / `file.sync` / `replace` error):
+    /// - Best-effort `events.jsonl` sync failure sets `params.events_sync_warning` (if provided)
+    ///   without overriding a known verdict to `.uncertain`.
+    /// - Failure BEFORE `af.replace` runs (write / flush / `file.sync` / `replace` error):
     ///   `session.json` on disk still holds `state = .running` (which recovers conservatively to `.uncertain`).
     ///   Marks in-memory state `.uncertain` and returns `.degraded_to_uncertain`.
     /// - Failure AFTER `af.replace(.idle)` succeeded (only `fsyncDir` failed):
@@ -1195,9 +1204,12 @@ pub const SessionHandle = struct {
     ) StoreError!SettleResult {
         if (self.record.state != .running) return error.TurnNotRunning;
         if (params.target_state == .running) return error.TurnAlreadyRunning;
-        if (params.continuation) |cont| {
-            try validateContinuation(cont);
-        }
+        const identity = try resolveSettleIdentity(
+            self.record.continuation,
+            self.record.native_id,
+            params.continuation,
+            params.native_id,
+        );
 
         const prev_cancel = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prev_cancel);
@@ -1221,9 +1233,12 @@ pub const SessionHandle = struct {
         var next_arena_owned = true;
         defer if (next_arena_owned) next_arena.deinit();
 
-        const merged_usage = try mergeUsage(next_arena.allocator(), self.record.usage, params.usage);
+        const merged_usage = types.mergeUsage(next_arena.allocator(), self.record.usage, params.usage) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyModels => return error.CorruptSession,
+        };
         const bounded_reason: ?[]const u8 = if (params.reason) |r|
-            try sanitizeBoundUtf8(next_arena.allocator(), r, MAX_CHECKPOINT_REASON_BYTES)
+            try types.sanitizeBoundUtf8(next_arena.allocator(), r, MAX_CHECKPOINT_REASON_BYTES)
         else
             null;
 
@@ -1233,8 +1248,8 @@ pub const SessionHandle = struct {
         candidate_src.state = params.target_state;
         candidate_src.active_turn = null;
         candidate_src.updated_at = &now_buf;
-        if (params.continuation) |cont| candidate_src.continuation = cont;
-        if (params.native_id) |nid| candidate_src.native_id = nid;
+        candidate_src.continuation = identity.continuation;
+        candidate_src.native_id = identity.native_id;
         candidate_src.usage = merged_usage;
         candidate_src.last_outcome = .{
             .turn = active.turn,
@@ -1251,7 +1266,7 @@ pub const SessionHandle = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 // Non-OOM encode failure must never leave `session.json` stuck in `.running`.
-                return self.settleEncodeFallbackUncertain(io, active, &now_buf, params);
+                return self.settleEncodeFallbackUncertain(io, active, &now_buf, params, identity);
             },
         };
         defer self.gpa.free(encoded);
@@ -1296,8 +1311,8 @@ pub const SessionHandle = struct {
             fb_src.state = .uncertain;
             fb_src.active_turn = null;
             fb_src.updated_at = &now_buf;
-            if (params.continuation) |cont| fb_src.continuation = cont;
-            if (params.native_id) |nid| fb_src.native_id = nid;
+            fb_src.continuation = identity.continuation;
+            fb_src.native_id = identity.native_id;
             fb_src.last_outcome = .{
                 .turn = active.turn,
                 .request_id = active.request_id,
@@ -1340,6 +1355,7 @@ pub const SessionHandle = struct {
         active: ActiveTurn,
         now_buf: *const [20]u8,
         params: SettleTurnParams,
+        identity: ResolvedIdentity,
     ) StoreError!SettleResult {
         var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
         var fb_arena_owned = true;
@@ -1349,8 +1365,8 @@ pub const SessionHandle = struct {
         fb_src.state = .uncertain;
         fb_src.active_turn = null;
         fb_src.updated_at = now_buf;
-        if (params.continuation) |cont| fb_src.continuation = cont;
-        if (params.native_id) |nid| fb_src.native_id = nid;
+        fb_src.continuation = identity.continuation;
+        fb_src.native_id = identity.native_id;
         fb_src.last_outcome = .{
             .turn = active.turn,
             .request_id = active.request_id,
@@ -1426,7 +1442,7 @@ pub const SessionHandle = struct {
         var owned_warning: ?[]u8 = null;
         defer if (owned_warning) |w| self.gpa.free(w);
         if (warning) |w| {
-            owned_warning = try sanitizeBoundUtf8(self.gpa, w, MAX_CHECKPOINT_REASON_BYTES);
+            owned_warning = try types.sanitizeBoundUtf8(self.gpa, w, MAX_CHECKPOINT_REASON_BYTES);
         }
 
         const now_buf = nowRfc3339(io);
@@ -1629,56 +1645,74 @@ fn encodeSessionRecord(gpa: std.mem.Allocator, record: SessionRecord) StoreError
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-/// Lossy-UTF-8-sanitizes `bytes` and bounds the result to at most `max_bytes`
-/// on a valid UTF-8 codepoint boundary.
-pub fn sanitizeBoundUtf8(
-    alloc: std.mem.Allocator,
-    bytes: []const u8,
-    max_bytes: usize,
-) error{OutOfMemory}![]u8 {
-    if (max_bytes == 0) return try alloc.alloc(u8, 0);
+fn classifyDecodeError(gpa: std.mem.Allocator, raw_json: []const u8) StoreError {
+    const VersionProbe = struct {
+        version: ?u32 = null,
+    };
+    const parsed = std.json.parseFromSlice(VersionProbe, gpa, raw_json, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.CorruptSession,
+    };
+    defer parsed.deinit();
+    if (parsed.value.version) |ver| {
+        if (ver != SESSION_RECORD_VERSION) return error.UnsupportedVersion;
+    }
+    return error.CorruptSession;
+}
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
+const ResolvedIdentity = struct {
+    continuation: ?Continuation,
+    native_id: ?[]const u8,
+};
 
-    const ellipsis = "...";
-    var truncated = false;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const b = bytes[i];
-        var piece: []const u8 = undefined;
-        if (b < 0x80) {
-            piece = bytes[i .. i + 1];
-            i += 1;
-        } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
-            if (seq_len > 0 and i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
-                piece = bytes[i .. i + seq_len];
-                i += seq_len;
-            } else {
-                piece = "\u{FFFD}";
-                i += 1;
+/// Validates and reconciles `param_native_id` and `param_continuation` against the current
+/// `SessionRecord` so `settleTurn` (and its fallback paths) never persist a `native_id` vs
+/// `continuation.nativeId()` mismatch.
+fn resolveSettleIdentity(
+    current_continuation: ?Continuation,
+    current_native_id: ?[]const u8,
+    param_continuation: ?Continuation,
+    param_native_id: ?[]const u8,
+) StoreError!ResolvedIdentity {
+    if (param_native_id) |nid| {
+        if (!types.isValidNativeId(nid)) return error.CorruptSession;
+    }
+    if (param_continuation) |cont| {
+        try validateContinuation(cont);
+        if (param_native_id) |nid| {
+            if (cont.nativeId()) |cont_nid| {
+                if (!std.mem.eql(u8, nid, cont_nid)) return error.CorruptSession;
             }
         }
-        if (out.items.len + piece.len > max_bytes) {
-            truncated = true;
-            break;
-        }
-        try out.appendSlice(alloc, piece);
     }
 
-    if (truncated and max_bytes >= ellipsis.len) {
-        while (out.items.len + ellipsis.len > max_bytes) {
-            var cut = out.items.len - 1;
-            while (cut > 0 and (out.items[cut] & 0xC0) == 0x80) {
-                cut -= 1;
-            }
-            out.items.len = cut;
+    var next_cont = param_continuation orelse current_continuation;
+    var next_nid: ?[]const u8 = param_native_id orelse current_native_id;
+
+    if (param_continuation) |cont| {
+        if (cont.nativeId()) |cont_nid| {
+            next_nid = cont_nid;
         }
-        try out.appendSlice(alloc, ellipsis);
     }
 
-    return try out.toOwnedSlice(alloc);
+    if (next_cont) |*cont| {
+        switch (cont.*) {
+            .codex_exec => |*c| {
+                if (next_nid) |nid| {
+                    c.thread_id = nid;
+                } else if (c.thread_id) |tid| {
+                    next_nid = tid;
+                }
+            },
+        }
+    }
+
+    return .{
+        .continuation = next_cont,
+        .native_id = next_nid,
+    };
 }
 
 fn mapAtomicToStore(err: AtomicWriteError) StoreError {
@@ -1695,64 +1729,34 @@ fn cloneOptSlice(alloc: std.mem.Allocator, opt: ?[]const u8) error{OutOfMemory}!
     return null;
 }
 
-fn mergeUsage(
-    alloc: std.mem.Allocator,
-    existing_opt: ?types.Usage,
-    delta_opt: ?types.Usage,
-) StoreError!?types.Usage {
-    if (delta_opt == null) return try types.Usage.cloneOptional(alloc, existing_opt);
-    if (existing_opt == null) return try types.Usage.cloneOptional(alloc, delta_opt);
-
-    const existing = existing_opt.?;
-    const delta = delta_opt.?;
-    const Entry = codec.Map(types.ModelUsage).Entry;
-    const max_entries = codec.Map(types.ModelUsage).max_entries;
-
-    var list: std.ArrayList(Entry) = .empty;
-    defer list.deinit(alloc);
-
-    for (existing.models.entries) |e| {
-        try list.append(alloc, .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        });
-    }
-
-    for (delta.models.entries) |de| {
-        var found = false;
-        for (list.items) |*cur| {
-            if (cur.key.len == de.key.len and std.mem.eql(u8, cur.key, de.key)) {
-                cur.value.tokens.input +|= de.value.tokens.input;
-                cur.value.tokens.output +|= de.value.tokens.output;
-                cur.value.tokens.reasoning +|= de.value.tokens.reasoning;
-                cur.value.tokens.cache.read +|= de.value.tokens.cache.read;
-                cur.value.tokens.cache.write +|= de.value.tokens.cache.write;
-                if (de.value.cost_usd) |dc| {
-                    cur.value.cost_usd = (cur.value.cost_usd orelse 0.0) + dc;
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            if (list.items.len >= max_entries) return error.CorruptSession;
-            try list.append(alloc, .{
-                .key = try alloc.dupe(u8, de.key),
-                .value = de.value,
-            });
-        }
-    }
-
-    return .{ .models = .{ .entries = try list.toOwnedSlice(alloc) } };
-}
-
 fn validateContinuation(cont: Continuation) StoreError!void {
     switch (cont) {
         .codex_exec => |c| {
+            if (std.mem.trim(u8, c.codex_home, " \t\r\n").len == 0) return error.CorruptSession;
+            if (!std.unicode.utf8ValidateSlice(c.codex_home)) return error.CorruptSession;
+            if (std.mem.indexOfScalar(u8, c.codex_home, 0) != null) return error.CorruptSession;
+            if (c.thread_id) |tid| {
+                if (!types.isValidNativeId(tid)) return error.CorruptSession;
+            }
             if (c.rollout_relpath) |rp| {
                 if (!isSafeRelPath(rp)) return error.UnsafePath;
             }
         },
+    }
+}
+
+fn validateRecordIdentity(record: SessionRecord) StoreError!void {
+    if (record.native_id) |nid| {
+        if (!types.isValidNativeId(nid)) return error.CorruptSession;
+    }
+    if (record.continuation) |cont| {
+        try validateContinuation(cont);
+        if (cont.nativeId()) |cont_nid| {
+            const rec_nid = record.native_id orelse return error.CorruptSession;
+            if (!std.mem.eql(u8, rec_nid, cont_nid)) return error.CorruptSession;
+        } else if (record.native_id != null) {
+            return error.CorruptSession;
+        }
     }
 }
 

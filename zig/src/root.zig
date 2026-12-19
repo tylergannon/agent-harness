@@ -2,7 +2,6 @@
 //! Imports `codec` only — never `clap`.
 
 pub const codec = @import("codec");
-pub const fs = @import("fs.zig");
 pub const types = @import("types.zig");
 pub const event_stream = @import("event_stream.zig");
 pub const catalog = @import("catalog.zig");
@@ -22,6 +21,7 @@ pub const Effort = types.Effort;
 pub const Lifecycle = types.Lifecycle;
 pub const TurnState = types.TurnState;
 pub const OutcomeKind = types.OutcomeKind;
+pub const Term = types.Term;
 pub const SessionId = types.SessionId;
 pub const NativeId = types.NativeId;
 pub const Continuation = types.Continuation;
@@ -41,12 +41,23 @@ pub const EventStream = event_stream.EventStream;
 pub const EventEnvelope = event_stream.EventEnvelope;
 pub const Event = event_stream.Event;
 pub const NativeRef = event_stream.NativeRef;
+pub const StepStatus = event_stream.StepStatus;
+pub const Severity = event_stream.Severity;
+pub const PushStatus = event_stream.PushStatus;
 
 // Store-free AgentHarness surface
 pub const AgentHarness = agent_harness.AgentHarness;
+pub const CodexCliOptions = agent_harness.CodexCliOptions;
 pub const HarnessTurnRequest = agent_harness.TurnRequest;
 pub const HarnessTurnReport = agent_harness.TurnReport;
+pub const HarnessTurnError = agent_harness.TurnError;
 pub const HarnessInterruption = agent_harness.Interruption;
+pub const TypedTurnReport = agent_harness.TypedTurnReport;
+pub const TypedTurnOutcome = agent_harness.TypedTurnOutcome;
+pub const TypedTurnError = agent_harness.TypedTurnError;
+pub const WireDiagnostic = agent_harness.WireDiagnostic;
+pub const HarnessCloseOptions = agent_harness.CloseOptions;
+pub const HarnessCloseResult = agent_harness.CloseResult;
 
 // Configuration & selection surface
 pub const UserConfig = config.UserConfig;

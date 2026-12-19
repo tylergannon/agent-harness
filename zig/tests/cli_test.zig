@@ -315,6 +315,7 @@ const SpawnedAgent = struct {
     const StdinMode = union(enum) {
         devnull,
         pipe,
+        pipe_nonblocking,
         file_fd: std.os.linux.fd_t,
     };
 
@@ -323,12 +324,29 @@ const SpawnedAgent = struct {
         pty,
     };
 
+    const SpawnOptions = struct {
+        ignore_hup: bool = false,
+        ignore_int: bool = false,
+        max_fsize_bytes: ?u64 = null,
+    };
+
     fn spawn(
         gpa: std.mem.Allocator,
         env: *const std.process.Environ.Map,
         cli_args: []const []const u8,
         stdin_mode: StdinMode,
         stderr_mode: StderrMode,
+    ) !SpawnedAgent {
+        return spawnWithOptions(gpa, env, cli_args, stdin_mode, stderr_mode, .{});
+    }
+
+    fn spawnWithOptions(
+        gpa: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        cli_args: []const []const u8,
+        stdin_mode: StdinMode,
+        stderr_mode: StderrMode,
+        opts: SpawnOptions,
     ) !SpawnedAgent {
         const linux = std.os.linux;
 
@@ -381,6 +399,13 @@ const SpawnedAgent = struct {
                 stdin_child_fd = fds[0];
                 stdin_parent_fd = fds[1];
             },
+            .pipe_nonblocking => {
+                var fds: [2]linux.fd_t = .{ -1, -1 };
+                if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
+                setNonBlocking(fds[0]);
+                stdin_child_fd = fds[0];
+                stdin_parent_fd = fds[1];
+            },
             .file_fd => |fd| {
                 stdin_child_fd = fd;
                 close_stdin_child_in_parent = false;
@@ -419,6 +444,28 @@ const SpawnedAgent = struct {
         const fork_rc = linux.fork();
         if (linux.errno(fork_rc) != .SUCCESS) return error.ForkFailed;
         if (fork_rc == 0) {
+            // Establish explicit initial dispositions for SIGINT/SIGTERM/SIGHUP so tests
+            // never depend on whether the outer shell/CI runner ignored SIGHUP or SIGINT.
+            const dfl: linux.Sigaction = .{
+                .handler = .{ .handler = linux.SIG.DFL },
+                .mask = linux.sigemptyset(),
+                .flags = 0,
+            };
+            const ign: linux.Sigaction = .{
+                .handler = .{ .handler = linux.SIG.IGN },
+                .mask = linux.sigemptyset(),
+                .flags = 0,
+            };
+            _ = linux.sigaction(.INT, if (opts.ignore_int) &ign else &dfl, null);
+            _ = linux.sigaction(.TERM, &dfl, null);
+            _ = linux.sigaction(.HUP, if (opts.ignore_hup) &ign else &dfl, null);
+
+            if (opts.max_fsize_bytes) |limit| {
+                _ = linux.sigaction(.XFSZ, &ign, null);
+                const rl: linux.rlimit = .{ .cur = limit, .max = limit };
+                _ = linux.setrlimit(.FSIZE, &rl);
+            }
+
             if (stdin_child_fd != 0) _ = linux.dup2(stdin_child_fd, 0);
             if (stdout_fds[1] != 1) _ = linux.dup2(stdout_fds[1], 1);
             if (stderr_child_fd != 2) _ = linux.dup2(stderr_child_fd, 2);
@@ -445,6 +492,23 @@ const SpawnedAgent = struct {
         if (self.stdin_write_fd >= 0) {
             _ = std.os.linux.close(self.stdin_write_fd);
             self.stdin_write_fd = -1;
+        }
+    }
+
+    fn writeStdin(self: *const SpawnedAgent, data: []const u8) void {
+        if (self.stdin_write_fd < 0 or data.len == 0) return;
+        const linux = std.os.linux;
+        var off: usize = 0;
+        while (off < data.len) {
+            const rc = linux.write(self.stdin_write_fd, data.ptr + off, data.len - off);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return;
+                    off += rc;
+                },
+                .INTR => continue,
+                else => return,
+            }
         }
     }
 
@@ -679,7 +743,7 @@ test "cli: --create-config creates private 0600 config and refuses overwrite" {
     defer gpa.free(dir_path);
     var cfg_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer cfg_dir.close(io);
-    const dir_st = try agent.store.statxFd(cfg_dir.handle);
+    const dir_st = try agent.store.statDir(cfg_dir);
     try testing.expectEqual(@as(u16, 0o700), dir_st.mode & 0o777);
     const file_st = try agent.store.statxPathNoFollow(cfg_dir, "config.json");
     try testing.expectEqual(@as(u16, 0o600), file_st.mode & 0o777);
@@ -1452,6 +1516,7 @@ test "cli: --cancel-on-stdin-eof rejects non-pipe stdin (exit 2) and cancels pro
         try testing.expectEqual(@as(?u8, 3), res.exit_code);
         try testing.expectEqualStrings("", res.stdout);
         const sid = extractSessionId(res.stderr) orelse return error.MissingSessionId;
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "canceled on stdin EOF") != null);
         try testing.expect(std.mem.indexOf(u8, res.stderr, "--close ") != null);
 
         const sjson = try sb.readSessionJson(io, gpa, sid);
@@ -2053,4 +2118,245 @@ test "cli: per-invocation access resolution (--access > --role > config > full),
     defer gpa.free(sjson);
     try testing.expect(std.mem.indexOf(u8, sjson, "\"access\"") == null);
     try testing.expect(std.mem.indexOf(u8, sjson, "\"turn_count\":5") != null);
+}
+
+test "cli: --cancel-on-stdin-eof completes cleanly on open blocking and O_NONBLOCK pipes, and cancels on O_NONBLOCK EOF" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+
+    // 1. Normal blocking pipe with writer kept open through a slow turn -> completes cleanly (exit 0).
+    try sb.writeCodexFile(io, gpa, "mode", "slow");
+    try sb.writeCodexFile(io, gpa, "delay_ms", "200");
+    try sb.writeCodexFile(io, gpa, "answer", "blocking pipe completed");
+    {
+        var child = try SpawnedAgent.spawn(gpa, &env, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--provider",
+            "codex",
+            "--model",
+            "sol",
+            "--workdir",
+            sb.workdir,
+            "--cancel-on-stdin-eof",
+            "open blocking pipe turn",
+        }, .pipe, .pipe);
+        defer child.deinit();
+
+        // Keep stdin write end open for the entire turn; child must NOT hang or spuriously cancel.
+        var res = try child.waitAndCollect(gpa);
+        defer res.deinit(gpa);
+
+        try testing.expectEqual(@as(?u8, 0), res.exit_code);
+        try testing.expectEqualStrings("blocking pipe completed\n", res.stdout);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "canceled on stdin EOF") == null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "--resume ") != null);
+    }
+
+    // 2. O_NONBLOCK pipe with writer kept open (and sending harmless bytes) -> completes cleanly (exit 0, no false-positive EAGAIN cancel!).
+    try sb.writeCodexFile(io, gpa, "mode", "slow");
+    try sb.writeCodexFile(io, gpa, "delay_ms", "200");
+    try sb.writeCodexFile(io, gpa, "answer", "nonblocking pipe completed");
+    {
+        var child = try SpawnedAgent.spawn(gpa, &env, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--provider",
+            "codex",
+            "--model",
+            "sol",
+            "--workdir",
+            sb.workdir,
+            "--cancel-on-stdin-eof",
+            "open nonblocking pipe turn",
+        }, .pipe_nonblocking, .pipe);
+        defer child.deinit();
+
+        sleepMs(40);
+        child.writeStdin("keepalive bytes\n");
+
+        var res = try child.waitAndCollect(gpa);
+        defer res.deinit(gpa);
+
+        try testing.expectEqual(@as(?u8, 0), res.exit_code);
+        try testing.expectEqualStrings("nonblocking pipe completed\n", res.stdout);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "canceled on stdin EOF") == null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "--resume ") != null);
+    }
+
+    // 3. O_NONBLOCK pipe on hanging turn: stays alive while writer is open, then cancels promptly with "canceled on stdin EOF" when writer closes.
+    try sb.deleteCodexFile(io, gpa, "pids");
+    try sb.writeCodexFile(io, gpa, "mode", "hang");
+    {
+        var child = try SpawnedAgent.spawn(gpa, &env, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--provider",
+            "codex",
+            "--model",
+            "sol",
+            "--workdir",
+            sb.workdir,
+            "--cancel-on-stdin-eof",
+            "cancel on nonblocking pipe eof",
+        }, .pipe_nonblocking, .pipe);
+        defer child.deinit();
+
+        const pids_raw = (try waitForCodexFile(&sb, io, gpa, "pids", 5000)) orelse return error.TimedOutWaitingForPids;
+        defer gpa.free(pids_raw);
+        const pids = parsePidsFile(pids_raw) orelse return error.BadPids;
+
+        // Verify the agent does NOT spuriously exit while the O_NONBLOCK pipe remains open.
+        sleepMs(150);
+        try testing.expect(child.isAlive());
+
+        // Now close the write end -> must cancel promptly with stdin-EOF diagnostic.
+        child.closeStdin();
+
+        var res = try child.waitAndCollect(gpa);
+        defer res.deinit(gpa);
+
+        try testing.expectEqual(@as(?u8, 3), res.exit_code);
+        try testing.expectEqualStrings("", res.stdout);
+        const sid = extractSessionId(res.stderr) orelse return error.MissingSessionId;
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "canceled on stdin EOF") != null);
+        try testing.expect(std.mem.indexOf(u8, res.stderr, "--close ") != null);
+
+        const sjson = try sb.readSessionJson(io, gpa, sid);
+        defer gpa.free(sjson);
+        try testing.expect(std.mem.indexOf(u8, sjson, "\"state\":\"uncertain\"") != null);
+
+        try testing.expect(waitForPidDead(pids.leader, 2000));
+        try testing.expect(waitForPidDead(pids.child, 2000));
+    }
+}
+
+test "cli: preserves inherited SIG_IGN on SIGHUP and SIGINT while still handling SIGTERM" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+
+    // 1. With SIGHUP and SIGINT ignored (like `nohup` / background `&`), sending SIGHUP and SIGINT
+    //    during a slow turn must be ignored and the turn must complete cleanly (exit 0).
+    try sb.writeCodexFile(io, gpa, "mode", "slow");
+    try sb.writeCodexFile(io, gpa, "delay_ms", "300");
+    try sb.writeCodexFile(io, gpa, "answer", "survived ignored signals");
+    {
+        var child = try SpawnedAgent.spawnWithOptions(gpa, &env, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--provider",
+            "codex",
+            "--model",
+            "sol",
+            "--workdir",
+            sb.workdir,
+            "nohup turn",
+        }, .devnull, .pipe, .{ .ignore_hup = true, .ignore_int = true });
+        defer child.deinit();
+
+        const calls_raw = (try waitForCodexFile(&sb, io, gpa, "calls", 5000)) orelse return error.TimedOutWaitingForCalls;
+        gpa.free(calls_raw);
+
+        child.sendSignal(.HUP);
+        child.sendSignal(.INT);
+
+        var res = try child.waitAndCollect(gpa);
+        defer res.deinit(gpa);
+
+        try testing.expectEqual(@as(?u8, 0), res.exit_code);
+        try testing.expectEqual(@as(?u32, null), res.signal);
+        try testing.expectEqualStrings("survived ignored signals\n", res.stdout);
+    }
+
+    // 2. With SIGHUP and SIGINT ignored on a hanging turn, SIGHUP/SIGINT leave the agent alive,
+    //    while SIGTERM still cancels cleanly with exit code 143 and reaps the child group.
+    try sb.deleteCodexFile(io, gpa, "pids");
+    try sb.writeCodexFile(io, gpa, "mode", "hang");
+    {
+        var child = try SpawnedAgent.spawnWithOptions(gpa, &env, &.{
+            "--state-dir",
+            sb.state_dir,
+            "--provider",
+            "codex",
+            "--model",
+            "sol",
+            "--workdir",
+            sb.workdir,
+            "nohup hang turn",
+        }, .devnull, .pipe, .{ .ignore_hup = true, .ignore_int = true });
+        defer child.deinit();
+
+        const pids_raw = (try waitForCodexFile(&sb, io, gpa, "pids", 5000)) orelse return error.TimedOutWaitingForPids;
+        defer gpa.free(pids_raw);
+        const pids = parsePidsFile(pids_raw) orelse return error.BadPids;
+
+        child.sendSignal(.HUP);
+        child.sendSignal(.INT);
+        sleepMs(150);
+        try testing.expect(child.isAlive());
+
+        child.sendSignal(.TERM);
+
+        var res = try child.waitAndCollect(gpa);
+        defer res.deinit(gpa);
+
+        try testing.expectEqual(@as(?u8, 143), res.exit_code);
+        try testing.expectEqual(@as(?u32, null), res.signal);
+        try testing.expectEqualStrings("", res.stdout);
+        try testing.expect(waitForPidDead(pids.leader, 2000));
+        try testing.expect(waitForPidDead(pids.child, 2000));
+    }
+}
+
+test "cli: surfaces meta.storage_warning on stderr when events.jsonl write fails" {
+    if (!is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var sb = try CliSandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    var env = try sb.baseEnv(gpa);
+    defer env.deinit();
+
+    // Create a 6 KiB answer so `session.json` (< 1 KiB) fits under RLIMIT_FSIZE=4096 while
+    // appending the completion event to `events.jsonl` fails with EFBIG -> `meta.storage_warning`.
+    const large_answer = try gpa.alloc(u8, 6000);
+    defer gpa.free(large_answer);
+    @memset(large_answer, 'A');
+    try sb.writeCodexFile(io, gpa, "answer", large_answer);
+
+    var child = try SpawnedAgent.spawnWithOptions(gpa, &env, &.{
+        "--state-dir",
+        sb.state_dir,
+        "--provider",
+        "codex",
+        "--model",
+        "sol",
+        "--workdir",
+        sb.workdir,
+        "trigger events storage warning",
+    }, .devnull, .pipe, .{ .max_fsize_bytes = 4096 });
+    defer child.deinit();
+
+    var res = try child.waitAndCollect(gpa);
+    defer res.deinit(gpa);
+
+    try testing.expectEqual(@as(?u8, 0), res.exit_code);
+    const expected_stdout = try std.fmt.allocPrint(gpa, "{s}\n", .{large_answer});
+    defer gpa.free(expected_stdout);
+    try testing.expectEqualStrings(expected_stdout, res.stdout);
+    try testing.expect(std.mem.indexOf(u8, res.stderr, "agent: warning: failed to persist turn events to events.jsonl") != null);
+    try testing.expect(std.mem.indexOf(u8, res.stderr, "--resume ") != null);
 }

@@ -215,7 +215,7 @@ test "store: createSession permissions (0700/0600), O_CLOEXEC on owner.lock, unr
     var parent_dir = try tmp.dir.openDir(io, "unrelated_parent", .{ .iterate = true });
     defer parent_dir.close(io);
     try parent_dir.setPermissions(io, .fromMode(0o755));
-    const parent_before = try store.statxFd(parent_dir.handle);
+    const parent_before = try store.statDir(parent_dir);
     try testing.expectEqual(@as(u16, 0o755), parent_before.mode & 0o777);
 
     const tmp_path = try tmpRootPath(&tmp, gpa);
@@ -230,7 +230,7 @@ test "store: createSession permissions (0700/0600), O_CLOEXEC on owner.lock, unr
     defer sess.deinit(io);
 
     // Unrelated parent directory must keep its exact 0755 mode.
-    const parent_after = try store.statxFd(parent_dir.handle);
+    const parent_after = try store.statDir(parent_dir);
     try testing.expectEqual(@as(u16, 0o755), parent_after.mode & 0o777);
 
     // Verify `sessions/` is 0700.
@@ -241,7 +241,7 @@ test "store: createSession permissions (0700/0600), O_CLOEXEC on owner.lock, unr
     try testing.expectEqual(@as(u16, 0o700), sessions_stat.mode & 0o777);
 
     // Verify `sessions/<id>/` is 0700.
-    const sess_dir_stat = try store.statxFd(sess.sessionDir().handle);
+    const sess_dir_stat = try store.statDir(sess.sessionDir());
     try store.verifyPrivateDirStat(sess_dir_stat);
     try testing.expectEqual(@as(u16, 0o700), sess_dir_stat.mode & 0o777);
 
@@ -886,7 +886,7 @@ test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fa
     const io = testing.io;
     const gpa = testing.allocator;
 
-    // 1. Failure during events_file.sync (before replace) -> disk stays `.running`, returns degraded_to_uncertain
+    // 1. Failure during events_file.sync -> latches events_sync_warning without poisoning session.json settlement
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1032,12 +1032,13 @@ test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fa
     }
 }
 
-test "store: non-destructive close lifecycle via beginClose/finishClose (dir preserved, closing->closed retry, confirmed)" {
+test "store: non-destructive close lifecycle via beginClose/finishClose (dir preserved, closing->closed retry, confirmed, idempotent already_closed)" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
 
-    // Case A: beginClose + finishClose(true, null) closes session and preserves dir/files.
+    // Case A: beginClose + finishClose(true, null) closes session, preserves dir/files,
+    // and repeat close via SessionStore returns `already_closed = true`.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1069,9 +1070,18 @@ test "store: non-destructive close lifecycle via beginClose/finishClose (dir pre
 
         // Cannot resume a closed session.
         try testing.expectError(error.SessionClosed, st.openForResume(io, gpa, &sid));
+
+        // Second close is idempotent (`already_closed == true`, skips provider release).
+        var sess_store = try agent.SessionStore.init(gpa, state_root, .{ .program = "/nonexistent-must-not-run" });
+        defer sess_store.deinit();
+        var rep = try sess_store.closeSession(io, gpa, &sid, .{});
+        defer rep.deinit();
+        try testing.expect(rep.already_closed);
+        try testing.expect(rep.release_confirmed);
+        try testing.expect(rep.warning == null);
     }
 
-    // Case B: crash during `closing` -> retry -> unconfirmed -> retry -> confirmed.
+    // Case B: crash during `closing` -> retry -> unconfirmed -> retry -> confirmed -> idempotent already_closed.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1130,6 +1140,17 @@ test "store: non-destructive close lifecycle via beginClose/finishClose (dir pre
             try testing.expect(sess.record.close_warning == null);
         }
 
+        // Retry 3: already closed AND confirmed -> skips release and returns `already_closed = true`.
+        {
+            var sess_store = try agent.SessionStore.init(gpa, state_root, .{ .program = "/nonexistent-must-not-run" });
+            defer sess_store.deinit();
+            var r3 = try sess_store.closeSession(io, gpa, &sid, .{});
+            defer r3.deinit();
+            try testing.expect(r3.already_closed);
+            try testing.expect(r3.release_confirmed);
+            try testing.expect(r3.warning == null);
+        }
+
         // Session directory and history remain intact on disk.
         var disk = try readDiskRecord(io, gpa, dir_path);
         defer disk.arena.deinit();
@@ -1139,7 +1160,7 @@ test "store: non-destructive close lifecycle via beginClose/finishClose (dir pre
     }
 }
 
-test "store: corrupt session.json, unsupported version, and ID mismatch rejected with CorruptSession" {
+test "store: corrupt session.json, unsupported/legacy v1 version, and ID mismatch rejected" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1156,6 +1177,8 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     const sid = sess.session_id;
     const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
     defer gpa.free(dir_path);
+    try testing.expectEqual(@as(u32, 2), sess.record.version);
+    try testing.expectEqual(store.SESSION_RECORD_VERSION, sess.record.version);
     sess.deinit(io);
 
     var sdir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
@@ -1168,7 +1191,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     // 2. Unknown key (Codec(SessionRecord) closed object — including removed "access" key)
     const unknown_key_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
         .{&sid},
     );
     defer gpa.free(unknown_key_json);
@@ -1177,14 +1200,25 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
 
     const legacy_access_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
         .{&sid},
     );
     defer gpa.free(legacy_access_json);
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, legacy_access_json, .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 
-    // 3. Unsupported schema version
+    // 3a. Legacy v1 session.json (top-level codex_home + rollout_relpath) cleanly rejected as UnsupportedVersion
+    const legacy_v1_json = try std.fmt.allocPrint(
+        gpa,
+        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"rollout_relpath\":\"sessions/r.jsonl\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        .{&sid},
+    );
+    defer gpa.free(legacy_v1_json);
+    try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, legacy_v1_json, .{ .replace = true });
+    try testing.expectError(error.UnsupportedVersion, st.openForResume(io, gpa, &sid));
+    try testing.expectError(error.UnsupportedVersion, st.openForClose(io, gpa, &sid));
+
+    // 3b. Unsupported future schema version
     const bad_ver_json = try std.fmt.allocPrint(
         gpa,
         "{{\"version\":99,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
@@ -1192,11 +1226,11 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     );
     defer gpa.free(bad_ver_json);
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, bad_ver_json, .{ .replace = true });
-    try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
+    try testing.expectError(error.UnsupportedVersion, st.openForResume(io, gpa, &sid));
 
     // 4. Mismatched ID inside session.json
     const wrong_id_json =
-        "{\"version\":1,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{\"type\":\"codex_exec\",\"codex_home\":\"/c\"},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
+        "{\"version\":2,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{\"type\":\"codex_exec\",\"codex_home\":\"/c\"},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, wrong_id_json, .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 }
@@ -1473,4 +1507,234 @@ test "store: finishClose duplicates warning borrowing native_id before replacing
 
     try testing.expect(!sess.record.release_confirmed);
     try testing.expectEqualStrings(native_uuid, sess.record.close_warning.?);
+}
+
+test "store: native_id and continuation validation, settleTurn synchronization, and updateRolloutRelpath null guard" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_root = try tmpRootPath(&tmp, gpa);
+    defer gpa.free(state_root);
+
+    var st = try store.Store.init(gpa, state_root);
+    defer st.deinit();
+
+    // 1. createSession rejects empty / whitespace-only codex_home and invalid thread_id before touching disk.
+    try testing.expectError(error.CorruptSession, st.createSession(io, gpa, defaultCreateParams("/w", "")));
+    try testing.expectError(error.CorruptSession, st.createSession(io, gpa, defaultCreateParams("/w", "   ")));
+    try testing.expectError(error.CorruptSession, st.createSession(io, gpa, .{
+        .provider = .codex,
+        .transport = .@"codex-exec",
+        .model = "m",
+        .workdir = "/w",
+        .continuation = .{ .codex_exec = .{ .codex_home = "/c", .thread_id = "../escape" } },
+    }));
+
+    // 2. openSession rejects empty codex_home, invalid thread_id, and native_id vs continuation.thread_id mismatches.
+    var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+    const sid = sess.session_id;
+    const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+    defer gpa.free(dir_path);
+    sess.deinit(io);
+
+    var sdir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer sdir.close(io);
+
+    const bad_cases = [_][]const u8{
+        // Empty codex_home
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        // Whitespace-only codex_home
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"   \"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        // Conflicting native_id vs continuation.thread_id
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\",\"thread_id\":\"thread-a\"}},\"native_id\":\"thread-b\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        // native_id set while continuation.thread_id is null
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"native_id\":\"thread-a\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        // continuation.thread_id set while native_id is null
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\",\"thread_id\":\"thread-a\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        // Invalid thread_id syntax (traversal)
+        "{{\"version\":2,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\",\"thread_id\":\"../bad\"}},\"native_id\":\"../bad\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+    };
+
+    inline for (bad_cases) |fmt| {
+        const json_buf = try std.fmt.allocPrint(gpa, fmt, .{&sid});
+        defer gpa.free(json_buf);
+        try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, json_buf, .{ .replace = true });
+        try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
+    }
+
+    // 3. settleTurn rejects conflicting native_id vs continuation.thread_id and keeps them synchronized.
+    {
+        var s = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sync_sid = s.session_id;
+        _ = try s.beginTurn(io, null);
+
+        // Conflicting params -> rejected before mutating state
+        try testing.expectError(error.CorruptSession, s.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .native_id = "thread-1",
+            .continuation = .{ .codex_exec = .{ .codex_home = "/c", .thread_id = "thread-2" } },
+        }));
+        try testing.expectEqual(store.TurnState.running, s.record.state);
+
+        // Empty codex_home in settleTurn continuation -> rejected
+        try testing.expectError(error.CorruptSession, s.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .continuation = .{ .codex_exec = .{ .codex_home = "" } },
+        }));
+
+        // Only continuation.thread_id provided -> native_id synchronized automatically
+        const res1 = try s.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .continuation = .{ .codex_exec = .{ .codex_home = "/c", .thread_id = "thread-sync-1" } },
+        });
+        try testing.expectEqual(store.SettleResult{ .persisted = .idle }, res1);
+        try testing.expectEqualStrings("thread-sync-1", s.record.native_id.?);
+        try testing.expectEqualStrings("thread-sync-1", s.record.continuation.?.nativeId().?);
+
+        // Only native_id provided while continuation.thread_id is null -> continuation.thread_id synchronized
+        _ = try s.beginTurn(io, null);
+        const res2 = try s.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .native_id = "thread-sync-2",
+            .continuation = .{ .codex_exec = .{ .codex_home = "/c", .thread_id = null } },
+        });
+        try testing.expectEqual(store.SettleResult{ .persisted = .idle }, res2);
+        try testing.expectEqualStrings("thread-sync-2", s.record.native_id.?);
+        try testing.expectEqualStrings("thread-sync-2", s.record.continuation.?.nativeId().?);
+        s.deinit(io);
+
+        // Reopening validates the synchronized record cleanly!
+        var reopened = try st.openForResume(io, gpa, &sync_sid);
+        defer reopened.deinit(io);
+        try testing.expectEqualStrings("thread-sync-2", reopened.record.native_id.?);
+        try testing.expectEqualStrings("thread-sync-2", reopened.record.continuation.?.nativeId().?);
+    }
+
+    // 4. updateRolloutRelpath returns CorruptSession and does NOT rewrite session.json when continuation == null.
+    {
+        var s = try st.createSession(io, gpa, .{
+            .provider = .codex,
+            .transport = .@"codex-exec",
+            .model = "m",
+            .workdir = "/w",
+            .continuation = null,
+        });
+        defer s.deinit(io);
+
+        const before_stat = try store.statxPathNoFollow(s.sessionDir(), store.SESSION_JSON_NAME);
+        const before_raw = try s.sessionDir().readFileAlloc(io, store.SESSION_JSON_NAME, gpa, .limited(store.MAX_SESSION_JSON_BYTES));
+        defer gpa.free(before_raw);
+
+        try testing.expectError(error.CorruptSession, s.updateRolloutRelpath(io, "sessions/r.jsonl"));
+
+        const after_stat = try store.statxPathNoFollow(s.sessionDir(), store.SESSION_JSON_NAME);
+        const after_raw = try s.sessionDir().readFileAlloc(io, store.SESSION_JSON_NAME, gpa, .limited(store.MAX_SESSION_JSON_BYTES));
+        defer gpa.free(after_raw);
+
+        try testing.expect(before_stat.sameInode(after_stat));
+        try testing.expectEqualStrings(before_raw, after_raw);
+    }
+}
+
+test "store: abortUnstartedTurn reverts running->idle on disk and memory, and preserves running on write failure" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const state_root = try tmpRootPath(&tmp, gpa);
+    defer gpa.free(state_root);
+
+    var st = try store.Store.init(gpa, state_root);
+    defer st.deinit();
+
+    // 1. Happy path: abort turn 1 (restores null last_turn_id), then run turn 1, then abort turn 2 (restores turn 1 ID).
+    {
+        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sid = sess.session_id;
+        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+        defer gpa.free(dir_path);
+
+        // No-op when already idle.
+        try sess.abortUnstartedTurn(io, null);
+        try testing.expectEqual(store.TurnState.idle, sess.record.state);
+        try testing.expectEqual(@as(u64, 0), sess.record.turn_count);
+
+        _ = try sess.beginTurn(io, "req_aborted_turn_1");
+        try testing.expectEqual(store.TurnState.running, sess.record.state);
+        try testing.expectEqual(@as(u64, 1), sess.record.turn_count);
+
+        try sess.abortUnstartedTurn(io, null);
+        try testing.expectEqual(store.TurnState.idle, sess.record.state);
+        try testing.expectEqual(@as(u64, 0), sess.record.turn_count);
+        try testing.expect(sess.record.last_turn_id == null);
+        try testing.expect(sess.record.active_turn == null);
+
+        {
+            var disk = try readDiskRecord(io, gpa, dir_path);
+            defer disk.arena.deinit();
+            try testing.expectEqual(store.TurnState.idle, disk.record.state);
+            try testing.expectEqual(@as(u64, 0), disk.record.turn_count);
+            try testing.expect(disk.record.last_turn_id == null);
+            try testing.expect(disk.record.active_turn == null);
+        }
+
+        // Complete turn 1 normally, then begin & abort turn 2.
+        _ = try sess.beginTurn(io, "req_real_turn_1");
+        _ = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
+        try testing.expectEqual(@as(u64, 1), sess.record.turn_count);
+        try testing.expectEqualStrings("req_real_turn_1", sess.record.last_turn_id.?);
+
+        _ = try sess.beginTurn(io, "req_aborted_turn_2");
+        try testing.expectEqual(@as(u64, 2), sess.record.turn_count);
+        try sess.abortUnstartedTurn(io, "req_real_turn_1");
+        try testing.expectEqual(store.TurnState.idle, sess.record.state);
+        try testing.expectEqual(@as(u64, 1), sess.record.turn_count);
+        try testing.expectEqualStrings("req_real_turn_1", sess.record.last_turn_id.?);
+        try testing.expect(sess.record.active_turn == null);
+        sess.deinit(io);
+
+        // Reopen succeeds cleanly (session is NOT poisoned to uncertain).
+        var reopened = try st.openForResume(io, gpa, &sid);
+        defer reopened.deinit(io);
+        try testing.expect(!reopened.recovered_from_crash);
+        try testing.expectEqual(store.TurnState.idle, reopened.record.state);
+        try testing.expectEqual(@as(u64, 1), reopened.record.turn_count);
+        try testing.expectEqualStrings("req_real_turn_1", reopened.record.last_turn_id.?);
+    }
+
+    // 2. Failure path: if abortUnstartedTurn fails to write/replace session.json,
+    //    both memory and disk remain `.running` and next open recovers conservatively to `.uncertain`.
+    for ([_]store.FaultHooks{ .{ .fail_file_sync = true }, .{ .fail_replace = true } }) |fault_cfg| {
+        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
+        const sid = sess.session_id;
+        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
+        defer gpa.free(dir_path);
+
+        _ = try sess.beginTurn(io, "req_abort_fail_1");
+        var faults = fault_cfg;
+        sess.setFaultHooks(&faults);
+
+        try testing.expectError(error.IoError, sess.abortUnstartedTurn(io, null));
+        try testing.expectEqual(store.TurnState.running, sess.record.state);
+        try testing.expectEqual(@as(u64, 1), sess.record.turn_count);
+        try testing.expect(sess.record.active_turn != null);
+        sess.deinit(io);
+
+        {
+            var disk = try readDiskRecord(io, gpa, dir_path);
+            defer disk.arena.deinit();
+            try testing.expectEqual(store.TurnState.running, disk.record.state);
+            try testing.expect(disk.record.active_turn != null);
+        }
+        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
+    }
 }

@@ -11,6 +11,7 @@ const harness_suites = .{
     .{ "test-codex-provider", "Run Codex CLI provider tests", "tests/codex_provider_test.zig" },
     .{ "test-session", "Run end-to-end Session API integration tests", "tests/session_test.zig" },
     .{ "test-cli-rex", "Run OSC 7501 Rex status emitter inline tests", "src/cli/rex.zig" },
+    .{ "test-cli-signals", "Run CLI POSIX signal watcher inline tests", "src/cli/signals.zig" },
     .{ "test-cli", "Run single-process CLI integration tests", "tests/cli_test.zig" },
 };
 
@@ -134,8 +135,11 @@ pub fn build(b: *std.Build) void {
         test_all.dependOn(&run_tests.step);
     }
 
-    // Default `zig build` installs `agent` and runs the Debug test suite (keeps `just zig-watch` fast and useful).
-    b.getInstallStep().dependOn(test_all);
+    // Default `zig build` installs `agent` and runs the Debug test suite on native targets
+    // (keeps `just zig-watch` fast and useful while letting cross-compile `zig build -Dtarget=...` exit 0).
+    if (target.query.isNative()) {
+        b.getInstallStep().dependOn(test_all);
+    }
 
     // `zig build check` runs all harness suites in both Debug and ReleaseSafe.
     const check_step = b.step("check", "Run all harness suites in Debug and ReleaseSafe");

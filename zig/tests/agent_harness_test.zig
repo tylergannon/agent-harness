@@ -440,3 +440,456 @@ test "agent_harness: close() after crash-before-thread (dispatch_attempted, thre
     try testing.expect(close_res.skipped_no_native_id);
     try testing.expect(close_res.warning != null);
 }
+
+test "agent_harness: runTurn and runTurnTyped are refused after .uncertain and after close()" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    const Simple = struct { ok: bool };
+
+    // 1. After an `.uncertain` turn, subsequent `runTurn` and `runTurnTyped` return `error.SessionUncertain`.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "mode", "crash-after-thread\n");
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var rep = try harness.runTurn(io, .{
+            .prompt = "crash after thread",
+            .access = .full,
+        }, null);
+        defer rep.deinit();
+        try testing.expectEqual(agent.OutcomeKind.uncertain, rep.outcome.kind());
+
+        try testing.expectError(error.SessionUncertain, harness.runTurn(io, .{
+            .prompt = "should be refused",
+            .access = .full,
+        }, null));
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+        try testing.expectError(error.SessionUncertain, harness.runTurnTyped(Simple, io, .{
+            .prompt = "typed should be refused",
+            .access = .@"read-only",
+        }, res_arena.allocator(), null));
+
+        // Verify no second subprocess was spawned.
+        const calls = try sb.readCodexFile(io, gpa, "calls");
+        defer gpa.free(calls);
+        try testing.expectEqual(@as(usize, 1), countLines(calls));
+    }
+
+    // 2. After `close()`, subsequent `runTurn` and `runTurnTyped` return `error.SessionClosed`.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var c1 = try harness.close(io, .{});
+        defer c1.deinit();
+        try testing.expect(c1.release_confirmed);
+        try testing.expect(c1.skipped_no_native_id);
+
+        try testing.expectError(error.SessionClosed, harness.runTurn(io, .{
+            .prompt = "after close",
+            .access = .full,
+        }, null));
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+        try testing.expectError(error.SessionClosed, harness.runTurnTyped(Simple, io, .{
+            .prompt = "typed after close",
+            .access = .@"read-only",
+        }, res_arena.allocator(), null));
+    }
+}
+
+test "agent_harness: pre-fork expired deadline returns definite .failed + .timed_out (NOT .uncertain)" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var harness = try sb.initHarness(gpa);
+    defer harness.deinit();
+
+    const past = std.Io.Timestamp{
+        .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - 10 * std.time.ns_per_ms,
+    };
+
+    var rep = try harness.runTurn(io, .{
+        .prompt = "already expired",
+        .access = .full,
+        .deadline = past,
+    }, null);
+    defer rep.deinit();
+
+    try testing.expect(!rep.dispatch_attempted);
+    try testing.expect(!rep.exec_confirmed);
+    try testing.expect(!rep.accepted);
+    try testing.expectEqual(agent.HarnessInterruption.timed_out, rep.interruption);
+    try testing.expectEqual(agent.OutcomeKind.failed, rep.outcome.kind());
+
+    // Harness was NOT marked uncertain, so a subsequent normal turn still succeeds!
+    var ok_rep = try harness.runTurn(io, .{
+        .prompt = "valid follow-up",
+        .access = .full,
+    }, null);
+    defer ok_rep.deinit();
+    try testing.expectEqual(agent.OutcomeKind.completed, ok_rep.outcome.kind());
+    try testing.expectEqualStrings("answer 1", ok_rep.outcome.completed.output);
+}
+
+test "agent_harness: runTurnTyped(T) live EventStream, non-completed outcomes, InvalidRequest, and WireDiagnostic" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    const Nested = struct {
+        meta: struct {
+            score: u32,
+        },
+        ok: bool,
+    };
+
+    // 1. Caller-supplied `req.output_schema != null` is rejected with `error.InvalidRequest`.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+        try testing.expectError(error.InvalidRequest, harness.runTurnTyped(Nested, io, .{
+            .prompt = "should fail",
+            .access = .@"read-only",
+            .output_schema = "{\"type\":\"object\"}",
+        }, res_arena.allocator(), null));
+    }
+
+    // 2. Live EventStream streaming alongside `runTurnTyped(T)`.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        try sb.writeCodexFile(io, gpa, "answer", "{\"meta\":{\"score\":42},\"ok\":true}\n");
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var ring: [16]EventEnvelope = undefined;
+        var stream = EventStream.init(gpa, &ring);
+        defer stream.deinit(io);
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+
+        const TypedWorker = struct {
+            fn run(
+                h: *AgentHarness,
+                w_io: std.Io,
+                alloc: std.mem.Allocator,
+                s: *EventStream,
+            ) agent.TypedTurnError!agent.TypedTurnReport(Nested) {
+                defer s.close(w_io);
+                return h.runTurnTyped(Nested, w_io, .{
+                    .prompt = "streamed typed turn",
+                    .access = .@"read-only",
+                }, alloc, s);
+            }
+        };
+
+        var fut = try io.concurrent(TypedWorker.run, .{ &harness, io, res_arena.allocator(), &stream });
+        var joined = false;
+        defer if (!joined) {
+            stream.close(io);
+            var discarded = fut.cancel(io) catch null;
+            if (discarded) |*r| r.deinit();
+        };
+
+        var saw_bound = false;
+        var saw_started = false;
+        var saw_text = false;
+        var saw_ended = false;
+        while (stream.next(io)) |env_val| {
+            var env = env_val;
+            defer env.deinit(gpa);
+            switch (env.event) {
+                .session_bound => saw_bound = true,
+                .step_started => saw_started = true,
+                .text_delta => saw_text = true,
+                .step_ended => saw_ended = true,
+                else => {},
+            }
+        } else |err| switch (err) {
+            error.Closed => {},
+            error.Canceled => return err,
+        }
+
+        joined = true;
+        var rep = try fut.await(io);
+        defer rep.deinit();
+
+        try testing.expectEqual(agent.OutcomeKind.completed, rep.outcome.kind());
+        try testing.expect(rep.outcome.completed.value.ok);
+        try testing.expectEqual(@as(u32, 42), rep.outcome.completed.value.meta.score);
+        try testing.expect(saw_bound and saw_started and saw_text and saw_ended);
+    }
+
+    // 3. Structured `WireDiagnostic` (`reason`, `offset`, `path`) on nested wire rejection.
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        const bad_json = "{\"meta\":{\"score\":\"not-a-number\"},\"ok\":true}";
+        try sb.writeCodexFile(io, gpa, "answer", bad_json ++ "\n");
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+
+        var rep = try harness.runTurnTyped(Nested, io, .{
+            .prompt = "return bad nested score",
+            .access = .@"read-only",
+        }, res_arena.allocator(), null);
+        defer rep.deinit();
+
+        try testing.expectEqual(agent.OutcomeKind.invalid_output, rep.outcome.kind());
+        const inv = rep.outcome.invalid_output;
+        const expected_offset = std.mem.indexOf(u8, bad_json, "\"not-a-number\"").?;
+        try testing.expectEqual(codec.Reason.Syntax, inv.diagnostic.reason);
+        try testing.expectEqual(expected_offset, inv.diagnostic.offset);
+        try testing.expectEqualStrings("$.meta.score", inv.diagnostic.path);
+        try testing.expect(std.mem.indexOf(u8, inv.reason, "$.meta.score") != null);
+        try testing.expect(std.mem.indexOf(u8, inv.reason, "Syntax") != null);
+    }
+
+    // 4. Non-`.completed` outcomes: `.failed` (blank prompt) and `.uncertain` (`crash-after-thread`).
+    {
+        var sb = try Sandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var res_arena = std.heap.ArenaAllocator.init(gpa);
+        defer res_arena.deinit();
+
+        var fail_rep = try harness.runTurnTyped(Nested, io, .{
+            .prompt = "   ",
+            .access = .@"read-only",
+        }, res_arena.allocator(), null);
+        defer fail_rep.deinit();
+        try testing.expectEqual(agent.OutcomeKind.failed, fail_rep.outcome.kind());
+
+        try sb.writeCodexFile(io, gpa, "mode", "crash-after-thread\n");
+        var unc_rep = try harness.runTurnTyped(Nested, io, .{
+            .prompt = "crash mid-turn",
+            .access = .@"read-only",
+        }, res_arena.allocator(), null);
+        defer unc_rep.deinit();
+        try testing.expectEqual(agent.OutcomeKind.uncertain, unc_rep.outcome.kind());
+        try testing.expect(unc_rep.outcome.uncertain.accepted);
+    }
+}
+
+test "agent_harness: runTurnTyped(T) frees raw JSON before returning (CountingAllocator)" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const base_gpa = testing.allocator;
+
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        live_bytes: usize = 0,
+        peak_bytes: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live_bytes += len;
+            if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            return ptr;
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            if (new_len >= memory.len) {
+                self.live_bytes += new_len - memory.len;
+                if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            } else {
+                self.live_bytes -= memory.len - new_len;
+            }
+            return true;
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            if (new_len >= memory.len) {
+                self.live_bytes += new_len - memory.len;
+                if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+            } else {
+                self.live_bytes -= memory.len - new_len;
+            }
+            return ptr;
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+            self.live_bytes -= memory.len;
+        }
+    };
+
+    const Small = struct { ok: bool, score: u32 };
+
+    var sb = try Sandbox.init(base_gpa, io);
+    defer sb.deinit(base_gpa);
+
+    // 48 KiB JSON answer (whitespace-padded valid JSON) so raw JSON allocation is unmistakable.
+    const pad_len: usize = 48 * 1024;
+    const big_answer = try base_gpa.alloc(u8, pad_len + 24);
+    defer base_gpa.free(big_answer);
+    @memset(big_answer[0..pad_len], ' ');
+    @memcpy(big_answer[pad_len..], "{\"ok\":true,\"score\":77}\n\n");
+    try sb.writeCodexFile(io, base_gpa, "answer", big_answer);
+
+    var counter: CountingAllocator = .{ .child = base_gpa };
+    const counting_gpa = counter.allocator();
+
+    var harness = try sb.initHarness(counting_gpa);
+    defer harness.deinit();
+
+    const baseline_live = counter.live_bytes;
+    var result_arena = std.heap.ArenaAllocator.init(base_gpa);
+    defer result_arena.deinit();
+
+    var rep = try harness.runTurnTyped(Small, io, .{
+        .prompt = "padded json",
+        .access = .@"read-only",
+    }, result_arena.allocator(), null);
+    defer rep.deinit();
+
+    try testing.expectEqual(agent.OutcomeKind.completed, rep.outcome.kind());
+    try testing.expect(rep.outcome.completed.value.ok);
+    try testing.expectEqual(@as(u32, 77), rep.outcome.completed.value.score);
+
+    // Peak allocations definitely held the 48 KiB raw JSON during the turn...
+    try testing.expect(counter.peak_bytes >= baseline_live + pad_len);
+    // ...and BEFORE `rep.deinit()` is even called, the 48 KiB raw JSON has already been freed!
+    const retained_while_rep_alive = counter.live_bytes - baseline_live;
+    try testing.expect(retained_while_rep_alive < 16 * 1024);
+}
+
+test "agent_harness: cloneContinuation survives turn mutation and deinit, and close() is idempotent on second call" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var cloned_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cloned_arena.deinit();
+
+    var cloned_cont: agent.Continuation = undefined;
+    {
+        var harness = try sb.initHarness(gpa);
+        defer harness.deinit();
+
+        var rep1 = try harness.runTurn(io, .{
+            .prompt = "turn 1",
+            .access = .full,
+        }, null);
+        defer rep1.deinit();
+        try testing.expectEqual(agent.OutcomeKind.completed, rep1.outcome.kind());
+
+        cloned_cont = try harness.cloneContinuation(cloned_arena.allocator());
+
+        // First close archives rollout and increments calls count (2: turn 1 + archive).
+        var c1 = try harness.close(io, .{});
+        defer c1.deinit();
+        try testing.expect(c1.release_confirmed);
+        try testing.expect(!c1.already_archived);
+
+        const calls_after_c1 = try sb.readCodexFile(io, gpa, "calls");
+        defer gpa.free(calls_after_c1);
+        const count_after_c1 = countLines(calls_after_c1);
+        try testing.expectEqual(@as(usize, 2), count_after_c1);
+
+        // Second close is an idempotent no-op (does NOT respawn fake-codex!).
+        var c2 = try harness.close(io, .{});
+        defer c2.deinit();
+        try testing.expect(c2.release_confirmed);
+        try testing.expect(c2.already_archived);
+        try testing.expect(!c2.skipped_no_native_id);
+
+        const calls_after_c2 = try sb.readCodexFile(io, gpa, "calls");
+        defer gpa.free(calls_after_c2);
+        try testing.expectEqual(count_after_c1, countLines(calls_after_c2));
+    }
+
+    // `cloned_cont` remains completely valid even after `harness.deinit()`!
+    try testing.expectEqualStrings(sb.codex_home, cloned_cont.codex_exec.codex_home);
+    try testing.expectEqual(@as(usize, 36), cloned_cont.nativeId().?.len);
+    try testing.expect(cloned_cont.codex_exec.rollout_relpath != null);
+}
+
+test "agent_harness: stalled EventStream consumer cannot starve turn deadline (pushUntil)" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+
+    var harness = try sb.initHarness(gpa);
+    defer harness.deinit();
+
+    // Capacity-2 ring with NO consumer draining it at all; fake-codex emits 4 JSONL lines
+    // (thread.started, turn.started, item.completed, turn.completed), so line 3 hits full ring.
+    var ring: [2]EventEnvelope = undefined;
+    var stream = EventStream.init(gpa, &ring);
+    defer stream.deinit(io);
+
+    const start = std.Io.Clock.awake.now(io);
+    var rep = try harness.runTurn(io, .{
+        .prompt = "stalled consumer deadline test",
+        .access = .full,
+        .timeout_ms = 120,
+    }, &stream);
+    defer rep.deinit();
+    const elapsed_ms = @divTrunc(
+        std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds,
+        std.time.ns_per_ms,
+    );
+
+    // Must respect the 120ms deadline cleanly instead of deadlocking forever!
+    try testing.expect(elapsed_ms >= 90);
+    try testing.expect(elapsed_ms < 1_500);
+    try testing.expectEqual(agent.HarnessInterruption.timed_out, rep.interruption);
+    try testing.expectEqual(agent.OutcomeKind.uncertain, rep.outcome.kind());
+    try testing.expect(stream.droppedCount() >= 1);
+}

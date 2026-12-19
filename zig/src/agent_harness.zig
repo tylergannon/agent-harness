@@ -14,12 +14,12 @@ const std = @import("std");
 const codec = @import("codec");
 const types = @import("types.zig");
 const event_stream = @import("event_stream.zig");
-const proc = @import("transport/proc.zig");
 const codex_cli = @import("providers/codex_cli.zig");
 
 pub const Access = types.Access;
 pub const Capabilities = types.Capabilities;
 pub const Continuation = types.Continuation;
+pub const Term = types.Term;
 pub const Usage = types.Usage;
 pub const ModelUsage = types.ModelUsage;
 pub const TurnOutcome = types.TurnOutcome;
@@ -27,6 +27,21 @@ pub const OutcomeKind = types.OutcomeKind;
 pub const EventStream = event_stream.EventStream;
 pub const CodexCli = codex_cli.CodexCli;
 pub const CodexCliOptions = codex_cli.CodexCliOptions;
+
+pub const TurnError = error{
+    SessionUncertain,
+    SessionClosed,
+    OutOfMemory,
+};
+
+/// Structured wire-decode rejection diagnostic emitted on `TypedTurnOutcome(T).invalid_output`
+/// so callers (such as `Workflow` repair loops) can build concise repair prompts without parsing strings.
+pub const WireDiagnostic = struct {
+    reason: codec.Reason,
+    offset: usize,
+    /// JSONPath-like location owned by `TypedTurnReport(T).arena` (e.g. `"$"`, `"$.score"`, `"$.items[2]"`).
+    path: []const u8,
+};
 
 /// Clean post-dispatch stop/interruption classification decoupled from transport internals.
 pub const Interruption = enum {
@@ -59,7 +74,7 @@ pub const TurnReport = struct {
     dispatch_attempted: bool,
     exec_confirmed: bool = false,
     interruption: Interruption = .none,
-    term: ?proc.Term = null,
+    term: ?types.Term = null,
     usage: ?Usage = null,
     outcome: TurnOutcome,
 
@@ -69,7 +84,9 @@ pub const TurnReport = struct {
     }
 };
 
-pub const TypedTurnError = codec.ResourceError;
+pub const TypedTurnError = codec.ResourceError || TurnError || error{
+    InvalidRequest,
+};
 
 pub fn TypedTurnOutcome(comptime T: type) type {
     return union(OutcomeKind) {
@@ -83,6 +100,7 @@ pub fn TypedTurnOutcome(comptime T: type) type {
         invalid_output: struct {
             output: []const u8,
             reason: []const u8,
+            diagnostic: WireDiagnostic,
             usage: ?Usage = null,
         },
         failed: struct {
@@ -108,7 +126,7 @@ pub fn TypedTurnReport(comptime T: type) type {
         dispatch_attempted: bool,
         exec_confirmed: bool = false,
         interruption: Interruption = .none,
-        term: ?proc.Term = null,
+        term: ?types.Term = null,
         usage: ?Usage = null,
         outcome: TypedTurnOutcome(T),
 
@@ -161,10 +179,21 @@ pub const AgentHarness = union(enum) {
         };
     }
 
+    /// Returns a borrowed `Continuation` whose slices point into `self`.
+    /// Valid only until the next `runTurn` / `runTurnTyped` or `deinit()`.
+    /// Use `cloneContinuation` to obtain an owned copy that survives mutations or `deinit()`.
     pub fn continuation(self: *const AgentHarness) Continuation {
         return switch (self.*) {
             .codex_exec => |*c| c.continuation(),
         };
+    }
+
+    /// Clones the current `Continuation` into `alloc`.
+    pub fn cloneContinuation(
+        self: *const AgentHarness,
+        alloc: std.mem.Allocator,
+    ) std.mem.Allocator.Error!types.Continuation {
+        return self.continuation().clone(alloc);
     }
 
     fn allocator(self: *const AgentHarness) std.mem.Allocator {
@@ -173,15 +202,26 @@ pub const AgentHarness = union(enum) {
         };
     }
 
+    fn checkRunnable(self: *const AgentHarness) TurnError!void {
+        switch (self.*) {
+            .codex_exec => |*c| {
+                if (c.closed) return error.SessionClosed;
+                if (c.uncertain) return error.SessionUncertain;
+            },
+        }
+    }
+
     /// Runs one turn on the underlying upstream harness.
     /// When `events == null`, executes inline on 1 thread with zero queues and zero event allocs.
+    /// Returns `error.SessionClosed` after `close()` and `error.SessionUncertain` after an
+    /// `.uncertain` turn or post-dispatch error.
     pub fn runTurn(
         self: *AgentHarness,
         io: std.Io,
         req: TurnRequest,
         events: ?*EventStream,
-    ) std.mem.Allocator.Error!TurnReport {
-        return self.runTurnInternal(io, req, events, false);
+    ) TurnError!TurnReport {
+        return self.runTurnInternal(io, req, events, false, false);
     }
 
     fn runTurnInternal(
@@ -189,11 +229,20 @@ pub const AgentHarness = union(enum) {
         io: std.Io,
         req: TurnRequest,
         events: ?*EventStream,
+        trusted_schema: bool,
         skip_raw_output_validation: bool,
-    ) std.mem.Allocator.Error!TurnReport {
+    ) TurnError!TurnReport {
+        try self.checkRunnable();
         switch (self.*) {
             .codex_exec => |*c| {
                 const is_opening = c.thread_id == null;
+                var turn_dispatched = false;
+                errdefer if (turn_dispatched) {
+                    c.dispatch_attempted = true;
+                    c.harness_args = &.{};
+                    c.uncertain = true;
+                };
+
                 var prov = try codex_cli.runTurn(c.gpa, io, .{
                     .program = c.program,
                     .workdir = c.workdir,
@@ -206,8 +255,10 @@ pub const AgentHarness = union(enum) {
                     .rollout_relpath = c.rollout_relpath,
                     .prompt = req.prompt,
                     .output_schema = req.output_schema,
+                    .trusted_schema = trusted_schema,
                     .skip_raw_output_validation = skip_raw_output_validation,
                     .schema_dir = c.schema_dir,
+                    .dispatch_attempted_out = &turn_dispatched,
                     .parent_env = req.parent_env orelse c.parent_env,
                     .parent_path = req.parent_path orelse c.parent_path,
                     .pass_env = c.pass_env,
@@ -223,17 +274,57 @@ pub const AgentHarness = union(enum) {
                 });
                 errdefer prov.deinit();
 
-                const dispatched = prov.dispatched or prov.exec_confirmed;
-                try c.updateContinuation(prov.native_id, prov.rollout_relpath, dispatched);
+                const dispatched = turn_dispatched or prov.dispatched or prov.exec_confirmed;
+                if (dispatched) turn_dispatched = true;
 
-                const arena_alloc = prov.arena.allocator();
-                const cont_copy = try c.continuation().clone(arena_alloc);
+                // Perform ALL fallible allocations BEFORE committing any mutation to `c`
+                // so OOM never leaves `CodexCli` in a partially mutated state.
+                const new_tid_copy: ?[]u8 = if (prov.native_id) |tid| blk: {
+                    const need_update = if (c.thread_id) |cur| !std.mem.eql(u8, cur, tid) else true;
+                    break :blk if (need_update) try c.gpa.dupe(u8, tid) else null;
+                } else null;
+                errdefer if (new_tid_copy) |t| c.gpa.free(t);
+
+                const new_rel_copy: ?[]u8 = if (prov.rollout_relpath) |rp| blk: {
+                    const need_update = if (c.rollout_relpath) |cur| !std.mem.eql(u8, cur, rp) else true;
+                    break :blk if (need_update) try c.gpa.dupe(u8, rp) else null;
+                } else null;
+                errdefer if (new_rel_copy) |r| c.gpa.free(r);
+
+                const next_cont: Continuation = .{
+                    .codex_exec = .{
+                        .codex_home = c.codex_home,
+                        .thread_id = new_tid_copy orelse c.thread_id,
+                        .rollout_relpath = new_rel_copy orelse c.rollout_relpath,
+                    },
+                };
+                const cont_copy = try next_cont.clone(prov.arena.allocator());
+
+                // Infallible atomic state commit on `c`.
+                if (dispatched) {
+                    c.dispatch_attempted = true;
+                    c.harness_args = &.{};
+                }
+                if (new_tid_copy) |copy| {
+                    if (c.thread_id) |old| c.gpa.free(old);
+                    c.thread_id = copy;
+                }
+                if (prov.native_id != null) {
+                    c.harness_args = &.{};
+                }
+                if (new_rel_copy) |copy| {
+                    if (c.rollout_relpath) |old| c.gpa.free(old);
+                    c.rollout_relpath = copy;
+                }
+                if (prov.outcome == .uncertain) {
+                    c.uncertain = true;
+                }
 
                 return .{
                     .arena = prov.arena,
                     .continuation = cont_copy,
                     .accepted = prov.accepted,
-                    .dispatch_attempted = prov.dispatched,
+                    .dispatch_attempted = dispatched,
                     .exec_confirmed = prov.exec_confirmed,
                     .interruption = mapStopReason(prov.stop_reason),
                     .term = prov.term,
@@ -248,9 +339,11 @@ pub const AgentHarness = union(enum) {
     /// the completed output directly into caller's `result_alloc` via `Codec(T).decodeWithWorkspace`
     /// using a throwaway per-attempt scratch arena.
     ///
+    /// - Rejects caller-supplied `req.output_schema != null` with `error.InvalidRequest`.
+    /// - Returns `error.SessionClosed` after `close()` and `error.SessionUncertain` after `.uncertain`.
     /// - Frees raw JSON on `.completed` by construction.
     /// - Returns local `codec.ResourceError` directly without reading undefined `Diagnostic` fields.
-    /// - Maps wire decode rejections to `.invalid_output` without ever auto-retrying.
+    /// - Maps wire decode rejections to `.invalid_output` (with structured `WireDiagnostic`) without ever auto-retrying.
     pub fn runTurnTyped(
         self: *AgentHarness,
         comptime T: type,
@@ -259,6 +352,9 @@ pub const AgentHarness = union(enum) {
         result_alloc: std.mem.Allocator,
         events: ?*EventStream,
     ) TypedTurnError!TypedTurnReport(T) {
+        if (req.output_schema != null) return error.InvalidRequest;
+        try self.checkRunnable();
+
         const gpa = self.allocator();
         const C = codec.Codec(T);
 
@@ -272,7 +368,7 @@ pub const AgentHarness = union(enum) {
         var typed_req = req;
         typed_req.output_schema = schema_out.written();
 
-        var raw_report = try self.runTurnInternal(io, typed_req, events, true);
+        var raw_report = try self.runTurnInternal(io, typed_req, events, true, true);
         defer raw_report.deinit();
 
         var out_arena = std.heap.ArenaAllocator.init(gpa);
@@ -302,10 +398,16 @@ pub const AgentHarness = union(enum) {
                     // WireError populates `diag` — classify as `.invalid_output` without auto-retry.
                     else => {
                         const out_copy = try oalloc.dupe(u8, c.output);
-                        const reason = try formatWireDiagnostic(oalloc, &diag);
+                        const path_copy = try formatWirePath(oalloc, &diag);
+                        const reason = try formatWireDiagnostic(oalloc, path_copy, diag.offset, diag.reason);
                         break :blk .{ .invalid_output = .{
                             .output = out_copy,
                             .reason = reason,
+                            .diagnostic = .{
+                                .reason = diag.reason,
+                                .offset = diag.offset,
+                                .path = path_copy,
+                            },
                             .usage = usage_copy,
                         } };
                     },
@@ -321,6 +423,11 @@ pub const AgentHarness = union(enum) {
             .invalid_output => |inv| .{ .invalid_output = .{
                 .output = try oalloc.dupe(u8, inv.output),
                 .reason = try oalloc.dupe(u8, inv.reason),
+                .diagnostic = .{
+                    .reason = .Syntax,
+                    .offset = 0,
+                    .path = "$",
+                },
                 .usage = usage_copy,
             } },
             .invalid_schema => |s| .{ .invalid_schema = .{
@@ -356,6 +463,16 @@ pub const AgentHarness = union(enum) {
     ) std.mem.Allocator.Error!CloseResult {
         switch (self.*) {
             .codex_exec => |*c| {
+                if (c.closed and c.release_confirmed) {
+                    return .{
+                        .arena = std.heap.ArenaAllocator.init(c.gpa),
+                        .release_confirmed = true,
+                        .skipped_no_native_id = c.thread_id == null,
+                        .already_archived = c.thread_id != null,
+                    };
+                }
+                c.closed = true;
+
                 if (c.thread_id == null and c.dispatch_attempted) {
                     var res_arena = std.heap.ArenaAllocator.init(c.gpa);
                     errdefer res_arena.deinit();
@@ -381,6 +498,9 @@ pub const AgentHarness = union(enum) {
                     .deadline = opts.deadline,
                     .timeout_ms = opts.timeout_ms,
                 });
+                if (arch.release_confirmed) {
+                    c.release_confirmed = true;
+                }
                 return .{
                     .arena = arch.arena,
                     .release_confirmed = arch.release_confirmed,
@@ -394,7 +514,7 @@ pub const AgentHarness = union(enum) {
     }
 };
 
-fn mapStopReason(sr: ?proc.StopReason) Interruption {
+fn mapStopReason(sr: ?codex_cli.StopReason) Interruption {
     const r = sr orelse return .none;
     return switch (r) {
         .exited => .none,
@@ -405,9 +525,9 @@ fn mapStopReason(sr: ?proc.StopReason) Interruption {
     };
 }
 
-fn formatWireDiagnostic(alloc: std.mem.Allocator, diag: *const codec.Diagnostic) std.mem.Allocator.Error![]u8 {
+fn formatWirePath(alloc: std.mem.Allocator, diag: *const codec.Diagnostic) std.mem.Allocator.Error![]u8 {
     var path_buf: std.ArrayList(u8) = .empty;
-    defer path_buf.deinit(alloc);
+    errdefer path_buf.deinit(alloc);
     try path_buf.append(alloc, '$');
     for (diag.path) |seg| {
         switch (seg) {
@@ -423,9 +543,18 @@ fn formatWireDiagnostic(alloc: std.mem.Allocator, diag: *const codec.Diagnostic)
     if (diag.depth > diag.path.len) {
         try path_buf.appendSlice(alloc, ".<...>");
     }
+    return try path_buf.toOwnedSlice(alloc);
+}
+
+fn formatWireDiagnostic(
+    alloc: std.mem.Allocator,
+    path: []const u8,
+    offset: usize,
+    reason: codec.Reason,
+) std.mem.Allocator.Error![]u8 {
     return std.fmt.allocPrint(alloc, "invalid typed output at {s} (byte {d}): {s}", .{
-        path_buf.items,
-        diag.offset,
-        @tagName(diag.reason),
+        path,
+        offset,
+        @tagName(reason),
     });
 }
