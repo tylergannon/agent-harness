@@ -1090,6 +1090,7 @@ fn reportSessionError(io: std.Io, err_msg: []const u8, err: SelectError, session
         error.CheckpointFailed => writeErr(io, "agent: failed to persist session checkpoint durably\n"),
         error.UnsafePath => writeErr(io, "agent: unsafe session path or permissions\n"),
         error.CorruptSession => writeErrFmt(io, "agent: session {s} metadata is corrupt\n", .{session_id}),
+        error.UnsupportedVersion => writeErrFmt(io, "agent: session {s} uses an unsupported record schema version (schema v2 required)\n", .{session_id}),
         error.ConcurrencyUnavailable => writeErr(io, "agent: unable to start concurrent signal/stdin watcher (concurrency unavailable)\n"),
         else => writeErrFmt(io, "agent: {s}\n", .{@errorName(err)}),
     }

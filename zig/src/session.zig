@@ -907,6 +907,7 @@ pub const Session = struct {
             stream_gpa: std.mem.Allocator,
             turn_number: u64,
             out_events: ?*EventStream,
+            turn_deadline: ?std.Io.Timestamp,
             seq: u64 = 1,
             saw_step_started: *bool,
             identity_persist_failed: bool = false,
@@ -988,8 +989,14 @@ pub const Session = struct {
                     env_owned = false;
                     if (nonblocking_forward) {
                         _ = out_stream.tryPush(ctx.io, env);
-                    } else if (out_stream.pushStatus(ctx.io, env) == .dropped_canceled) {
-                        return .canceled_out;
+                    } else {
+                        const status = if (ctx.turn_deadline) |dl|
+                            out_stream.pushUntil(ctx.io, env, dl)
+                        else
+                            out_stream.pushStatus(ctx.io, env);
+                        if (status == .dropped_canceled) {
+                            return .canceled_out;
+                        }
                     }
                 }
                 return .continued;
@@ -1009,6 +1016,7 @@ pub const Session = struct {
             .stream_gpa = stream_gpa,
             .turn_number = turn_number,
             .out_events = opts.events,
+            .turn_deadline = turn_deadline,
             .saw_step_started = &saw_step_started,
         };
         var canceled_in_drain = false;

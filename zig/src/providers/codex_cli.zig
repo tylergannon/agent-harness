@@ -409,12 +409,14 @@ fn extractToolInputJson(
     ev_alloc: std.mem.Allocator,
     obj: std.json.ObjectMap,
 ) std.mem.Allocator.Error!?[]const u8 {
-    if (obj.get("arguments") orelse obj.get("input")) |val| {
-        return switch (val) {
-            .string => |s| s,
-            .null => null,
-            else => try std.json.Stringify.valueAlloc(ev_alloc, val, .{}),
-        };
+    for ([_][]const u8{ "arguments", "input" }) |key| {
+        if (obj.get(key)) |val| {
+            switch (val) {
+                .null => continue,
+                .string => |s| return s,
+                else => return try std.json.Stringify.valueAlloc(ev_alloc, val, .{}),
+            }
+        }
     }
     if (jsonObjString(obj, "command")) |cmd| {
         return try std.json.Stringify.valueAlloc(ev_alloc, .{ .command = cmd }, .{});
