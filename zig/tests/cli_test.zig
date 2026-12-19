@@ -743,7 +743,7 @@ test "cli: --create-config creates private 0600 config and refuses overwrite" {
     defer gpa.free(dir_path);
     var cfg_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer cfg_dir.close(io);
-    const dir_st = try agent.store.statxFd(cfg_dir.handle);
+    const dir_st = try agent.store.statDir(cfg_dir);
     try testing.expectEqual(@as(u16, 0o700), dir_st.mode & 0o777);
     const file_st = try agent.store.statxPathNoFollow(cfg_dir, "config.json");
     try testing.expectEqual(@as(u16, 0o600), file_st.mode & 0o777);
