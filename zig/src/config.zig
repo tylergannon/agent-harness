@@ -14,7 +14,6 @@ const codec = @import("codec");
 const types = @import("types.zig");
 const catalog = @import("catalog.zig");
 const fs = @import("fs.zig");
-const codex_cli = @import("providers/codex_cli.zig");
 
 pub const Access = types.Access;
 pub const Provider = types.Provider;
@@ -297,7 +296,7 @@ pub const Selection = struct {
         self.* = undefined;
     }
 
-    /// Rejects provider routes not implemented for execution in Sprint 0019
+    /// Rejects provider routes not yet implemented for execution
     /// before any session directory or child process is created.
     pub fn ensureDispatchSupported(self: *const Selection) DispatchSupportError!void {
         if (self.transport != .@"codex-exec") return error.UnsupportedProvider;
@@ -453,7 +452,7 @@ pub fn isValidEnvName(name: []const u8) bool {
     return true;
 }
 
-/// Capabilities supported by each transport in Sprint 0019.
+/// Capabilities supported by each transport.
 pub fn capabilitiesFor(transport: Transport) Capabilities {
     return switch (transport) {
         .@"codex-exec" => .{
@@ -1645,7 +1644,7 @@ pub fn checkHarnessArgs(
     err_msg: ?*[]const u8,
 ) (error{ ForbiddenHarnessArg, OutOfMemory })!void {
     if (transport == .@"codex-exec") {
-        return codex_cli.checkNativeArgs(args, err_alloc, err_msg);
+        return types.checkCodexNativeArgs(args, err_alloc, err_msg);
     }
 
     for (args) |arg| {
@@ -1682,7 +1681,7 @@ pub fn checkHarnessArgs(
             continue;
         }
 
-        // Attached short option form (`-mVALUE`, `-sread-only`, `-C/tmp`, `-anever`, `-pfoo`).
+        // Attached short option form for Claude (`-pfoo`, `-rsess1`, `-c1`).
         const key: []const u8 = if (name.len > 2 and name[0] == '-' and name[1] != '-')
             name[0..2]
         else
