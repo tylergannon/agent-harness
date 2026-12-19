@@ -1285,7 +1285,7 @@ fn runHarnessTask(
     io: std.Io,
     req: agent_harness.TurnRequest,
     stream: *EventStream,
-) std.mem.Allocator.Error!agent_harness.TurnReport {
+) agent_harness.TurnError!agent_harness.TurnReport {
     defer stream.close(io);
     return harness.runTurn(io, req, stream);
 }

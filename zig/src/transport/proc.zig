@@ -31,10 +31,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const types = @import("../types.zig");
 
 pub const is_linux = builtin.os.tag == .linux;
 pub const PlatformError = error{UnsupportedPlatform};
-pub const fd_t = if (is_linux) std.os.linux.fd_t else i32;
+const fd_t = if (is_linux) std.os.linux.fd_t else i32;
 
 pub const DEFAULT_PATH: []const u8 = "/usr/local/bin:/usr/bin:/bin";
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
@@ -54,18 +55,7 @@ pub const Signal = enum(u32) {
     _,
 };
 
-pub const Term = union(enum) {
-    exited: u8,
-    signal: u32,
-    unknown: u32,
-
-    pub fn isZeroExit(self: Term) bool {
-        return switch (self) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-    }
-};
+pub const Term = types.Term;
 
 pub const SpawnStage = enum(u32) {
     unknown = 0,
@@ -211,9 +201,24 @@ fn earlierDeadline(a: ?std.Io.Timestamp, b: ?std.Io.Timestamp) ?std.Io.Timestamp
     return if (a.?.nanoseconds <= b.?.nanoseconds) a else b;
 }
 
+/// Combine an optional absolute `.awake` deadline and an optional relative millisecond
+/// timeout into a single effective absolute `.awake` deadline (the earlier of the two).
+pub fn computeDeadline(
+    io: std.Io,
+    deadline: ?std.Io.Timestamp,
+    timeout_ms: ?u64,
+) ?std.Io.Timestamp {
+    const rel_deadline: ?std.Io.Timestamp = if (timeout_ms) |ms|
+        deadlineFromMs(std.Io.Clock.awake.now(io), ms)
+    else
+        null;
+    return earlierDeadline(deadline, rel_deadline);
+}
+
 /// Spawn and supervise a child process to completion, cancellation, or timeout.
 /// Pass `{}` for `line_sink` for capture-only mode (stdout tail up to `max_stdout_capture_bytes`),
-/// or any struct/pointer implementing `onLine(self, line: []const u8) LineError!void` (or `void`)
+/// or any struct/pointer implementing `onLine(self, line: []const u8)` returning `void`, `bool`,
+/// `LineError!void`, or `LineError!bool` (`false` requests immediate early stop on cancel/timeout)
 /// for synchronous `\n`-delimited stdout line delivery.
 /// Every spawned child is guaranteed to be reaped exactly once before returning,
 /// and all internally created file descriptors are closed on every exit path.
@@ -226,10 +231,14 @@ fn isNoopSink(comptime S: type) bool {
     return S == void or S == @TypeOf(.{});
 }
 
-fn callLineSink(sink: anytype, line: []const u8) LineError!void {
+fn callLineSink(sink: anytype, line: []const u8) LineError!bool {
     const res = sink.onLine(line);
-    if (@TypeOf(res) == void) return;
-    return res;
+    const R = @TypeOf(res);
+    if (R == void) return true;
+    if (R == bool) return res;
+    const unwrapped = try res;
+    if (@TypeOf(unwrapped) == void) return true;
+    return unwrapped;
 }
 
 // ============================================================================
@@ -425,17 +434,42 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
         null;
 
     // 3. Create stdin, stdout, stderr, and 8-byte err_pipe with O_CLOEXEC.
-    var stdin_pipe = try createCloexecPipe();
-    errdefer closePipe(&stdin_pipe);
+    var stdin_pipe: [2]fd_t = .{ -1, -1 };
+    var stdout_pipe: [2]fd_t = .{ -1, -1 };
+    var stderr_pipe: [2]fd_t = .{ -1, -1 };
+    var err_pipe: [2]fd_t = .{ -1, -1 };
+    var pipes_transferred = false;
+    defer if (!pipes_transferred) {
+        closePipe(&err_pipe);
+        closePipe(&stderr_pipe);
+        closePipe(&stdout_pipe);
+        closePipe(&stdin_pipe);
+    };
 
-    var stdout_pipe = try createCloexecPipe();
-    errdefer closePipe(&stdout_pipe);
+    stdin_pipe = try createCloexecPipe();
+    stdout_pipe = try createCloexecPipe();
+    stderr_pipe = try createCloexecPipe();
+    err_pipe = try createCloexecPipe();
 
-    var stderr_pipe = try createCloexecPipe();
-    errdefer closePipe(&stderr_pipe);
-
-    var err_pipe = try createCloexecPipe();
-    errdefer closePipe(&err_pipe);
+    // Re-check cancellation and overall deadline immediately before fork() so setup
+    // latency cannot race past an already-expired deadline or cancellation.
+    io.checkCancel() catch {
+        io.recancel();
+        return .{
+            .exec_confirmed = false,
+            .stop_reason = .canceled,
+            .term = .{ .unknown = 0 },
+        };
+    };
+    if (overall_deadline) |dl| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
+            return .{
+                .exec_confirmed = false,
+                .stop_reason = .timeout,
+                .term = .{ .unknown = 0 },
+            };
+        }
+    }
 
     // 4. Mask SIGINT/SIGTERM/SIGHUP across fork and capture parent_pid for PDEATHSIG race check.
     const parent_pid: linux.pid_t = linux.getpid();
@@ -503,6 +537,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
     closeAndInvalidate(&stdout_pipe[1]);
     closeAndInvalidate(&stderr_pipe[1]);
     closeAndInvalidate(&err_pipe[1]);
+    pipes_transferred = true;
 
     // ARM CHILD CLEANUP IMMEDIATELY AFTER FORK (before pidfd_open or any fallible call).
     // Guarantees zero leaked live children, zero zombies, and zero leaked fds on any error path.
@@ -687,6 +722,8 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
             if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
                 switch (pumpStdout(
                     &child.stdout_fd,
+                    io,
+                    overall_deadline,
                     gpa,
                     line_sink,
                     options.max_event_bytes,
@@ -695,6 +732,14 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
                     &has_partial_stdout_line,
                 )) {
                     .ok => {},
+                    .canceled => {
+                        abort_reason = .canceled;
+                        break;
+                    },
+                    .timeout => {
+                        abort_reason = .timeout;
+                        break;
+                    },
                     .line_too_long => {
                         abort_reason = .stdout_line_too_long;
                         break;
@@ -1468,6 +1513,8 @@ fn pumpStdin(stdin_fd: *fd_t, data: []const u8, offset: *usize) void {
 
 const StdoutPumpStatus = enum {
     ok,
+    canceled,
+    timeout,
     line_too_long,
     protocol_error,
     oom,
@@ -1475,6 +1522,8 @@ const StdoutPumpStatus = enum {
 
 fn pumpStdout(
     stdout_fd: *fd_t,
+    io: std.Io,
+    overall_deadline: ?std.Io.Timestamp,
     gpa: std.mem.Allocator,
     line_sink: anytype,
     max_event_bytes: usize,
@@ -1487,6 +1536,15 @@ fn pumpStdout(
     var chunk: [16 * 1024]u8 = undefined;
     var total_read: usize = 0;
     while (stdout_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
+        io.checkCancel() catch {
+            io.recancel();
+            return .canceled;
+        };
+        if (overall_deadline) |dl| {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
+                return .timeout;
+            }
+        }
         const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
         const rc = linux.read(stdout_fd.*, &chunk, to_read);
         switch (linux.errno(rc)) {
@@ -1501,7 +1559,7 @@ fn pumpStdout(
                 total_read += rc;
                 const bytes = chunk[0..rc];
                 if (has_line_sink) {
-                    const status = processStdoutLines(gpa, line_sink, max_event_bytes, line_buf, bytes);
+                    const status = processStdoutLines(io, overall_deadline, gpa, line_sink, max_event_bytes, line_buf, bytes);
                     if (status != .ok) return status;
                 } else {
                     stdout_tail.append(gpa, bytes) catch return .oom;
@@ -1519,6 +1577,8 @@ fn pumpStdout(
 }
 
 fn processStdoutLines(
+    io: std.Io,
+    overall_deadline: ?std.Io.Timestamp,
     gpa: std.mem.Allocator,
     line_sink: anytype,
     max_event_bytes: usize,
@@ -1527,14 +1587,23 @@ fn processStdoutLines(
 ) StdoutPumpStatus {
     var rest = input;
     while (rest.len > 0) {
+        io.checkCancel() catch {
+            io.recancel();
+            return .canceled;
+        };
+        if (overall_deadline) |dl| {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
+                return .timeout;
+            }
+        }
         if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
             const segment = rest[0..nl];
             rest = rest[nl + 1 ..];
 
-            if (line_buf.items.len == 0) {
+            const keep_going = if (line_buf.items.len == 0) blk: {
                 if (segment.len > max_event_bytes) return .line_too_long;
-                callLineSink(line_sink, segment) catch |err| return mapLineError(err);
-            } else {
+                break :blk callLineSink(line_sink, segment) catch |err| return mapLineError(err);
+            } else blk: {
                 if (line_buf.items.len + segment.len > max_event_bytes) return .line_too_long;
                 line_buf.appendSlice(gpa, segment) catch return .oom;
                 const call_res = callLineSink(line_sink, line_buf.items);
@@ -1543,7 +1612,19 @@ fn processStdoutLines(
                     line_buf.clearAndFree(gpa);
                     line_buf.ensureTotalCapacity(gpa, LINE_BUF_TARGET_CAPACITY) catch {};
                 }
-                call_res catch |err| return mapLineError(err);
+                break :blk call_res catch |err| return mapLineError(err);
+            };
+            if (!keep_going) {
+                io.checkCancel() catch {
+                    io.recancel();
+                    return .canceled;
+                };
+                if (overall_deadline) |dl| {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
+                        return .timeout;
+                    }
+                }
+                return .canceled;
             }
         } else {
             if (line_buf.items.len + rest.len > max_event_bytes) return .line_too_long;

@@ -865,3 +865,185 @@ test "proc: retained-pipe drain deadline with unterminated stdout line sets has_
     try testing.expect(res.post_exit_drain_timed_out);
     try testing.expect(res.has_partial_stdout_line);
 }
+
+test "proc: pre-fork io.checkCancel() and pre-fork expired deadline return without spawning or leaking FDs" {
+    if (!proc.is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    const fds_before = try countOpenFds(io);
+
+    const marker_cancel = try std.fs.path.join(gpa, &.{ tmp_abs, "should-not-exist-cancel" });
+    defer gpa.free(marker_cancel);
+    const marker_timeout = try std.fs.path.join(gpa, &.{ tmp_abs, "should-not-exist-timeout" });
+    defer gpa.free(marker_timeout);
+
+    // 1. Pre-fork cancellation: never forks, never creates marker.
+    {
+        const PreCancelTask = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                task_io: std.Io,
+                marker: []const u8,
+                ready: *std.Io.Event,
+                dispatched_out: *bool,
+            ) proc.RunError!proc.RunResult {
+                ready.set(task_io);
+                task_io.sleep(.fromSeconds(10), .awake) catch task_io.recancel();
+                return proc.run(alloc, task_io, .{
+                    .argv = &.{ "/bin/sh", "-c", "touch \"$1\"", "sh", marker },
+                    .dispatched = dispatched_out,
+                }, {});
+            }
+        };
+
+        var ready = std.Io.Event.unset;
+        var dispatched = true;
+        var fut = try io.concurrent(PreCancelTask.run, .{ gpa, io, marker_cancel, &ready, &dispatched });
+        try ready.wait(io);
+        var res = try fut.cancel(io);
+        defer res.deinit(gpa);
+
+        try testing.expect(!res.exec_confirmed);
+        try testing.expect(!dispatched);
+        try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker_cancel, .{}));
+    }
+
+    // 2. Pre-fork expired absolute deadline: never forks, never creates marker.
+    {
+        const past = std.Io.Timestamp{
+            .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - 10 * std.time.ns_per_ms,
+        };
+        var dispatched = true;
+        var res = try proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "touch \"$1\"", "sh", marker_timeout },
+            .deadline = past,
+            .dispatched = &dispatched,
+        }, {});
+        defer res.deinit(gpa);
+
+        try testing.expect(!res.exec_confirmed);
+        try testing.expect(!dispatched);
+        try testing.expectEqual(proc.StopReason.timeout, res.stop_reason);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker_timeout, .{}));
+    }
+
+    // 3. Pre-fork zero relative timeout_ms: expires immediately before fork.
+    {
+        var dispatched = true;
+        var res = try proc.run(gpa, io, .{
+            .argv = &.{ "/bin/sh", "-c", "touch \"$1\"", "sh", marker_timeout },
+            .timeout_ms = 0,
+            .dispatched = &dispatched,
+        }, {});
+        defer res.deinit(gpa);
+
+        try testing.expect(!res.exec_confirmed);
+        try testing.expect(!dispatched);
+        try testing.expectEqual(proc.StopReason.timeout, res.stop_reason);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker_timeout, .{}));
+    }
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}
+
+test "proc: pumpStdout stops early on sink abort and on std.Io cancellation mid-burst" {
+    if (!proc.is_linux) return;
+
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fds_before = try countOpenFds(io);
+
+    // 1. Bool-returning line sink stops pumping immediately after 3 lines out of a 2,000-line burst.
+    {
+        const StopAfterThree = struct {
+            lines: usize = 0,
+
+            pub fn onLine(self: *@This(), _: []const u8) proc.LineError!bool {
+                self.lines += 1;
+                return self.lines < 3;
+            }
+        };
+
+        var sink: StopAfterThree = .{};
+        var res = try proc.run(gpa, io, .{
+            .argv = &.{
+                "/bin/sh",
+                "-c",
+                "i=0; while [ $i -lt 2000 ]; do printf 'burst-line-0123456789-%d\\n' $i; i=$((i+1)); done; /bin/sleep 30",
+            },
+            .interrupt_grace_ms = 100,
+            .canceled_drain_ms = 30,
+        }, &sink);
+        defer res.deinit(gpa);
+
+        try testing.expect(res.exec_confirmed);
+        try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
+        try testing.expectEqual(@as(usize, 3), sink.lines);
+    }
+
+    // 2. Void-returning line sink stops immediately between lines when std.Io is canceled mid-burst.
+    {
+        const CancelWatcherSink = struct {
+            task_io: std.Io,
+            first_line_ready: *std.Io.Event,
+            lines: std.atomic.Value(usize) = .init(0),
+
+            pub fn onLine(self: *@This(), _: []const u8) proc.LineError!void {
+                const n = self.lines.fetchAdd(1, .acq_rel) + 1;
+                if (n == 1) {
+                    self.first_line_ready.set(self.task_io);
+                    // Sleep cancelably until the caller cancels us so the rest of the 2,000-line
+                    // chunk is already buffered in processStdoutLines when cancellation arrives.
+                    self.task_io.sleep(.fromSeconds(5), .awake) catch self.task_io.recancel();
+                }
+            }
+        };
+
+        const BurstTask = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                task_io: std.Io,
+                ready: *std.Io.Event,
+                lines_out: *usize,
+            ) proc.RunError!proc.RunResult {
+                var sink: CancelWatcherSink = .{
+                    .task_io = task_io,
+                    .first_line_ready = ready,
+                };
+                defer lines_out.* = sink.lines.load(.acquire);
+                return proc.run(alloc, task_io, .{
+                    .argv = &.{
+                        "/bin/sh",
+                        "-c",
+                        "i=0; while [ $i -lt 2000 ]; do printf 'burst-line-0123456789-%d\\n' $i; i=$((i+1)); done; /bin/sleep 30",
+                    },
+                    .interrupt_grace_ms = 100,
+                    .canceled_drain_ms = 30,
+                }, &sink);
+            }
+        };
+
+        var ready = std.Io.Event.unset;
+        var lines_seen: usize = 0;
+        var fut = try io.concurrent(BurstTask.run, .{ gpa, io, &ready, &lines_seen });
+        try ready.wait(io);
+        var res = try fut.cancel(io);
+        defer res.deinit(gpa);
+
+        try testing.expect(res.exec_confirmed);
+        try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
+        // Must stop right after line 1 instead of burning through the buffered 16-64 KiB burst!
+        try testing.expectEqual(@as(usize, 1), lines_seen);
+    }
+
+    const fds_after = try countOpenFds(io);
+    try testing.expectEqual(fds_before, fds_after);
+}

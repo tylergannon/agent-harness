@@ -1,4 +1,4 @@
-//! Wave 2C: Codex CLI argv/env golden, pure Fold/LineFramer, rollout discovery,
+//! Wave 2C: Codex CLI argv/env golden, pure Fold, rollout discovery,
 //! and end-to-end `fake-codex` integration tests.
 
 const std = @import("std");
@@ -468,7 +468,7 @@ test "codex_cli: validateOutputSchema and validateStructuredOutput enforce uniqu
 }
 
 // ============================================================================
-// 3. Pure Fold + LineFramer + Usage accumulation unit tests
+// 3. Pure Fold + Usage accumulation unit tests
 // ============================================================================
 
 test "codex_cli: pure Fold happy path, answer replacement, unknown events, and usage math" {
@@ -582,7 +582,7 @@ test "codex_cli: pure Fold usage floor math and multi-turn Usage.models accumula
         },
     };
     const usage2: types.Usage = .{ .models = .{ .entries = delta_entries } };
-    const acc = (try codex.accumulateUsage(a, usage1, usage2)).?;
+    const acc = (try types.mergeUsageLossy(a, usage1, usage2)).?;
     try testing.expectEqual(@as(usize, 2), acc.models.len());
 
     const sol62 = acc.models.get("gpt-6.2-sol").?;
@@ -692,42 +692,11 @@ test "codex_cli: pure Fold rejects protocol violations, duplicate/wrong thread I
     }
 }
 
-test "codex_cli: LineFramer handles arbitrary partial chunks and detects partial final line" {
-    const gpa = testing.allocator;
-
-    var fold = codex.Fold.init(gpa, null);
-    defer fold.deinit();
-
-    var framer = codex.LineFramer.init(gpa, codex.MAX_EVENT_BYTES);
-    defer framer.deinit();
-
-    const transcript =
-        "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}\n" ++
-        "{\"type\":\"turn.started\"}\n" ++
-        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chunked ok\"}}\n" ++
-        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}\n" ++
-        "{\"type\":\"trailing_partial";
-
-    // Feed 5 bytes at a time to slice every JSON line across multiple chunks.
-    var pos: usize = 0;
-    var total_lines: usize = 0;
-    while (pos < transcript.len) {
-        const end = @min(transcript.len, pos + 5);
-        total_lines += try framer.feedChunk(&fold, transcript[pos..end]);
-        pos = end;
-    }
-
-    try testing.expectEqual(@as(usize, 4), total_lines);
-    try testing.expect(framer.hasPartial());
-    try testing.expect(fold.isComplete());
-    try testing.expectEqualStrings("chunked ok", fold.answer.?);
-}
-
 // ============================================================================
-// 4. Rollout discovery, cached statx fast path, recursive fallback & mutation
+// 4. Rollout discovery, cached Dir.statFile fast path, recursive fallback & mutation
 // ============================================================================
 
-test "codex_cli: findRollout recursive walk, cached statx fast path, move fallback, and mutation detection" {
+test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move fallback, and mutation detection" {
     if (!proc.is_linux) return;
 
     const gpa = testing.allocator;
@@ -746,7 +715,7 @@ test "codex_cli: findRollout recursive walk, cached statx fast path, move fallba
     try testing.expectEqualStrings(rel1, found1.relpath);
     try testing.expect(found1.stat.size > 0);
 
-    // 2. Second lookup with cached relpath hits single statx fast path.
+    // 2. Second lookup with cached relpath hits single Dir.statFile fast path.
     var found2 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, found1.relpath, false)).?;
     defer found2.deinit(gpa);
     try testing.expect(found2.used_fast_path);
@@ -1979,5 +1948,383 @@ test "codex_cli: post-fork transport errors, retained partial line, invalid UTF-
         try testing.expect(!ar.release_confirmed);
         try testing.expectEqual(@as(?types.CloseStopReason, .timed_out), ar.stop_reason);
         try testing.expect(ar.warning != null);
+    }
+}
+
+test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json, tool_finished ok matrix, null usage, and lenient shapes" {
+    const gpa = testing.allocator;
+
+    // 1. Full sequence covering session_bound, step_started, tool_started (command + arguments),
+    //    tool_progress, tool_finished (exit_code & status matrix), reasoning_delta (partial + final),
+    //    text_delta (partial + final), diagnostic (error + turn.failed), raw_native, and step_ended (5-field usage).
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+
+        var ev_arena = std.heap.ArenaAllocator.init(gpa);
+        defer ev_arena.deinit();
+        const a = ev_arena.allocator();
+
+        // session_bound
+        const e_bound = (try fold.stepIntoEvent(a, "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}")).?;
+        try testing.expectEqualStrings(sample_uuid_str, e_bound.session_bound.native_id);
+
+        // step_started
+        const e_start = (try fold.stepIntoEvent(a, "{\"type\":\"turn.started\"}")).?;
+        try testing.expect(e_start == .step_started);
+
+        // tool_started with real codex-cli 0.177.3 command_execution shape -> populates input_json
+        const e_tool_cmd = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"/usr/bin/bash -lc 'echo probe_ok'\",\"aggregated_output\":\"\",\"exit_code\":null,\"status\":\"in_progress\"}}",
+        )).?;
+        try testing.expectEqualStrings("item_1", e_tool_cmd.tool_started.call_id.?);
+        try testing.expectEqualStrings("/usr/bin/bash -lc 'echo probe_ok'", e_tool_cmd.tool_started.name);
+        try testing.expectEqualStrings("{\"command\":\"/usr/bin/bash -lc 'echo probe_ok'\"}", e_tool_cmd.tool_started.input_json.?);
+
+        // tool_started with mcp_tool_call arguments object -> JSON-encoded input_json
+        const e_tool_mcp = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.started\",\"item\":{\"id\":\"item_2\",\"type\":\"mcp_tool_call\",\"tool\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}}",
+        )).?;
+        try testing.expectEqualStrings("read_file", e_tool_mcp.tool_started.name);
+        try testing.expectEqualStrings("{\"path\":\"README.md\"}", e_tool_mcp.tool_started.input_json.?);
+
+        // tool_progress
+        const e_tool_prog = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.updated\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"echo hi\",\"aggregated_output\":\"hi\\n\"}}",
+        )).?;
+        try testing.expectEqualStrings("item_1", e_tool_prog.tool_progress.call_id.?);
+        try testing.expectEqualStrings("hi\n", e_tool_prog.tool_progress.detail);
+
+        // tool_finished matrix:
+        // (a) exit_code == 0 -> ok == true
+        const e_tf_zero = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"echo ok\",\"aggregated_output\":\"ok\\n\",\"exit_code\":0,\"status\":\"completed\"}}",
+        )).?;
+        try testing.expect(e_tf_zero.tool_finished.ok);
+        try testing.expectEqualStrings("ok\n", e_tf_zero.tool_finished.output.?);
+
+        // (b) exit_code == 1 -> ok == false
+        const e_tf_one = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1b\",\"type\":\"command_execution\",\"command\":\"false\",\"aggregated_output\":\"\",\"exit_code\":1,\"status\":\"failed\"}}",
+        )).?;
+        try testing.expect(!e_tf_one.tool_finished.ok);
+
+        // (c) exit_code absent/null + status "completed"/"succeeded"/"ok" -> ok == true
+        for ([_][]const u8{ "completed", "succeeded", "ok" }) |good_status| {
+            const line = try std.fmt.allocPrint(
+                a,
+                "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\",\"exit_code\":null,\"status\":\"{s}\"}}}}",
+                .{good_status},
+            );
+            const ev = (try fold.stepIntoEvent(a, line)).?;
+            try testing.expect(ev.tool_finished.ok);
+        }
+
+        // (d) exit_code absent/null + status "in_progress"/"failed"/"aborted"/missing -> ok == false
+        for ([_][]const u8{ "in_progress", "failed", "aborted", "unknown" }) |bad_status| {
+            const line = try std.fmt.allocPrint(
+                a,
+                "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\",\"exit_code\":null,\"status\":\"{s}\"}}}}",
+                .{bad_status},
+            );
+            const ev = (try fold.stepIntoEvent(a, line)).?;
+            try testing.expect(!ev.tool_finished.ok);
+        }
+        const e_tf_no_status = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\"}}",
+        )).?;
+        try testing.expect(!e_tf_no_status.tool_finished.ok);
+
+        // reasoning_delta (non-final + final)
+        const e_r_part = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.updated\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"step 1\"}}",
+        )).?;
+        try testing.expectEqualStrings("step 1", e_r_part.reasoning_delta.text);
+        try testing.expect(!e_r_part.reasoning_delta.final);
+
+        const e_r_fin = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"done thinking\"}}",
+        )).?;
+        try testing.expectEqualStrings("done thinking", e_r_fin.reasoning_delta.text);
+        try testing.expect(e_r_fin.reasoning_delta.final);
+
+        // text_delta (non-final + final with real codex-cli phase field)
+        const e_t_part = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.updated\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"draft\"}}",
+        )).?;
+        try testing.expectEqualStrings("draft", e_t_part.text_delta.text);
+        try testing.expect(!e_t_part.text_delta.final);
+
+        const e_t_fin = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"final\",\"phase\":\"final_answer\"}}",
+        )).?;
+        try testing.expectEqualStrings("final", e_t_fin.text_delta.text);
+        try testing.expect(e_t_fin.text_delta.final);
+
+        // error event with fallback error.message object (aligns decodeAndFold + mapWireEvent)
+        const e_err = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"error\",\"error\":{\"message\":\"nested error payload\"}}",
+        )).?;
+        try testing.expectEqual(agent.Severity.@"error", e_err.diagnostic.severity);
+        try testing.expectEqualStrings("nested error payload", e_err.diagnostic.message);
+        try testing.expectEqualStrings("nested error payload", fold.diagnostic_failure.?);
+
+        // turn.failed event -> diagnostic
+        const e_tf = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"turn.failed\",\"error\":{\"message\":\"transient fail\"}}",
+        )).?;
+        try testing.expectEqual(agent.Severity.@"error", e_tf.diagnostic.severity);
+        try testing.expectEqualStrings("transient fail", e_tf.diagnostic.message);
+        try testing.expectEqualStrings("transient fail", fold.diagnostic_failure.?);
+
+        // Unexpected upstream JSON shapes on unknown/custom events NEVER abort the turn
+        const e_lenient = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"custom.telemetry\",\"thread_id\":123,\"message\":{\"nested\":true},\"usage\":[1,2,3]}",
+        )).?;
+        try testing.expectEqualStrings("custom.telemetry", e_lenient.raw_native.kind);
+
+        // turn.completed with real codex-cli 0.177.3 5-field usage
+        const e_done = (try fold.stepIntoEvent(
+            a,
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":13371,\"cached_input_tokens\":9472,\"cache_write_input_tokens\":100,\"output_tokens\":61,\"reasoning_output_tokens\":54}}",
+        )).?;
+        try testing.expectEqual(agent.StepStatus.completed, e_done.step_ended.status);
+        const tok = e_done.step_ended.tokens.?;
+        try testing.expectEqual(@as(u64, 13371 - 9472), tok.input);
+        try testing.expectEqual(@as(u64, 9472), tok.cache.read);
+        try testing.expectEqual(@as(u64, 100), tok.cache.write);
+        try testing.expectEqual(@as(u64, 61 - 54), tok.output);
+        try testing.expectEqual(@as(u64, 54), tok.reasoning);
+        try testing.expect(fold.isComplete());
+    }
+
+    // 2. turn.completed with usage == null (or non-object usage) emits step_ended.tokens == null (NOT all-zeros!).
+    for ([_][]const u8{
+        "{\"type\":\"turn.completed\"}",
+        "{\"type\":\"turn.completed\",\"usage\":null}",
+        "{\"type\":\"turn.completed\",\"usage\":[]}",
+    }) |completed_line| {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+        var ev_arena = std.heap.ArenaAllocator.init(gpa);
+        defer ev_arena.deinit();
+        const a = ev_arena.allocator();
+
+        _ = (try fold.stepIntoEvent(a, "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}")).?;
+        _ = (try fold.stepIntoEvent(a, "{\"type\":\"turn.started\"}")).?;
+        _ = (try fold.stepIntoEvent(a, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}")).?;
+        const e_done = (try fold.stepIntoEvent(a, completed_line)).?;
+        try testing.expectEqual(agent.StepStatus.completed, e_done.step_ended.status);
+        try testing.expect(e_done.step_ended.tokens == null);
+        try testing.expect(e_done.step_ended.cost_usd == null);
+        try testing.expect(try fold.buildUsage(a, "gpt-6.3-astra") == null);
+        try testing.expect(fold.isComplete());
+    }
+
+    // 3. thread.started with non-string thread_id cleanly returns ProtocolViolation.
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+        try testing.expectError(error.ProtocolViolation, fold.step("{\"type\":\"thread.started\",\"thread_id\":123}"));
+    }
+}
+
+test "codex_cli: Fold.stepIntoEvent OOM fallback preserves fold state" {
+    const gpa = testing.allocator;
+
+    // Case A: ev_alloc fails during decodeAndFold -> returns OutOfMemory without mutating fold;
+    // releasing failed arena and falling back to fold.step succeeds cleanly.
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+
+        const line = "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}";
+        var fail0 = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, fold.stepIntoEvent(fail0.allocator(), line));
+        try testing.expect(!fold.thread_started);
+
+        const sr = try fold.step(line);
+        try testing.expect(sr.identity_captured);
+        try testing.expect(fold.thread_started);
+        try testing.expectEqualStrings(sample_uuid_str, fold.nativeId().?);
+    }
+
+    // Case B: decodeAndFold succeeds, mapWireEvent hits OOM (on raw_native dupe) -> returns null,
+    // while fold state remains valid and committed!
+    {
+        var fold = codex.Fold.init(gpa, null);
+        defer fold.deinit();
+        _ = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}");
+        _ = try fold.step("{\"type\":\"turn.started\"}");
+
+        const custom_line = "{\"type\":\"custom.big\",\"note\":\"hello\"}";
+        // Find the exact allocation index where decodeAndFold finishes and mapWireEvent's dupe fails.
+        var saw_null_fallback = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 32) : (fail_idx += 1) {
+            var ev_arena = std.heap.ArenaAllocator.init(gpa);
+            defer ev_arena.deinit();
+            var failing = testing.FailingAllocator.init(ev_arena.allocator(), .{ .fail_index = fail_idx });
+            const maybe_ev = fold.stepIntoEvent(failing.allocator(), custom_line) catch |err| switch (err) {
+                error.OutOfMemory => continue,
+                else => return err,
+            };
+            if (maybe_ev == null) {
+                saw_null_fallback = true;
+                break;
+            }
+            break;
+        }
+        try testing.expect(saw_null_fallback);
+        try testing.expect(fold.protocol_error == null);
+    }
+}
+
+test "codex_cli: pre-fork expired deadline returns definite .failed with .timeout (not .uncertain) and findRolloutCancelable propagates Canceled" {
+    if (!proc.is_linux) return;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // 1. Pre-fork expired deadline -> definite .failed + stop_reason == .timeout, never spawns fake-codex.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        const past = std.Io.Timestamp{
+            .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - 10 * std.time.ns_per_ms,
+        };
+        var r = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "expired deadline turn",
+            .deadline = past,
+        });
+        defer r.deinit();
+
+        try testing.expect(!r.dispatched);
+        try testing.expect(!r.exec_confirmed);
+        try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
+        try testing.expectEqual(@as(?proc.StopReason, .timeout), r.stop_reason);
+        try testing.expect(!try sb.codexFileExists(io, gpa, "calls"));
+    }
+
+    // 2. findRolloutCancelable propagates error.Canceled immediately (even with cached_relpath present).
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+        const rel = "2026/12/09/rollout-2026-12-09T00-00-00-" ++ sample_uuid_str ++ ".jsonl";
+        try sb.writeCodexFile(io, gpa, "sessions/" ++ rel, "{}\n");
+
+        const CancelFindTask = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                task_io: std.Io,
+                home: []const u8,
+                cached: []const u8,
+                ready: *std.Io.Event,
+            ) codex.FindRolloutError!?codex.RolloutInfo {
+                ready.set(task_io);
+                task_io.sleep(.fromSeconds(10), .awake) catch task_io.recancel();
+                return codex.findRolloutCancelable(alloc, task_io, home, sample_uuid, cached, false);
+            }
+        };
+
+        var ready = std.Io.Event.unset;
+        var fut = try io.concurrent(CancelFindTask.run, .{ gpa, io, sb.codex_home, rel, &ready });
+        try ready.wait(io);
+        try testing.expectError(error.Canceled, fut.cancel(io));
+    }
+
+    // 3. emitDiagnosticEvent uses non-blocking uncancelable tryPush so teardown stderr diagnostic
+    //    is delivered even on a canceled turn and never deadlocks.
+    {
+        var sb = try TestSandbox.init(gpa, io);
+        defer sb.deinit(gpa);
+
+        const script_path = try std.fs.path.join(gpa, &.{ sb.root, "cancel_stderr_codex.sh" });
+        defer gpa.free(script_path);
+        const script_body =
+            "#!/bin/sh\n" ++
+            "printf '{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}\\n'\n" ++
+            "printf '{\"type\":\"turn.started\"}\\n'\n" ++
+            "printf 'teardown-stderr-on-cancel\\n' >&2\n" ++
+            "exec /bin/sleep 30\n";
+        {
+            const f = try std.Io.Dir.cwd().createFile(io, script_path, .{
+                .truncate = true,
+                .permissions = .fromMode(0o755),
+            });
+            defer f.close(io);
+            try f.writeStreamingAll(io, script_body);
+        }
+
+        var ring: [16]agent.EventEnvelope = undefined;
+        var stream = agent.EventStream.init(gpa, &ring);
+        defer stream.deinit(io);
+
+        const CancelDiagTask = struct {
+            fn run(
+                alloc: std.mem.Allocator,
+                task_io: std.Io,
+                prog: []const u8,
+                sbox: *const TestSandbox,
+                ev_stream: *agent.EventStream,
+            ) std.mem.Allocator.Error!codex.ProviderTurnResult {
+                return codex.runTurn(alloc, task_io, .{
+                    .program = prog,
+                    .workdir = sbox.workdir,
+                    .codex_home = sbox.codex_home,
+                    .model = "gpt-6.2-sol",
+                    .access = .full,
+                    .prompt = "cancel with stderr",
+                    .events = ev_stream,
+                    .interrupt_grace_ms = 100,
+                    .canceled_drain_ms = 50,
+                });
+            }
+        };
+
+        var fut = try io.concurrent(CancelDiagTask.run, .{ gpa, io, script_path, &sb, &stream });
+        // Wait for step_started so stderr has been flushed before we cancel.
+        while (stream.next(io)) |env_val| {
+            var env = env_val;
+            const is_started = env.event == .step_started;
+            env.deinit(gpa);
+            if (is_started) break;
+        } else |_| {}
+        try io.sleep(.fromMilliseconds(20), .awake);
+
+        var r = try fut.cancel(io);
+        defer r.deinit();
+        try testing.expectEqual(@as(?proc.StopReason, .canceled), r.stop_reason);
+
+        // Drain buffered teardown diagnostic via tryNext (uncancelable).
+        var saw_stderr_diag = false;
+        while (stream.tryNext(io)) |env_val| {
+            var env = env_val;
+            defer env.deinit(gpa);
+            if (env.event == .diagnostic) {
+                if (std.mem.indexOf(u8, env.event.diagnostic.message, "teardown-stderr-on-cancel") != null) {
+                    saw_stderr_diag = true;
+                }
+            }
+        }
+        try testing.expect(saw_stderr_diag);
     }
 }

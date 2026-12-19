@@ -236,6 +236,8 @@ pub const EventEnvelope = struct {
 /// - `tryPush` is non-blocking and uncancelable: it enqueues immediately if the queue
 ///   is open and has space (or a waiting consumer), otherwise frees the envelope,
 ///   increments `dropped`, and returns `.dropped_closed` or `.dropped_full`.
+/// - `pushUntil` retries non-blocking enqueue until `deadline` (sleeping in short
+///   cancelable slices while full) so a stalled consumer cannot starve a turn deadline.
 /// - Producers that hit OOM before constructing an `EventEnvelope` call `recordDrop()`.
 ///
 /// Any concurrent consumer exiting early MUST call `defer stream.close(io)` so a
@@ -328,6 +330,61 @@ pub const EventStream = struct {
         owned.deinit(self.gpa);
         _ = self.dropped.fetchAdd(1, .monotonic);
         return .dropped_full;
+    }
+
+    /// Bounded-deadline push onto the queue, taking ownership on all paths.
+    /// Enqueues immediately if space (or a waiting consumer) is available; if the ring
+    /// is full, waits in short cancelable slices up to `deadline` so a stalled consumer
+    /// cannot starve an active turn timeout. Returns `.pushed`, `.dropped_closed`,
+    /// `.dropped_canceled` (re-arming cancellation via `io.recancel()`), or `.dropped_full`
+    /// (when `deadline` expires while the ring remains full).
+    pub fn pushUntil(
+        self: *EventStream,
+        io: std.Io,
+        envelope: EventEnvelope,
+        deadline: std.Io.Timestamp,
+    ) PushStatus {
+        var owned = envelope;
+        owned.assertOwner(self.gpa);
+        if (comptime check_allocator_owner) {
+            if (owned.debug_owner == null) {
+                owned.debug_owner = AllocatorId.from(self.gpa);
+            }
+        }
+        const poll_slice_ns: i96 = 5 * std.time.ns_per_ms;
+        while (true) {
+            io.checkCancel() catch {
+                io.recancel();
+                owned.deinit(self.gpa);
+                _ = self.dropped.fetchAdd(1, .monotonic);
+                return .dropped_canceled;
+            };
+            const n = self.queue.putUncancelable(io, &.{owned}, 0) catch |err| switch (err) {
+                error.Closed => {
+                    owned.deinit(self.gpa);
+                    _ = self.dropped.fetchAdd(1, .monotonic);
+                    return .dropped_closed;
+                },
+            };
+            if (n == 1) return .pushed;
+
+            const now = std.Io.Clock.awake.now(io);
+            const rem_ns: i96 = deadline.nanoseconds - now.nanoseconds;
+            if (rem_ns <= 0) {
+                owned.deinit(self.gpa);
+                _ = self.dropped.fetchAdd(1, .monotonic);
+                return .dropped_full;
+            }
+            const sleep_ns: i96 = @min(rem_ns, poll_slice_ns);
+            io.sleep(.{ .nanoseconds = sleep_ns }, .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    io.recancel();
+                    owned.deinit(self.gpa);
+                    _ = self.dropped.fetchAdd(1, .monotonic);
+                    return .dropped_canceled;
+                },
+            };
+        }
     }
 
     /// Records a producer-side drop when allocating an `EventEnvelope` hit OOM.
