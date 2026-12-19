@@ -13,10 +13,13 @@
 //!    `3` uncertain, `4` completed invalid output).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const agent = @import("agent");
 const args_mod = @import("args.zig");
 const signals = @import("signals.zig");
 const rex = @import("rex.zig");
+
+const SelectError = agent.SessionError || std.Io.ConcurrentError;
 
 pub const version_string = "agent 0.1.0-dev (zig)";
 
@@ -500,6 +503,7 @@ fn executeTurn(
     }
 
     var meta: agent.TurnMeta = .{};
+    var canceled_by_stdin_eof = false;
     const turn_res = runTurnWithSelect(gpa, io, session, .{
         .prompt = prompt,
         .access = access,
@@ -508,7 +512,7 @@ fn executeTurn(
         .parent_env = env,
         .parent_path = env.get("PATH"),
         .meta_out = &meta,
-    }, sigs, cancel_on_stdin_eof);
+    }, sigs, cancel_on_stdin_eof, &canceled_by_stdin_eof);
 
     var report = turn_res catch |err| {
         if (sigs.exitCode()) |code| {
@@ -521,6 +525,15 @@ fn executeTurn(
             return code;
         }
         rex_rep.report(io, .@"error");
+        if (err == error.Canceled and canceled_by_stdin_eof) {
+            writeErr(io, "agent: canceled on stdin EOF\n");
+            if (session.isResumable()) {
+                writeContinuationCommand(io, session.idSlice(), state_root, explicit_access);
+            } else if (session.record().lifecycle != .closed) {
+                writeCloseCommand(io, session.idSlice(), state_root);
+            }
+            return 1;
+        }
         reportSessionError(io, "", err, session.idSlice());
         return sessionErrorExitCode(err);
     };
@@ -547,6 +560,7 @@ fn executeTurn(
 
     const sid = report.session_id;
     const sid_slice: []const u8 = &sid;
+    const stdin_eof_cancel = canceled_by_stdin_eof and signal_exit == null and meta.interruption == .canceled;
 
     switch (report.outcome) {
         .completed => |c| {
@@ -571,7 +585,7 @@ fn executeTurn(
             }
         },
         .failed => |f| {
-            writeErrFmt(io, "agent: {s}\n", .{f.reason});
+            writeOutcomeReason(io, "agent: ", f.reason, stdin_eof_cancel);
             if (report.resumable) {
                 writeContinuationCommand(io, sid_slice, state_root, explicit_access);
             } else if (session.record().lifecycle != .closed) {
@@ -579,7 +593,7 @@ fn executeTurn(
             }
         },
         .uncertain => |u| {
-            writeErrFmt(io, "agent: turn uncertain: {s}\n", .{u.reason});
+            writeOutcomeReason(io, "agent: turn uncertain: ", u.reason, stdin_eof_cancel);
             writeCloseCommand(io, sid_slice, state_root);
         },
     }
@@ -622,16 +636,136 @@ fn watchSignalTask(sigs: *const signals.SignalWatcher, io: std.Io) void {
     sigs.wait(io);
 }
 
-fn watchStdinEofTask(io: std.Io) void {
+const StdinWatchResult = enum {
+    eof,
+    canceled,
+    read_error,
+};
+
+fn watchStdinEofTask(io: std.Io) StdinWatchResult {
     const stdin_file = std.Io.File.stdin();
     var discard: [256]u8 = undefined;
     while (true) {
         const n = stdin_file.readStreaming(io, &.{&discard}) catch |err| switch (err) {
-            error.EndOfStream, error.Canceled => return,
-            else => return,
+            error.EndOfStream => return .eof,
+            error.Canceled => return .canceled,
+            error.WouldBlock => {
+                waitStdinReadable(io, stdin_file.handle) catch |werr| switch (werr) {
+                    error.Canceled => return .canceled,
+                    error.ReadFailed => return .read_error,
+                };
+                continue;
+            },
+            else => return .read_error,
         };
         if (n == 0) continue;
     }
+}
+
+/// Waits for an inherited `O_NONBLOCK` stdin pipe to become readable or hang up
+/// without mutating `O_NONBLOCK` on the shared open file description and without busy-spinning.
+fn waitStdinReadable(io: std.Io, fd: std.Io.File.Handle) error{ Canceled, ReadFailed }!void {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        while (true) {
+            try io.checkCancel();
+            var pfd = [1]linux.pollfd{.{
+                .fd = fd,
+                .events = linux.POLL.IN,
+                .revents = 0,
+            }};
+            // Bounded 50 ms poll tick so cooperative std.Io cancellation is observed promptly.
+            const rc = linux.poll(&pfd, 1, 50);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) continue;
+                    const rev = pfd[0].revents;
+                    if ((rev & linux.POLL.NVAL) != 0) return error.ReadFailed;
+                    if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) return;
+                },
+                .INTR => continue,
+                else => return error.ReadFailed,
+            }
+        }
+    } else {
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
+
+fn drainSelectWork(
+    comptime Event: type,
+    comptime T: type,
+    sel: *std.Io.Select(Event),
+    work_result: *?(agent.SessionError!T),
+) void {
+    while (sel.cancel()) |ev| {
+        switch (ev) {
+            .work => |res| work_result.* = res,
+            .signal, .stdin_eof => {},
+        }
+    }
+}
+
+fn runMonitored(
+    comptime T: type,
+    io: std.Io,
+    sigs: *const signals.SignalWatcher,
+    cancel_on_stdin_eof: bool,
+    canceled_by_stdin_eof: ?*bool,
+    work_fn: anytype,
+    work_args: std.meta.ArgsTuple(@TypeOf(work_fn)),
+) SelectError!T {
+    const Event = union(enum) {
+        work: agent.SessionError!T,
+        signal: void,
+        stdin_eof: StdinWatchResult,
+    };
+
+    var sel_buf: [3]Event = undefined;
+    var sel = std.Io.Select(Event).init(io, &sel_buf);
+    var work_started = false;
+    errdefer if (!work_started) sel.cancelDiscard();
+
+    // Spawn watchers BEFORE the work task so any ConcurrencyUnavailable failure
+    // aborts cleanly without starting an unmonitored turn/close or leaking reports.
+    try sel.concurrent(.signal, watchSignalTask, .{ sigs, io });
+    if (cancel_on_stdin_eof) {
+        try sel.concurrent(.stdin_eof, watchStdinEofTask, .{io});
+    }
+    try sel.concurrent(.work, work_fn, work_args);
+    work_started = true;
+
+    var work_result: ?(agent.SessionError!T) = null;
+
+    while (true) {
+        const ev = sel.await() catch {
+            drainSelectWork(Event, T, &sel, &work_result);
+            break;
+        };
+        switch (ev) {
+            .work => |res| {
+                work_result = res;
+                sel.cancelDiscard();
+                break;
+            },
+            .signal => {
+                drainSelectWork(Event, T, &sel, &work_result);
+                break;
+            },
+            .stdin_eof => |status| switch (status) {
+                .eof => {
+                    if (canceled_by_stdin_eof) |flag| flag.* = true;
+                    drainSelectWork(Event, T, &sel, &work_result);
+                    break;
+                },
+                // Never treat watcher cancellation or unexpected stdin read errors as EOF;
+                // keep monitoring the running work task and signal watcher.
+                .canceled, .read_error => continue,
+            },
+        }
+    }
+
+    return work_result orelse error.Canceled;
 }
 
 fn runTurnWithSelect(
@@ -641,51 +775,17 @@ fn runTurnWithSelect(
     opts: agent.TurnOptions,
     sigs: *const signals.SignalWatcher,
     cancel_on_stdin_eof: bool,
-) agent.SessionError!agent.TurnReport {
-    const SelectEvent = union(enum) {
-        turn: agent.SessionError!agent.TurnReport,
-        signal: void,
-        stdin_eof: void,
-    };
-
-    var sel_buf: [3]SelectEvent = undefined;
-    var sel = std.Io.Select(SelectEvent).init(io, &sel_buf);
-
-    sel.concurrent(.turn, runTurnTask, .{ session, io, gpa, opts }) catch {
-        return session.runTurn(io, gpa, opts);
-    };
-    sel.concurrent(.signal, watchSignalTask, .{ sigs, io }) catch {};
-    if (cancel_on_stdin_eof) {
-        sel.concurrent(.stdin_eof, watchStdinEofTask, .{io}) catch {};
-    }
-
-    var turn_result: ?(agent.SessionError!agent.TurnReport) = null;
-
-    if (sel.await()) |first| {
-        switch (first) {
-            .turn => |res| {
-                turn_result = res;
-                sel.cancelDiscard();
-            },
-            .signal, .stdin_eof => {
-                while (sel.cancel()) |ev| {
-                    switch (ev) {
-                        .turn => |res| turn_result = res,
-                        .signal, .stdin_eof => {},
-                    }
-                }
-            },
-        }
-    } else |_| {
-        while (sel.cancel()) |ev| {
-            switch (ev) {
-                .turn => |res| turn_result = res,
-                .signal, .stdin_eof => {},
-            }
-        }
-    }
-
-    return turn_result orelse error.Canceled;
+    canceled_by_stdin_eof: *bool,
+) SelectError!agent.TurnReport {
+    return runMonitored(
+        agent.TurnReport,
+        io,
+        sigs,
+        cancel_on_stdin_eof,
+        canceled_by_stdin_eof,
+        runTurnTask,
+        .{ session, io, gpa, opts },
+    );
 }
 
 fn runCloseWithSignals(
@@ -695,47 +795,16 @@ fn runCloseWithSignals(
     session_id: []const u8,
     opts: agent.CloseOptions,
     sigs: *const signals.SignalWatcher,
-) agent.SessionError!agent.CloseReport {
-    const CloseEvent = union(enum) {
-        close: agent.SessionError!agent.CloseReport,
-        signal: void,
-    };
-
-    var sel_buf: [2]CloseEvent = undefined;
-    var sel = std.Io.Select(CloseEvent).init(io, &sel_buf);
-
-    sel.concurrent(.close, runCloseTask, .{ store, io, gpa, session_id, opts }) catch {
-        return store.closeSession(io, gpa, session_id, opts);
-    };
-    sel.concurrent(.signal, watchSignalTask, .{ sigs, io }) catch {};
-
-    var close_result: ?(agent.SessionError!agent.CloseReport) = null;
-
-    if (sel.await()) |first| {
-        switch (first) {
-            .close => |res| {
-                close_result = res;
-                sel.cancelDiscard();
-            },
-            .signal => {
-                while (sel.cancel()) |ev| {
-                    switch (ev) {
-                        .close => |res| close_result = res,
-                        .signal => {},
-                    }
-                }
-            },
-        }
-    } else |_| {
-        while (sel.cancel()) |ev| {
-            switch (ev) {
-                .close => |res| close_result = res,
-                .signal => {},
-            }
-        }
-    }
-
-    return close_result orelse error.Canceled;
+) SelectError!agent.CloseReport {
+    return runMonitored(
+        agent.CloseReport,
+        io,
+        sigs,
+        false,
+        null,
+        runCloseTask,
+        .{ store, io, gpa, session_id, opts },
+    );
 }
 
 // ============================================================================
@@ -984,7 +1053,29 @@ fn reportDiagnostic(io: std.Io, err_msg: []const u8, err: anyerror) void {
     }
 }
 
-fn reportSessionError(io: std.Io, err_msg: []const u8, err: agent.SessionError, session_id: []const u8) void {
+fn writeOutcomeReason(
+    io: std.Io,
+    prefix: []const u8,
+    reason: []const u8,
+    stdin_eof_cancel: bool,
+) void {
+    if (stdin_eof_cancel and std.mem.indexOf(u8, reason, "canceled on stdin EOF") == null) {
+        const generic_cancel = "context canceled";
+        if (std.mem.indexOf(u8, reason, generic_cancel)) |idx| {
+            writeErrFmt(io, "{s}{s}canceled on stdin EOF{s}\n", .{
+                prefix,
+                reason[0..idx],
+                reason[idx + generic_cancel.len ..],
+            });
+            return;
+        }
+        writeErrFmt(io, "{s}canceled on stdin EOF: {s}\n", .{ prefix, reason });
+        return;
+    }
+    writeErrFmt(io, "{s}{s}\n", .{ prefix, reason });
+}
+
+fn reportSessionError(io: std.Io, err_msg: []const u8, err: SelectError, session_id: []const u8) void {
     if (err_msg.len > 0) {
         writeErrFmt(io, "agent: {s}\n", .{err_msg});
         return;
@@ -999,11 +1090,12 @@ fn reportSessionError(io: std.Io, err_msg: []const u8, err: agent.SessionError, 
         error.CheckpointFailed => writeErr(io, "agent: failed to persist session checkpoint durably\n"),
         error.UnsafePath => writeErr(io, "agent: unsafe session path or permissions\n"),
         error.CorruptSession => writeErrFmt(io, "agent: session {s} metadata is corrupt\n", .{session_id}),
+        error.ConcurrencyUnavailable => writeErr(io, "agent: unable to start concurrent signal/stdin watcher (concurrency unavailable)\n"),
         else => writeErrFmt(io, "agent: {s}\n", .{@errorName(err)}),
     }
 }
 
-fn sessionErrorExitCode(err: agent.SessionError) u8 {
+fn sessionErrorExitCode(err: SelectError) u8 {
     return switch (err) {
         error.UnsupportedProvider,
         error.UnsupportedToolFilter,

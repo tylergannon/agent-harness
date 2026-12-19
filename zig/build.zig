@@ -11,6 +11,7 @@ const harness_suites = .{
     .{ "test-codex-provider", "Run Codex CLI provider tests", "tests/codex_provider_test.zig" },
     .{ "test-session", "Run end-to-end Session API integration tests", "tests/session_test.zig" },
     .{ "test-cli-rex", "Run OSC 7501 Rex status emitter inline tests", "src/cli/rex.zig" },
+    .{ "test-cli-signals", "Run CLI POSIX signal watcher inline tests", "src/cli/signals.zig" },
     .{ "test-cli", "Run single-process CLI integration tests", "tests/cli_test.zig" },
 };
 
