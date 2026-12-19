@@ -11,7 +11,7 @@ const testing = std.testing;
 const agent = @import("agent");
 const build_options = @import("build_options");
 
-const Store = agent.Store;
+const Store = agent.SessionStore;
 const Session = agent.Session;
 const config = agent.config;
 const store = agent.store;
@@ -1097,8 +1097,16 @@ test "session: crash-after-thread, crash-before-thread, norollout, and unchanged
 
         var close_rep = try s.closeSession(io, gpa, &sid, .{});
         defer close_rep.deinit();
+        try testing.expect(!close_rep.already_closed);
         try testing.expect(!close_rep.release_confirmed);
         try testing.expect(close_rep.warning != null);
+
+        // Repeat close on closed uncertain `native_id == null` session is idempotent (`already_closed == true`).
+        var close_rep2 = try s.closeSession(io, gpa, &sid, .{});
+        defer close_rep2.deinit();
+        try testing.expect(close_rep2.already_closed);
+        try testing.expect(!close_rep2.release_confirmed);
+        try testing.expect(close_rep2.warning != null);
 
         // Archive was NOT called because native_id == null.
         const calls_after = try sb.readCodexFile(io, gpa, "calls");

@@ -42,7 +42,7 @@ pub const EventEnvelope = event_stream.EventEnvelope;
 pub const Event = event_stream.Event;
 pub const NativeRef = event_stream.NativeRef;
 
-// Store-free Layer 1 AgentHarness surface
+// Store-free AgentHarness surface
 pub const AgentHarness = agent_harness.AgentHarness;
 pub const HarnessTurnRequest = agent_harness.TurnRequest;
 pub const HarnessTurnReport = agent_harness.TurnReport;
@@ -59,7 +59,6 @@ pub const Explanation = config.Explanation;
 
 // Durable SessionStore shim surface
 pub const SessionStore = session.SessionStore;
-pub const Store = session.SessionStore;
 pub const Session = session.Session;
 pub const CodexOptions = session.CodexOptions;
 pub const StartOptions = session.StartOptions;

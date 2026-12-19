@@ -60,7 +60,7 @@ test "event_stream: canonical 11-variant Event round-trips through Codec(Event)"
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const decoded = try C.decodeWithWorkspace(arena.allocator(), &ws, out.written(), null);
-        try testing.expectEqual(ev.kind(), decoded.kind());
+        try testing.expectEqual(std.meta.activeTag(ev), std.meta.activeTag(decoded));
     }
 }
 
@@ -92,12 +92,13 @@ test "event_stream: normal drain and full-ring backpressure deliver every event 
 
     var fut = try io.concurrent(Producer.run, .{ &stream, io, total });
     defer fut.await(io);
+    defer stream.close(io);
 
     var received: usize = 0;
     while (stream.next(io)) |env_val| {
         var env = env_val;
         defer env.deinit(gpa);
-        try testing.expectEqual(Event.Kind.text_delta, env.event.kind());
+        try testing.expectEqual(std.meta.Tag(Event).text_delta, std.meta.activeTag(env.event));
         try testing.expectEqual(@as(usize, 256), env.event.text_delta.text.len);
         const expected_ch: u8 = 'a' + @as(u8, @intCast(received % 26));
         try testing.expectEqual(expected_ch, env.event.text_delta.text[0]);
@@ -190,6 +191,8 @@ test "event_stream: mid-turn Group.cancel unblocks blocked producer, calls recan
     };
 
     var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    defer stream.close(io);
     try group.concurrent(io, Producer.run, .{ &stream, io, &filled_ring, &producer_observed_recancel });
 
     // Wait until producer has filled the 2-slot ring and is blocked inside push(i == 2).

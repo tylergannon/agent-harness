@@ -128,6 +128,23 @@ pub const ModelUsage = struct {
 pub const Usage = struct {
     models: codec.Map(ModelUsage) = .{},
     pub const json_schema = .{ .require_nullable_fields = false };
+
+    pub fn clone(self: Usage, alloc: std.mem.Allocator) std.mem.Allocator.Error!Usage {
+        if (self.models.entries.len == 0) return .{ .models = .{ .entries = &.{} } };
+        const entries = try alloc.alloc(codec.Map(ModelUsage).Entry, self.models.entries.len);
+        for (self.models.entries, 0..) |e, i| {
+            entries[i] = .{
+                .key = try alloc.dupe(u8, e.key),
+                .value = e.value,
+            };
+        }
+        return .{ .models = .{ .entries = entries } };
+    }
+
+    pub fn cloneOptional(alloc: std.mem.Allocator, opt: ?Usage) std.mem.Allocator.Error!?Usage {
+        const u = opt orelse return null;
+        return try u.clone(alloc);
+    }
 };
 
 pub const TurnOutcome = union(OutcomeKind) {

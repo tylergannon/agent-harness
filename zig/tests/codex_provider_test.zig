@@ -828,18 +828,26 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
     };
 
     var fut = try io.concurrent(Turn1Worker.run, .{ gpa, io, &sb, &parent_env, &stream });
-    var kinds: std.ArrayList(agent.Event.Kind) = .empty;
+    var fut_joined = false;
+    defer if (!fut_joined) {
+        stream.close(io);
+        var discarded = fut.cancel(io) catch null;
+        if (discarded) |*r| r.deinit();
+    };
+    const EventTag = std.meta.Tag(agent.Event);
+    var kinds: std.ArrayList(EventTag) = .empty;
     defer kinds.deinit(gpa);
 
     while (stream.next(io)) |env_val| {
         var env = env_val;
         defer env.deinit(gpa);
-        try kinds.append(gpa, env.event.kind());
+        try kinds.append(gpa, std.meta.activeTag(env.event));
     } else |err| switch (err) {
         error.Closed => {},
         error.Canceled => return err,
     }
 
+    fut_joined = true;
     var r1 = try fut.await(io);
     defer r1.deinit();
 
@@ -849,10 +857,10 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
     try testing.expect(r1.native_id != null);
     try testing.expect(r1.rollout_relpath != null);
     try testing.expectEqual(@as(usize, 4), kinds.items.len);
-    try testing.expectEqual(agent.Event.Kind.session_bound, kinds.items[0]);
-    try testing.expectEqual(agent.Event.Kind.step_started, kinds.items[1]);
-    try testing.expectEqual(agent.Event.Kind.text_delta, kinds.items[2]);
-    try testing.expectEqual(agent.Event.Kind.step_ended, kinds.items[3]);
+    try testing.expectEqual(EventTag.session_bound, kinds.items[0]);
+    try testing.expectEqual(EventTag.step_started, kinds.items[1]);
+    try testing.expectEqual(EventTag.text_delta, kinds.items[2]);
+    try testing.expectEqual(EventTag.step_ended, kinds.items[3]);
 
     // Check usage math from fake-codex (input=10, cached=4, output=7, reasoning=2).
     const usage1 = r1.outcome.completed.usage.?;
@@ -1034,6 +1042,12 @@ test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership acros
     };
 
     var fut = try io.concurrent(StreamWorker.run, .{ gpa, io, &sb, &stream });
+    var fut_joined = false;
+    defer if (!fut_joined) {
+        stream.close(io);
+        var discarded = fut.cancel(io) catch null;
+        if (discarded) |*r| r.deinit();
+    };
     var saved: std.ArrayList(agent.EventEnvelope) = .empty;
     defer {
         for (saved.items) |*e| e.deinit(gpa);
@@ -1052,6 +1066,7 @@ test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership acros
         error.Canceled => return err,
     }
 
+    fut_joined = true;
     var res = try fut.await(io);
     defer res.deinit();
 
@@ -1060,7 +1075,7 @@ test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership acros
     defer gpa.free(streamed);
     try testing.expectEqualStrings("yes\n", streamed);
     try testing.expectEqual(@as(usize, 4), saved.items.len);
-    try testing.expectEqual(agent.Event.Kind.step_ended, saved.items[3].event.kind());
+    try testing.expectEqual(std.meta.Tag(agent.Event).step_ended, std.meta.activeTag(saved.items[3].event));
 }
 
 test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-before-thread, turn-failed, partial-line -> uncertain" {

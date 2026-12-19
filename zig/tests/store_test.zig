@@ -905,20 +905,27 @@ test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fa
         var faults: store.FaultHooks = .{ .fail_events_sync = true };
         sess.setFaultHooks(&faults);
 
-        const res = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
+        var events_sync_warn = false;
+        const res = try sess.settleTurn(io, .{
+            .target_state = .idle,
+            .outcome_kind = .completed,
+            .events_sync_warning = &events_sync_warn,
+        });
         switch (res) {
-            .degraded_to_uncertain => |d| try testing.expectEqualStrings(store.EVENTS_SYNC_FAILED_REASON, d.reason),
-            .persisted => return error.TestUnexpectedResult,
+            .persisted => |st_out| try testing.expectEqual(store.TurnState.idle, st_out),
+            .degraded_to_uncertain => return error.TestUnexpectedResult,
         }
+        try testing.expect(events_sync_warn);
         sess.deinit(io);
 
-        // Disk still holds `.running` (conservative), so next open refuses resume.
+        // `session.json` settled cleanly to `.idle` without letting `events.jsonl` sync poison the verdict.
         {
             var disk = try readDiskRecord(io, gpa, dir_path);
             defer disk.arena.deinit();
-            try testing.expectEqual(store.TurnState.running, disk.record.state);
+            try testing.expectEqual(store.TurnState.idle, disk.record.state);
         }
-        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
+        var reopened = try st.openForResume(io, gpa, &sid);
+        reopened.deinit(io);
     }
 
     // 2. Failure during file.sync or replace (before replace succeeds) -> disk stays `.running`, zero stale temp

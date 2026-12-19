@@ -505,7 +505,7 @@ test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
     try testing.expect(waitPidGone(io, grandchild_pid, 2_000));
 }
 
-test "proc: std.Io cancellation reacts within 50 ms poll tick and drains cleanly" {
+test "proc: std.Io cancellation reacts within 50 ms poll tick on unlimited deadline and drains cleanly" {
     if (!proc.is_linux) return;
 
     const io = testing.io;
@@ -513,9 +513,11 @@ test "proc: std.Io cancellation reacts within 50 ms poll tick and drains cleanly
 
     const RunTask = struct {
         fn run(alloc: std.mem.Allocator, task_io: std.Io) proc.RunError!proc.RunResult {
+            // Explicitly pass no deadline/timeout so `remainingTimeoutMs == -1` is exercised.
             return proc.run(alloc, task_io, .{
                 .argv = &.{ "/bin/sleep", "60" },
-                .timeout_ms = 5_000,
+                .deadline = null,
+                .timeout_ms = null,
                 .interrupt_grace_ms = 200,
             }, {});
         }

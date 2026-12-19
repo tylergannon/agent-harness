@@ -25,6 +25,12 @@ pub const AtomicWriteOptions = struct {
     /// `true` uses `af.replace(io)` (overwrites target atomically).
     /// `false` uses `af.link(io)` (fails with `error.PathAlreadyExists` if target exists).
     replace: bool = true,
+    /// Optional out-flag set to `true` immediately after `replace`/`link` succeeds.
+    published: ?*bool = null,
+    /// Optional fault-injection hooks for deterministic durability tests (leave default in production).
+    fail_file_sync: bool = false,
+    fail_replace: bool = false,
+    fail_dir_sync: bool = false,
 };
 
 pub const AtomicWriteError = error{
@@ -85,6 +91,7 @@ pub fn writeFileAtomic(
     options: AtomicWriteOptions,
 ) AtomicWriteError!void {
     if (!is_linux) return error.UnsupportedPlatform;
+    if (options.published) |p| p.* = false;
 
     var af = dir.createFileAtomic(io, name, .{
         .permissions = options.permissions,
@@ -101,32 +108,22 @@ pub fn writeFileAtomic(
         error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
     };
 
+    if (options.fail_file_sync) return error.InputOutput;
     af.file.sync(io) catch |err| return mapAtomicError(err);
 
+    if (options.fail_replace) return error.InputOutput;
     if (options.replace) {
         af.replace(io) catch |err| return mapAtomicError(err);
     } else {
         af.link(io) catch |err| return mapAtomicError(err);
     }
+    if (options.published) |p| p.* = true;
 
-    fsyncDir(io, dir) catch |err| return mapDirSyncToAtomic(err);
+    if (options.fail_dir_sync) return error.InputOutput;
+    try fsyncDir(io, dir);
 }
 
-pub fn mapDirSyncToAtomic(err: DirSyncError) AtomicWriteError {
-    return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
-        error.InputOutput => error.InputOutput,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.AccessDenied => error.AccessDenied,
-        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.BadFileDescriptor => error.BadFileDescriptor,
-        error.Unexpected => error.Unexpected,
-        error.Canceled => error.Canceled,
-    };
-}
-
-pub fn mapAtomicError(err: anyerror) AtomicWriteError {
+fn mapAtomicError(err: anyerror) AtomicWriteError {
     return switch (err) {
         error.PathAlreadyExists => error.PathAlreadyExists,
         error.AccessDenied => error.AccessDenied,

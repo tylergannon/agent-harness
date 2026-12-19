@@ -1,4 +1,4 @@
-//! CLI-only POSIX signal bridge (`SIGINT`, `SIGTERM`, `SIGHUP` -> private self-pipe).
+//! CLI-only POSIX signal watcher (`SIGINT`, `SIGTERM`, `SIGHUP` -> private self-pipe).
 //!
 //! Never installed by library code (`agent` module). Preserves `std.Io.Threaded`'s
 //! `SIGPIPE` and `SIGIO` handlers untouched.
@@ -27,7 +27,7 @@ pub const InstallError = error{
     Unexpected,
 };
 
-pub const SignalBridge = struct {
+pub const SignalWatcher = struct {
     read_fd: fd_t = -1,
     write_fd: fd_t = -1,
     old_int: SavedAction = undefined,
@@ -39,7 +39,7 @@ pub const SignalBridge = struct {
 
     /// Creates a private `O_CLOEXEC` self-pipe (blocking read end, `O_NONBLOCK` write end)
     /// and installs handlers on `SIGINT`, `SIGTERM`, and `SIGHUP` with all three masked in `sa_mask`.
-    pub fn install() InstallError!SignalBridge {
+    pub fn install() InstallError!SignalWatcher {
         if (!is_linux) return error.UnsupportedPlatform;
 
         const linux = std.os.linux;
@@ -107,7 +107,7 @@ pub const SignalBridge = struct {
     }
 
     /// Restores original signal dispositions and closes the private self-pipe cleanly.
-    pub fn deinit(self: *SignalBridge) void {
+    pub fn deinit(self: *SignalWatcher) void {
         if (is_linux) {
             const linux = std.os.linux;
             if (self.installed) {
@@ -130,7 +130,7 @@ pub const SignalBridge = struct {
 
     /// Blocks cooperatively on the private self-pipe until a handled signal arrives or
     /// the current `std.Io` task is canceled. Intended for use inside `std.Io.Select`.
-    pub fn wait(self: *const SignalBridge, io: std.Io) void {
+    pub fn wait(self: *const SignalWatcher, io: std.Io) void {
         if (!is_linux or self.read_fd < 0) return;
         if (self.receivedSignal() != null) return;
         const f: std.Io.File = .{
@@ -142,7 +142,7 @@ pub const SignalBridge = struct {
     }
 
     /// Returns the first triggering signal number (`1`=SIGHUP, `2`=SIGINT, `15`=SIGTERM), or `null`.
-    pub fn receivedSignal(self: *const SignalBridge) ?u8 {
+    pub fn receivedSignal(self: *const SignalWatcher) ?u8 {
         _ = self;
         const raw = g_received_signal.load(.acquire);
         if (raw == 0 or raw > 127) return null;
@@ -150,7 +150,7 @@ pub const SignalBridge = struct {
     }
 
     /// Returns POSIX signal exit code (`128 + sig`: `129`, `130`, `143`), or `null` if unsignaled.
-    pub fn exitCode(self: *const SignalBridge) ?u8 {
+    pub fn exitCode(self: *const SignalWatcher) ?u8 {
         const sig = self.receivedSignal() orelse return null;
         return 128 + sig;
     }

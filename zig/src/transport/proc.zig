@@ -379,13 +379,22 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
         };
     };
 
-    // Compute overall absolute monotonic deadline once at entry.
+    // Compute overall absolute monotonic deadline once at entry and check expiration before fork.
     const start_now = std.Io.Clock.awake.now(io);
     const rel_deadline: ?std.Io.Timestamp = if (options.timeout_ms) |ms|
         deadlineFromMs(start_now, ms)
     else
         null;
     const overall_deadline = earlierDeadline(options.deadline, rel_deadline);
+    if (overall_deadline) |dl| {
+        if (start_now.nanoseconds >= dl.nanoseconds) {
+            return .{
+                .exec_confirmed = false,
+                .stop_reason = .timeout,
+                .term = .{ .unknown = 0 },
+            };
+        }
+    }
 
     // 2. Prepare all pre-fork memory in a dedicated temporary arena (zero alloc post-fork).
     var pre_fork_arena = std.heap.ArenaAllocator.init(gpa);
@@ -631,37 +640,9 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: 
         poll_iterations += 1;
         const poll_rc = linux.poll(&pfds, n, timeout_ms);
         switch (linux.errno(poll_rc)) {
-            .INTR => {
-                io.checkCancel() catch {
-                    io.recancel();
-                    abort_reason = .canceled;
-                    break;
-                };
-                continue;
-            },
+            .INTR => continue,
             .SUCCESS => {
-                if (poll_rc == 0) {
-                    io.checkCancel() catch {
-                        io.recancel();
-                        abort_reason = .canceled;
-                        break;
-                    };
-                    // Tick or deadline expired — check monotonic deadlines.
-                    const after = std.Io.Clock.awake.now(io);
-                    if (overall_deadline) |dl| {
-                        if (after.nanoseconds >= dl.nanoseconds) {
-                            abort_reason = .timeout;
-                            break;
-                        }
-                    }
-                    if (post_exit_deadline) |pdl| {
-                        if (after.nanoseconds >= pdl.nanoseconds) {
-                            post_exit_drain_timed_out = true;
-                            break;
-                        }
-                    }
-                    continue;
-                }
+                if (poll_rc == 0) continue;
             },
             else => return error.Unexpected,
         }

@@ -457,16 +457,6 @@ fn isPinnedEnvKey(key: []const u8) bool {
 // Typed WireEvent decoding, Fold state machine, and reusable LineFramer
 // ============================================================================
 
-const WireItem = struct {
-    id: ?[]const u8 = null,
-    type: ?[]const u8 = null,
-    text: ?[]const u8 = null,
-    command: ?[]const u8 = null,
-    tool: ?[]const u8 = null,
-    aggregated_output: ?[]const u8 = null,
-    exit_code: ?i64 = null,
-};
-
 const WireUsage = struct {
     input_tokens: ?std.json.Value = null,
     cached_input_tokens: ?std.json.Value = null,
@@ -476,18 +466,44 @@ const WireUsage = struct {
     cost_usd: ?std.json.Value = null,
 };
 
-const WireError = struct {
-    message: ?[]const u8 = null,
-};
-
 const WireEvent = struct {
     type: []const u8,
     thread_id: ?[]const u8 = null,
-    item: ?WireItem = null,
+    /// Kept as `std.json.Value` so unexpected upstream shapes never abort a live turn.
+    item: ?std.json.Value = null,
     usage: ?WireUsage = null,
-    @"error": ?WireError = null,
+    /// Kept as `std.json.Value` so string or object `"error"` payloads never abort a live turn.
+    @"error": ?std.json.Value = null,
     message: ?[]const u8 = null,
 };
+
+fn jsonObjString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn jsonObjInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn extractWireErrorMessage(val: ?std.json.Value) ?[]const u8 {
+    const v = val orelse return null;
+    return switch (v) {
+        .string => |s| if (s.len > 0) s else null,
+        .object => |obj| blk: {
+            const msg = jsonObjString(obj, "message") orelse break :blk null;
+            break :blk if (msg.len > 0) msg else null;
+        },
+        else => null,
+    };
+}
 
 pub const FoldStepError = error{
     LineTooLong,
@@ -575,13 +591,17 @@ pub const Fold = struct {
     /// Decode one complete JSONL line directly into `ev_alloc` (an `EventEnvelope`'s arena)
     /// using `.allocate = .alloc_always`, advance the protocol state machine, and build a
     /// canonical `event_stream.Event` whose slices live solely in `ev_alloc`.
+    /// Returns `null` if `decodeAndFold` succeeded (fold state already committed) but building
+    /// the canonical `Event` hit OOM — callers must record a drop and MUST NOT re-step `fold`.
     pub fn stepIntoEvent(
         self: *Fold,
         ev_alloc: std.mem.Allocator,
         line: []const u8,
-    ) FoldStepError!Event {
+    ) FoldStepError!?Event {
         const decoded = try self.decodeAndFold(ev_alloc, line, .alloc_always);
-        return try mapWireEvent(ev_alloc, decoded.wire, line, self.model_usage);
+        return mapWireEvent(ev_alloc, decoded.wire, line, self.model_usage) catch |err| switch (err) {
+            error.OutOfMemory => null,
+        };
     }
 
     const DecodedStep = struct {
@@ -658,14 +678,16 @@ pub const Fold = struct {
                 self.setProtocolError("Codex exec returned an out-of-order item completion");
                 return error.ProtocolViolation;
             }
-            if (wire.item) |item| {
-                if (item.type != null and
-                    std.mem.eql(u8, item.type.?, "agent_message") and
-                    item.text != null)
-                {
-                    const copy = try self.gpa.dupe(u8, item.text.?);
-                    if (self.answer) |old| self.gpa.free(old);
-                    self.answer = copy;
+            if (wire.item) |item_val| {
+                if (item_val == .object) {
+                    const obj = item_val.object;
+                    const itype = jsonObjString(obj, "type");
+                    const itext = jsonObjString(obj, "text");
+                    if (itype != null and std.mem.eql(u8, itype.?, "agent_message") and itext != null) {
+                        const copy = try self.gpa.dupe(u8, itext.?);
+                        if (self.answer) |old| self.gpa.free(old);
+                        self.answer = copy;
+                    }
                 }
             }
         } else if (std.mem.eql(u8, kind, "turn.completed")) {
@@ -699,11 +721,9 @@ pub const Fold = struct {
             }
         } else if (std.mem.eql(u8, kind, "turn.failed")) {
             // Diagnostic only: do NOT abort; a later turn.completed can still succeed.
-            if (wire.@"error") |we| {
-                if (we.message) |msg| {
-                    if (msg.len > 0) {
-                        try self.setDiagnosticFailure(msg);
-                    }
+            if (extractWireErrorMessage(wire.@"error") orelse wire.message) |msg| {
+                if (msg.len > 0) {
+                    try self.setDiagnosticFailure(msg);
                 }
             }
         } else if (std.mem.eql(u8, kind, "error")) {
@@ -783,86 +803,109 @@ fn mapWireEvent(
         } };
     }
     if (std.mem.eql(u8, kind, "turn.failed")) {
-        const msg: ?[]const u8 = if (wire.@"error") |we| we.message else null;
-        return .{ .step_ended = .{
-            .status = .failed,
-            .reason = msg,
+        // Recoverable diagnostic: do not emit a premature terminal `step_ended` because
+        // `Fold` keeps the turn alive and a subsequent `turn.completed` may still succeed.
+        return .{ .diagnostic = .{
+            .severity = .@"error",
+            .message = extractWireErrorMessage(wire.@"error") orelse wire.message orelse "Codex exec turn failed",
             .native = .{ .provider = .codex, .kind = kind },
         } };
     }
     if (std.mem.eql(u8, kind, "error")) {
         return .{ .diagnostic = .{
             .severity = .@"error",
-            .message = wire.message orelse "Codex exec reported an error",
+            .message = wire.message orelse extractWireErrorMessage(wire.@"error") orelse "Codex exec reported an error",
             .native = .{ .provider = .codex, .kind = kind },
         } };
     }
     if (std.mem.eql(u8, kind, "item.completed")) {
-        if (wire.item) |item| {
-            const itype = item.type orelse "";
-            if (std.mem.eql(u8, itype, "agent_message")) {
-                if (item.text) |txt| {
-                    return .{ .text_delta = .{
-                        .text = txt,
-                        .final = true,
-                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+        if (wire.item) |item_val| {
+            if (item_val == .object) {
+                const obj = item_val.object;
+                const itype = jsonObjString(obj, "type") orelse "";
+                const item_id = jsonObjString(obj, "id");
+                const item_text = jsonObjString(obj, "text");
+                if (std.mem.eql(u8, itype, "agent_message")) {
+                    if (item_text) |txt| {
+                        return .{ .text_delta = .{
+                            .text = txt,
+                            .final = true,
+                            .native = .{ .provider = .codex, .kind = kind, .id = item_id },
+                        } };
+                    }
+                } else if (std.mem.eql(u8, itype, "reasoning")) {
+                    if (item_text) |txt| {
+                        return .{ .reasoning_delta = .{
+                            .text = txt,
+                            .final = true,
+                            .native = .{ .provider = .codex, .kind = kind, .id = item_id },
+                        } };
+                    }
+                } else if (isToolItemType(itype)) {
+                    const exit_code = jsonObjInt(obj, "exit_code");
+                    const status_str = jsonObjString(obj, "status");
+                    const ok = if (exit_code) |code|
+                        code == 0
+                    else if (status_str) |st|
+                        !(std.mem.eql(u8, st, "failed") or std.mem.eql(u8, st, "error"))
+                    else
+                        true;
+                    return .{ .tool_finished = .{
+                        .call_id = item_id,
+                        .name = jsonObjString(obj, "command") orelse jsonObjString(obj, "tool") orelse itype,
+                        .ok = ok,
+                        .output = jsonObjString(obj, "aggregated_output") orelse item_text,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item_id },
                     } };
                 }
-            } else if (std.mem.eql(u8, itype, "reasoning")) {
-                if (item.text) |txt| {
-                    return .{ .reasoning_delta = .{
-                        .text = txt,
-                        .final = true,
-                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
-                    } };
-                }
-            } else if (isToolItemType(itype)) {
-                return .{ .tool_finished = .{
-                    .call_id = item.id,
-                    .name = item.command orelse item.tool orelse itype,
-                    .ok = (item.exit_code orelse 0) == 0,
-                    .output = item.aggregated_output orelse item.text,
-                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
-                } };
             }
         }
     } else if (std.mem.eql(u8, kind, "item.started")) {
-        if (wire.item) |item| {
-            const itype = item.type orelse "";
-            if (isToolItemType(itype)) {
-                return .{ .tool_started = .{
-                    .call_id = item.id,
-                    .name = item.command orelse item.tool orelse itype,
-                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
-                } };
+        if (wire.item) |item_val| {
+            if (item_val == .object) {
+                const obj = item_val.object;
+                const itype = jsonObjString(obj, "type") orelse "";
+                if (isToolItemType(itype)) {
+                    const item_id = jsonObjString(obj, "id");
+                    return .{ .tool_started = .{
+                        .call_id = item_id,
+                        .name = jsonObjString(obj, "command") orelse jsonObjString(obj, "tool") orelse itype,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item_id },
+                    } };
+                }
             }
         }
     } else if (std.mem.eql(u8, kind, "item.updated")) {
-        if (wire.item) |item| {
-            const itype = item.type orelse "";
-            if (std.mem.eql(u8, itype, "agent_message")) {
-                if (item.text) |txt| {
-                    return .{ .text_delta = .{
-                        .text = txt,
-                        .final = false,
-                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+        if (wire.item) |item_val| {
+            if (item_val == .object) {
+                const obj = item_val.object;
+                const itype = jsonObjString(obj, "type") orelse "";
+                const item_id = jsonObjString(obj, "id");
+                const item_text = jsonObjString(obj, "text");
+                if (std.mem.eql(u8, itype, "agent_message")) {
+                    if (item_text) |txt| {
+                        return .{ .text_delta = .{
+                            .text = txt,
+                            .final = false,
+                            .native = .{ .provider = .codex, .kind = kind, .id = item_id },
+                        } };
+                    }
+                } else if (std.mem.eql(u8, itype, "reasoning")) {
+                    if (item_text) |txt| {
+                        return .{ .reasoning_delta = .{
+                            .text = txt,
+                            .final = false,
+                            .native = .{ .provider = .codex, .kind = kind, .id = item_id },
+                        } };
+                    }
+                } else if (isToolItemType(itype)) {
+                    return .{ .tool_progress = .{
+                        .call_id = item_id,
+                        .name = jsonObjString(obj, "command") orelse jsonObjString(obj, "tool") orelse itype,
+                        .detail = jsonObjString(obj, "aggregated_output") orelse item_text orelse "",
+                        .native = .{ .provider = .codex, .kind = kind, .id = item_id },
                     } };
                 }
-            } else if (std.mem.eql(u8, itype, "reasoning")) {
-                if (item.text) |txt| {
-                    return .{ .reasoning_delta = .{
-                        .text = txt,
-                        .final = false,
-                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
-                    } };
-                }
-            } else if (isToolItemType(itype)) {
-                return .{ .tool_progress = .{
-                    .call_id = item.id,
-                    .name = item.command orelse item.tool orelse itype,
-                    .detail = item.aggregated_output orelse item.text orelse "",
-                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
-                } };
             }
         }
     }
@@ -1092,7 +1135,10 @@ pub fn findRollout(
     const base_path = try std.fs.path.join(gpa, &.{ codex_home, subdir });
     defer gpa.free(base_path);
 
-    var base_dir = std.Io.Dir.cwd().openDir(io, base_path, .{ .iterate = true }) catch return null;
+    var base_dir = std.Io.Dir.cwd().openDir(io, base_path, .{ .iterate = true }) catch |err| {
+        if (err == error.Canceled) io.recancel();
+        return null;
+    };
     defer base_dir.close(io);
 
     var suffix_buf: [1 + 36 + 6]u8 = undefined;
@@ -1141,7 +1187,10 @@ pub fn findRollout(
     while (stack.items.len > 0) {
         const top = &stack.items[stack.items.len - 1];
         const maybe_entry = top.iter.next(io) catch |err| switch (err) {
-            error.Canceled => return null,
+            error.Canceled => {
+                io.recancel();
+                return null;
+            },
             else => null,
         };
         const entry = maybe_entry orelse {
@@ -1153,7 +1202,13 @@ pub fn findRollout(
 
         if (entry.kind == .directory) {
             if (stack.items.len >= MAX_ROLLOUT_WALK_DEPTH) continue;
-            var sub_dir = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            var sub_dir = top.dir.openDir(io, entry.name, .{ .iterate = true }) catch |err| {
+                if (err == error.Canceled) {
+                    io.recancel();
+                    return null;
+                }
+                continue;
+            };
             var sub_dir_owned = true;
             errdefer if (sub_dir_owned) sub_dir.close(io);
 
@@ -1209,7 +1264,10 @@ fn isSafeRolloutRelpath(rel: []const u8, expected_suffix: []const u8) bool {
 }
 
 fn statRolloutFile(io: std.Io, base_dir: std.Io.Dir, relpath: []const u8) ?RolloutStat {
-    const st = base_dir.statFile(io, relpath, .{ .follow_symlinks = false }) catch return null;
+    const st = base_dir.statFile(io, relpath, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.Canceled) io.recancel();
+        return null;
+    };
     if (st.kind != .file) return null;
     return .{
         .size = st.size,
@@ -1241,6 +1299,9 @@ pub const TurnRequest = struct {
     prompt: []const u8,
     /// Optional inline JSON Schema string for structured output.
     output_schema: ?[]const u8 = null,
+    /// When true, `runTurn` skips raw JSON syntax validation on the completed answer
+    /// so `AgentHarness.runTurnTyped(T)` can decode directly with `Codec(T)` diagnostics.
+    skip_raw_output_validation: bool = false,
     /// Directory where the private `0600` temporary schema file is created (defaults to `codex_home`).
     schema_dir: ?[]const u8 = null,
     /// Parent environment map filtered through the strict allowlist.
@@ -1337,6 +1398,12 @@ pub fn runTurn(
     }
 
     if (req.native_id == null and req.harness_args.len > 0) {
+        if (req.access != .full) {
+            result.outcome = .{
+                .failed = .{ .reason = "harness_args requires full access" },
+            };
+            return result;
+        }
         var harness_err: []const u8 = "";
         checkNativeArgs(req.harness_args, arena, &harness_err) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1370,6 +1437,14 @@ pub fn runTurn(
 
     if (req.native_id) |nid| {
         before_rollout = try findRollout(gpa, io, req.codex_home, nid, req.rollout_relpath, false);
+        io.checkCancel() catch {
+            io.recancel();
+            result.stop_reason = .canceled;
+            result.outcome = .{
+                .failed = .{ .reason = "canceled before Codex exec dispatch" },
+            };
+            return result;
+        };
         if (before_rollout == null) {
             result.outcome = .{
                 .failed = .{ .reason = "retained Codex exec rollout is missing; no prompt was submitted" },
@@ -1559,9 +1634,14 @@ pub fn runTurn(
     }
 
     // 7. Verify local rollout exists, is non-empty, and (on resume) mutated.
+    // Cancel-protected so late cancellation after clean child exit never misclassifies a finished turn.
     const final_nid = fold.nativeId().?;
     const cached_rel = if (before_rollout) |*br| br.relpath else req.rollout_relpath;
-    var after_rollout = try findRollout(gpa, io, req.codex_home, final_nid, cached_rel, false);
+    var after_rollout = blk: {
+        const prev_cancel = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel);
+        break :blk try findRollout(gpa, io, req.codex_home, final_nid, cached_rel, false);
+    };
     defer if (after_rollout) |*ar| ar.deinit(gpa);
 
     const rollout_missing_or_empty = after_rollout == null or after_rollout.?.stat.size == 0;
@@ -1592,7 +1672,7 @@ pub fn runTurn(
     const usage = try fold.buildUsage(arena, req.model);
     result.usage = usage;
 
-    if (req.output_schema != null) {
+    if (req.output_schema != null and !req.skip_raw_output_validation) {
         validateStructuredOutput(gpa, answer_copy) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -1628,9 +1708,9 @@ const CodexLineSink = struct {
             var arena_owned = true;
             defer if (arena_owned) ev_arena.deinit();
 
-            const ev = self.fold.stepIntoEvent(ev_arena.allocator(), line) catch |err| switch (err) {
+            const maybe_ev = self.fold.stepIntoEvent(ev_arena.allocator(), line) catch |err| switch (err) {
                 error.OutOfMemory => {
-                    // Preserve authoritative fold state if possible; record dropped event on OOM.
+                    // `decodeAndFold` failed before mutating `fold`; preserve authoritative state.
                     stream.recordDrop();
                     _ = self.fold.step(line) catch |ferr| switch (ferr) {
                         error.OutOfMemory => return error.OutOfMemory,
@@ -1640,6 +1720,12 @@ const CodexLineSink = struct {
                     return;
                 },
                 error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
+            };
+
+            const ev = maybe_ev orelse {
+                // `decodeAndFold` already committed state; only `mapWireEvent` OOMed.
+                stream.recordDrop();
+                return;
             };
 
             const env: EventEnvelope = .{
@@ -1865,6 +1951,8 @@ pub const CodexCli = struct {
     proc_faults: ?*const proc.FaultHooks = null,
     thread_id: ?[]u8 = null,
     rollout_relpath: ?[]u8 = null,
+    /// Sticky once any turn dispatches a subprocess (needed for Bug #1 on `close()` when `thread_id == null`).
+    dispatch_attempted: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, opts: CodexCliOptions) std.mem.Allocator.Error!CodexCli {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1940,8 +2028,12 @@ pub const CodexCli = struct {
         self: *CodexCli,
         new_thread_id: ?[]const u8,
         new_rollout_relpath: ?[]const u8,
-        clear_opening_args: bool,
+        dispatched: bool,
     ) std.mem.Allocator.Error!void {
+        if (dispatched) {
+            self.dispatch_attempted = true;
+            self.harness_args = &.{};
+        }
         if (new_thread_id) |tid| {
             const need_update = if (self.thread_id) |cur| !std.mem.eql(u8, cur, tid) else true;
             if (need_update) {
@@ -1949,6 +2041,7 @@ pub const CodexCli = struct {
                 if (self.thread_id) |old| self.gpa.free(old);
                 self.thread_id = copy;
             }
+            self.harness_args = &.{};
         }
         if (new_rollout_relpath) |rp| {
             const need_update = if (self.rollout_relpath) |cur| !std.mem.eql(u8, cur, rp) else true;
@@ -1957,9 +2050,6 @@ pub const CodexCli = struct {
                 if (self.rollout_relpath) |old| self.gpa.free(old);
                 self.rollout_relpath = copy;
             }
-        }
-        if (clear_opening_args) {
-            self.harness_args = &.{};
         }
     }
 };
@@ -1983,6 +2073,8 @@ const TempSchemaFile = struct {
     full_path: []u8,
 
     fn cleanup(self: *TempSchemaFile, io: std.Io, gpa: std.mem.Allocator) void {
+        const prev_cancel = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel);
         if (std.Io.Dir.cwd().openDir(io, self.dir_path, .{})) |d| {
             var dir = d;
             defer dir.close(io);

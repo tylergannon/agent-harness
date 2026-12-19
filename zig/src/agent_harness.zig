@@ -1,4 +1,4 @@
-//! Layer 1 store-free `AgentHarness` closed tagged union over supported upstream AI harnesses.
+//! Store-free `AgentHarness` closed tagged union over supported upstream AI harnesses.
 //!
 //! Zero `~/.agent/` disk files, zero VTables, and zero imports of
 //! `config.zig`, `store.zig`, or `catalog.zig`.
@@ -37,21 +37,14 @@ pub const Interruption = enum {
     stdout_line_too_long,
 };
 
-/// Internal validation hook for raw untyped `--output-schema` forwarding.
-pub const RawSchemaValidation = enum {
-    native_only,
-};
-
 /// Explicit per-turn request. Notice `access` has NO default on `AgentHarness`:
 /// library callers must always declare the turn's access level explicitly.
 pub const TurnRequest = struct {
     prompt: []const u8,
     /// Required explicit per-turn filesystem/execution access policy.
     access: Access,
-    /// Optional raw inline JSON Schema string (`.native_only` forwarding + JSON syntax check).
+    /// Optional raw inline JSON Schema string (native forwarding + JSON syntax check).
     output_schema: ?[]const u8 = null,
-    /// Validation mode for raw untyped `output_schema`.
-    raw_schema_validation: RawSchemaValidation = .native_only,
     deadline: ?std.Io.Timestamp = null,
     timeout_ms: ?u64 = null,
     parent_env: ?*const std.process.Environ.Map = null,
@@ -188,6 +181,16 @@ pub const AgentHarness = union(enum) {
         req: TurnRequest,
         events: ?*EventStream,
     ) std.mem.Allocator.Error!TurnReport {
+        return self.runTurnInternal(io, req, events, false);
+    }
+
+    fn runTurnInternal(
+        self: *AgentHarness,
+        io: std.Io,
+        req: TurnRequest,
+        events: ?*EventStream,
+        skip_raw_output_validation: bool,
+    ) std.mem.Allocator.Error!TurnReport {
         switch (self.*) {
             .codex_exec => |*c| {
                 const is_opening = c.thread_id == null;
@@ -203,6 +206,7 @@ pub const AgentHarness = union(enum) {
                     .rollout_relpath = c.rollout_relpath,
                     .prompt = req.prompt,
                     .output_schema = req.output_schema,
+                    .skip_raw_output_validation = skip_raw_output_validation,
                     .schema_dir = c.schema_dir,
                     .parent_env = req.parent_env orelse c.parent_env,
                     .parent_path = req.parent_path orelse c.parent_path,
@@ -219,14 +223,11 @@ pub const AgentHarness = union(enum) {
                 });
                 errdefer prov.deinit();
 
-                const clear_opening = prov.native_id != null or prov.exec_confirmed or prov.dispatched;
-                try c.updateContinuation(prov.native_id, prov.rollout_relpath, clear_opening);
+                const dispatched = prov.dispatched or prov.exec_confirmed;
+                try c.updateContinuation(prov.native_id, prov.rollout_relpath, dispatched);
 
                 const arena_alloc = prov.arena.allocator();
                 const cont_copy = try c.continuation().clone(arena_alloc);
-
-                // Raw untyped `--output-schema` hook (currently `.native_only`, already syntax-checked).
-                _ = req.raw_schema_validation;
 
                 return .{
                     .arena = prov.arena,
@@ -271,7 +272,7 @@ pub const AgentHarness = union(enum) {
         var typed_req = req;
         typed_req.output_schema = schema_out.written();
 
-        var raw_report = try self.runTurn(io, typed_req, events);
+        var raw_report = try self.runTurnInternal(io, typed_req, events, true);
         defer raw_report.deinit();
 
         var out_arena = std.heap.ArenaAllocator.init(gpa);
@@ -279,7 +280,7 @@ pub const AgentHarness = union(enum) {
         const oalloc = out_arena.allocator();
 
         const cont_copy = try raw_report.continuation.clone(oalloc);
-        const usage_copy = try cloneUsage(oalloc, raw_report.usage);
+        const usage_copy = try Usage.cloneOptional(oalloc, raw_report.usage);
 
         const typed_outcome: TypedTurnOutcome(T) = switch (raw_report.outcome) {
             .completed => |c| blk: {
@@ -355,6 +356,20 @@ pub const AgentHarness = union(enum) {
     ) std.mem.Allocator.Error!CloseResult {
         switch (self.*) {
             .codex_exec => |*c| {
+                if (c.thread_id == null and c.dispatch_attempted) {
+                    var res_arena = std.heap.ArenaAllocator.init(c.gpa);
+                    errdefer res_arena.deinit();
+                    const warn = try res_arena.allocator().dupe(
+                        u8,
+                        "native Codex session identity was never captured before uncertain turn; native release cannot be confirmed",
+                    );
+                    return .{
+                        .arena = res_arena,
+                        .release_confirmed = false,
+                        .skipped_no_native_id = true,
+                        .warning = warn,
+                    };
+                }
                 const arch = try codex_cli.archiveSession(c.gpa, io, .{
                     .program = c.program,
                     .workdir = c.workdir,
@@ -388,19 +403,6 @@ fn mapStopReason(sr: ?proc.StopReason) Interruption {
         .protocol_error => .protocol_error,
         .stdout_line_too_long => .stdout_line_too_long,
     };
-}
-
-fn cloneUsage(alloc: std.mem.Allocator, opt: ?Usage) std.mem.Allocator.Error!?Usage {
-    const u = opt orelse return null;
-    if (u.models.entries.len == 0) return .{ .models = .{ .entries = &.{} } };
-    const entries = try alloc.alloc(codec.Map(ModelUsage).Entry, u.models.entries.len);
-    for (u.models.entries, 0..) |e, i| {
-        entries[i] = .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        };
-    }
-    return .{ .models = .{ .entries = entries } };
 }
 
 fn formatWireDiagnostic(alloc: std.mem.Allocator, diag: *const codec.Diagnostic) std.mem.Allocator.Error![]u8 {

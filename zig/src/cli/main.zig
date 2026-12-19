@@ -172,7 +172,7 @@ fn runClose(
     };
     defer state_root.deinit(gpa);
 
-    var sigs = signals.SignalBridge.install() catch |err| {
+    var sigs = signals.SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -287,10 +287,10 @@ fn runFresh(
     };
     defer state_root.deinit(gpa);
 
-    // 4. Probe OSC 7501 reporter before turn start and install CLI-only signal bridge.
+    // 4. Probe OSC 7501 reporter before turn start and install CLI-only signal watcher.
     var rex_rep = rex.Reporter.init(io, env);
 
-    var sigs = signals.SignalBridge.install() catch |err| {
+    var sigs = signals.SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -391,10 +391,10 @@ fn runResume(
     };
     defer state_root.deinit(gpa);
 
-    // 4. Probe OSC 7501 reporter and install CLI-only signal bridge.
+    // 4. Probe OSC 7501 reporter and install CLI-only signal watcher.
     var rex_rep = rex.Reporter.init(io, env);
 
-    var sigs = signals.SignalBridge.install() catch |err| {
+    var sigs = signals.SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -478,7 +478,7 @@ fn executeTurn(
     env: *const std.process.Environ.Map,
     session: *agent.Session,
     state_root: *const ResolvedStateRoot,
-    sigs: *const signals.SignalBridge,
+    sigs: *const signals.SignalWatcher,
     rex_rep: *rex.Reporter,
     prompt: []const u8,
     access: agent.Access,
@@ -540,6 +540,10 @@ fn executeTurn(
         .uncertain => 3,
         .invalid_output => 4,
     };
+
+    if (meta.storage_warning) {
+        writeErr(io, "agent: warning: failed to persist turn events to events.jsonl\n");
+    }
 
     const sid = report.session_id;
     const sid_slice: []const u8 = &sid;
@@ -614,7 +618,7 @@ fn runCloseTask(
     return store.closeSession(io, gpa, session_id, opts);
 }
 
-fn watchSignalTask(sigs: *const signals.SignalBridge, io: std.Io) void {
+fn watchSignalTask(sigs: *const signals.SignalWatcher, io: std.Io) void {
     sigs.wait(io);
 }
 
@@ -626,7 +630,7 @@ fn watchStdinEofTask(io: std.Io) void {
             error.EndOfStream, error.Canceled => return,
             else => return,
         };
-        if (n == 0) return;
+        if (n == 0) continue;
     }
 }
 
@@ -635,7 +639,7 @@ fn runTurnWithSelect(
     io: std.Io,
     session: *agent.Session,
     opts: agent.TurnOptions,
-    sigs: *const signals.SignalBridge,
+    sigs: *const signals.SignalWatcher,
     cancel_on_stdin_eof: bool,
 ) agent.SessionError!agent.TurnReport {
     const SelectEvent = union(enum) {
@@ -690,7 +694,7 @@ fn runCloseWithSignals(
     store: *const agent.SessionStore,
     session_id: []const u8,
     opts: agent.CloseOptions,
-    sigs: *const signals.SignalBridge,
+    sigs: *const signals.SignalWatcher,
 ) agent.SessionError!agent.CloseReport {
     const CloseEvent = union(enum) {
         close: agent.SessionError!agent.CloseReport,

@@ -533,8 +533,6 @@ pub const SessionStore = struct {
     }
 };
 
-pub const Store = SessionStore;
-
 /// Single mutable owner of an exclusively locked session directory.
 pub const Session = struct {
     gpa: std.mem.Allocator,
@@ -691,7 +689,7 @@ pub const Session = struct {
             };
         }
 
-        // On resume, verify retained rollout exists before checkpointing `running` or dispatching.
+        // On resume, verify retained rollout exists before persisting `running` or dispatching.
         if (current_native_id) |nid| {
             var existing = try codex_cli.findRollout(
                 gpa,
@@ -744,31 +742,13 @@ pub const Session = struct {
             }
         }
 
-        // 2. Persist turn intent (`idle -> running` + fsync) BEFORE launching AgentHarness.
-        const active = try self.handle.beginTurn(io, opts.request_id);
-        const turn_number = active.turn;
+        // 2. Build store-free AgentHarness BEFORE mutating `session.json` so pre-spawn OOM
+        //    never touches durable turn state.
+        const prev_last_turn_id: ?[]const u8 = if (self.handle.record.last_turn_id) |ltid|
+            try ralloc.dupe(u8, ltid)
+        else
+            null;
 
-        var settled = false;
-        var saw_step_started = false;
-        errdefer if (!settled and self.handle.record.state == .running) {
-            const prev_cancel = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(prev_cancel);
-            _ = self.handle.settleTurn(io, .{
-                .target_state = .uncertain,
-                .outcome_kind = .uncertain,
-                .accepted = saw_step_started,
-                .reason = "turn aborted by error before settlement",
-                .usage = null,
-                .native_id = null,
-                .continuation = null,
-            }) catch {};
-        };
-
-        // Copy active.request_id out of `handle.record_arena` because mid-turn checkpoints swap it.
-        const request_id = try ralloc.dupe(u8, active.request_id);
-        if (opts.meta_out) |m| m.turn_number = turn_number;
-
-        // 3. Build store-free AgentHarness from snapshotted record fields.
         var harness = try AgentHarness.initCodexExec(gpa, .{
             .program = self.codex.program,
             .workdir = self.handle.record.workdir,
@@ -801,14 +781,47 @@ pub const Session = struct {
             .parent_path = opts.parent_path orelse self.codex.parent_path,
         };
 
+        // 3. Persist turn intent (`idle -> running` + fsync) BEFORE launching AgentHarness.
+        const active = try self.handle.beginTurn(io, opts.request_id);
+        const turn_number = active.turn;
+
+        var settled = false;
+        var dispatched = false;
+        var saw_step_started = false;
+        errdefer if (!settled and self.handle.record.state == .running) {
+            const prev_cancel = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(prev_cancel);
+            if (!dispatched) {
+                self.handle.abortUnstartedTurn(io, prev_last_turn_id) catch {};
+            } else {
+                _ = self.handle.settleTurn(io, .{
+                    .target_state = .uncertain,
+                    .outcome_kind = .uncertain,
+                    .accepted = saw_step_started,
+                    .reason = "turn aborted by error before settlement",
+                    .usage = null,
+                    .native_id = null,
+                    .continuation = null,
+                }) catch {};
+            }
+        };
+
+        // Copy active.request_id out of `handle.record_arena` because mid-turn writes swap it.
+        const request_id = try ralloc.dupe(u8, active.request_id);
+        if (opts.meta_out) |m| m.turn_number = turn_number;
+
         // 4. Launch AgentHarness.runTurn concurrently while draining EventStream.
+        // Allocate envelopes from `opts.events.allocator()` when forwarding so zero-copy
+        // handoff never crosses allocators.
+        const stream_gpa = if (opts.events) |out_stream| out_stream.allocator() else gpa;
         var internal_ring: [event_stream.default_capacity]EventEnvelope = undefined;
-        var internal_stream = EventStream.init(gpa, &internal_ring);
+        var internal_stream = EventStream.init(stream_gpa, &internal_ring);
         defer internal_stream.deinit(io);
 
         var turn_fut = io.concurrent(runHarnessTask, .{ &harness, io, harness_req, &internal_stream }) catch {
             return error.IoError;
         };
+        dispatched = true;
         var turn_joined = false;
         defer if (!turn_joined) {
             internal_stream.close(io);
@@ -817,7 +830,7 @@ pub const Session = struct {
         };
 
         var seq: u64 = 1;
-        var identity_checkpoint_failed = false;
+        var identity_persist_failed = false;
         var event_write_failed = false;
         var canceled_in_drain = false;
 
@@ -832,7 +845,7 @@ pub const Session = struct {
                 },
             };
             var env_owned = true;
-            defer if (env_owned) env.deinit(gpa);
+            defer if (env_owned) env.deinit(stream_gpa);
 
             // Persist `session.json` milestones BEFORE appending `events.jsonl`.
             switch (env.event) {
@@ -846,7 +859,7 @@ pub const Session = struct {
                         defer _ = io.swapCancelProtection(prev_cancel);
                         self.handle.recordNativeIdentity(io, sb.native_id, null) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => identity_checkpoint_failed = true,
+                            else => identity_persist_failed = true,
                         };
                     }
                 },
@@ -862,7 +875,7 @@ pub const Session = struct {
                 else => {},
             }
 
-            // Wrap `events.jsonl` appends in cancel protection; on write failure latch a
+            // Wrap `events.jsonl` appends in cancel protection; on any write/encode error latch a
             // storage warning and KEEP draining until `error.Closed` without erasing `accepted`
             // or poisoning a known `AgentHarness` verdict.
             if (!event_write_failed) {
@@ -874,16 +887,14 @@ pub const Session = struct {
                     .seq = seq,
                     .ts_rfc3339 = &now_buf,
                     .event = env.event,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => event_write_failed = true,
+                }) catch {
+                    event_write_failed = true;
                 };
                 seq += 1;
 
                 if (!event_write_failed and env.event == .session_bound) {
-                    self.handle.syncEvents(io) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => event_write_failed = true,
+                    self.handle.syncEvents(io) catch {
+                        event_write_failed = true;
                     };
                 }
             }
@@ -905,6 +916,11 @@ pub const Session = struct {
         };
         defer prov.deinit();
 
+        // Capture monotonic `accepted` before any fallible report allocations so an OOM
+        // in `errdefer` never loses provider-confirmed acceptance.
+        if (prov.accepted) saw_step_started = true;
+        const monotonic_accepted = saw_step_started;
+
         if (opts.meta_out) |m| {
             m.exec_confirmed = prov.exec_confirmed;
             m.interruption = prov.interruption;
@@ -923,17 +939,13 @@ pub const Session = struct {
             self.harness_args = &.{};
         }
 
-        // Monotonic `accepted` comes from authoritative `AgentHarness.TurnReport`, independent
-        // of any `events.jsonl` write failure or stream drops.
-        const monotonic_accepted = prov.accepted or saw_step_started;
-
-        const settlement: struct {
+        var settlement: struct {
             params: store.SettleTurnParams,
             outcome: TurnOutcome,
             accepted: bool,
         } = blk: {
-            if (identity_checkpoint_failed) {
-                const reason = "failed to persist native session identity checkpoint";
+            if (identity_persist_failed) {
+                const reason = "failed to persist native session identity";
                 break :blk .{
                     .params = .{
                         .target_state = .uncertain,
@@ -958,7 +970,7 @@ pub const Session = struct {
             switch (prov.outcome) {
                 .completed => |c| {
                     const out_copy = try ralloc.dupe(u8, c.output);
-                    const usage_copy = try cloneUsage(ralloc, c.usage);
+                    const usage_copy = try Usage.cloneOptional(ralloc, c.usage);
                     break :blk .{
                         .params = .{
                             .target_state = .idle,
@@ -981,7 +993,7 @@ pub const Session = struct {
                 .invalid_output => |inv| {
                     const out_copy = try ralloc.dupe(u8, inv.output);
                     const reason_copy = try ralloc.dupe(u8, inv.reason);
-                    const usage_copy = try cloneUsage(ralloc, inv.usage);
+                    const usage_copy = try Usage.cloneOptional(ralloc, inv.usage);
                     break :blk .{
                         .params = .{
                             .target_state = .idle,
@@ -1094,14 +1106,19 @@ pub const Session = struct {
             }
         };
 
-        // 6. Settle durably BEFORE returning (P0 failed-final-checkpoint contract).
+        // 6. Settle durably BEFORE returning (failed-final-write safety contract).
         // Wrap in cancel protection so cancellation never aborts durable settlement of `session.json`.
+        var settle_events_sync_failed = false;
+        settlement.params.events_sync_warning = &settle_events_sync_failed;
         const settle_res = blk: {
             const prev_cancel = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(prev_cancel);
             break :blk try self.handle.settleTurn(io, settlement.params);
         };
         settled = true;
+        if (opts.meta_out) |m| {
+            m.storage_warning = event_write_failed or settle_events_sync_failed;
+        }
         switch (settle_res) {
             .persisted => |persisted_state| {
                 const final_nid: ?[]const u8 = if (self.nativeId()) |nid|
@@ -1121,7 +1138,7 @@ pub const Session = struct {
             .degraded_to_uncertain => |deg| {
                 const reason_copy = try std.fmt.allocPrint(
                     ralloc,
-                    "final session checkpoint failed ({s}); session marked uncertain",
+                    "final session write failed ({s}); session marked uncertain",
                     .{deg.reason},
                 );
                 const final_nid: ?[]const u8 = if (self.nativeId()) |nid|
@@ -1146,7 +1163,8 @@ pub const Session = struct {
     }
 
     /// Non-destructively closes this session (`open -> closing -> AgentHarness.close -> closed`):
-    /// - If already `closed` with `release_confirmed == true`: skips archive and returns `already_closed = true`.
+    /// - If already `closed` with `release_confirmed == true` or `native_id == null`: skips archive
+    ///   and returns `already_closed = true`.
     /// - Persists `lifecycle = .closing` before running provider release.
     /// - If `native_id == null`:
     ///   - When `state == .uncertain` (post-exec crash before identity capture): sets
@@ -1165,13 +1183,19 @@ pub const Session = struct {
         errdefer report_arena.deinit();
         const ralloc = report_arena.allocator();
 
-        if (self.handle.record.lifecycle == .closed and self.handle.record.release_confirmed) {
+        if (self.handle.record.lifecycle == .closed and
+            (self.handle.record.release_confirmed or self.handle.record.native_id == null))
+        {
+            const warn_copy: ?[]const u8 = if (self.handle.record.close_warning) |w|
+                try ralloc.dupe(u8, w)
+            else
+                null;
             return .{
                 .arena = report_arena,
                 .session_id = self.sessionId(),
                 .already_closed = true,
-                .release_confirmed = true,
-                .warning = null,
+                .release_confirmed = self.handle.record.release_confirmed,
+                .warning = warn_copy,
             };
         }
 
@@ -1293,21 +1317,6 @@ fn dupeStringSlice(alloc: std.mem.Allocator, src: []const []const u8) std.mem.Al
         out[i] = try alloc.dupe(u8, s);
     }
     return out;
-}
-
-fn cloneUsage(alloc: std.mem.Allocator, opt: ?Usage) std.mem.Allocator.Error!?Usage {
-    const u = opt orelse return null;
-    if (u.models.entries.len == 0) {
-        return .{ .models = .{ .entries = &.{} } };
-    }
-    const entries = try alloc.alloc(codec.Map(ModelUsage).Entry, u.models.entries.len);
-    for (u.models.entries, 0..) |e, i| {
-        entries[i] = .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        };
-    }
-    return .{ .models = .{ .entries = entries } };
 }
 
 fn canonicalizeExistingDir(

@@ -127,12 +127,6 @@ pub const Event = union(enum) {
 
         pub const json_schema = .{ .require_nullable_fields = false };
     },
-
-    pub const Kind = std.meta.Tag(@This());
-
-    pub fn kind(self: Event) Kind {
-        return std.meta.activeTag(self);
-    }
 };
 
 /// Self-contained event owning the arena state that backs every slice in `event`.
@@ -200,11 +194,6 @@ pub const EventStream = struct {
     /// Returns `error.Closed` once closed and drained, or `error.Canceled` if canceled.
     pub fn next(self: *EventStream, io: std.Io) (std.Io.QueueClosedError || std.Io.Cancelable)!EventEnvelope {
         return self.queue.getOne(io);
-    }
-
-    /// Pulls the next `EventEnvelope` without introducing a cancelation point.
-    pub fn nextUncancelable(self: *EventStream, io: std.Io) std.Io.QueueClosedError!EventEnvelope {
-        return self.queue.getOneUncancelable(io);
     }
 
     /// Closes the stream. Producers get `error.Closed` immediately; consumers still

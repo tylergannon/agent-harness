@@ -348,7 +348,7 @@ test "agent_harness: runTurnTyped(T) covers .completed, wire .invalid_output (no
     }
 }
 
-test "agent_harness: std.Io.Group.cancel cleanly cancels active fake-codex turn within ~50ms tick" {
+test "agent_harness: std.Io.Group.cancel cleanly cancels active unlimited-deadline fake-codex turn within ~50ms tick" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -370,15 +370,19 @@ test "agent_harness: std.Io.Group.cancel cleanly cancels active fake-codex turn 
     const Worker = struct {
         fn run(h: *AgentHarness, w_io: std.Io, s: *EventStream, out: *?agent.HarnessTurnReport) void {
             defer s.close(w_io);
+            // Explicitly omit deadline and timeout_ms so `proc.zig` exercises `remainingTimeoutMs == -1`.
             out.* = h.runTurn(w_io, .{
                 .prompt = "hang until canceled",
                 .access = .full,
-                .timeout_ms = 30_000,
+                .deadline = null,
+                .timeout_ms = null,
             }, s) catch null;
         }
     };
 
     var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    defer stream.close(io);
     try group.concurrent(io, Worker.run, .{ &harness, io, &stream, &report_slot });
 
     // Wait until `step_started` proves fake-codex is actively executing and hanging.
@@ -406,4 +410,33 @@ test "agent_harness: std.Io.Group.cancel cleanly cancels active fake-codex turn 
     try testing.expect(rep.outcome.uncertain.accepted);
     // Bounded 50 ms poll tick + graceful SIGINT teardown completes well under 1s.
     try testing.expect(cancel_elapsed_ms < 1_000);
+}
+
+test "agent_harness: close() after crash-before-thread (dispatch_attempted, thread_id == null) reports release_confirmed = false" {
+    if (builtin.os.tag != .linux) return;
+    const io = testing.io;
+    const gpa = testing.allocator;
+
+    var sb = try Sandbox.init(gpa, io);
+    defer sb.deinit(gpa);
+    try sb.writeCodexFile(io, gpa, "mode", "crash-before-thread\n");
+
+    var harness = try sb.initHarness(gpa);
+    defer harness.deinit();
+
+    var rep = try harness.runTurn(io, .{
+        .prompt = "crash before thread",
+        .access = .full,
+    }, null);
+    defer rep.deinit();
+
+    try testing.expect(rep.dispatch_attempted);
+    try testing.expect(rep.continuation.nativeId() == null);
+    try testing.expectEqual(agent.OutcomeKind.uncertain, rep.outcome.kind());
+
+    var close_res = try harness.close(io, .{});
+    defer close_res.deinit();
+    try testing.expect(!close_res.release_confirmed);
+    try testing.expect(close_res.skipped_no_native_id);
+    try testing.expect(close_res.warning != null);
 }

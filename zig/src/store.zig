@@ -132,7 +132,6 @@ pub const EventRow = struct {
 
 pub const SessionRecordCodec = codec.Codec(SessionRecord);
 pub const EventRowCodec = codec.Codec(EventRow);
-pub const EventCodec = EventRowCodec;
 
 pub const ConfinementError = error{
     UnsupportedPlatform,
@@ -203,52 +202,22 @@ pub const FaultHooks = struct {
     }
 };
 
-fn writeFileAtomicTracked(
+fn writeAtomicWithFaults(
     io: std.Io,
     dir: std.Io.Dir,
     name: []const u8,
     data: []const u8,
-    options: AtomicWriteOptions,
     published: *bool,
     faults: ?*FaultHooks,
 ) AtomicWriteError!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    published.* = false;
-
-    var af = dir.createFileAtomic(io, name, .{
-        .permissions = options.permissions,
-        .replace = options.replace,
-    }) catch |err| return fs.mapAtomicError(err);
-    defer af.deinit(io);
-
-    var wbuf: [4096]u8 = undefined;
-    var w = af.file.writer(io, &wbuf);
-    w.interface.writeAll(data) catch |err| switch (err) {
-        error.WriteFailed => return fs.mapAtomicError(w.err orelse error.InputOutput),
-    };
-    w.interface.flush() catch |err| switch (err) {
-        error.WriteFailed => return fs.mapAtomicError(w.err orelse error.InputOutput),
-    };
-
-    if (faults) |f| {
-        if (f.fail_file_sync) return error.InputOutput;
-    }
-    af.file.sync(io) catch |err| return fs.mapAtomicError(err);
-
-    if (faults) |f| {
-        if (f.fail_replace) return error.InputOutput;
-    }
-    if (options.replace) {
-        af.replace(io) catch |err| return fs.mapAtomicError(err);
-    } else {
-        af.link(io) catch |err| return fs.mapAtomicError(err);
-    }
-    published.* = true;
-
-    if (faults) |f| {
-        if (f.shouldFailDirSync()) return error.InputOutput;
-    }
-    fsyncDir(io, dir) catch |err| return fs.mapDirSyncToAtomic(err);
+    return fs.writeFileAtomic(io, dir, name, data, .{
+        .permissions = FILE_PERMISSIONS,
+        .replace = true,
+        .published = published,
+        .fail_file_sync = if (faults) |f| f.fail_file_sync else false,
+        .fail_replace = if (faults) |f| f.fail_replace else false,
+        .fail_dir_sync = if (faults) |f| f.shouldFailDirSync() else false,
+    });
 }
 
 /// Returns `true` iff `name` matches `Dir.createFileAtomic`'s 16-lowercase-hex temporary file pattern.
@@ -649,6 +618,8 @@ pub const SettleTurnParams = struct {
     target_lifecycle: ?Lifecycle = null,
     /// Optional `release_confirmed` flag update paired with `target_lifecycle`.
     release_confirmed: ?bool = null,
+    /// Optional out-flag set to `true` if best-effort `events.jsonl` fsync failed during settlement.
+    events_sync_warning: ?*bool = null,
 };
 
 pub const SettleResult = union(enum) {
@@ -1053,6 +1024,24 @@ pub const SessionHandle = struct {
         return self.record.active_turn.?;
     }
 
+    /// Reverts a `beginTurn` intent when pre-spawn setup / worker admission fails
+    /// before any subprocess was forked, restoring `state = .idle` without poisoning the session.
+    pub fn abortUnstartedTurn(
+        self: *SessionHandle,
+        io: std.Io,
+        prev_last_turn_id: ?[]const u8,
+    ) StoreError!void {
+        if (self.record.state != .running) return;
+        const now_buf = nowRfc3339(io);
+        var next_record = self.record;
+        next_record.state = .idle;
+        next_record.turn_count -|= 1;
+        next_record.last_turn_id = prev_last_turn_id;
+        next_record.active_turn = null;
+        next_record.updated_at = &now_buf;
+        try self.persistRecordStrict(io, next_record);
+    }
+
     /// Persists captured provider native identity (`session_bound`) and optional cached
     /// `rollout_relpath` durably to `session.json` BEFORE appending to `events.jsonl`.
     pub fn recordNativeIdentity(
@@ -1079,7 +1068,6 @@ pub const SessionHandle = struct {
         }
         next_record.updated_at = &now_buf;
 
-        try self.syncEvents(io);
         try self.persistRecordStrict(io, next_record);
     }
 
@@ -1222,12 +1210,10 @@ pub const SessionHandle = struct {
         };
         const now_buf = nowRfc3339(io);
 
-        // Step 1: sync events.jsonl before touching session.json.
+        // Step 1: best-effort sync of `events.jsonl` before writing `session.json`.
+        // Sync failure latches a storage warning without overriding a known verdict to `.uncertain`.
         self.syncEventsInternal(io, true) catch {
-            // Disk still holds `state = .running` (conservative).
-            self.record.state = .uncertain;
-            self.record.active_turn = null;
-            return .{ .degraded_to_uncertain = .{ .reason = EVENTS_SYNC_FAILED_REASON } };
+            if (params.events_sync_warning) |w| w.* = true;
         };
 
         // Step 2: build candidate record in a fresh arena (strong exception safety).
@@ -1271,12 +1257,11 @@ pub const SessionHandle = struct {
         defer self.gpa.free(encoded);
 
         var published = false;
-        if (writeFileAtomicTracked(
+        if (writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &published,
             self.faults,
         )) {
@@ -1328,12 +1313,11 @@ pub const SessionHandle = struct {
             defer self.gpa.free(fb_encoded);
 
             var fb_published = false;
-            if (writeFileAtomicTracked(
+            if (writeAtomicWithFaults(
                 io,
                 self.session_dir,
                 SESSION_JSON_NAME,
                 fb_encoded,
-                .{ .permissions = FILE_PERMISSIONS, .replace = true },
                 &fb_published,
                 self.faults,
             )) {
@@ -1389,12 +1373,11 @@ pub const SessionHandle = struct {
         defer self.gpa.free(fb_encoded);
 
         var fb_published = false;
-        if (writeFileAtomicTracked(
+        if (writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             fb_encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &fb_published,
             self.faults,
         )) {
@@ -1494,12 +1477,11 @@ pub const SessionHandle = struct {
         else
             null;
         var published = false;
-        writeFileAtomicTracked(
+        writeAtomicWithFaults(
             io,
             self.session_dir,
             SESSION_JSON_NAME,
             encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
             &published,
             active_faults,
         ) catch |err| return mapAtomicToStore(err);
@@ -1713,25 +1695,13 @@ fn cloneOptSlice(alloc: std.mem.Allocator, opt: ?[]const u8) error{OutOfMemory}!
     return null;
 }
 
-fn cloneUsage(alloc: std.mem.Allocator, opt: ?types.Usage) error{OutOfMemory}!?types.Usage {
-    const u = opt orelse return null;
-    const entries = try alloc.alloc(codec.Map(types.ModelUsage).Entry, u.models.entries.len);
-    for (u.models.entries, 0..) |e, i| {
-        entries[i] = .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        };
-    }
-    return .{ .models = .{ .entries = entries } };
-}
-
 fn mergeUsage(
     alloc: std.mem.Allocator,
     existing_opt: ?types.Usage,
     delta_opt: ?types.Usage,
 ) StoreError!?types.Usage {
-    if (delta_opt == null) return try cloneUsage(alloc, existing_opt);
-    if (existing_opt == null) return try cloneUsage(alloc, delta_opt);
+    if (delta_opt == null) return try types.Usage.cloneOptional(alloc, existing_opt);
+    if (existing_opt == null) return try types.Usage.cloneOptional(alloc, delta_opt);
 
     const existing = existing_opt.?;
     const delta = delta_opt.?;
@@ -1806,7 +1776,7 @@ fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!
         .accepted = o.accepted,
         .reason = try cloneOptSlice(alloc, o.reason),
         .finished_at = try alloc.dupe(u8, o.finished_at),
-        .usage = try cloneUsage(alloc, o.usage),
+        .usage = try types.Usage.cloneOptional(alloc, o.usage),
     } else null;
 
     return .{
@@ -1825,7 +1795,7 @@ fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!
         .native_id = try cloneOptSlice(alloc, src.native_id),
         .release_confirmed = src.release_confirmed,
         .close_warning = try cloneOptSlice(alloc, src.close_warning),
-        .usage = try cloneUsage(alloc, src.usage),
+        .usage = try types.Usage.cloneOptional(alloc, src.usage),
         .created_at = try alloc.dupe(u8, src.created_at),
         .updated_at = try alloc.dupe(u8, src.updated_at),
         .active_turn = active,
