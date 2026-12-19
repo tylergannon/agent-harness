@@ -33,9 +33,9 @@ For the codec implementation, full API reference, tests, fuzzing, and cross-plat
 
 ## Per-turn access
 
-Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, `AgentHarness.runTurn` / `runTurnTyped` require an explicit `access` field on `HarnessTurnRequest` (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
+Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` (`SESSION_RECORD_VERSION = 2`) carries no `access` field, `AgentHarness.runTurn` / `runTurnTyped` require an explicit `access` field on `HarnessTurnRequest` (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
 
-On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly on every invocation.
+On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly before `resume` on every invocation.
 
 ## Development on Bob
 
@@ -67,7 +67,7 @@ Use Mission Control’s **Sources** page to add useful missing references and **
 Every Zig module in `agent-harness/zig` follows these hard architectural constraints alongside the [three promises](#three-promises):
 
 - **No VTable objects.** Never build `*anyopaque` + vtable structs or hand-rolled dynamic trait objects (`rg -n 'anyopaque' zig/src` stays at `0`). Use a closed tagged union + `switch` for closed runtime dispatch (`AgentHarness` over supported upstream AI harnesses), and comptime duck typing at outer substitution boundaries where genuinely needed (`Workflow`'s `Driver`: `LiveDriver`, `TapeDriver`, `RecordDriver`).
-- **Use `std.Io` by default.** Do not drop to raw OS syscalls (`std.os.linux.*`, raw `poll`, `wake_fd`, etc.) for anything Zig `0.17.1` `std.Io` already handles natively. Drop to OS syscalls only when genuinely needed for a kernel guarantee `std.Io` cannot express (such as Linux `PR_SET_PDEATHSIG` + `-pgid` supervision, `O_NOFOLLOW` confinement checks, or CLI `sigaction` self-pipe), isolate them at the platform edge, and never leak raw OS descriptors into public APIs.
+- **Use `std.Io` by default.** Do not drop to raw OS syscalls (`std.os.linux.*`, raw `poll`, `wake_fd`, etc.) for anything Zig `0.17.1` `std.Io` already handles natively. Drop to OS syscalls only when genuinely needed for a kernel guarantee `std.Io` cannot express (such as Linux `PR_SET_PDEATHSIG` + `-pgid` supervision, directory `fsync` / `uid`-`dev` confinement checks behind `statDir(std.Io.Dir)`, or CLI `sigaction` self-pipe / `O_NONBLOCK` stdin readable polling), isolate them at the platform edge, and never leak raw OS descriptors into public APIs.
 - **Pure Zig, zero `libc` on Linux, owned `Codec(T)` validation.** Keep zero C networking libraries and zero third-party JSON Schema validators.
 
 ## Three promises
