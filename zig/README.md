@@ -1,6 +1,6 @@
 # Agent Harness in Zig
 
-[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes, embedded Pi runtime, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our verified Zig 0.17.1 dependency stack, unified `agent-harness` + `z-kit` networking strategy, and embedded Pi build-vs-borrow decisions. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes, embedded Pi runtime, Phase 1 Rex remote execution, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our pure-Zig zero-libc dependency stack and three-layer architecture, and [workflow-and-rex.md](docs/workflow-and-rex.md) specifies the Layer-2 workflow API and Rex Phase 1 contract (with empirical preview observations in [rex-api-rev41-notes.md](docs/rex-api-rev41-notes.md)). The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
 ## Typed JSON answers
 
@@ -61,6 +61,14 @@ Start with a question the design has to answer. For example, who owns a provider
 For instance, [Andrew Kelley’s queue example](https://codeberg.org/andrewrk/async-io-examples/src/commit/3b2e8ec165172e9115ee23383481df7d3caf0ff5/example9.zig#L6-L34) passes a slice backed by a string literal. That works for the example. A slice into a reusable network buffer has a shorter lifetime. Before letting the reader overwrite it, copy the bytes into storage the receiver owns or hand off the buffer itself.
 
 Use Mission Control’s **Sources** page to add useful missing references and **Update index** to make them discoverable.
+
+## Architecture rules
+
+Every Zig module in `agent-harness/zig` follows these hard architectural constraints alongside the [three promises](#three-promises):
+
+- **No VTable objects.** Never build `*anyopaque` + vtable structs or hand-rolled dynamic trait objects. Use a closed tagged union + `switch` for closed runtime dispatch (such as Layer 1's `Driver` union across providers + `tape`, and Layer 2's `Sink` union), and comptime duck typing only at outer substitution boundaries where genuinely needed.
+- **Use `std.Io` by default.** Do not drop to raw OS syscalls (`std.os.linux.*`, raw `poll`, `wake_fd`, etc.) for anything Zig `0.17.1` `std.Io` already handles natively. Drop to OS syscalls only when genuinely needed for a kernel guarantee `std.Io` cannot express (such as Linux `PR_SET_PDEATHSIG` + `-pgid` supervision, `O_NOFOLLOW` confinement checks, or CLI `sigaction` self-pipe), isolate them at the platform edge, and never leak raw OS descriptors into public APIs.
+- **Pure Zig, zero `libc` on Linux, owned `Codec(T)` validation.** Keep zero C networking libraries and zero third-party JSON Schema validators.
 
 ## Three promises
 
