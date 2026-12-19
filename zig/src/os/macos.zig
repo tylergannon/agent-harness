@@ -645,6 +645,22 @@ pub fn killProcessGroup(pid: os.ProcessGroup.Pid, sig: os.ProcessGroup.Signal) v
     }
 }
 
+const P_PID: c_int = 1;
+const WEXITED: c_int = 0x00000004;
+const WNOWAIT: c_int = 0x00000020;
+extern "c" fn waitid(idtype: c_int, id: u32, infop: *c.siginfo_t, options: c_int) c_int;
+
+pub fn waitChildNoReap(pid: os.ProcessGroup.Pid) void {
+    var info: c.siginfo_t = std.mem.zeroes(c.siginfo_t);
+    while (true) {
+        const rc = waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT);
+        switch (c.errno(rc)) {
+            .INTR => continue,
+            else => return,
+        }
+    }
+}
+
 pub fn waitChild(pid: os.ProcessGroup.Pid) types.Term {
     var status: c_int = 0;
     while (true) {

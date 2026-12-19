@@ -1,93 +1,47 @@
-//! In-process Linux POSIX process supervision (pure Zig 0.17.1, zero libc).
+//! Portable POSIX process supervision built on `os.ProcessGroup` + native `std.Io`.
 //!
-//! Spawns child processes in-process via raw Linux syscalls (`fork`, `setpgid`,
-//! `prctl(PR_SET_PDEATHSIG, SIGTERM)`, `getppid` race check, signal reset,
-//! collision-safe `dup2`, `chdir`, `execve`, and an 8-byte `O_CLOEXEC`
-//! `err_pipe`), and supervises them in a single event-driven `poll()` loop
-//! multiplexing `err_pipe`, `stdin`, `stdout`, `stderr`, and `pidfd`, with
-//! cooperative `std.Io` cancellation checked on a bounded 50 ms tick.
+//! Spawns child processes via `os.ProcessGroup.ChildGroup.spawn` (Linux zero-libc syscalls
+//! and macOS libSystem ABI) with blocking `O_CLOEXEC` pipes, then runs concurrent `std.Io`
+//! tasks for stdin writing, stdout line framing / tail capture, stderr tail capture,
+//! non-reaping leader wait (`waitExit`), and an event-driven inactivity/deadline watchdog.
 //!
-//! ## Platform support
-//! Linux is the qualified target. Non-Linux platforms compile a minimal stub
-//! whose operations return `error.UnsupportedPlatform`.
-//!
-//! ## Exclusive reaping contract
-//! `waitid(.PID, pid, ..., W.EXITED | W.NOHANG | W.NOWAIT, null)` reserves the
-//! child leader's PID and PGID during process-group teardown so unconditional
-//! `kill(-pgid, SIGKILL)` is PID-reuse-safe. Embedders MUST NOT ignore
-//! `SIGCHLD`, set `SA_NOCLDWAIT`, or run a competing `waitpid(-1, ...)` reaper
-//! in the same process. Never signal a PID after `ECHILD` or reaping.
-//!
-//! ## Thread-affinity rule
-//! Linux `PR_SET_PDEATHSIG` is thread-scoped (fires when the spawning OS thread
-//! exits) and signals only the direct child leader. Spawn, `poll()`, and reap
-//! execute on the same OS thread.
-//!
-//! ## Signal policy
-//! This module NEVER sets `SIGPIPE = SIG_IGN` (preserving `std.Io.Threaded`'s
-//! signal handlers in the parent). In the child before `execve`, `SIGINT`,
-//! `SIGTERM`, `SIGHUP`, and `SIGPIPE` are reset to `SIG_DFL` and the signal
-//! mask is unblocked.
+//! Guarantees:
+//! - Instant cooperative `std.Io` cancellation (no 50 ms poll loop).
+//! - Inactivity supervision (`idle_timeout_ms`): resets on every non-empty stdout or stderr
+//!   chunk so active long-running agents are never guillotined.
+//! - PID-reuse-safe process-group teardown (`WNOWAIT` reserves `pid`/`pgid` through
+//!   graceful signal -> bounded grace -> unconditional `SIGKILL` to `-pgid` -> single reap).
+//! - Bounded post-exit pipe drain (`post_exit_drain_ms`): cancels blocked `readStreaming`
+//!   tasks cleanly if a surviving grandchild keeps stdout/stderr open.
+//! - Guaranteed cleanup via LIFO `defer`s: zero zombies, zero FD leaks, zero memory leaks.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const types = @import("../types.zig");
+const os = @import("../os.zig");
 
-pub const is_linux = builtin.os.tag == .linux;
-pub const PlatformError = error{UnsupportedPlatform};
-const fd_t = if (is_linux) std.os.linux.fd_t else i32;
-
-pub const DEFAULT_PATH: []const u8 = "/usr/local/bin:/usr/bin:/bin";
+pub const DEFAULT_PATH: []const u8 = os.DEFAULT_PATH;
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
-pub const MAX_BYTES_PER_FD_PER_POLL: usize = 64 * 1024;
 pub const LINE_BUF_SHRINK_THRESHOLD: usize = 256 * 1024;
 pub const LINE_BUF_TARGET_CAPACITY: usize = 64 * 1024;
 pub const DEFAULT_INTERRUPT_GRACE_MS: u64 = 5_000;
 pub const DEFAULT_POST_EXIT_DRAIN_MS: u64 = 5_000;
 pub const DEFAULT_CANCELED_DRAIN_MS: u64 = 100;
 
-pub const Signal = enum(u32) {
-    hup = 1,
-    int = 2,
-    kill = 9,
-    term = 15,
-    _,
-};
-
+pub const Signal = os.ProcessGroup.Signal;
 pub const Term = types.Term;
-
-pub const SpawnStage = enum(u32) {
-    unknown = 0,
-    setpgid = 1,
-    prctl = 2,
-    dup = 3,
-    chdir = 4,
-    exec = 5,
-    _,
-};
-
-pub const SpawnFailure = struct {
-    stage: SpawnStage,
-    errno_code: u32,
-
-    pub fn isNotFound(self: SpawnFailure) bool {
-        return is_linux and self.errno_code == @backingInt(std.os.linux.E.NOENT);
-    }
-
-    pub fn isAccessDenied(self: SpawnFailure) bool {
-        return is_linux and (self.errno_code == @backingInt(std.os.linux.E.ACCES) or
-            self.errno_code == @backingInt(std.os.linux.E.PERM));
-    }
-};
+pub const SpawnStage = os.ProcessGroup.SpawnStage;
+pub const SpawnFailure = os.ProcessGroup.SpawnFailure;
 
 pub const StopReason = enum {
     /// Child leader exited without abort/cancel/timeout (check `term` for exit code/signal).
     exited,
-    /// Canceled cooperatively via `std.Io` cancellation (`io.checkCancel()`).
+    /// Canceled cooperatively via `std.Io` cancellation or early line-sink stop.
     canceled,
-    /// Overall monotonic deadline expired.
+    /// Explicit overall monotonic deadline expired.
     timeout,
+    /// No stdout or stderr activity for `idle_timeout_ms`.
+    idle_timeout,
     /// Line sink returned `error.ProtocolError`.
     protocol_error,
     /// A stdout line exceeded `max_event_bytes`.
@@ -100,7 +54,6 @@ pub const LineError = error{
 };
 
 pub const RunError = error{
-    UnsupportedPlatform,
     InvalidArg,
     SpawnFailed,
     OutOfMemory,
@@ -108,53 +61,37 @@ pub const RunError = error{
     Unexpected,
 };
 
-/// Optional fault-injection hooks for deterministic post-fork transport failure tests.
+/// Optional fault-injection hooks for deterministic post-fork / pre-exec transport tests.
 /// Leave `null` in production.
 pub const FaultHooks = struct {
     fail_after_fork: bool = false,
+    fail_before_exec_errno: ?u32 = null,
     fail_poll_after_exec: bool = false,
 };
 
 pub const RunOptions = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
-    /// Explicit child environment map. When null, `environ` is used (default empty).
     environ_map: ?*const std.process.Environ.Map = null,
-    /// Fallback environment block used only when `environ_map == null`.
     environ: std.process.Environ = .empty,
     /// Parent `PATH` used ONLY to resolve `argv[0]` when `argv[0]` contains no `'/'`.
-    /// Never falls back to the child's allowlisted `PATH`.
-    /// When null, `DEFAULT_PATH` is used.
     parent_path: ?[]const u8 = null,
-    /// Bytes written nonblockingly to child stdin after `execve` is confirmed, then closed.
     stdin_data: []const u8 = &.{},
-    /// Maximum allowed bytes per stdout line when a line sink is passed (default 32 MiB).
     max_event_bytes: usize = MAX_EVENT_BYTES,
-    /// Maximum stdout bytes retained when capture-only (`{}`) is passed (default 16 KiB).
     max_stdout_capture_bytes: usize = MAX_DIAGNOSTIC_BYTES,
-    /// Maximum stderr tail bytes retained (default 16 KiB).
     max_diagnostic_bytes: usize = MAX_DIAGNOSTIC_BYTES,
-    /// Absolute monotonic (`.awake`) deadline. If both `deadline` and `timeout_ms`
-    /// are provided, the earlier deadline applies.
+    /// Inactivity timeout in milliseconds with zero stdout/stderr bytes (`null` = unlimited).
+    idle_timeout_ms: ?u64 = null,
+    /// Explicit absolute monotonic (`.awake`) hard deadline (used by short non-turn ops).
     deadline: ?std.Io.Timestamp = null,
-    /// Relative timeout in milliseconds from `run()` entry (converted once to `.awake`).
+    /// Explicit relative hard timeout in milliseconds (used by short non-turn ops).
     timeout_ms: ?u64 = null,
-    /// Initial graceful signal sent to `-pgid` on abort/cancel/timeout (default `SIGTERM`).
     graceful_signal: Signal = .term,
-    /// Grace window before unconditional `SIGKILL` to `-pgid` (default 5 s).
     interrupt_grace_ms: u64 = DEFAULT_INTERRUPT_GRACE_MS,
-    /// Bounded post-exit pipe drain window on normal exit (default 5 s).
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
-    /// Bounded post-SIGKILL pipe drain window on abort/cancel/timeout (default 100 ms).
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
-    /// Optional output slot populated when `run()` returns `error.SpawnFailed`.
     spawn_failure: ?*SpawnFailure = null,
-    /// Optional output slot set to `true` once `fork()` succeeds in the parent and
-    /// cleared back to `false` ONLY on a confirmed pre-exec `error.SpawnFailed` reported
-    /// via `err_pipe`. Any error returned while `dispatched.* == true` is ambiguous
-    /// post-dispatch and must NEVER be classified as a definite pre-exec failure.
     dispatched: ?*bool = null,
-    /// Optional fault-injection hooks for deterministic post-fork testing.
     faults: ?*const FaultHooks = null,
 };
 
@@ -168,7 +105,6 @@ pub const RunResult = struct {
     stderr: []u8 = &.{},
     stderr_truncated: bool = false,
     post_exit_drain_timed_out: bool = false,
-    poll_iterations: u64 = 0,
 
     pub fn deinit(self: *RunResult, gpa: std.mem.Allocator) void {
         if (self.stdout.len > 0) gpa.free(self.stdout);
@@ -180,19 +116,6 @@ pub const RunResult = struct {
 /// Convert a relative millisecond duration from `now` into an absolute `.awake` deadline.
 pub fn deadlineFromMs(now: std.Io.Timestamp, ms: u64) std.Io.Timestamp {
     return now.addDuration(.{ .nanoseconds = @as(i96, ms) * std.time.ns_per_ms });
-}
-
-/// Compute remaining milliseconds until `deadline`, clamped safely to `i32` for `linux.poll`.
-/// Returns `-1` when `deadline == null` (infinite wait), `0` when expired, and at least `1`
-/// whenever `deadline > now` so sub-millisecond remainders do not busy-spin.
-pub fn remainingTimeoutMs(now: std.Io.Timestamp, deadline: ?std.Io.Timestamp) i32 {
-    const dl = deadline orelse return -1;
-    const rem_ns: i96 = dl.nanoseconds - now.nanoseconds;
-    if (rem_ns <= 0) return 0;
-    const rem_ms: i96 = @divTrunc(rem_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-    const max_i32: i96 = std.math.maxInt(i32);
-    if (rem_ms >= max_i32) return std.math.maxInt(i32);
-    return @intCast(rem_ms);
 }
 
 fn earlierDeadline(a: ?std.Io.Timestamp, b: ?std.Io.Timestamp) ?std.Io.Timestamp {
@@ -215,16 +138,15 @@ pub fn computeDeadline(
     return earlierDeadline(deadline, rel_deadline);
 }
 
-/// Spawn and supervise a child process to completion, cancellation, or timeout.
-/// Pass `{}` for `line_sink` for capture-only mode (stdout tail up to `max_stdout_capture_bytes`),
-/// or any struct/pointer implementing `onLine(self, line: []const u8)` returning `void`, `bool`,
-/// `LineError!void`, or `LineError!bool` (`false` requests immediate early stop on cancel/timeout)
-/// for synchronous `\n`-delimited stdout line delivery.
-/// Every spawned child is guaranteed to be reaped exactly once before returning,
-/// and all internally created file descriptors are closed on every exit path.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: anytype) RunError!RunResult {
-    if (!is_linux) return error.UnsupportedPlatform;
-    return runLinux(gpa, io, options, line_sink);
+fn elapsedNs(start: std.Io.Timestamp, now: std.Io.Timestamp) i64 {
+    const diff = now.nanoseconds - start.nanoseconds;
+    if (diff <= 0) return 0;
+    return @intCast(@min(diff, std.math.maxInt(i64)));
+}
+
+fn msToIdleNs(ms: u64) i64 {
+    const clamped: i64 = @intCast(@min(ms, std.math.maxInt(i64)));
+    return std.math.mul(i64, clamped, std.time.ns_per_ms) catch std.math.maxInt(i64);
 }
 
 fn isNoopSink(comptime S: type) bool {
@@ -239,6 +161,531 @@ fn callLineSink(sink: anytype, line: []const u8) LineError!bool {
     const unwrapped = try res;
     if (@TypeOf(unwrapped) == void) return true;
     return unwrapped;
+}
+
+fn cancelFut(io: std.Io, fut: *?std.Io.Future(void)) void {
+    if (fut.*) |*f| {
+        f.cancel(io);
+        fut.* = null;
+    }
+}
+
+fn awaitFut(io: std.Io, fut: *?std.Io.Future(void)) void {
+    if (fut.*) |*f| {
+        f.await(io);
+        fut.* = null;
+    }
+}
+
+fn waitEventMs(io: std.Io, ev: *std.Io.Event, ms: u64) void {
+    ev.waitTimeout(io, .{
+        .duration = .{
+            .raw = .fromMilliseconds(@intCast(@min(ms, std.math.maxInt(i64)))),
+            .clock = .awake,
+        },
+    }) catch {};
+}
+
+const StdoutStatus = enum {
+    eof,
+    canceled,
+    timeout,
+    idle_timeout,
+    protocol_error,
+    stdout_line_too_long,
+    oom,
+};
+
+const StderrStatus = enum {
+    eof,
+    canceled,
+    oom,
+};
+
+const LoopEvent = union(enum) {
+    stdout_done: StdoutStatus,
+    stderr_done: StderrStatus,
+    leader_exited,
+    watchdog_fired: StopReason,
+    post_exit_timeout,
+};
+
+const RunContext = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    start_now: std.Io.Timestamp,
+    overall_deadline: ?std.Io.Timestamp,
+    idle_timeout_ns: ?i64,
+    last_activity_ns: std.atomic.Value(i64) = .init(0),
+    ev_q: std.Io.Queue(LoopEvent),
+    leader_event: std.Io.Event = .unset,
+    stderr_event: std.Io.Event = .unset,
+
+    fn markActivity(self: *RunContext) void {
+        self.last_activity_ns.store(elapsedNs(self.start_now, std.Io.Clock.awake.now(self.io)), .release);
+    }
+};
+
+/// Spawn and supervise a child process to completion, cancellation, idle timeout, or deadline.
+/// Pass `{}` for `line_sink` for capture-only mode, or any struct/pointer implementing
+/// `onLine(self, line: []const u8)` for `\n`-delimited stdout line delivery.
+/// Every spawned child is guaranteed to be reaped exactly once and all pipe descriptors closed.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: anytype) RunError!RunResult {
+    const has_line_sink = comptime !isNoopSink(@TypeOf(line_sink));
+    if (options.dispatched) |d| d.* = false;
+
+    // 1. Cooperative pre-fork cancellation and pre-fork expiration checks.
+    io.checkCancel() catch {
+        io.recancel();
+        return .{ .exec_confirmed = false, .stop_reason = .canceled, .term = .{ .unknown = 0 } };
+    };
+
+    const entry_now = std.Io.Clock.awake.now(io);
+    const rel_deadline: ?std.Io.Timestamp = if (options.timeout_ms) |ms| deadlineFromMs(entry_now, ms) else null;
+    const overall_deadline = earlierDeadline(options.deadline, rel_deadline);
+    if (overall_deadline) |dl| {
+        if (entry_now.nanoseconds >= dl.nanoseconds) {
+            return .{ .exec_confirmed = false, .stop_reason = .timeout, .term = .{ .unknown = 0 } };
+        }
+    }
+    if (options.idle_timeout_ms) |idle_ms| {
+        if (idle_ms == 0) {
+            return .{ .exec_confirmed = false, .stop_reason = .idle_timeout, .term = .{ .unknown = 0 } };
+        }
+    }
+
+    // 2. Spawn child leader in its own process group with blocking O_CLOEXEC pipes.
+    var child = try os.ProcessGroup.ChildGroup.spawn(gpa, io, .{
+        .argv = options.argv,
+        .cwd = options.cwd,
+        .env_map = options.environ_map,
+        .environ = options.environ,
+        .parent_path = options.parent_path,
+        .stdin_pipe = true,
+        .stdout_pipe = true,
+        .stderr_pipe = true,
+        .spawn_failure = options.spawn_failure,
+        .dispatched = options.dispatched,
+        .fail_before_exec_errno = if (options.faults) |f| f.fail_before_exec_errno else null,
+        .fail_after_fork = if (options.faults) |f| f.fail_after_fork else false,
+    });
+    defer child.deinit(io);
+
+    if (options.faults) |f| {
+        if (f.fail_poll_after_exec) return error.Unexpected;
+    }
+
+    // Close stdin immediately when empty so child reads EOF.
+    if (options.stdin_data.len == 0) {
+        if (child.stdin) |f| {
+            f.close(io);
+            child.stdin = null;
+        }
+    }
+
+    var stderr_tail = RingTail.init(options.max_diagnostic_bytes);
+    defer stderr_tail.deinit(gpa);
+    var stdout_tail = RingTail.init(if (!has_line_sink) options.max_stdout_capture_bytes else 0);
+    defer stdout_tail.deinit(gpa);
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(gpa);
+
+    // 3. Launch concurrent std.Io supervision tasks (LIFO defers guarantee zero leaks/zombies).
+    var ev_buf: [8]LoopEvent = undefined;
+    var ctx: RunContext = .{
+        .io = io,
+        .gpa = gpa,
+        .start_now = std.Io.Clock.awake.now(io),
+        .overall_deadline = overall_deadline,
+        .idle_timeout_ns = if (options.idle_timeout_ms) |ms| msToIdleNs(ms) else null,
+        .ev_q = .init(&ev_buf),
+    };
+
+    var waiter_fut: ?std.Io.Future(void) = io.concurrent(waiterTask, .{ &ctx, &child }) catch
+        return error.SystemResources;
+    defer if (waiter_fut != null) {
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        child.killGroup(.kill);
+        awaitFut(io, &waiter_fut);
+    };
+
+    var stdin_fut: ?std.Io.Future(void) = null;
+    defer cancelFut(io, &stdin_fut);
+    if (options.stdin_data.len > 0) {
+        stdin_fut = io.concurrent(stdinTask, .{ io, child.stdin.?, options.stdin_data }) catch
+            return error.SystemResources;
+        child.stdin = null; // Ownership transferred to stdinTask.
+    }
+
+    var stdout_fut: ?std.Io.Future(void) = io.concurrent(
+        stdoutTask(@TypeOf(line_sink)),
+        .{ &ctx, child.stdout.?, line_sink, options.max_event_bytes, &line_buf, &stdout_tail },
+    ) catch return error.SystemResources;
+    defer cancelFut(io, &stdout_fut);
+
+    var stderr_fut: ?std.Io.Future(void) = io.concurrent(
+        stderrTask,
+        .{ &ctx, child.stderr.?, &stderr_tail },
+    ) catch return error.SystemResources;
+    defer cancelFut(io, &stderr_fut);
+
+    var watchdog_fut: ?std.Io.Future(void) = null;
+    defer cancelFut(io, &watchdog_fut);
+    if (ctx.overall_deadline != null or ctx.idle_timeout_ns != null) {
+        watchdog_fut = io.concurrent(watchdogTask, .{&ctx}) catch return error.SystemResources;
+    }
+
+    var drain_timer_fut: ?std.Io.Future(void) = null;
+    defer cancelFut(io, &drain_timer_fut);
+
+    // 4. Event-driven coordinator loop (instant wakeup on exit, EOF, timeout, or cancel).
+    var stdout_done = false;
+    var stderr_done = false;
+    var leader_exited = false;
+    var post_exit_drain_timed_out = false;
+    var abort_reason: ?StopReason = null;
+    var oom_error = false;
+
+    while (!(leader_exited and stdout_done and stderr_done)) {
+        const ev = ctx.ev_q.getOne(io) catch |err| switch (err) {
+            error.Canceled => {
+                io.recancel();
+                abort_reason = .canceled;
+                break;
+            },
+            error.Closed => break,
+        };
+        switch (ev) {
+            .stdout_done => |st| {
+                stdout_done = true;
+                awaitFut(io, &stdout_fut);
+                switch (st) {
+                    .eof => {},
+                    .oom => {
+                        oom_error = true;
+                        break;
+                    },
+                    .canceled => {
+                        abort_reason = .canceled;
+                        break;
+                    },
+                    .timeout => {
+                        abort_reason = .timeout;
+                        break;
+                    },
+                    .idle_timeout => {
+                        abort_reason = .idle_timeout;
+                        break;
+                    },
+                    .protocol_error => {
+                        abort_reason = .protocol_error;
+                        break;
+                    },
+                    .stdout_line_too_long => {
+                        abort_reason = .stdout_line_too_long;
+                        break;
+                    },
+                }
+            },
+            .stderr_done => |st| {
+                stderr_done = true;
+                awaitFut(io, &stderr_fut);
+                if (st == .oom) {
+                    oom_error = true;
+                    break;
+                }
+            },
+            .leader_exited => {
+                leader_exited = true;
+                awaitFut(io, &waiter_fut);
+                cancelFut(io, &stdin_fut);
+                if (stdout_done and stderr_done) break;
+                if (options.post_exit_drain_ms == 0) {
+                    post_exit_drain_timed_out = true;
+                    break;
+                }
+                if (drain_timer_fut == null) {
+                    drain_timer_fut = io.concurrent(
+                        sleepAndPushTask,
+                        .{ &ctx, options.post_exit_drain_ms, LoopEvent.post_exit_timeout },
+                    ) catch {
+                        post_exit_drain_timed_out = true;
+                        break;
+                    };
+                }
+            },
+            .watchdog_fired => |reason| {
+                if (reason == .idle_timeout and leader_exited) continue;
+                abort_reason = reason;
+                break;
+            },
+            .post_exit_timeout => {
+                post_exit_drain_timed_out = true;
+                break;
+            },
+        }
+    }
+
+    // 5. Cancel-protected teardown and single consuming reap.
+    const term: Term = blk: {
+        const prev_cancel = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev_cancel);
+
+        cancelFut(io, &watchdog_fut);
+        cancelFut(io, &drain_timer_fut);
+        cancelFut(io, &stdin_fut);
+
+        if (oom_error or abort_reason != null) {
+            cancelFut(io, &stdout_fut);
+            if (child.stdout) |f| {
+                f.close(io);
+                child.stdout = null;
+            }
+
+            // Graceful signal to -pgid while leader PID/PGID is still reserved (WNOWAIT).
+            child.killGroup(options.graceful_signal);
+            if (!leader_exited and options.interrupt_grace_ms > 0) {
+                waitEventMs(io, &ctx.leader_event, options.interrupt_grace_ms);
+            }
+
+            // Unconditional SIGKILL to -pgid terminates any surviving TERM-ignoring grandchildren
+            // while PID/PGID is still reserved before consuming reap.
+            child.killGroup(.kill);
+            awaitFut(io, &waiter_fut);
+
+            if (!oom_error and !stderr_done and options.canceled_drain_ms > 0) {
+                waitEventMs(io, &ctx.stderr_event, options.canceled_drain_ms);
+            }
+            cancelFut(io, &stderr_fut);
+        } else {
+            // Normal exit: cancel any reader still blocked on a grandchild-held pipe without
+            // signaling surviving legitimate background descendants.
+            cancelFut(io, &stdout_fut);
+            cancelFut(io, &stderr_fut);
+            awaitFut(io, &waiter_fut);
+        }
+
+        child.closePipes(io);
+        break :blk child.wait();
+    };
+
+    if (oom_error) return error.OutOfMemory;
+
+    const has_partial_stdout_line = has_line_sink and line_buf.items.len > 0;
+    const stdout_truncated = stdout_tail.truncated;
+    const stderr_truncated = stderr_tail.truncated;
+    const owned_stdout = try stdout_tail.toOwnedSlice(gpa);
+    errdefer if (owned_stdout.len > 0) gpa.free(owned_stdout);
+    const owned_stderr = try stderr_tail.toOwnedSlice(gpa);
+
+    return .{
+        .exec_confirmed = true,
+        .stop_reason = abort_reason orelse .exited,
+        .term = term,
+        .stdout = owned_stdout,
+        .stdout_truncated = stdout_truncated,
+        .has_partial_stdout_line = has_partial_stdout_line,
+        .stderr = owned_stderr,
+        .stderr_truncated = stderr_truncated,
+        .post_exit_drain_timed_out = post_exit_drain_timed_out,
+    };
+}
+
+// ============================================================================
+// Concurrent std.Io tasks
+// ============================================================================
+
+fn stdinTask(io: std.Io, file: std.Io.File, data: []const u8) void {
+    defer {
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        file.close(io);
+    }
+    file.writeStreamingAll(io, data) catch {};
+}
+
+fn waiterTask(ctx: *RunContext, child: *const os.ProcessGroup.ChildGroup) void {
+    child.waitExit();
+    ctx.leader_event.set(ctx.io);
+    ctx.ev_q.putOneUncancelable(ctx.io, .leader_exited) catch {};
+}
+
+fn watchdogTask(ctx: *RunContext) void {
+    while (true) {
+        const now = std.Io.Clock.awake.now(ctx.io);
+        var wait_ns: ?i96 = null;
+
+        if (ctx.overall_deadline) |dl| {
+            const rem = dl.nanoseconds - now.nanoseconds;
+            if (rem <= 0) {
+                ctx.ev_q.putOneUncancelable(ctx.io, .{ .watchdog_fired = .timeout }) catch {};
+                return;
+            }
+            wait_ns = rem;
+        }
+
+        if (ctx.idle_timeout_ns) |idle_ns| {
+            const now_rel: i64 = elapsedNs(ctx.start_now, now);
+            const last_rel: i64 = ctx.last_activity_ns.load(.acquire);
+            const idle_rem: i96 = @as(i96, last_rel) + @as(i96, idle_ns) - @as(i96, now_rel);
+            if (idle_rem <= 0) {
+                ctx.ev_q.putOneUncancelable(ctx.io, .{ .watchdog_fired = .idle_timeout }) catch {};
+                return;
+            }
+            wait_ns = if (wait_ns) |w| @min(w, idle_rem) else idle_rem;
+        }
+
+        const sleep_ns = wait_ns orelse return;
+        ctx.io.sleep(.{ .nanoseconds = sleep_ns }, .awake) catch return;
+    }
+}
+
+fn sleepAndPushTask(ctx: *RunContext, delay_ms: u64, event: LoopEvent) void {
+    ctx.io.sleep(.{ .nanoseconds = @as(i96, delay_ms) * std.time.ns_per_ms }, .awake) catch return;
+    ctx.ev_q.putOneUncancelable(ctx.io, event) catch {};
+}
+
+fn stderrTask(ctx: *RunContext, file: std.Io.File, stderr_tail: *RingTail) void {
+    var status: StderrStatus = .eof;
+    var chunk: [8 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(ctx.io, &.{&chunk}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.Canceled => {
+                status = .canceled;
+                break;
+            },
+            else => break,
+        };
+        if (n == 0) continue;
+        ctx.markActivity();
+        stderr_tail.append(ctx.gpa, chunk[0..n]) catch {
+            status = .oom;
+            break;
+        };
+    }
+    ctx.stderr_event.set(ctx.io);
+    ctx.ev_q.putOneUncancelable(ctx.io, .{ .stderr_done = status }) catch {};
+}
+
+fn stdoutTask(comptime SinkType: type) fn (
+    *RunContext,
+    std.Io.File,
+    SinkType,
+    usize,
+    *std.ArrayList(u8),
+    *RingTail,
+) void {
+    return struct {
+        fn runTask(
+            ctx: *RunContext,
+            file: std.Io.File,
+            line_sink: SinkType,
+            max_event_bytes: usize,
+            line_buf: *std.ArrayList(u8),
+            stdout_tail: *RingTail,
+        ) void {
+            const has_line_sink = comptime !isNoopSink(SinkType);
+            var status: StdoutStatus = .eof;
+            var chunk: [16 * 1024]u8 = undefined;
+
+            while (true) {
+                const n = file.readStreaming(ctx.io, &.{&chunk}) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    error.Canceled => {
+                        status = .canceled;
+                        break;
+                    },
+                    else => break,
+                };
+                if (n == 0) continue;
+                ctx.markActivity();
+                const bytes = chunk[0..n];
+                if (has_line_sink) {
+                    const line_st = processStdoutLines(ctx, line_sink, max_event_bytes, line_buf, bytes);
+                    if (line_st != .eof) {
+                        status = line_st;
+                        break;
+                    }
+                } else {
+                    stdout_tail.append(ctx.gpa, bytes) catch {
+                        status = .oom;
+                        break;
+                    };
+                }
+            }
+            ctx.ev_q.putOneUncancelable(ctx.io, .{ .stdout_done = status }) catch {};
+        }
+    }.runTask;
+}
+
+fn processStdoutLines(
+    ctx: *const RunContext,
+    line_sink: anytype,
+    max_event_bytes: usize,
+    line_buf: *std.ArrayList(u8),
+    input: []const u8,
+) StdoutStatus {
+    var rest = input;
+    while (rest.len > 0) {
+        ctx.io.checkCancel() catch {
+            ctx.io.recancel();
+            return .canceled;
+        };
+        if (ctx.overall_deadline) |dl| {
+            if (std.Io.Clock.awake.now(ctx.io).nanoseconds >= dl.nanoseconds) return .timeout;
+        }
+        if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+            const segment = rest[0..nl];
+            rest = rest[nl + 1 ..];
+
+            const keep_going = if (line_buf.items.len == 0) blk: {
+                if (segment.len > max_event_bytes) return .stdout_line_too_long;
+                break :blk callLineSink(line_sink, segment) catch |err| return mapLineError(err);
+            } else blk: {
+                if (line_buf.items.len + segment.len > max_event_bytes) return .stdout_line_too_long;
+                line_buf.appendSlice(ctx.gpa, segment) catch return .oom;
+                const call_res = callLineSink(line_sink, line_buf.items);
+                line_buf.clearRetainingCapacity();
+                if (line_buf.capacity > LINE_BUF_SHRINK_THRESHOLD) {
+                    line_buf.clearAndFree(ctx.gpa);
+                    line_buf.ensureTotalCapacity(ctx.gpa, LINE_BUF_TARGET_CAPACITY) catch {};
+                }
+                break :blk call_res catch |err| return mapLineError(err);
+            };
+            if (!keep_going) {
+                ctx.io.checkCancel() catch {
+                    ctx.io.recancel();
+                    return .canceled;
+                };
+                const now = std.Io.Clock.awake.now(ctx.io);
+                if (ctx.overall_deadline) |dl| {
+                    if (now.nanoseconds >= dl.nanoseconds) return .timeout;
+                }
+                if (ctx.idle_timeout_ns) |idle_ns| {
+                    const now_rel = elapsedNs(ctx.start_now, now);
+                    const last_rel = ctx.last_activity_ns.load(.acquire);
+                    if (@as(i96, now_rel) - @as(i96, last_rel) >= @as(i96, idle_ns)) {
+                        return .idle_timeout;
+                    }
+                }
+                return .canceled;
+            }
+        } else {
+            if (line_buf.items.len + rest.len > max_event_bytes) return .stdout_line_too_long;
+            line_buf.appendSlice(ctx.gpa, rest) catch return .oom;
+            break;
+        }
+    }
+    return .eof;
+}
+
+fn mapLineError(err: LineError) StdoutStatus {
+    return switch (err) {
+        error.ProtocolError => .protocol_error,
+        error.OutOfMemory => .oom,
+    };
 }
 
 // ============================================================================
@@ -269,13 +716,11 @@ const RingTail = struct {
             return;
         }
         if (self.buf.len == 0) {
-            const initial = @min(self.cap, @max(data.len, 256));
-            self.buf = try gpa.alloc(u8, initial);
+            self.buf = try gpa.alloc(u8, @min(self.cap, @max(data.len, 256)));
         }
         if (!self.wrapped and self.len + data.len <= self.cap) {
             if (self.len + data.len > self.buf.len) {
-                const new_size = @min(self.cap, @max(self.buf.len * 2, self.len + data.len));
-                self.buf = try gpa.realloc(self.buf, new_size);
+                self.buf = try gpa.realloc(self.buf, @min(self.cap, @max(self.buf.len * 2, self.len + data.len)));
             }
             @memcpy(self.buf[self.len .. self.len + data.len], data);
             self.len += data.len;
@@ -283,9 +728,7 @@ const RingTail = struct {
             return;
         }
 
-        if (self.buf.len < self.cap) {
-            self.buf = try gpa.realloc(self.buf, self.cap);
-        }
+        if (self.buf.len < self.cap) self.buf = try gpa.realloc(self.buf, self.cap);
         self.truncated = true;
         self.wrapped = true;
         self.len = self.cap;
@@ -326,1401 +769,8 @@ const RingTail = struct {
         const out = try gpa.alloc(u8, self.cap);
         const tail_len = self.cap - self.pos;
         @memcpy(out[0..tail_len], self.buf[self.pos..self.cap]);
-        if (self.pos > 0) {
-            @memcpy(out[tail_len..self.cap], self.buf[0..self.pos]);
-        }
+        if (self.pos > 0) @memcpy(out[tail_len..self.cap], self.buf[0..self.pos]);
         self.deinit(gpa);
         return out;
     }
 };
-
-// ============================================================================
-// Linux implementation
-// ============================================================================
-
-fn closeAndInvalidate(fd: *fd_t) void {
-    if (!is_linux) {
-        fd.* = -1;
-        return;
-    }
-    if (fd.* >= 0) {
-        _ = std.os.linux.close(fd.*);
-        fd.* = -1;
-    }
-}
-
-fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: anytype) RunError!RunResult {
-    const linux = std.os.linux;
-    const has_line_sink = comptime !isNoopSink(@TypeOf(line_sink));
-
-    if (options.dispatched) |d| d.* = false;
-
-    // 1. Validate inputs before allocating or creating pipes.
-    if (options.argv.len == 0 or options.argv[0].len == 0) return error.InvalidArg;
-    for (options.argv) |arg| {
-        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArg;
-    }
-    if (options.cwd) |cwd| {
-        if (cwd.len == 0 or std.mem.indexOfScalar(u8, cwd, 0) != null) return error.InvalidArg;
-    }
-    if (options.parent_path) |pp| {
-        if (std.mem.indexOfScalar(u8, pp, 0) != null) return error.InvalidArg;
-    }
-    if (options.environ_map) |env_map| {
-        for (env_map.keys(), env_map.values()) |k, v| {
-            if (k.len == 0 or
-                std.mem.indexOfScalar(u8, k, 0) != null or
-                std.mem.indexOfScalar(u8, k, '=') != null or
-                std.mem.indexOfScalar(u8, v, 0) != null)
-            {
-                return error.InvalidArg;
-            }
-        }
-    }
-
-    // Cooperative pre-fork cancellation check: do not fork if already canceled.
-    io.checkCancel() catch {
-        io.recancel();
-        return .{
-            .exec_confirmed = false,
-            .stop_reason = .canceled,
-            .term = .{ .unknown = 0 },
-        };
-    };
-
-    // Compute overall absolute monotonic deadline once at entry and check expiration before fork.
-    const start_now = std.Io.Clock.awake.now(io);
-    const rel_deadline: ?std.Io.Timestamp = if (options.timeout_ms) |ms|
-        deadlineFromMs(start_now, ms)
-    else
-        null;
-    const overall_deadline = earlierDeadline(options.deadline, rel_deadline);
-    if (overall_deadline) |dl| {
-        if (start_now.nanoseconds >= dl.nanoseconds) {
-            return .{
-                .exec_confirmed = false,
-                .stop_reason = .timeout,
-                .term = .{ .unknown = 0 },
-            };
-        }
-    }
-
-    // 2. Prepare all pre-fork memory in a dedicated temporary arena (zero alloc post-fork).
-    var pre_fork_arena = std.heap.ArenaAllocator.init(gpa);
-    defer pre_fork_arena.deinit();
-    const arena = pre_fork_arena.allocator();
-
-    const argv_ptrs = try arena.allocSentinel(?[*:0]const u8, options.argv.len, null);
-    for (options.argv, 0..) |arg, i| {
-        argv_ptrs[i] = (try arena.dupeSentinel(u8, arg, 0)).ptr;
-    }
-
-    const candidates = try buildExecCandidates(arena, options.argv[0], options.parent_path);
-    if (candidates.len == 0) {
-        if (options.spawn_failure) |sf| {
-            sf.* = .{ .stage = .exec, .errno_code = @backingInt(linux.E.NOENT) };
-        }
-        return error.SpawnFailed;
-    }
-
-    const env_block: std.process.Environ.PosixBlock = if (options.environ_map) |env_map|
-        try env_map.createPosixBlock(arena, .{})
-    else
-        options.environ.block;
-
-    const cwd_z: ?[*:0]const u8 = if (options.cwd) |cwd|
-        (try arena.dupeSentinel(u8, cwd, 0)).ptr
-    else
-        null;
-
-    // 3. Create stdin, stdout, stderr, and 8-byte err_pipe with O_CLOEXEC.
-    var stdin_pipe: [2]fd_t = .{ -1, -1 };
-    var stdout_pipe: [2]fd_t = .{ -1, -1 };
-    var stderr_pipe: [2]fd_t = .{ -1, -1 };
-    var err_pipe: [2]fd_t = .{ -1, -1 };
-    var pipes_transferred = false;
-    defer if (!pipes_transferred) {
-        closePipe(&err_pipe);
-        closePipe(&stderr_pipe);
-        closePipe(&stdout_pipe);
-        closePipe(&stdin_pipe);
-    };
-
-    stdin_pipe = try createCloexecPipe();
-    stdout_pipe = try createCloexecPipe();
-    stderr_pipe = try createCloexecPipe();
-    err_pipe = try createCloexecPipe();
-
-    // Re-check cancellation and overall deadline immediately before fork() so setup
-    // latency cannot race past an already-expired deadline or cancellation.
-    io.checkCancel() catch {
-        io.recancel();
-        return .{
-            .exec_confirmed = false,
-            .stop_reason = .canceled,
-            .term = .{ .unknown = 0 },
-        };
-    };
-    if (overall_deadline) |dl| {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
-            return .{
-                .exec_confirmed = false,
-                .stop_reason = .timeout,
-                .term = .{ .unknown = 0 },
-            };
-        }
-    }
-
-    // 4. Mask SIGINT/SIGTERM/SIGHUP across fork and capture parent_pid for PDEATHSIG race check.
-    const parent_pid: linux.pid_t = linux.getpid();
-    var block_mask = linux.sigemptyset();
-    linux.sigaddset(&block_mask, .INT);
-    linux.sigaddset(&block_mask, .TERM);
-    linux.sigaddset(&block_mask, .HUP);
-    var saved_mask = linux.sigemptyset();
-    _ = linux.sigprocmask(linux.SIG.BLOCK, &block_mask, &saved_mask);
-
-    const fork_rc = linux.fork();
-    const fork_err = linux.errno(fork_rc);
-
-    if (fork_err == .SUCCESS and fork_rc == 0) {
-        // ==================== CHILD PROCESS ====================
-        // Strictly raw Linux syscalls only — zero allocator, locks, or logging.
-        childExec(
-            parent_pid,
-            stdin_pipe,
-            stdout_pipe,
-            stderr_pipe,
-            err_pipe,
-            cwd_z,
-            candidates,
-            argv_ptrs.ptr,
-            env_block.slice.ptr,
-        );
-    }
-
-    // ==================== PARENT PROCESS ====================
-    // Immediately restore parent signal mask regardless of fork result.
-    _ = linux.sigprocmask(linux.SIG.SETMASK, &saved_mask, null);
-
-    switch (fork_err) {
-        .SUCCESS => {},
-        .AGAIN, .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    }
-
-    const child_pid: linux.pid_t = @intCast(fork_rc);
-    // Child process now exists; preserve dispatch certainty across any subsequent transport error
-    // unless `err_pipe` proves a definite pre-exec `SpawnFailed`.
-    if (options.dispatched) |d| d.* = true;
-
-    // Eliminate fork/setpgid race before any signaling can occur.
-    _ = linux.setpgid(child_pid, child_pid);
-
-    // Transfer parent pipe ends into ChildState and close child ends immediately.
-    var child: ChildState = .{
-        .pid = child_pid,
-        .pidfd = -1,
-        .err_fd = err_pipe[0],
-        .stdin_fd = stdin_pipe[1],
-        .stdout_fd = stdout_pipe[0],
-        .stderr_fd = stderr_pipe[0],
-        .reaped = false,
-    };
-    // Prevent earlier pipe errdefers from double-closing transferred fds.
-    stdin_pipe[1] = -1;
-    stdout_pipe[0] = -1;
-    stderr_pipe[0] = -1;
-    err_pipe[0] = -1;
-    // Close child pipe ends in parent immediately.
-    closeAndInvalidate(&stdin_pipe[0]);
-    closeAndInvalidate(&stdout_pipe[1]);
-    closeAndInvalidate(&stderr_pipe[1]);
-    closeAndInvalidate(&err_pipe[1]);
-    pipes_transferred = true;
-
-    // ARM CHILD CLEANUP IMMEDIATELY AFTER FORK (before pidfd_open or any fallible call).
-    // Guarantees zero leaked live children, zero zombies, and zero leaked fds on any error path.
-    defer child.cleanupIfUnreaped(
-        io,
-        options.graceful_signal,
-        options.interrupt_grace_ms,
-        options.canceled_drain_ms,
-    );
-
-    // Parent no longer needs pre-fork strings/envp.
-    pre_fork_arena.deinit();
-    pre_fork_arena = std.heap.ArenaAllocator.init(gpa);
-
-    if (options.faults) |f| {
-        if (f.fail_after_fork) return error.SystemResources;
-    }
-
-    // Open pidfd for event-driven leader exit notification (O_CLOEXEC by kernel default).
-    const pidfd_rc = linux.pidfd_open(child.pid, 0);
-    switch (linux.errno(pidfd_rc)) {
-        .SUCCESS => child.pidfd = @intCast(pidfd_rc),
-        .MFILE, .NFILE, .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    }
-
-    // Set parent pipe ends nonblocking so poll()-driven I/O never blocks.
-    try setNonBlocking(child.err_fd);
-    try setNonBlocking(child.stdin_fd);
-    try setNonBlocking(child.stdout_fd);
-    try setNonBlocking(child.stderr_fd);
-
-    // 5. Single event-driven poll() loop.
-    var stderr_tail = RingTail.init(options.max_diagnostic_bytes);
-    defer stderr_tail.deinit(gpa);
-
-    var stdout_tail = RingTail.init(if (!has_line_sink) options.max_stdout_capture_bytes else 0);
-    defer stdout_tail.deinit(gpa);
-
-    var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(gpa);
-
-    var err_buf: [8]u8 = undefined;
-    var err_len: usize = 0;
-    var exec_confirmed = false;
-    var spawn_failure: ?SpawnFailure = null;
-
-    var stdin_offset: usize = 0;
-    var has_partial_stdout_line = false;
-    var leader_exited = false;
-    var post_exit_deadline: ?std.Io.Timestamp = null;
-    var post_exit_drain_timed_out = false;
-    var abort_reason: ?StopReason = null;
-    var oom_error = false;
-    var poll_iterations: u64 = 0;
-
-    // Local active poll descriptors.
-    var active_pidfd: fd_t = child.pidfd;
-
-    while (true) {
-        // Exit loop once leader exited and all startup/stdio pipes reached EOF.
-        if (leader_exited and child.err_fd < 0 and child.stdout_fd < 0 and child.stderr_fd < 0) {
-            break;
-        }
-
-        // Check cooperative std.Io cancellation before sleeping in poll().
-        io.checkCancel() catch {
-            io.recancel();
-            abort_reason = .canceled;
-            break;
-        };
-
-        const now = std.Io.Clock.awake.now(io);
-        // Check deadline expirations before sleeping in poll().
-        if (overall_deadline) |dl| {
-            if (now.nanoseconds >= dl.nanoseconds) {
-                abort_reason = .timeout;
-                break;
-            }
-        }
-        if (post_exit_deadline) |pdl| {
-            if (now.nanoseconds >= pdl.nanoseconds) {
-                post_exit_drain_timed_out = true;
-                break;
-            }
-        }
-
-        const eff_deadline = earlierDeadline(overall_deadline, post_exit_deadline);
-        const remaining_ms = remainingTimeoutMs(now, eff_deadline);
-        // Cap ONLY the active turn poll loop at 50 ms so std.Io cancellation is observed promptly.
-        const timeout_ms: i32 = if (remaining_ms < 0) 50 else @min(remaining_ms, 50);
-
-        var pfds: [5]linux.pollfd = undefined;
-        var n: usize = 0;
-
-        var err_idx: ?usize = null;
-        if (child.err_fd >= 0) {
-            err_idx = n;
-            pfds[n] = .{ .fd = child.err_fd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-        }
-        var stdin_idx: ?usize = null;
-        if (exec_confirmed and child.stdin_fd >= 0 and stdin_offset < options.stdin_data.len) {
-            stdin_idx = n;
-            pfds[n] = .{ .fd = child.stdin_fd, .events = linux.POLL.OUT, .revents = 0 };
-            n += 1;
-        }
-        var stdout_idx: ?usize = null;
-        if (child.stdout_fd >= 0) {
-            stdout_idx = n;
-            pfds[n] = .{ .fd = child.stdout_fd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-        }
-        var stderr_idx: ?usize = null;
-        if (child.stderr_fd >= 0) {
-            stderr_idx = n;
-            pfds[n] = .{ .fd = child.stderr_fd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-        }
-        var pidfd_idx: ?usize = null;
-        if (active_pidfd >= 0) {
-            pidfd_idx = n;
-            pfds[n] = .{ .fd = active_pidfd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-        }
-
-        if (n == 0) break;
-
-        if (exec_confirmed) {
-            if (options.faults) |f| {
-                if (f.fail_poll_after_exec) return error.Unexpected;
-            }
-        }
-
-        poll_iterations += 1;
-        const poll_rc = linux.poll(&pfds, n, timeout_ms);
-        switch (linux.errno(poll_rc)) {
-            .INTR => continue,
-            .SUCCESS => {
-                if (poll_rc == 0) continue;
-            },
-            else => return error.Unexpected,
-        }
-
-        // 5a. Process err_pipe FIRST so spawn failures are detected before pidfd exit.
-        if (err_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                switch (drainErrPipe(&child.err_fd, &err_buf, &err_len)) {
-                    .pending => {},
-                    .exec_ok => {
-                        exec_confirmed = true;
-                        if (options.stdin_data.len == 0) {
-                            closeAndInvalidate(&child.stdin_fd);
-                        } else {
-                            pumpStdin(&child.stdin_fd, options.stdin_data, &stdin_offset);
-                        }
-                    },
-                    .failed => |sf| {
-                        spawn_failure = sf;
-                        break;
-                    },
-                    .io_error => return error.Unexpected,
-                }
-            }
-        }
-
-        // 5b. Nonblocking stdin writes once exec is confirmed.
-        if (stdin_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
-                // Child closed stdin early (broken pipe): tolerate without error.
-                closeAndInvalidate(&child.stdin_fd);
-            } else if ((rev & linux.POLL.OUT) != 0) {
-                pumpStdin(&child.stdin_fd, options.stdin_data, &stdin_offset);
-            }
-        }
-
-        // 5c. Nonblocking stdout read + line framing or tail capture.
-        if (stdout_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                switch (pumpStdout(
-                    &child.stdout_fd,
-                    io,
-                    overall_deadline,
-                    gpa,
-                    line_sink,
-                    options.max_event_bytes,
-                    &line_buf,
-                    &stdout_tail,
-                    &has_partial_stdout_line,
-                )) {
-                    .ok => {},
-                    .canceled => {
-                        abort_reason = .canceled;
-                        break;
-                    },
-                    .timeout => {
-                        abort_reason = .timeout;
-                        break;
-                    },
-                    .line_too_long => {
-                        abort_reason = .stdout_line_too_long;
-                        break;
-                    },
-                    .protocol_error => {
-                        abort_reason = .protocol_error;
-                        break;
-                    },
-                    .oom => {
-                        oom_error = true;
-                        break;
-                    },
-                }
-            }
-        }
-
-        // 5f. Nonblocking stderr read into bounded RingTail.
-        if (stderr_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                pumpStderr(&child.stderr_fd, gpa, &stderr_tail) catch {
-                    oom_error = true;
-                    break;
-                };
-            }
-        }
-
-        // 5g. Leader exit notification via pidfd + non-consuming waitid(WNOWAIT).
-        if (pidfd_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                // Drop pidfd from the poll set IMMEDIATELY so post-exit drain never spins CPU.
-                active_pidfd = -1;
-                switch (probeLeaderState(child.pid)) {
-                    .exited => {
-                        leader_exited = true;
-                        closeAndInvalidate(&child.stdin_fd);
-                        const exit_now = std.Io.Clock.awake.now(io);
-                        post_exit_deadline = deadlineFromMs(exit_now, options.post_exit_drain_ms);
-                    },
-                    .echild => {
-                        // Child already gone (ECHILD): mark reaped and never signal this PID again.
-                        child.reaped = true;
-                        leader_exited = true;
-                        closeAndInvalidate(&child.stdin_fd);
-                        const exit_now = std.Io.Clock.awake.now(io);
-                        post_exit_deadline = deadlineFromMs(exit_now, options.post_exit_drain_ms);
-                    },
-                    .running => {
-                        if ((rev & (linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                            leader_exited = true;
-                            closeAndInvalidate(&child.stdin_fd);
-                            const exit_now = std.Io.Clock.awake.now(io);
-                            post_exit_deadline = deadlineFromMs(exit_now, options.post_exit_drain_ms);
-                        }
-                    },
-                }
-            }
-        }
-    }
-
-    // Any unterminated bytes still buffered in `line_buf` when the poll loop exits
-    // (whether via EOF, post-exit drain deadline expiry, or abort) mean stdout ended
-    // with a truncated/partial line.
-    if (has_line_sink and line_buf.items.len > 0) {
-        has_partial_stdout_line = true;
-    }
-
-    // 6. Settle child lifecycle according to exit path.
-
-    // 6a. Definite pre-exec spawn failure: close pipes, reap immediately, return error.SpawnFailed.
-    if (spawn_failure) |sf| {
-        const old_cancel = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(old_cancel);
-        child.closeAllFds();
-        _ = child.reapOnce();
-        if (options.spawn_failure) |out_sf| out_sf.* = sf;
-        if (options.dispatched) |d| d.* = false;
-        return error.SpawnFailed;
-    }
-
-    // 6b. Out-of-memory during I/O: abort group cleanly and propagate OOM.
-    if (oom_error) {
-        _ = terminateGroupAndReap(
-            &child,
-            io,
-            gpa,
-            null,
-            options.graceful_signal,
-            options.interrupt_grace_ms,
-            0,
-            leader_exited,
-        );
-        return error.OutOfMemory;
-    }
-
-    // 6c. Abort / cancel / timeout / protocol-error path:
-    // Keep leader PID/PGID reserved through SIGTERM -> grace -> unconditional SIGKILL,
-    // drain up to canceled_drain_ms, close pipes, then single consuming wait4 reap.
-    if (abort_reason) |reason| {
-        const term = terminateGroupAndReap(
-            &child,
-            io,
-            gpa,
-            &stderr_tail,
-            options.graceful_signal,
-            options.interrupt_grace_ms,
-            options.canceled_drain_ms,
-            leader_exited,
-        );
-        const stdout_truncated = stdout_tail.truncated;
-        const stderr_truncated = stderr_tail.truncated;
-        const owned_stdout = try stdout_tail.toOwnedSlice(gpa);
-        errdefer if (owned_stdout.len > 0) gpa.free(owned_stdout);
-        const owned_stderr = try stderr_tail.toOwnedSlice(gpa);
-        return .{
-            .exec_confirmed = exec_confirmed,
-            .stop_reason = reason,
-            .term = term,
-            .stdout = owned_stdout,
-            .stdout_truncated = stdout_truncated,
-            .has_partial_stdout_line = has_partial_stdout_line,
-            .stderr = owned_stderr,
-            .stderr_truncated = stderr_truncated,
-            .post_exit_drain_timed_out = post_exit_drain_timed_out,
-            .poll_iterations = poll_iterations,
-        };
-    }
-
-    // 6d. Normal exit path: do NOT kill surviving legitimate background descendants;
-    // close pipes and perform single consuming cancel-protected wait4 reap.
-    const term = blk: {
-        const old_cancel = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(old_cancel);
-        child.closeAllFds();
-        break :blk child.reapOnce();
-    };
-
-    const stdout_truncated = stdout_tail.truncated;
-    const stderr_truncated = stderr_tail.truncated;
-    const owned_stdout = try stdout_tail.toOwnedSlice(gpa);
-    errdefer if (owned_stdout.len > 0) gpa.free(owned_stdout);
-    const owned_stderr = try stderr_tail.toOwnedSlice(gpa);
-
-    return .{
-        .exec_confirmed = exec_confirmed,
-        .stop_reason = .exited,
-        .term = term,
-        .stdout = owned_stdout,
-        .stdout_truncated = stdout_truncated,
-        .has_partial_stdout_line = has_partial_stdout_line,
-        .stderr = owned_stderr,
-        .stderr_truncated = stderr_truncated,
-        .post_exit_drain_timed_out = post_exit_drain_timed_out,
-        .poll_iterations = poll_iterations,
-    };
-}
-
-// ============================================================================
-// Pre-fork helpers
-// ============================================================================
-
-fn buildExecCandidates(
-    arena: std.mem.Allocator,
-    exe: []const u8,
-    parent_path: ?[]const u8,
-) std.mem.Allocator.Error![]const [*:0]const u8 {
-    if (std.mem.indexOfScalar(u8, exe, '/') != null) {
-        const single = try arena.alloc([*:0]const u8, 1);
-        single[0] = (try arena.dupeSentinel(u8, exe, 0)).ptr;
-        return single;
-    }
-
-    const path_env = parent_path orelse DEFAULT_PATH;
-    if (path_env.len == 0) return &.{};
-
-    var list: std.ArrayList([*:0]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, path_env, ':');
-    while (it.next()) |dir| {
-        const cand = if (dir.len == 0)
-            try std.fmt.allocPrintSentinel(arena, "./{s}", .{exe}, 0)
-        else if (dir[dir.len - 1] == '/')
-            try std.fmt.allocPrintSentinel(arena, "{s}{s}", .{ dir, exe }, 0)
-        else
-            try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, exe }, 0);
-        try list.append(arena, cand.ptr);
-    }
-    return list.items;
-}
-
-fn createCloexecPipe() RunError![2]fd_t {
-    const linux = std.os.linux;
-    var fds: [2]linux.fd_t = .{ -1, -1 };
-    const rc = linux.pipe2(&fds, .{ .CLOEXEC = true });
-    switch (linux.errno(rc)) {
-        .SUCCESS => return fds,
-        .MFILE, .NFILE, .NOMEM => return error.SystemResources,
-        else => return error.Unexpected,
-    }
-}
-
-fn closePipe(fds: *[2]fd_t) void {
-    closeAndInvalidate(&fds[0]);
-    closeAndInvalidate(&fds[1]);
-}
-
-fn setNonBlocking(fd: fd_t) RunError!void {
-    const linux = std.os.linux;
-    const get_rc = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (linux.errno(get_rc) != .SUCCESS) return error.Unexpected;
-    const nonblock_bit: usize = 1 << @bitOffsetOf(linux.O, "NONBLOCK");
-    const set_rc = linux.fcntl(fd, linux.F.SETFL, get_rc | nonblock_bit);
-    if (linux.errno(set_rc) != .SUCCESS) return error.Unexpected;
-}
-
-// ============================================================================
-// Post-fork child path (strictly async-signal-safe raw Linux syscalls only)
-// ============================================================================
-
-fn childExec(
-    parent_pid: std.os.linux.pid_t,
-    stdin_pipe: [2]fd_t,
-    stdout_pipe: [2]fd_t,
-    stderr_pipe: [2]fd_t,
-    err_pipe: [2]fd_t,
-    cwd_z: ?[*:0]const u8,
-    candidates: []const [*:0]const u8,
-    argv_ptrs: [*:null]const ?[*:0]const u8,
-    envp_ptrs: [*:null]const ?[*:0]const u8,
-) noreturn {
-    const linux = std.os.linux;
-
-    var ep_fd = err_pipe[1];
-    var in_fd = stdin_pipe[0];
-    var out_fd = stdout_pipe[1];
-    var err_fd = stderr_pipe[1];
-
-    // 1. Place child in its own process group.
-    {
-        const rc = linux.setpgid(0, 0);
-        const e = linux.errno(rc);
-        // EACCES/EPERM can only happen if parent's setpgid already moved us or race;
-        // setpgid(0,0) when already pgid==pid succeeds on Linux, so any error is fatal.
-        if (e != .SUCCESS) childFail(ep_fd, .setpgid, e);
-    }
-
-    // 2. Request SIGTERM if parent OS thread dies + close parent-already-dead race window.
-    {
-        const rc = linux.prctl(
-            @backingInt(linux.PR.SET_PDEATHSIG),
-            @backingInt(linux.SIG.TERM),
-            0,
-            0,
-            0,
-        );
-        const e = linux.errno(rc);
-        if (e != .SUCCESS) childFail(ep_fd, .prctl, e);
-        if (linux.getppid() != parent_pid) {
-            linux.exit_group(127);
-        }
-    }
-
-    // 3. Reset signal handlers (including SIGPIPE -> SIG_DFL) and unblock signal mask.
-    {
-        const dfl: linux.Sigaction = .{
-            .handler = .{ .handler = linux.SIG.DFL },
-            .mask = linux.sigemptyset(),
-            .flags = 0,
-        };
-        for ([_]linux.SIG{ .INT, .TERM, .HUP, .PIPE }) |sig| {
-            _ = linux.sigaction(sig, &dfl, null);
-        }
-        const empty_mask = linux.sigemptyset();
-        _ = linux.sigprocmask(linux.SIG.SETMASK, &empty_mask, null);
-    }
-
-    // 4. Close parent pipe ends in child (all 8 pipe fds are distinct).
-    _ = linux.close(stdin_pipe[1]);
-    _ = linux.close(stdout_pipe[0]);
-    _ = linux.close(stderr_pipe[0]);
-    _ = linux.close(err_pipe[0]);
-
-    // 5. Collision-safe dup2: relocate ANY of {ep_fd, in_fd, out_fd, err_fd} on 0..2
-    // to >= 3 via F_DUPFD_CLOEXEC first. This guarantees:
-    // - err_pipe[1] is never clobbered by dup2(..., 0/1/2) and keeps O_CLOEXEC.
-    // - dup2(in_fd, 0), dup2(out_fd, 1), dup2(err_fd, 2) always have old != new,
-    //   which guarantees O_CLOEXEC is cleared on fds 0, 1, and 2!
-    if (ep_fd < 3) ep_fd = relocateAbove2(ep_fd, ep_fd);
-    if (in_fd < 3) in_fd = relocateAbove2(in_fd, ep_fd);
-    if (out_fd < 3) out_fd = relocateAbove2(out_fd, ep_fd);
-    if (err_fd < 3) err_fd = relocateAbove2(err_fd, ep_fd);
-
-    dup2OrFail(in_fd, 0, ep_fd);
-    dup2OrFail(out_fd, 1, ep_fd);
-    dup2OrFail(err_fd, 2, ep_fd);
-
-    _ = linux.close(in_fd);
-    _ = linux.close(out_fd);
-    _ = linux.close(err_fd);
-
-    // 6. Optional working directory change.
-    if (cwd_z) |cwd| {
-        const rc = linux.chdir(cwd);
-        const e = linux.errno(rc);
-        if (e != .SUCCESS) childFail(ep_fd, .chdir, e);
-    }
-
-    // 7. Execute first matching candidate path.
-    var saved_err: ?linux.E = null;
-    var last_err: linux.E = .NOENT;
-    for (candidates) |cand| {
-        const rc = linux.execve(cand, argv_ptrs, envp_ptrs);
-        const e = linux.errno(rc);
-        last_err = e;
-        switch (e) {
-            .NOENT, .NOTDIR => continue,
-            .ACCES, .PERM, .ISDIR, .NOEXEC, .TXTBSY, .LOOP, .NAMETOOLONG => {
-                if (saved_err == null) saved_err = e;
-                continue;
-            },
-            else => childFail(ep_fd, .exec, e),
-        }
-    }
-
-    childFail(ep_fd, .exec, saved_err orelse last_err);
-}
-
-fn relocateAbove2(fd: fd_t, ep_fd: fd_t) fd_t {
-    const linux = std.os.linux;
-    while (true) {
-        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
-        const e = linux.errno(rc);
-        switch (e) {
-            .SUCCESS => {
-                const new_fd: fd_t = @intCast(rc);
-                _ = linux.close(fd);
-                return new_fd;
-            },
-            .INTR => continue,
-            else => childFail(ep_fd, .dup, e),
-        }
-    }
-}
-
-fn dup2OrFail(old_fd: fd_t, new_fd: fd_t, ep_fd: fd_t) void {
-    const linux = std.os.linux;
-    while (true) {
-        const rc = linux.dup2(old_fd, new_fd);
-        const e = linux.errno(rc);
-        switch (e) {
-            .SUCCESS => return,
-            .INTR => continue,
-            else => childFail(ep_fd, .dup, e),
-        }
-    }
-}
-
-fn childFail(ep_fd: fd_t, stage: SpawnStage, err: std.os.linux.E) noreturn {
-    const linux = std.os.linux;
-    var payload: [8]u8 = undefined;
-    std.mem.writeInt(u32, payload[0..4], @backingInt(stage), .little);
-    std.mem.writeInt(u32, payload[4..8], @backingInt(err), .little);
-
-    var off: usize = 0;
-    while (off < payload.len) {
-        const rc = linux.write(ep_fd, payload[off..].ptr, payload.len - off);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) break;
-                off += rc;
-            },
-            .INTR => continue,
-            else => break,
-        }
-    }
-    linux.exit_group(127);
-}
-
-// ============================================================================
-// Parent I/O & lifecycle helpers
-// ============================================================================
-
-const ChildState = struct {
-    pid: if (is_linux) std.os.linux.pid_t else i32,
-    pidfd: fd_t,
-    err_fd: fd_t,
-    stdin_fd: fd_t,
-    stdout_fd: fd_t,
-    stderr_fd: fd_t,
-    reaped: bool,
-
-    fn closeAllFds(self: *ChildState) void {
-        closeAndInvalidate(&self.pidfd);
-        closeAndInvalidate(&self.err_fd);
-        closeAndInvalidate(&self.stdin_fd);
-        closeAndInvalidate(&self.stdout_fd);
-        closeAndInvalidate(&self.stderr_fd);
-    }
-
-    fn reapOnce(self: *ChildState) Term {
-        if (self.reaped) return .{ .unknown = 0 };
-        const linux = std.os.linux;
-        var status: i32 = 0;
-        while (true) {
-            const rc = linux.wait4(self.pid, &status, 0, null);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    self.reaped = true;
-                    return statusToTerm(@bitCast(status));
-                },
-                .INTR => continue,
-                .CHILD => {
-                    // Never signal after ECHILD.
-                    self.reaped = true;
-                    return .{ .unknown = 0 };
-                },
-                else => {
-                    self.reaped = true;
-                    return .{ .unknown = 0 };
-                },
-            }
-        }
-    }
-
-    fn cleanupIfUnreaped(
-        self: *ChildState,
-        io: std.Io,
-        graceful_signal: Signal,
-        interrupt_grace_ms: u64,
-        canceled_drain_ms: u64,
-    ) void {
-        if (!self.reaped) {
-            _ = terminateGroupAndReap(
-                self,
-                io,
-                std.heap.page_allocator, // unused when stderr_tail == null
-                null,
-                graceful_signal,
-                interrupt_grace_ms,
-                canceled_drain_ms,
-                false,
-            );
-        } else {
-            self.closeAllFds();
-        }
-    }
-};
-
-fn statusToTerm(status: u32) Term {
-    const W = std.os.linux.W;
-    if (W.IFEXITED(status)) {
-        return .{ .exited = W.EXITSTATUS(status) };
-    }
-    if (W.IFSIGNALED(status)) {
-        return .{ .signal = @backingInt(W.TERMSIG(status)) };
-    }
-    return .{ .unknown = status };
-}
-
-const LeaderState = enum {
-    running,
-    exited,
-    echild,
-};
-
-fn probeLeaderState(pid: std.os.linux.pid_t) LeaderState {
-    const linux = std.os.linux;
-    var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
-    while (true) {
-        const rc = linux.waitid(
-            .PID,
-            pid,
-            &info,
-            linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT,
-            null,
-        );
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (info.fields.common.first.piduid.pid == pid) return .exited;
-                return .running;
-            },
-            .INTR => continue,
-            .CHILD => return .echild,
-            else => return .running,
-        }
-    }
-}
-
-fn signalToLinux(sig: Signal) std.os.linux.SIG {
-    return @fromBackingInt(@backingInt(sig));
-}
-
-fn sendGroupSignal(pid: std.os.linux.pid_t, sig: std.os.linux.SIG, fallback_direct_pid: bool) void {
-    if (pid <= 0) return;
-    const linux = std.os.linux;
-    const rc = linux.kill(-pid, sig);
-    if (linux.errno(rc) == .SRCH and fallback_direct_pid) {
-        // Fallback only if child had not entered pgid yet; never signal -0 or -1.
-        _ = linux.kill(pid, sig);
-    }
-}
-
-fn terminateGroupAndReap(
-    child: *ChildState,
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    stderr_tail: ?*RingTail,
-    graceful_signal: Signal,
-    interrupt_grace_ms: u64,
-    canceled_drain_ms: u64,
-    leader_already_exited: bool,
-) Term {
-    const linux = std.os.linux;
-    const old_cancel = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(old_cancel);
-
-    closeAndInvalidate(&child.err_fd);
-    closeAndInvalidate(&child.stdin_fd);
-
-    if (child.reaped) {
-        child.closeAllFds();
-        return .{ .unknown = 0 };
-    }
-
-    var leader_exited = leader_already_exited;
-    if (!leader_exited) {
-        switch (probeLeaderState(child.pid)) {
-            .running => {},
-            .exited => leader_exited = true,
-            .echild => {
-                // Never signal after ECHILD.
-                child.reaped = true;
-                child.closeAllFds();
-                return .{ .unknown = 0 };
-            },
-        }
-    }
-
-    // 1. Send graceful signal to process group while leader PID/PGID is still reserved.
-    sendGroupSignal(child.pid, signalToLinux(graceful_signal), !leader_exited);
-
-    // 2. Wait up to interrupt_grace_ms on pidfd while draining pipes to avoid pipe-full deadlock.
-    if (!leader_exited and interrupt_grace_ms > 0 and child.pidfd >= 0) {
-        const grace_deadline = deadlineFromMs(std.Io.Clock.awake.now(io), interrupt_grace_ms);
-        while (!leader_exited) {
-            const now = std.Io.Clock.awake.now(io);
-            const timeout_ms = remainingTimeoutMs(now, grace_deadline);
-            if (timeout_ms == 0) {
-                switch (probeLeaderState(child.pid)) {
-                    .running => {},
-                    .exited => leader_exited = true,
-                    .echild => {
-                        // Never signal after ECHILD.
-                        child.reaped = true;
-                        child.closeAllFds();
-                        return .{ .unknown = 0 };
-                    },
-                }
-                break;
-            }
-
-            var pfds: [3]linux.pollfd = undefined;
-            var n: usize = 0;
-            const pidfd_idx = n;
-            pfds[n] = .{ .fd = child.pidfd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-
-            var out_idx: ?usize = null;
-            if (child.stdout_fd >= 0) {
-                out_idx = n;
-                pfds[n] = .{ .fd = child.stdout_fd, .events = linux.POLL.IN, .revents = 0 };
-                n += 1;
-            }
-            var err_idx: ?usize = null;
-            if (child.stderr_fd >= 0) {
-                err_idx = n;
-                pfds[n] = .{ .fd = child.stderr_fd, .events = linux.POLL.IN, .revents = 0 };
-                n += 1;
-            }
-
-            const rc = linux.poll(&pfds, n, timeout_ms);
-            switch (linux.errno(rc)) {
-                .INTR => continue, // Recompute grace_deadline on next iteration.
-                .SUCCESS => {
-                    if (rc == 0) {
-                        switch (probeLeaderState(child.pid)) {
-                            .running => {},
-                            .exited => leader_exited = true,
-                            .echild => {
-                                child.reaped = true;
-                                child.closeAllFds();
-                                return .{ .unknown = 0 };
-                            },
-                        }
-                        break;
-                    }
-                    if (out_idx) |idx| {
-                        if ((pfds[idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                            drainDiscardFd(&child.stdout_fd);
-                        }
-                    }
-                    if (err_idx) |idx| {
-                        if ((pfds[idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                            drainStderrBestEffort(&child.stderr_fd, gpa, stderr_tail);
-                        }
-                    }
-                    if ((pfds[pidfd_idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                        switch (probeLeaderState(child.pid)) {
-                            .running => {},
-                            .exited => {
-                                leader_exited = true;
-                                break;
-                            },
-                            .echild => {
-                                child.reaped = true;
-                                child.closeAllFds();
-                                return .{ .unknown = 0 };
-                            },
-                        }
-                    }
-                },
-                else => break,
-            }
-        }
-    }
-
-    // 3. Unconditionally send SIGKILL to -pgid EVEN IF leader already exited!
-    // Because we have not called wait4 yet (only WNOWAIT), pgid == child.pid is
-    // still reserved by the kernel and cannot be reused. This terminates any
-    // TERM-ignoring grandchildren in the process group.
-    sendGroupSignal(child.pid, .KILL, !leader_exited);
-
-    // 4. Bounded post-SIGKILL pipe drain (default 100 ms).
-    if (canceled_drain_ms > 0 and (child.stdout_fd >= 0 or child.stderr_fd >= 0)) {
-        const drain_deadline = deadlineFromMs(std.Io.Clock.awake.now(io), canceled_drain_ms);
-        while (child.stdout_fd >= 0 or child.stderr_fd >= 0) {
-            const now = std.Io.Clock.awake.now(io);
-            const timeout_ms = remainingTimeoutMs(now, drain_deadline);
-            if (timeout_ms == 0) break;
-
-            var pfds: [2]linux.pollfd = undefined;
-            var n: usize = 0;
-            var out_idx: ?usize = null;
-            if (child.stdout_fd >= 0) {
-                out_idx = n;
-                pfds[n] = .{ .fd = child.stdout_fd, .events = linux.POLL.IN, .revents = 0 };
-                n += 1;
-            }
-            var err_idx: ?usize = null;
-            if (child.stderr_fd >= 0) {
-                err_idx = n;
-                pfds[n] = .{ .fd = child.stderr_fd, .events = linux.POLL.IN, .revents = 0 };
-                n += 1;
-            }
-            if (n == 0) break;
-
-            const rc = linux.poll(&pfds, n, timeout_ms);
-            switch (linux.errno(rc)) {
-                .INTR => continue,
-                .SUCCESS => {
-                    if (rc == 0) break;
-                    if (out_idx) |idx| {
-                        if ((pfds[idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                            drainDiscardFd(&child.stdout_fd);
-                        }
-                    }
-                    if (err_idx) |idx| {
-                        if ((pfds[idx].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                            drainStderrBestEffort(&child.stderr_fd, gpa, stderr_tail);
-                        }
-                    }
-                },
-                else => break,
-            }
-        }
-    }
-
-    // 5. Close all remaining descriptors and perform the single consuming wait4 reap.
-    child.closeAllFds();
-    return child.reapOnce();
-}
-
-const ErrPipeState = union(enum) {
-    pending,
-    exec_ok,
-    failed: SpawnFailure,
-    io_error,
-};
-
-fn drainErrPipe(err_fd: *fd_t, buf: *[8]u8, len: *usize) ErrPipeState {
-    const linux = std.os.linux;
-    while (err_fd.* >= 0) {
-        const rem = buf.len - len.*;
-        if (rem == 0) {
-            closeAndInvalidate(err_fd);
-            return .{ .failed = decodeSpawnFailure(buf.*) };
-        }
-        const rc = linux.read(err_fd.*, buf[len.*..].ptr, rem);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(err_fd);
-                    if (len.* == 0) return .exec_ok;
-                    if (len.* == 8) return .{ .failed = decodeSpawnFailure(buf.*) };
-                    return .{ .failed = .{ .stage = .unknown, .errno_code = 0 } };
-                }
-                len.* += rc;
-                if (len.* == 8) {
-                    closeAndInvalidate(err_fd);
-                    return .{ .failed = decodeSpawnFailure(buf.*) };
-                }
-            },
-            .INTR => continue,
-            .AGAIN => return .pending,
-            else => {
-                closeAndInvalidate(err_fd);
-                if (len.* > 0) {
-                    return .{ .failed = .{ .stage = .unknown, .errno_code = 0 } };
-                }
-                return .io_error;
-            },
-        }
-    }
-    return .pending;
-}
-
-fn decodeSpawnFailure(buf: [8]u8) SpawnFailure {
-    const stage_raw = std.mem.readInt(u32, buf[0..4], .little);
-    const errno_raw = std.mem.readInt(u32, buf[4..8], .little);
-    return .{
-        .stage = @fromBackingInt(@intCast(stage_raw)),
-        .errno_code = errno_raw,
-    };
-}
-
-fn pumpStdin(stdin_fd: *fd_t, data: []const u8, offset: *usize) void {
-    const linux = std.os.linux;
-    var written: usize = 0;
-    while (stdin_fd.* >= 0 and offset.* < data.len and written < MAX_BYTES_PER_FD_PER_POLL) {
-        const budget = MAX_BYTES_PER_FD_PER_POLL - written;
-        const rem = data.len - offset.*;
-        const slice = data[offset.* .. offset.* + @min(rem, budget)];
-        const rc = linux.write(stdin_fd.*, slice.ptr, slice.len);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(stdin_fd);
-                    return;
-                }
-                offset.* += rc;
-                written += rc;
-                if (offset.* >= data.len) {
-                    closeAndInvalidate(stdin_fd);
-                    return;
-                }
-            },
-            .INTR => continue,
-            .AGAIN => return,
-            // Tolerate EPIPE / ECONNRESET when child closes stdin early.
-            .PIPE, .CONNRESET => {
-                closeAndInvalidate(stdin_fd);
-                return;
-            },
-            else => {
-                closeAndInvalidate(stdin_fd);
-                return;
-            },
-        }
-    }
-}
-
-const StdoutPumpStatus = enum {
-    ok,
-    canceled,
-    timeout,
-    line_too_long,
-    protocol_error,
-    oom,
-};
-
-fn pumpStdout(
-    stdout_fd: *fd_t,
-    io: std.Io,
-    overall_deadline: ?std.Io.Timestamp,
-    gpa: std.mem.Allocator,
-    line_sink: anytype,
-    max_event_bytes: usize,
-    line_buf: *std.ArrayList(u8),
-    stdout_tail: *RingTail,
-    has_partial_line: *bool,
-) StdoutPumpStatus {
-    const linux = std.os.linux;
-    const has_line_sink = comptime !isNoopSink(@TypeOf(line_sink));
-    var chunk: [16 * 1024]u8 = undefined;
-    var total_read: usize = 0;
-    while (stdout_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
-        io.checkCancel() catch {
-            io.recancel();
-            return .canceled;
-        };
-        if (overall_deadline) |dl| {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
-                return .timeout;
-            }
-        }
-        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
-        const rc = linux.read(stdout_fd.*, &chunk, to_read);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(stdout_fd);
-                    if (has_line_sink and line_buf.items.len > 0) {
-                        has_partial_line.* = true;
-                    }
-                    return .ok;
-                }
-                total_read += rc;
-                const bytes = chunk[0..rc];
-                if (has_line_sink) {
-                    const status = processStdoutLines(io, overall_deadline, gpa, line_sink, max_event_bytes, line_buf, bytes);
-                    if (status != .ok) return status;
-                } else {
-                    stdout_tail.append(gpa, bytes) catch return .oom;
-                }
-            },
-            .INTR => continue,
-            .AGAIN => return .ok,
-            else => {
-                closeAndInvalidate(stdout_fd);
-                return .ok;
-            },
-        }
-    }
-    return .ok;
-}
-
-fn processStdoutLines(
-    io: std.Io,
-    overall_deadline: ?std.Io.Timestamp,
-    gpa: std.mem.Allocator,
-    line_sink: anytype,
-    max_event_bytes: usize,
-    line_buf: *std.ArrayList(u8),
-    input: []const u8,
-) StdoutPumpStatus {
-    var rest = input;
-    while (rest.len > 0) {
-        io.checkCancel() catch {
-            io.recancel();
-            return .canceled;
-        };
-        if (overall_deadline) |dl| {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
-                return .timeout;
-            }
-        }
-        if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
-            const segment = rest[0..nl];
-            rest = rest[nl + 1 ..];
-
-            const keep_going = if (line_buf.items.len == 0) blk: {
-                if (segment.len > max_event_bytes) return .line_too_long;
-                break :blk callLineSink(line_sink, segment) catch |err| return mapLineError(err);
-            } else blk: {
-                if (line_buf.items.len + segment.len > max_event_bytes) return .line_too_long;
-                line_buf.appendSlice(gpa, segment) catch return .oom;
-                const call_res = callLineSink(line_sink, line_buf.items);
-                line_buf.clearRetainingCapacity();
-                if (line_buf.capacity > LINE_BUF_SHRINK_THRESHOLD) {
-                    line_buf.clearAndFree(gpa);
-                    line_buf.ensureTotalCapacity(gpa, LINE_BUF_TARGET_CAPACITY) catch {};
-                }
-                break :blk call_res catch |err| return mapLineError(err);
-            };
-            if (!keep_going) {
-                io.checkCancel() catch {
-                    io.recancel();
-                    return .canceled;
-                };
-                if (overall_deadline) |dl| {
-                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
-                        return .timeout;
-                    }
-                }
-                return .canceled;
-            }
-        } else {
-            if (line_buf.items.len + rest.len > max_event_bytes) return .line_too_long;
-            line_buf.appendSlice(gpa, rest) catch return .oom;
-            break;
-        }
-    }
-    return .ok;
-}
-
-fn mapLineError(err: LineError) StdoutPumpStatus {
-    return switch (err) {
-        error.ProtocolError => .protocol_error,
-        error.OutOfMemory => .oom,
-    };
-}
-
-fn pumpStderr(
-    stderr_fd: *fd_t,
-    gpa: std.mem.Allocator,
-    stderr_tail: *RingTail,
-) std.mem.Allocator.Error!void {
-    const linux = std.os.linux;
-    var chunk: [8 * 1024]u8 = undefined;
-    var total_read: usize = 0;
-    while (stderr_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
-        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
-        const rc = linux.read(stderr_fd.*, &chunk, to_read);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(stderr_fd);
-                    return;
-                }
-                total_read += rc;
-                try stderr_tail.append(gpa, chunk[0..rc]);
-            },
-            .INTR => continue,
-            .AGAIN => return,
-            else => {
-                closeAndInvalidate(stderr_fd);
-                return;
-            },
-        }
-    }
-}
-
-fn drainStderrBestEffort(stderr_fd: *fd_t, gpa: std.mem.Allocator, stderr_tail: ?*RingTail) void {
-    const linux = std.os.linux;
-    var chunk: [4 * 1024]u8 = undefined;
-    var total_read: usize = 0;
-    while (stderr_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
-        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
-        const rc = linux.read(stderr_fd.*, &chunk, to_read);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(stderr_fd);
-                    return;
-                }
-                total_read += rc;
-                if (stderr_tail) |tail| {
-                    tail.append(gpa, chunk[0..rc]) catch {};
-                }
-            },
-            .INTR => continue,
-            .AGAIN => return,
-            else => {
-                closeAndInvalidate(stderr_fd);
-                return;
-            },
-        }
-    }
-}
-
-fn drainDiscardFd(fd: *fd_t) void {
-    const linux = std.os.linux;
-    var chunk: [4 * 1024]u8 = undefined;
-    var total_read: usize = 0;
-    while (fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
-        const to_read = @min(chunk.len, MAX_BYTES_PER_FD_PER_POLL - total_read);
-        const rc = linux.read(fd.*, &chunk, to_read);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) {
-                    closeAndInvalidate(fd);
-                    return;
-                }
-                total_read += rc;
-            },
-            .INTR => continue,
-            .AGAIN => return,
-            else => {
-                closeAndInvalidate(fd);
-                return;
-            },
-        }
-    }
-}

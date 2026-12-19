@@ -5,7 +5,7 @@
 //! directly (directory fsync, `statx`/`fstatat` confinement, process-group spawn
 //! and teardown, POSIX signal trapping, and `O_NONBLOCK` stdin readability polling)
 //! is isolated here behind comptime OS dispatch (`os/linux.zig` or `os/macos.zig`)
-//! with zero VTables, zero runtime `UnsupportedPlatform` stubs, and zero leaked
+//! with zero VTables, zero runtime unsupported-platform stubs, and zero leaked
 //! raw OS descriptors in public APIs.
 
 const std = @import("std");
@@ -249,26 +249,34 @@ pub const ProcessGroup = struct {
         /// Sends `sig` to the child's process group (`-pid`), falling back to `pid` on `ESRCH`.
         /// No-op once the child has been reaped or if `pid <= 0`.
         pub fn killGroup(self: *const ChildGroup, sig: Signal) void {
-            if (self.reaped or self.pid <= 0) return;
+            if (@atomicLoad(bool, &self.reaped, .acquire) or self.pid <= 0) return;
             backend.killProcessGroup(self.pid, sig);
+        }
+
+        /// Blocks until the child leader exits WITHOUT reaping it (`waitid(P_PID, pid, ..., WEXITED | WNOWAIT)`).
+        /// Keeps `pid` and `pgid` reserved in the kernel so callers can safely escalate `killGroup(.kill)`
+        /// against surviving grandchildren before performing the single consuming `wait()` reap.
+        pub fn waitExit(self: *const ChildGroup) void {
+            if (@atomicLoad(bool, &self.reaped, .acquire) or self.pid <= 0) return;
+            backend.waitChildNoReap(self.pid);
         }
 
         /// Blocking reap of the child leader (retrying `EINTR`). Idempotent after first reap.
         pub fn wait(self: *ChildGroup) types.Term {
-            if (self.reaped) return self.last_term;
+            if (@atomicLoad(bool, &self.reaped, .acquire)) return self.last_term;
             const term = backend.waitChild(self.pid);
-            self.reaped = true;
             self.last_term = term;
+            @atomicStore(bool, &self.reaped, true, .release);
             return term;
         }
 
         /// Non-blocking reap check (`WNOHANG`). Returns `null` if the child leader is still running.
         pub fn tryWait(self: *ChildGroup) ?types.Term {
-            if (self.reaped) return self.last_term;
+            if (@atomicLoad(bool, &self.reaped, .acquire)) return self.last_term;
             const maybe_term = backend.tryWaitChild(self.pid);
             if (maybe_term) |term| {
-                self.reaped = true;
                 self.last_term = term;
+                @atomicStore(bool, &self.reaped, true, .release);
             }
             return maybe_term;
         }

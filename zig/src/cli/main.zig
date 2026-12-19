@@ -201,7 +201,6 @@ fn runClose(
     if (sigs.exitCode()) |code| return code;
 
     const close_res = runCloseWithSignals(gpa, io, &store, c.session_id, .{
-        .timeout_ms = c.timeout_ms,
         .parent_env = env,
         .parent_path = env.get("PATH"),
     }, &sigs);
@@ -347,7 +346,7 @@ fn runFresh(
         selection.access,
         f.select.access,
         f.output_schema,
-        f.timeout_ms,
+        f.idle_timeout_ms,
         f.cancel_on_stdin_eof,
     );
 }
@@ -469,7 +468,7 @@ fn runResume(
         turn_access,
         r.access,
         r.output_schema,
-        r.timeout_ms,
+        r.idle_timeout_ms,
         r.cancel_on_stdin_eof,
     );
 }
@@ -486,7 +485,7 @@ fn executeTurn(
     access: agent.Access,
     explicit_access: ?agent.Access,
     output_schema: ?[]const u8,
-    timeout_ms: u64,
+    idle_timeout_ms: u64,
     cancel_on_stdin_eof: bool,
 ) u8 {
     rex_rep.report(io, .working);
@@ -507,7 +506,7 @@ fn executeTurn(
         .prompt = prompt,
         .access = access,
         .output_schema = output_schema,
-        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
         .parent_env = env,
         .parent_path = env.get("PATH"),
         .meta_out = &meta,

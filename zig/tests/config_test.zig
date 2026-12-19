@@ -1,5 +1,5 @@
 //! Wave 2A: UserConfig, starter config, concurrent --create-config, selection/preflight,
-//! --effort TOML-injection rejection, --harness-args, --explain, and --timeout tests.
+//! --effort TOML-injection rejection, --harness-args, --explain, and --idle-timeout tests.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1055,7 +1055,7 @@ test "config: --explain JSON serializes deterministically via Codec(Explanation)
 }
 
 test "config: parseTimeout accepts positive integer seconds and s/m/h suffixes, rejects invalid and overflow" {
-    try testing.expectEqual(@as(i64, 1200), config.default_timeout.toSeconds());
+    try testing.expectEqual(@as(i64, 600), config.default_idle_timeout.toSeconds());
 
     // Valid forms
     const valid = [_]struct { []const u8, i64 }{

@@ -646,6 +646,17 @@ pub fn killProcessGroup(pid: os.ProcessGroup.Pid, sig: os.ProcessGroup.Signal) v
     }
 }
 
+pub fn waitChildNoReap(pid: os.ProcessGroup.Pid) void {
+    var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+    while (true) {
+        const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT, null);
+        switch (linux.errno(rc)) {
+            .INTR => continue,
+            else => return,
+        }
+    }
+}
+
 pub fn waitChild(pid: os.ProcessGroup.Pid) types.Term {
     var status: i32 = 0;
     while (true) {

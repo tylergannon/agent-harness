@@ -149,10 +149,8 @@ pub const TurnOptions = struct {
     /// - Callers MUST drain `events` concurrently (e.g., via `io.concurrent`) and call
     ///   `events.close(io)` on early exit. `Session.runTurn` closes `events` before returning.
     events: ?*EventStream = null,
-    /// Optional absolute monotonic (`.awake`) deadline.
-    deadline: ?std.Io.Timestamp = null,
-    /// Optional relative timeout in milliseconds (converted once at turn entry to `.awake`).
-    timeout_ms: ?u64 = null,
+    /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
+    idle_timeout_ms: ?u64 = null,
     /// Optional per-turn override of parent environment map (borrowed for the duration of `runTurn`).
     parent_env: ?*const std.process.Environ.Map = null,
     /// Optional per-turn override of parent `PATH`.
@@ -750,17 +748,15 @@ pub const Session = struct {
             };
         };
 
-        // Convert relative timeout_ms to an absolute `.awake` deadline once at turn entry.
-        const turn_deadline: ?std.Io.Timestamp = proc.computeDeadline(io, opts.deadline, opts.timeout_ms);
-        if (turn_deadline) |dl| {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
+        if (opts.idle_timeout_ms) |ms| {
+            if (ms == 0) {
                 if (opts.meta_out) |m| m.interruption = .timed_out;
                 return .{
                     .arena = report_arena,
                     .session_id = self.sessionId(),
                     .native_id = current_native_id,
                     .resumable = currently_resumable,
-                    .outcome = .{ .failed = .{ .reason = "turn deadline expired before Codex exec dispatch" } },
+                    .outcome = .{ .failed = .{ .reason = "turn idle timeout expired before Codex exec dispatch" } },
                 };
             }
         }
@@ -799,8 +795,7 @@ pub const Session = struct {
             .prompt = opts.prompt,
             .access = opts.access,
             .output_schema = opts.output_schema,
-            .deadline = turn_deadline,
-            .timeout_ms = null,
+            .idle_timeout_ms = opts.idle_timeout_ms,
             .parent_env = opts.parent_env orelse self.codex.parent_env,
             .parent_path = opts.parent_path orelse self.codex.parent_path,
         };
@@ -907,7 +902,7 @@ pub const Session = struct {
             stream_gpa: std.mem.Allocator,
             turn_number: u64,
             out_events: ?*EventStream,
-            turn_deadline: ?std.Io.Timestamp,
+            idle_timeout_ms: ?u64,
             seq: u64 = 1,
             saw_step_started: *bool,
             identity_persist_failed: bool = false,
@@ -990,8 +985,8 @@ pub const Session = struct {
                     if (nonblocking_forward) {
                         _ = out_stream.tryPush(ctx.io, env);
                     } else {
-                        const status = if (ctx.turn_deadline) |dl|
-                            out_stream.pushUntil(ctx.io, env, dl)
+                        const status = if (ctx.idle_timeout_ms) |ms|
+                            out_stream.pushUntil(ctx.io, env, proc.deadlineFromMs(std.Io.Clock.awake.now(ctx.io), ms))
                         else
                             out_stream.pushStatus(ctx.io, env);
                         if (status == .dropped_canceled) {
@@ -1016,7 +1011,7 @@ pub const Session = struct {
             .stream_gpa = stream_gpa,
             .turn_number = turn_number,
             .out_events = opts.events,
-            .turn_deadline = turn_deadline,
+            .idle_timeout_ms = opts.idle_timeout_ms,
             .saw_step_started = &saw_step_started,
         };
         var canceled_in_drain = false;

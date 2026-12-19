@@ -348,7 +348,7 @@ test "agent_harness: runTurnTyped(T) covers .completed, wire .invalid_output (no
     }
 }
 
-test "agent_harness: std.Io.Group.cancel cleanly cancels active unlimited-deadline fake-codex turn within ~50ms tick" {
+test "agent_harness: std.Io.Group.cancel cleanly cancels active unlimited-idle fake-codex turn promptly" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -370,12 +370,11 @@ test "agent_harness: std.Io.Group.cancel cleanly cancels active unlimited-deadli
     const Worker = struct {
         fn run(h: *AgentHarness, w_io: std.Io, s: *EventStream, out: *?agent.HarnessTurnReport) void {
             defer s.close(w_io);
-            // Explicitly omit deadline and timeout_ms so `proc.zig` exercises `remainingTimeoutMs == -1`.
+            // Explicitly omit idle_timeout_ms so `proc.zig` runs with no inactivity limit.
             out.* = h.runTurn(w_io, .{
                 .prompt = "hang until canceled",
                 .access = .full,
-                .deadline = null,
-                .timeout_ms = null,
+                .idle_timeout_ms = null,
             }, s) catch null;
         }
     };
@@ -509,7 +508,7 @@ test "agent_harness: runTurn and runTurnTyped are refused after .uncertain and a
     }
 }
 
-test "agent_harness: pre-fork expired deadline returns definite .failed + .timed_out (NOT .uncertain)" {
+test "agent_harness: pre-fork zero idle_timeout_ms returns definite .failed + .timed_out (NOT .uncertain)" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -520,14 +519,10 @@ test "agent_harness: pre-fork expired deadline returns definite .failed + .timed
     var harness = try sb.initHarness(gpa);
     defer harness.deinit();
 
-    const past = std.Io.Timestamp{
-        .nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - 10 * std.time.ns_per_ms,
-    };
-
     var rep = try harness.runTurn(io, .{
         .prompt = "already expired",
         .access = .full,
-        .deadline = past,
+        .idle_timeout_ms = 0,
     }, null);
     defer rep.deinit();
 
@@ -857,7 +852,7 @@ test "agent_harness: cloneContinuation survives turn mutation and deinit, and cl
     try testing.expect(cloned_cont.codex_exec.rollout_relpath != null);
 }
 
-test "agent_harness: stalled EventStream consumer cannot starve turn deadline (pushUntil)" {
+test "agent_harness: stalled EventStream consumer cannot starve idle_timeout_ms (pushUntil)" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -876,9 +871,9 @@ test "agent_harness: stalled EventStream consumer cannot starve turn deadline (p
 
     const start = std.Io.Clock.awake.now(io);
     var rep = try harness.runTurn(io, .{
-        .prompt = "stalled consumer deadline test",
+        .prompt = "stalled consumer idle timeout test",
         .access = .full,
-        .timeout_ms = 120,
+        .idle_timeout_ms = 120,
     }, &stream);
     defer rep.deinit();
     const elapsed_ms = @divTrunc(
@@ -886,7 +881,7 @@ test "agent_harness: stalled EventStream consumer cannot starve turn deadline (p
         std.time.ns_per_ms,
     );
 
-    // Must respect the 120ms deadline cleanly instead of deadlocking forever!
+    // Must respect the 120ms rolling pushUntil idle timeout cleanly instead of deadlocking forever!
     try testing.expect(elapsed_ms >= 90);
     try testing.expect(elapsed_ms < 1_500);
     try testing.expectEqual(agent.HarnessInterruption.timed_out, rep.interruption);

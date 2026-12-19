@@ -1203,7 +1203,7 @@ test "session: timeout and std.Io cancel settle uncertain and refuse resume" {
             var rep = try sess.runTurn(io, gpa, .{
                 .prompt = "timeout test",
                 .access = .full,
-                .timeout_ms = 120,
+                .idle_timeout_ms = 120,
                 .meta_out = &meta,
             });
             defer rep.deinit();
@@ -2280,7 +2280,7 @@ test "session: invalid UTF-8 stderr, oversized error.message, archive timeout st
 }
 
 test "session: stateless per-turn access (never stored in session.json, explicit per turn)" {
-    if (!proc.is_linux) return;
+    if (builtin.os.tag != .linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
 
@@ -2532,7 +2532,7 @@ test "session: mid-turn OOM preserves captured TurnReport native_id and accepted
             try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
                 .prompt = "oom on recordNativeIdentity",
                 .access = .full,
-                .timeout_ms = 5000,
+                .idle_timeout_ms = 5000,
             }));
             try testing.expect(oom.triggered.load(.acquire));
             try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
@@ -2589,7 +2589,7 @@ test "session: mid-turn OOM preserves captured TurnReport native_id and accepted
             try testing.expectError(error.OutOfMemory, sess.runTurn(io, gpa, .{
                 .prompt = "oom on markTurnAccepted",
                 .access = .full,
-                .timeout_ms = 5000,
+                .idle_timeout_ms = 5000,
             }));
             try testing.expect(oom.triggered.load(.acquire));
             try testing.expectEqual(types.TurnState.uncertain, sess.record().state);

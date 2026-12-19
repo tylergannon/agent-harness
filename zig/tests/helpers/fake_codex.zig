@@ -149,19 +149,21 @@ fn run(init: std.process.Init) !u8 {
         break :blk try std.fmt.allocPrint(arena, "00000000-0000-4000-8000-{d:0>12}", .{call_num});
     };
 
-    // Emit thread.started.
-    const thread_evt = try std.fmt.allocPrint(arena, "{{\"type\":\"thread.started\",\"thread_id\":\"{s}\"}}\n", .{thread_id});
-    try writeStdout(io, thread_evt, chunked);
-    if (std.mem.eql(u8, mode, "duplicate-thread")) {
-        try writeStdout(io, thread_evt, chunked);
-    }
-
-    // Create or append to nested rollout unless suppressed.
+    // Create or append to nested rollout BEFORE emitting `thread.started` (matching real
+    // codex-cli so instant cancellation right after `thread.started` still leaves a valid
+    // rollout file on disk for subsequent `codex archive`).
     if (!std.mem.eql(u8, mode, "norollout") and !std.mem.eql(u8, mode, "unchanged-rollout")) {
         if (codex_home) |home| {
             const date_sub = try resolveControlString(io, arena, home, null, "rollout_date", "2026/12/09");
             try touchRollout(io, gpa, arena, home, date_sub, thread_id, call_num);
         }
+    }
+
+    // Emit thread.started.
+    const thread_evt = try std.fmt.allocPrint(arena, "{{\"type\":\"thread.started\",\"thread_id\":\"{s}\"}}\n", .{thread_id});
+    try writeStdout(io, thread_evt, chunked);
+    if (std.mem.eql(u8, mode, "duplicate-thread")) {
+        try writeStdout(io, thread_evt, chunked);
     }
 
     // Emit turn.started.
@@ -385,6 +387,16 @@ fn handleHang(
     else
         try spawnSleeperChild(120_000);
 
+    // Install signal handlers BEFORE writing `pids` so callers signaling as soon as `pids` appears
+    // never race past handler installation.
+    var sa: linux.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(.INT, &sa, null);
+    _ = linux.sigaction(.TERM, &sa, null);
+
     if (codex_home) |home| {
         const self_pid = linux.getpid();
         const ppid = linux.getppid();
@@ -395,14 +407,6 @@ fn handleHang(
             try writeHomeFile(io, arena, home, "retained", ret_line);
         }
     }
-
-    var sa: linux.Sigaction = .{
-        .handler = .{ .handler = onSignal },
-        .mask = linux.sigemptyset(),
-        .flags = 0,
-    };
-    _ = linux.sigaction(.INT, &sa, null);
-    _ = linux.sigaction(.TERM, &sa, null);
 
     var elapsed_ms: u64 = 0;
     while (elapsed_ms < 120_000) : (elapsed_ms += 25) {

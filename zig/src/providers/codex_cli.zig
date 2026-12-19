@@ -10,7 +10,6 @@
 //! - Conservative post-exec `.uncertain` classification vs definite pre-exec `.failed` / `.invalid_schema` and resumable `.invalid_output`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("../types.zig");
 const event_stream = @import("../event_stream.zig");
@@ -1141,8 +1140,8 @@ pub const TurnRequest = struct {
     pass_env: []const []const u8 = &.{},
     /// Optional Owned-PULL `EventStream`. When `null`, runs inline with zero queues/event allocs.
     events: ?*EventStream = null,
-    deadline: ?std.Io.Timestamp = null,
-    timeout_ms: ?u64 = null,
+    /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
+    idle_timeout_ms: ?u64 = null,
     graceful_signal: proc.Signal = .int,
     interrupt_grace_ms: u64 = DEFAULT_INTERRUPT_GRACE_MS,
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
@@ -1252,7 +1251,7 @@ pub fn runTurn(
         };
     }
 
-    // Pre-dispatch cooperative std.Io cancellation and deadline checks.
+    // Pre-dispatch cooperative std.Io cancellation and zero idle-timeout checks.
     io.checkCancel() catch {
         io.recancel();
         result.stop_reason = .canceled;
@@ -1262,12 +1261,11 @@ pub fn runTurn(
         return result;
     };
 
-    const effective_deadline = proc.computeDeadline(io, req.deadline, req.timeout_ms);
-    if (effective_deadline) |dl| {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl.nanoseconds) {
-            result.stop_reason = .timeout;
+    if (req.idle_timeout_ms) |ms| {
+        if (ms == 0) {
+            result.stop_reason = .idle_timeout;
             result.outcome = .{
-                .failed = .{ .reason = "turn deadline expired before Codex exec dispatch" },
+                .failed = .{ .reason = "turn idle timeout expired before Codex exec dispatch" },
             };
             return result;
         }
@@ -1355,7 +1353,7 @@ pub fn runTurn(
         .io = io,
         .fold = &fold,
         .events = req.events,
-        .deadline = effective_deadline,
+        .idle_timeout_ms = req.idle_timeout_ms,
     };
 
     var spawn_failure: proc.SpawnFailure = .{ .stage = .unknown, .errno_code = 0 };
@@ -1372,8 +1370,7 @@ pub fn runTurn(
         .stdin_data = req.prompt,
         .max_event_bytes = req.max_event_bytes,
         .max_diagnostic_bytes = MAX_DIAGNOSTIC_BYTES,
-        .deadline = effective_deadline,
-        .timeout_ms = null,
+        .idle_timeout_ms = req.idle_timeout_ms,
         .graceful_signal = req.graceful_signal,
         .interrupt_grace_ms = req.interrupt_grace_ms,
         .post_exit_drain_ms = req.post_exit_drain_ms,
@@ -1390,10 +1387,6 @@ pub fn runTurn(
         },
         error.InvalidArg => {
             result.outcome = .{ .failed = .{ .reason = "invalid process argument for Codex exec" } };
-            return result;
-        },
-        error.UnsupportedPlatform => {
-            result.outcome = .{ .failed = .{ .reason = "Codex exec process supervision requires Linux" } };
             return result;
         },
         error.SystemResources => {
@@ -1448,14 +1441,14 @@ pub fn runTurn(
         result.native_id = try arena.dupe(u8, nid);
     }
 
-    // If proc.run stopped pre-fork due to cancellation or expired deadline, classify as definite pre-exec failure.
+    // If proc.run stopped pre-fork due to cancellation or timeout, classify as definite pre-exec failure.
     if (!dispatched and !proc_res.exec_confirmed) {
         if (proc_res.stop_reason == .canceled) {
             result.outcome = .{ .failed = .{ .reason = "canceled before Codex exec dispatch" } };
             return result;
         }
-        if (proc_res.stop_reason == .timeout) {
-            result.outcome = .{ .failed = .{ .reason = "turn deadline expired before Codex exec dispatch" } };
+        if (proc_res.stop_reason == .timeout or proc_res.stop_reason == .idle_timeout) {
+            result.outcome = .{ .failed = .{ .reason = "turn idle timeout expired before Codex exec dispatch" } };
             return result;
         }
     }
@@ -1558,7 +1551,7 @@ const CodexLineSink = struct {
     io: std.Io,
     fold: *Fold,
     events: ?*EventStream,
-    deadline: ?std.Io.Timestamp = null,
+    idle_timeout_ms: ?u64 = null,
 
     pub fn onLine(self: *CodexLineSink, line: []const u8) proc.LineError!bool {
         if (self.events) |stream| {
@@ -1591,8 +1584,8 @@ const CodexLineSink = struct {
 
             const env = stream.createEnvelope(ev_arena.state, ev);
             arena_owned = false;
-            const status = if (self.deadline) |dl|
-                stream.pushUntil(self.io, env, dl)
+            const status = if (self.idle_timeout_ms) |ms|
+                stream.pushUntil(self.io, env, proc.deadlineFromMs(std.Io.Clock.awake.now(self.io), ms))
             else
                 stream.pushStatus(self.io, env);
             return switch (status) {
@@ -1775,7 +1768,7 @@ pub fn archiveSession(
     }
 
     result.stop_reason = switch (proc_res.stop_reason) {
-        .timeout => .timed_out,
+        .timeout, .idle_timeout => .timed_out,
         .canceled => .canceled,
         else => null,
     };
@@ -2107,6 +2100,7 @@ fn buildUncertainReason(
         .exited => {},
         .canceled => try parts.append(arena, "context canceled"),
         .timeout => try parts.append(arena, "turn timed out"),
+        .idle_timeout => try parts.append(arena, "Codex exec turn timed out after inactivity"),
         .stdout_line_too_long => try parts.append(arena, "oversized Codex exec JSONL event"),
         .protocol_error => {},
     }
@@ -2148,6 +2142,7 @@ fn formatArchiveFailure(
 ) std.mem.Allocator.Error![]const u8 {
     const status_str: []const u8 = switch (proc_res.stop_reason) {
         .timeout => "timed out",
+        .idle_timeout => "timed out after inactivity",
         .canceled => "canceled",
         else => try formatTerm(arena, proc_res.term),
     };

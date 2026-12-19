@@ -21,7 +21,7 @@ pub const params = clap.parseParamsComptime(
     \\-C, --workdir <str>        Working directory (default ".").
     \\--state-dir <str>          State root (default AGENT_STATE_DIR, then ~/.agent).
     \\--output-schema <str>      Inline JSON Schema object for structured output.
-    \\--timeout <str>            Operation time limit (e.g. 300s, 20m, 1h; default 20m).
+    \\--idle-timeout <str>       Inactivity limit with no agent output (e.g. 60s, 10m, 1h; default 10m).
     \\--resume <str>             Continue an existing session by ID.
     \\--fork <str>               Fork an existing session (unsupported on Codex CLI).
     \\--close <str>              Close an existing session by ID without deleting history.
@@ -42,7 +42,7 @@ pub const usage_text: []const u8 =
     \\  agent --explain [--provider PROVIDER | --model MODEL | --role ROLE] [flags]
     \\  agent [flags] [--] PROMPT
     \\  agent --resume SESSION [--access LEVEL] [--role ROLE] [flags] [--] PROMPT
-    \\  agent --close SESSION [--state-dir DIR] [--timeout DURATION]
+    \\  agent --close SESSION [--state-dir DIR]
     \\
     \\Options:
     \\  -h, --help                   Display this help and exit
@@ -57,7 +57,7 @@ pub const usage_text: []const u8 =
     \\  -C, --workdir <dir>          Working directory (default ".")
     \\      --state-dir <dir>        Session state root (default AGENT_STATE_DIR, then ~/.agent)
     \\      --output-schema <json>   Inline JSON Schema object for structured output
-    \\      --timeout <duration>     Time limit: integer seconds or s/m/h suffix (default 20m)
+    \\      --idle-timeout <duration> Inactivity limit with no agent output: s/m/h (default 10m)
     \\      --resume <session_id>    Continue an existing session by ID
     \\      --fork <session_id>      Fork an existing session (unsupported on Codex CLI)
     \\      --close <session_id>     Close a session by ID and retain its on-disk history
@@ -85,7 +85,6 @@ pub const ExplainArgs = struct {
 pub const CloseArgs = struct {
     session_id: []const u8,
     state_dir: ?[]const u8,
-    timeout_ms: u64,
 };
 
 pub const FreshArgs = struct {
@@ -93,7 +92,7 @@ pub const FreshArgs = struct {
     workdir: []const u8,
     state_dir: ?[]const u8,
     output_schema: ?[]const u8,
-    timeout_ms: u64,
+    idle_timeout_ms: u64,
     cancel_on_stdin_eof: bool,
     prompt: []const u8,
 };
@@ -108,7 +107,7 @@ pub const ResumeArgs = struct {
     access: ?agent.Access,
     state_dir: ?[]const u8,
     output_schema: ?[]const u8,
-    timeout_ms: u64,
+    idle_timeout_ms: u64,
     cancel_on_stdin_eof: bool,
     prompt: []const u8,
 };
@@ -240,7 +239,7 @@ fn validateRaw(
         .{ "access", a.access },
         .{ "workdir", a.workdir },
         .{ "state-dir", a.@"state-dir" },
-        .{ "timeout", a.timeout },
+        .{ "idle-timeout", a.@"idle-timeout" },
         .{ "resume", a.@"resume" },
         .{ "fork", a.fork },
         .{ "close", a.close },
@@ -261,7 +260,7 @@ fn validateRaw(
             a.provider != null or a.model != null or a.role != null or
             a.effort != null or a.access != null or a.workdir != null or
             a.@"state-dir" != null or a.@"output-schema" != null or
-            a.timeout != null or a.@"resume" != null or a.fork != null or
+            a.@"idle-timeout" != null or a.@"resume" != null or a.fork != null or
             a.close != null or a.@"harness-args" != null or
             a.router != null or a.@"api-key-env" != null;
         if (has_other_flag or positionals.len > 0) {
@@ -301,12 +300,12 @@ fn validateRaw(
         }
     }
 
-    const timeout_ms: u64 = if (a.timeout) |raw_to| blk: {
+    const idle_timeout_ms: u64 = if (a.@"idle-timeout") |raw_to| blk: {
         const dur = agent.config.parseTimeout(raw_to) catch |err| {
             return .{ .usage_error = try gpa.dupe(u8, agent.config.timeoutErrorMessage(err)) };
         };
         break :blk durationToMs(dur);
-    } else agent.config.default_timeout_seconds * std.time.ms_per_s;
+    } else agent.config.default_idle_timeout_seconds * std.time.ms_per_s;
 
     // 4. Reject mutually exclusive mode combinations and unsupported `--fork`.
     if (a.fork != null) {
@@ -327,11 +326,11 @@ fn validateRaw(
 
     if (is_explain) {
         if (a.@"resume" != null or a.close != null or a.@"output-schema" != null or
-            a.@"state-dir" != null or a.timeout != null or is_cancel_eof or positionals.len > 0)
+            a.@"state-dir" != null or a.@"idle-timeout" != null or is_cancel_eof or positionals.len > 0)
         {
             return .{ .usage_error = try gpa.dupe(
                 u8,
-                "--explain applies to fresh selection flags only and takes no prompt, --resume, --close, --output-schema, --state-dir, --timeout, or --cancel-on-stdin-eof",
+                "--explain applies to fresh selection flags only and takes no prompt, --resume, --close, --output-schema, --state-dir, --idle-timeout, or --cancel-on-stdin-eof",
             ) };
         }
         return .{ .ok = .{ .explain = .{
@@ -361,6 +360,7 @@ fn validateRaw(
             .{ "access", a.access != null },
             .{ "workdir", a.workdir != null },
             .{ "output-schema", a.@"output-schema" != null },
+            .{ "idle-timeout", a.@"idle-timeout" != null },
             .{ "harness-args", a.@"harness-args" != null },
             .{ "router", a.router != null },
             .{ "api-key-env", a.@"api-key-env" != null },
@@ -380,7 +380,6 @@ fn validateRaw(
         return .{ .ok = .{ .close = .{
             .session_id = close_id,
             .state_dir = a.@"state-dir",
-            .timeout_ms = timeout_ms,
         } } };
     }
 
@@ -417,7 +416,7 @@ fn validateRaw(
             .access = access,
             .state_dir = a.@"state-dir",
             .output_schema = a.@"output-schema",
-            .timeout_ms = timeout_ms,
+            .idle_timeout_ms = idle_timeout_ms,
             .cancel_on_stdin_eof = is_cancel_eof,
             .prompt = prompt,
         } } };
@@ -444,7 +443,7 @@ fn validateRaw(
         .workdir = a.workdir orelse ".",
         .state_dir = a.@"state-dir",
         .output_schema = a.@"output-schema",
-        .timeout_ms = timeout_ms,
+        .idle_timeout_ms = idle_timeout_ms,
         .cancel_on_stdin_eof = is_cancel_eof,
         .prompt = prompt,
     } } };
@@ -491,4 +490,81 @@ fn formatClapDiagnostic(
         return try std.fmt.allocPrint(gpa, "invalid arguments: {s}", .{@errorName(err)});
     }
     return try gpa.dupe(u8, trimmed);
+}
+
+test "args: --idle-timeout defaults to 10m, parses durations, and rejects on --close and --explain" {
+    const gpa = std.testing.allocator;
+
+    // 1. Default idle_timeout_ms is 10m (600_000 ms) on fresh and resume turns.
+    {
+        var parsed = try parseSlice(gpa, &.{"hello"});
+        switch (parsed) {
+            .ok => |*ok| {
+                defer ok.deinit();
+                try std.testing.expectEqual(@as(u64, 10 * 60 * 1000), ok.command.fresh.idle_timeout_ms);
+            },
+            .usage_error => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+    {
+        const sid = "session_0123456789abcdef0123456789abcdef";
+        var parsed = try parseSlice(gpa, &.{ "--resume", sid, "follow-up" });
+        switch (parsed) {
+            .ok => |*ok| {
+                defer ok.deinit();
+                try std.testing.expectEqual(@as(u64, 10 * 60 * 1000), ok.command.resume_session.idle_timeout_ms);
+            },
+            .usage_error => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // 2. Explicit --idle-timeout parses seconds/minutes/hours.
+    {
+        var parsed = try parseSlice(gpa, &.{ "--idle-timeout", "90s", "hello" });
+        switch (parsed) {
+            .ok => |*ok| {
+                defer ok.deinit();
+                try std.testing.expectEqual(@as(u64, 90_000), ok.command.fresh.idle_timeout_ms);
+            },
+            .usage_error => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    // 3. Reject --idle-timeout on --close and --explain.
+    {
+        const sid = "session_0123456789abcdef0123456789abcdef";
+        var parsed = try parseSlice(gpa, &.{ "--close", sid, "--idle-timeout", "10s" });
+        switch (parsed) {
+            .ok => |*ok| {
+                ok.deinit();
+                return error.TestUnexpectedResult;
+            },
+            .usage_error => |msg| {
+                defer gpa.free(msg);
+                try std.testing.expect(std.mem.indexOf(u8, msg, "--close cannot be combined with --idle-timeout") != null);
+            },
+        }
+    }
+    {
+        var parsed = try parseSlice(gpa, &.{ "--explain", "--idle-timeout", "10s" });
+        switch (parsed) {
+            .ok => |*ok| {
+                ok.deinit();
+                return error.TestUnexpectedResult;
+            },
+            .usage_error => |msg| {
+                defer gpa.free(msg);
+                try std.testing.expect(std.mem.indexOf(u8, msg, "--idle-timeout") != null);
+            },
+        }
+    }
 }
