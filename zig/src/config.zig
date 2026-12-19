@@ -10,10 +10,11 @@
 //!   the caller-supplied allocator on error (empty slice `""` on success).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("types.zig");
 const catalog = @import("catalog.zig");
+const fs = @import("fs.zig");
+const codex_cli = @import("providers/codex_cli.zig");
 
 pub const Access = types.Access;
 pub const Provider = types.Provider;
@@ -897,40 +898,16 @@ pub fn createStarterConfig(
         else => return error.IoFailed,
     }
 
-    // Atomic no-overwrite publish via createFileAtomic(.replace = false) + sync + link + dir fsync.
-    var af = agent_dir.createFileAtomic(io, "config.json", .{
+    // Atomic no-overwrite publish via shared fs.writeFileAtomic(.replace = false).
+    fs.writeFileAtomic(io, agent_dir, "config.json", content, .{
         .permissions = .fromMode(0o600),
         .replace = false,
-    }) catch return error.IoFailed;
-    defer af.deinit(io);
-
-    var wbuf: [1024]u8 = undefined;
-    var w = af.file.writer(io, &wbuf);
-    w.interface.writeAll(content) catch return error.IoFailed;
-    w.interface.flush() catch return error.IoFailed;
-    af.file.sync(io) catch return error.IoFailed;
-
-    af.link(io) catch |err| switch (err) {
+    }) catch |err| switch (err) {
         error.PathAlreadyExists, error.IsDir => return error.ExistingConfig,
         else => return error.IoFailed,
     };
 
-    try fsyncDir(agent_dir);
     return cfg_path;
-}
-
-fn fsyncDir(dir: std.Io.Dir) error{IoFailed}!void {
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        while (true) {
-            const rc = linux.fsync(dir.handle);
-            switch (linux.errno(rc)) {
-                .SUCCESS => return,
-                .INTR => continue,
-                else => return error.IoFailed,
-            }
-        }
-    }
 }
 
 /// Deterministic 2-space pretty-printer for valid compact JSON produced by `Codec(T).encode`.
@@ -1596,28 +1573,6 @@ pub fn splitHarnessArgs(
     return try args.toOwnedSlice(gpa);
 }
 
-const codex_owned_options = [_][]const u8{
-    "-s",
-    "--sandbox",
-    "-C",
-    "--cd",
-    "-m",
-    "--model",
-    "--json",
-    "--output-schema",
-    "--full-auto",
-    "--dangerously-bypass-approvals-and-sandbox",
-    "-a",
-    "--ask-for-approval",
-};
-
-const codex_owned_config_keys = [_][]const u8{
-    "sandbox_mode",
-    "approval_policy",
-    "model",
-    "model_reasoning_effort",
-};
-
 const claude_owned_options = [_][]const u8{
     "-p",
     "--print",
@@ -1689,7 +1644,9 @@ pub fn checkHarnessArgs(
     err_alloc: std.mem.Allocator,
     err_msg: ?*[]const u8,
 ) (error{ ForbiddenHarnessArg, OutOfMemory })!void {
-    var expect_codex_config_val = false;
+    if (transport == .@"codex-exec") {
+        return codex_cli.checkNativeArgs(args, err_alloc, err_msg);
+    }
 
     for (args) |arg| {
         if (arg.len == 0) {
@@ -1699,43 +1656,6 @@ pub fn checkHarnessArgs(
         if (std.mem.indexOfScalar(u8, arg, 0) != null) {
             setErrFmt(err_alloc, err_msg, "native harness arguments must not contain NUL bytes", .{});
             return error.ForbiddenHarnessArg;
-        }
-
-        if (transport == .@"codex-exec") {
-            const config_val: ?[]const u8 = if (expect_codex_config_val)
-                arg
-            else if (std.mem.startsWith(u8, arg, "--config="))
-                arg["--config=".len..]
-            else if (arg.len > 2 and std.mem.startsWith(u8, arg, "-c") and !std.mem.startsWith(u8, arg, "--")) blk: {
-                const rest = arg[2..];
-                break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
-            } else null;
-
-            if (config_val) |val| {
-                expect_codex_config_val = false;
-                const raw_key = if (std.mem.indexOfScalar(u8, val, '=')) |eq| val[0..eq] else val;
-                const trimmed = std.mem.trim(u8, raw_key, " \t\r\n");
-                const unquoted = std.mem.trim(u8, trimmed, "\"'");
-                if (sliceContains(&codex_owned_config_keys, unquoted)) {
-                    setErrFmt(err_alloc, err_msg, "Codex exec argument -c {s} overrides a setting the session owns", .{unquoted});
-                    return error.ForbiddenHarnessArg;
-                }
-                continue;
-            }
-
-            if (std.mem.eql(u8, arg, "--") or
-                std.mem.eql(u8, arg, "resume") or
-                std.mem.eql(u8, arg, "fork") or
-                std.mem.eql(u8, arg, "review"))
-            {
-                setErrFmt(err_alloc, err_msg, "Codex exec argument \"{s}\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value", .{arg});
-                return error.ForbiddenHarnessArg;
-            }
-
-            if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
-                expect_codex_config_val = true;
-                continue;
-            }
         }
 
         if (std.mem.eql(u8, arg, "--")) {
@@ -1769,12 +1689,6 @@ pub fn checkHarnessArgs(
             name;
 
         switch (transport) {
-            .@"codex-exec" => {
-                if (sliceContains(&codex_owned_options, key)) {
-                    setErrFmt(err_alloc, err_msg, "codex-exec: native argument {s} overrides a setting the session owns", .{name});
-                    return error.ForbiddenHarnessArg;
-                }
-            },
             .claude => {
                 if (sliceContains(&claude_owned_options, key)) {
                     setErrFmt(err_alloc, err_msg, "claude: native argument {s} overrides a setting the session owns", .{name});
@@ -1787,11 +1701,6 @@ pub fn checkHarnessArgs(
             },
             else => {},
         }
-    }
-
-    if (expect_codex_config_val) {
-        setErrFmt(err_alloc, err_msg, "Codex exec argument -c/--config requires a key=value argument", .{});
-        return error.ForbiddenHarnessArg;
     }
 }
 

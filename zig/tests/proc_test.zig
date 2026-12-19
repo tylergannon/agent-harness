@@ -1,5 +1,5 @@
 //! Wave 1B: Linux fork/exec, closed fds 0..2, PDEATHSIG, waitid+SIGKILL teardown,
-//! wake-pipe cancel, stdin-EOF cancel, retained-pipe drain, and 1,000-spawn FD stability tests.
+//! std.Io cooperative cancellation (50 ms tick), retained-pipe drain, and 1,000-spawn FD stability tests.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -92,8 +92,7 @@ test "proc: normal stdout/stderr streaming, stdin, exit status, and zero leaks" 
             self.lines.deinit(self.gpa);
         }
 
-        fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+        pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
             const copy = try self.gpa.dupe(u8, line);
             errdefer self.gpa.free(copy);
             try self.lines.append(self.gpa, copy);
@@ -110,8 +109,7 @@ test "proc: normal stdout/stderr streaming, stdin, exit status, and zero leaks" 
             "printf 'line1\\n\\nline3\\n'; cat; printf 'diag-err\\n' >&2; exit 7",
         },
         .stdin_data = "from-stdin\n",
-        .on_stdout_line = .{ .context = &col, .onLine = Collector.onLine },
-    });
+    }, &col);
     defer res.deinit(gpa);
 
     try testing.expect(res.exec_confirmed);
@@ -150,8 +148,7 @@ test "proc: bidirectional large stdin/stdout streaming and >256KiB line shrink" 
         first_len: usize = 0,
         second_ok: bool = false,
 
-        fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+        pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
             if (self.count == 0) {
                 self.first_len = line.len;
             } else if (self.count == 1) {
@@ -165,8 +162,7 @@ test "proc: bidirectional large stdin/stdout streaming and >256KiB line shrink" 
     var res = try proc.run(gpa, io, .{
         .argv = &.{"/bin/cat"},
         .stdin_data = payload,
-        .on_stdout_line = .{ .context = &counter, .onLine = Counter.onLine },
-    });
+    }, &counter);
     defer res.deinit(gpa);
 
     try testing.expect(res.exec_confirmed);
@@ -190,7 +186,7 @@ test "proc: large stdin to non-reading child tolerates EPIPE cleanly" {
     var res = try proc.run(gpa, io, .{
         .argv = &.{"/bin/true"},
         .stdin_data = big_stdin,
-    });
+    }, {});
     defer res.deinit(gpa);
 
     try testing.expect(res.exec_confirmed);
@@ -204,20 +200,20 @@ test "proc: partial final stdout line, line length cap, callback abort, and boun
     const io = testing.io;
     const gpa = testing.allocator;
 
-    const NoopCb = struct {
-        fn onLine(_: *anyopaque, _: []const u8) proc.CallbackError!void {}
-        fn failProto(_: *anyopaque, _: []const u8) proc.CallbackError!void {
+    const NoopSink = struct {
+        pub fn onLine(_: @This(), _: []const u8) proc.LineError!void {}
+    };
+    const FailProtoSink = struct {
+        pub fn onLine(_: @This(), _: []const u8) proc.LineError!void {
             return error.ProtocolError;
         }
     };
-    var dummy: u8 = 0;
 
     // 1. Partial final line without trailing newline
     {
         var res = try proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "printf 'complete\\npartial-tail'" },
-            .on_stdout_line = .{ .context = &dummy, .onLine = NoopCb.onLine },
-        });
+        }, NoopSink{});
         defer res.deinit(gpa);
         try testing.expect(res.exec_confirmed);
         try testing.expectEqual(proc.StopReason.exited, res.stop_reason);
@@ -228,22 +224,20 @@ test "proc: partial final stdout line, line length cap, callback abort, and boun
     {
         var res = try proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "head -c 2048 /dev/zero | tr '\\0' 'x'; echo; /bin/sleep 30" },
-            .on_stdout_line = .{ .context = &dummy, .onLine = NoopCb.onLine },
             .max_event_bytes = 512,
             .interrupt_grace_ms = 200,
-        });
+        }, NoopSink{});
         defer res.deinit(gpa);
         try testing.expect(res.exec_confirmed);
         try testing.expectEqual(proc.StopReason.stdout_line_too_long, res.stop_reason);
     }
 
-    // 3. Callback ProtocolError aborts child group cleanly
+    // 3. Sink ProtocolError aborts child group cleanly
     {
         var res = try proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "echo bad; /bin/sleep 30" },
-            .on_stdout_line = .{ .context = &dummy, .onLine = NoopCb.failProto },
             .interrupt_grace_ms = 200,
-        });
+        }, FailProtoSink{});
         defer res.deinit(gpa);
         try testing.expect(res.exec_confirmed);
         try testing.expectEqual(proc.StopReason.protocol_error, res.stop_reason);
@@ -258,7 +252,7 @@ test "proc: partial final stdout line, line length cap, callback abort, and boun
                 "head -c 20000 /dev/zero | tr '\\0' 'E' >&2; printf 'END_MARKER' >&2",
             },
             .max_diagnostic_bytes = 1024,
-        });
+        }, {});
         defer res.deinit(gpa);
         try testing.expect(res.exec_confirmed);
         try testing.expectEqual(proc.Term{ .exited = 0 }, res.term);
@@ -290,7 +284,7 @@ test "proc: env isolation, parent PATH resolution, cwd, InvalidArg, and child si
         .cwd = tmp_abs,
         .environ_map = &env_map,
         .parent_path = "/bin:/usr/bin",
-    });
+    }, {});
     defer res.deinit(gpa);
 
     try testing.expect(res.exec_confirmed);
@@ -305,23 +299,23 @@ test "proc: env isolation, parent PATH resolution, cwd, InvalidArg, and child si
         .argv = &.{"/bin/true"},
         .cwd = "/nonexistent-wave1b-cwd-xyz",
         .spawn_failure = &sf,
-    }));
+    }, {}));
     try testing.expectEqual(proc.SpawnStage.chdir, sf.stage);
     try testing.expect(sf.isNotFound());
 
     // 3. InvalidArg on empty argv or embedded NUL
-    try testing.expectError(error.InvalidArg, proc.run(gpa, io, .{ .argv = &.{} }));
-    try testing.expectError(error.InvalidArg, proc.run(gpa, io, .{ .argv = &.{"/bin/true\x00bad"} }));
+    try testing.expectError(error.InvalidArg, proc.run(gpa, io, .{ .argv = &.{} }, {}));
+    try testing.expectError(error.InvalidArg, proc.run(gpa, io, .{ .argv = &.{"/bin/true\x00bad"} }, {}));
     try testing.expectError(error.InvalidArg, proc.run(gpa, io, .{
         .argv = &.{"/bin/true"},
         .cwd = "/tmp\x00bad",
-    }));
+    }, {}));
 
     // 4. Child has SIGPIPE reset to SIG_DFL (not SIG_IGN) and unblocked signal mask
     {
         var sig_res = try proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "grep -E '^(SigBlk|SigIgn):' /proc/self/status" },
-        });
+        }, {});
         defer sig_res.deinit(gpa);
         try testing.expect(sig_res.exec_confirmed);
         try testing.expectEqual(proc.Term{ .exited = 0 }, sig_res.term);
@@ -363,7 +357,7 @@ test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie o
     try testing.expectError(error.SpawnFailed, proc.run(gpa, io, .{
         .argv = &.{"/nonexistent-wave1b-binary-12345"},
         .spawn_failure = &sf1,
-    }));
+    }, {}));
     try testing.expectEqual(proc.SpawnStage.exec, sf1.stage);
     try testing.expect(sf1.isNotFound());
 
@@ -373,7 +367,7 @@ test "proc: spawn failure (ENOENT) returns definite SpawnFailed without zombie o
         .argv = &.{"definitely-no-such-binary-wave1b"},
         .parent_path = "/bin:/usr/bin",
         .spawn_failure = &sf2,
-    }));
+    }, {}));
     try testing.expectEqual(proc.SpawnStage.exec, sf2.stage);
     try testing.expect(sf2.isNotFound());
 
@@ -405,7 +399,7 @@ test "proc: closed fds 0..2 collision-safe dup2" {
         var res = proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "cat; printf 'err-from-closed\\n' >&2" },
             .stdin_data = "hello-closed-stdio\n",
-        }) catch linux.exit_group(10);
+        }, {}) catch linux.exit_group(10);
         defer res.deinit(gpa);
 
         if (!res.exec_confirmed) linux.exit_group(11);
@@ -453,8 +447,7 @@ test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
             fd: linux.fd_t,
             sent: bool = false,
 
-            fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
+            pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
                 if (self.sent) return;
                 self.sent = true;
                 var buf: [32]u8 = undefined;
@@ -470,8 +463,7 @@ test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
         // `exec /bin/sleep 60` keeps the same direct-child PID that received PR_SET_PDEATHSIG(SIGTERM).
         _ = proc.run(gpa, io, .{
             .argv = &.{ "/bin/sh", "-c", "echo $$; exec /bin/sleep 60" },
-            .on_stdout_line = .{ .context = &fwd, .onLine = Forwarder.onLine },
-        }) catch {};
+        }, &fwd) catch {};
         linux.exit_group(0);
     }
 
@@ -513,57 +505,34 @@ test "proc: PR_SET_PDEATHSIG kills child leader when parent is SIGKILLed" {
     try testing.expect(waitPidGone(io, grandchild_pid, 2_000));
 }
 
-test "proc: wake-pipe cancellation reacts in < 50 ms and drains cleanly" {
+test "proc: std.Io cancellation reacts within 50 ms poll tick and drains cleanly" {
     if (!proc.is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
 
-    var wake = try proc.WakePipe.init();
-    defer wake.deinit();
-
-    const TriggerState = struct {
-        io: std.Io,
-        handle: proc.CancelHandle,
-        triggered_ns: std.atomic.Value(i64) = .init(0),
-
-        fn threadMain(self: *@This()) void {
-            self.io.sleep(.fromMilliseconds(25), .awake) catch {};
-            const ts = std.Io.Clock.awake.now(self.io);
-            self.triggered_ns.store(@intCast(ts.nanoseconds), .release);
-            self.handle.trigger();
+    const RunTask = struct {
+        fn run(alloc: std.mem.Allocator, task_io: std.Io) proc.RunError!proc.RunResult {
+            return proc.run(alloc, task_io, .{
+                .argv = &.{ "/bin/sleep", "60" },
+                .timeout_ms = 5_000,
+                .interrupt_grace_ms = 200,
+            }, {});
         }
     };
 
-    var trig: TriggerState = .{ .io = io, .handle = wake.handle() };
-    const thr = try std.Thread.spawn(.{}, TriggerState.threadMain, .{&trig});
-    defer thr.join();
+    var fut = try io.concurrent(RunTask.run, .{ gpa, io });
+    try io.sleep(.fromMilliseconds(40), .awake);
 
-    var res = try proc.run(gpa, io, .{
-        .argv = &.{ "/bin/sleep", "60" },
-        .wake_fd = wake.read_fd,
-        .timeout_ms = 5_000,
-    });
+    const cancel_ts = std.Io.Clock.awake.now(io);
+    var res = try fut.cancel(io);
     defer res.deinit(gpa);
-
-    const end_ts = std.Io.Clock.awake.now(io);
-    const trig_ns = trig.triggered_ns.load(.acquire);
-    try testing.expect(trig_ns > 0);
-    const reaction_ms = @divTrunc(@as(i96, end_ts.nanoseconds) - @as(i96, trig_ns), std.time.ns_per_ms);
+    const reaction_ms = elapsedMs(cancel_ts, std.Io.Clock.awake.now(io));
 
     try testing.expect(res.exec_confirmed);
     try testing.expectEqual(proc.StopReason.canceled, res.stop_reason);
-    try testing.expect(reaction_ms < 50);
-
-    // Reusing the same WakePipe on a subsequent run must NOT spuriously cancel (wake byte was drained).
-    var res2 = try proc.run(gpa, io, .{
-        .argv = &.{"/bin/true"},
-        .wake_fd = wake.read_fd,
-    });
-    defer res2.deinit(gpa);
-    try testing.expect(res2.exec_confirmed);
-    try testing.expectEqual(proc.StopReason.exited, res2.stop_reason);
-    try testing.expect(res2.term.isZeroExit());
+    // 50 ms active poll cap + graceful SIGTERM teardown on `/bin/sleep`.
+    try testing.expect(reaction_ms < 250);
 }
 
 test "proc: deadline timeout kills process group cleanly" {
@@ -577,7 +546,7 @@ test "proc: deadline timeout kills process group cleanly" {
         .argv = &.{ "/bin/sleep", "60" },
         .timeout_ms = 60,
         .interrupt_grace_ms = 200,
-    });
+    }, {});
     defer res.deinit(gpa);
     const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
 
@@ -598,41 +567,43 @@ test "proc: TERM-ignoring grandchild is killed by unconditional -pgid SIGKILL (n
     // Because waitid(WNOWAIT) keeps leader PID/PGID reserved, unconditional kill(-pgid, SIGKILL)
     // still terminates the TERM-ignoring grandchild!
     {
-        var wake = try proc.WakePipe.init();
-        defer wake.deinit();
+        const PidReady = struct {
+            gpid: std.atomic.Value(i32) = .init(0),
 
-        const PidCancel = struct {
-            gpid: ?linux.pid_t = null,
-            handle: proc.CancelHandle,
-
-            fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (self.gpid == null) {
+            pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
+                if (self.gpid.load(.acquire) == 0) {
                     const trimmed = std.mem.trim(u8, line, " \r\n");
-                    self.gpid = std.fmt.parseInt(linux.pid_t, trimmed, 10) catch null;
-                    if (self.gpid != null) {
-                        // Cancel as soon as the TERM-ignoring grandchild is running.
-                        self.handle.trigger();
-                    }
+                    if (std.fmt.parseInt(linux.pid_t, trimmed, 10)) |p| {
+                        self.gpid.store(p, .release);
+                    } else |_| {}
                 }
             }
         };
 
-        var state: PidCancel = .{ .handle = wake.handle() };
-        var res = try proc.run(gpa, io, .{
-            .argv = &.{
-                "/bin/sh",
-                "-c",
-                "trap '' TERM; /bin/sleep 60 & gpid=$!; trap - TERM; echo \"$gpid\"; while kill -0 \"$gpid\" 2>/dev/null; do /bin/sleep 0.05; done",
-            },
-            .on_stdout_line = .{ .context = &state, .onLine = PidCancel.onLine },
-            .wake_fd = wake.read_fd,
-            .interrupt_grace_ms = 500,
-            .timeout_ms = 5_000,
-        });
+        var state: PidReady = .{};
+        const RunTask = struct {
+            fn run(alloc: std.mem.Allocator, task_io: std.Io, sink: *PidReady) proc.RunError!proc.RunResult {
+                return proc.run(alloc, task_io, .{
+                    .argv = &.{
+                        "/bin/sh",
+                        "-c",
+                        "trap '' TERM; /bin/sleep 60 & gpid=$!; trap - TERM; echo \"$gpid\"; while kill -0 \"$gpid\" 2>/dev/null; do /bin/sleep 0.05; done",
+                    },
+                    .interrupt_grace_ms = 500,
+                    .timeout_ms = 5_000,
+                }, sink);
+            }
+        };
+
+        var fut = try io.concurrent(RunTask.run, .{ gpa, io, &state });
+        while (state.gpid.load(.acquire) == 0) {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        var res = try fut.cancel(io);
         defer res.deinit(gpa);
 
-        const gpid = state.gpid orelse return error.TestExpectedEqual;
+        const gpid: linux.pid_t = state.gpid.load(.acquire);
+        try testing.expect(gpid > 0);
         defer _ = linux.kill(gpid, .KILL); // Safety net on failure
 
         try testing.expect(res.exec_confirmed);
@@ -646,8 +617,7 @@ test "proc: TERM-ignoring grandchild is killed by unconditional -pgid SIGKILL (n
         const PidCapture = struct {
             gpid: ?linux.pid_t = null,
 
-            fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
+            pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
                 if (self.gpid == null) {
                     const trimmed = std.mem.trim(u8, line, " \r\n");
                     self.gpid = std.fmt.parseInt(linux.pid_t, trimmed, 10) catch null;
@@ -663,10 +633,9 @@ test "proc: TERM-ignoring grandchild is killed by unconditional -pgid SIGKILL (n
                 "-c",
                 "trap '' TERM; /bin/sleep 60 & echo $!; wait",
             },
-            .on_stdout_line = .{ .context = &cap, .onLine = PidCapture.onLine },
             .timeout_ms = 80,
             .interrupt_grace_ms = 150,
-        });
+        }, &cap);
         defer res.deinit(gpa);
         const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
 
@@ -691,8 +660,7 @@ test "proc: retained-pipe descendant hits bounded post-exit drain without spinni
     const PidCapture = struct {
         gpid: ?linux.pid_t = null,
 
-        fn onLine(ctx: *anyopaque, line: []const u8) proc.CallbackError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+        pub fn onLine(self: *@This(), line: []const u8) proc.LineError!void {
             if (self.gpid == null) {
                 const trimmed = std.mem.trim(u8, line, " \r\n");
                 self.gpid = std.fmt.parseInt(linux.pid_t, trimmed, 10) catch null;
@@ -710,10 +678,9 @@ test "proc: retained-pipe descendant hits bounded post-exit drain without spinni
             "-c",
             "/bin/sleep 30 & echo $!; exit 0",
         },
-        .on_stdout_line = .{ .context = &cap, .onLine = PidCapture.onLine },
         .post_exit_drain_ms = 250,
         .timeout_ms = 5_000,
-    });
+    }, &cap);
     defer res.deinit(gpa);
 
     const elapsed = elapsedMs(start, std.Io.Clock.awake.now(io));
@@ -738,59 +705,6 @@ test "proc: retained-pipe descendant hits bounded post-exit drain without spinni
     try testing.expect(cpu_used < 100);
 }
 
-test "proc: optional stdin_eof_fd pipe-close triggers cancellation" {
-    if (!proc.is_linux) return;
-
-    const linux = std.os.linux;
-    const io = testing.io;
-    const gpa = testing.allocator;
-
-    var eof_pipe: [2]linux.fd_t = .{ -1, -1 };
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&eof_pipe, .{ .CLOEXEC = true })));
-    defer {
-        if (eof_pipe[0] >= 0) _ = linux.close(eof_pipe[0]);
-        if (eof_pipe[1] >= 0) _ = linux.close(eof_pipe[1]);
-    }
-
-    const Closer = struct {
-        io: std.Io,
-        write_fd: *linux.fd_t,
-        closed_ns: std.atomic.Value(i64) = .init(0),
-
-        fn runCloser(self: *@This()) void {
-            self.io.sleep(.fromMilliseconds(25), .awake) catch {};
-            const ts = std.Io.Clock.awake.now(self.io);
-            self.closed_ns.store(@intCast(ts.nanoseconds), .release);
-            const fd = self.write_fd.*;
-            self.write_fd.* = -1;
-            if (fd >= 0) _ = linux.close(fd);
-        }
-    };
-
-    var closer: Closer = .{ .io = io, .write_fd = &eof_pipe[1] };
-    const thr = try std.Thread.spawn(.{}, Closer.runCloser, .{&closer});
-    defer thr.join();
-
-    var res = try proc.run(gpa, io, .{
-        .argv = &.{ "/bin/sleep", "60" },
-        .stdin_eof_fd = eof_pipe[0],
-        .timeout_ms = 5_000,
-    });
-    defer res.deinit(gpa);
-
-    const end_ts = std.Io.Clock.awake.now(io);
-    const closed_ns = closer.closed_ns.load(.acquire);
-    try testing.expect(closed_ns > 0);
-    const reaction_ms = @divTrunc(@as(i96, end_ts.nanoseconds) - @as(i96, closed_ns), std.time.ns_per_ms);
-
-    try testing.expect(res.exec_confirmed);
-    try testing.expectEqual(proc.StopReason.stdin_eof, res.stop_reason);
-    try testing.expect(reaction_ms < 100);
-
-    // Borrowed stdin_eof_fd must remain open (caller owns it).
-    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(eof_pipe[0], linux.F.GETFD, 0)));
-}
-
 test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
     if (!proc.is_linux) return;
 
@@ -802,7 +716,7 @@ test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
     for (0..500) |_| {
         var res = try proc.run(gpa, io, .{
             .argv = &.{"/bin/true"},
-        });
+        }, {});
         defer res.deinit(gpa);
         try testing.expect(res.exec_confirmed);
         try testing.expect(res.term.isZeroExit());
@@ -811,7 +725,7 @@ test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
     for (0..500) |_| {
         try testing.expectError(error.SpawnFailed, proc.run(gpa, io, .{
             .argv = &.{"/nonexistent-wave1b-1000-loop"},
-        }));
+        }, {}));
     }
 
     const fds_after = try countOpenFds(io);
@@ -831,7 +745,7 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
         try testing.expectError(error.SpawnFailed, proc.run(gpa, io, .{
             .argv = &.{"/nonexistent-wave3c-dispatch-check"},
             .dispatched = &dispatched,
-        }));
+        }, {}));
         try testing.expect(!dispatched);
     }
 
@@ -845,7 +759,7 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
             .faults = &faults,
             .interrupt_grace_ms = 50,
             .canceled_drain_ms = 20,
-        }));
+        }, {}));
         try testing.expect(dispatched);
     }
 
@@ -859,7 +773,7 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
             .faults = &faults,
             .interrupt_grace_ms = 50,
             .canceled_drain_ms = 20,
-        }));
+        }, {}));
         try testing.expect(dispatched);
     }
 
@@ -867,7 +781,7 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
     try testing.expectEqual(fds_before, fds_after);
 }
 
-test "proc: continuous stdout/stderr flood cannot starve deadlines, wake cancel, or SIGKILL escalation" {
+test "proc: continuous stdout/stderr flood cannot starve deadlines, std.Io cancel, or SIGKILL escalation" {
     if (!proc.is_linux) return;
 
     const io = testing.io;
@@ -882,7 +796,7 @@ test "proc: continuous stdout/stderr flood cannot starve deadlines, wake cancel,
             .timeout_ms = 150,
             .interrupt_grace_ms = 100,
             .canceled_drain_ms = 50,
-        });
+        }, {});
         defer res.deinit(gpa);
         const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
 
@@ -891,32 +805,23 @@ test "proc: continuous stdout/stderr flood cannot starve deadlines, wake cancel,
         try testing.expect(elapsed_ms < 2000);
     }
 
-    // 2. Continuous stderr flood -> wake pipe cancellation still fires promptly!
+    // 2. Continuous stderr flood -> std.Io cancellation still fires promptly!
     {
-        var wp = try proc.WakePipe.init();
-        defer wp.deinit();
-
-        const Trigger = struct {
-            handle: proc.CancelHandle,
-            fn run(self: *@This()) void {
-                const linux = std.os.linux;
-                const req: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
-                _ = linux.nanosleep(&req, null);
-                self.handle.trigger();
+        const FloodTask = struct {
+            fn run(alloc: std.mem.Allocator, task_io: std.Io) proc.RunError!proc.RunResult {
+                return proc.run(alloc, task_io, .{
+                    .argv = &.{ "/bin/sh", "-c", "yes 0123456789abcdef0123456789abcdef >&2" },
+                    .timeout_ms = 10_000,
+                    .interrupt_grace_ms = 100,
+                    .canceled_drain_ms = 50,
+                }, {});
             }
         };
-        var trig: Trigger = .{ .handle = wp.handle() };
-        var thread = try std.Thread.spawn(.{}, Trigger.run, .{&trig});
-        defer thread.join();
 
         const start = std.Io.Clock.awake.now(io);
-        var res = try proc.run(gpa, io, .{
-            .argv = &.{ "/bin/sh", "-c", "yes 0123456789abcdef0123456789abcdef >&2" },
-            .wake_fd = wp.read_fd,
-            .timeout_ms = 10_000,
-            .interrupt_grace_ms = 100,
-            .canceled_drain_ms = 50,
-        });
+        var fut = try io.concurrent(FloodTask.run, .{ gpa, io });
+        try io.sleep(.fromMilliseconds(100), .awake);
+        var res = try fut.cancel(io);
         defer res.deinit(gpa);
         const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms);
 
@@ -937,8 +842,7 @@ test "proc: retained-pipe drain deadline with unterminated stdout line sets has_
 
     const Counter = struct {
         lines: usize = 0,
-        fn onLine(ctx: *anyopaque, _: []const u8) proc.CallbackError!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+        pub fn onLine(self: *@This(), _: []const u8) proc.LineError!void {
             self.lines += 1;
         }
     };
@@ -948,9 +852,8 @@ test "proc: retained-pipe drain deadline with unterminated stdout line sets has_
     // retaining stdout open, and exit 0 so post_exit_drain_ms expires before EOF.
     var res = try proc.run(gpa, io, .{
         .argv = &.{ "/bin/sh", "-c", "printf 'complete\\npartial-no-newline'; (sleep 1) &" },
-        .on_stdout_line = .{ .context = &counter, .onLine = Counter.onLine },
         .post_exit_drain_ms = 50,
-    });
+    }, &counter);
     defer res.deinit(gpa);
 
     try testing.expect(res.exec_confirmed);

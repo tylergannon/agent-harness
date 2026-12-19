@@ -39,7 +39,11 @@ fn defaultCreateParams(workdir: []const u8, codex_home: []const u8) store.Create
         .model = "gpt-6.2-sol",
         .effort = .high,
         .workdir = workdir,
-        .codex_home = codex_home,
+        .continuation = .{
+            .codex_exec = .{
+                .codex_home = codex_home,
+            },
+        },
     };
 }
 
@@ -279,7 +283,7 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
         try testing.expectEqual(store.TurnState.idle, sess.record.state);
         try testing.expectEqual(@as(u64, 0), sess.record.turn_count);
         try testing.expect(sess.record.native_id == null);
-        try testing.expect(sess.record.rollout_relpath == null);
+        try testing.expect(sess.record.rolloutRelpath() == null);
 
         // Verify session.json never stores an "access" policy field.
         {
@@ -311,22 +315,20 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
             .turn = 1,
             .seq = 1,
             .ts_rfc3339 = "2026-12-17T01:00:00Z",
-            .kind = "thread.started",
-            .data_json = "{\"thread_id\":\"550e8400-e29b-41d4-a716-446655440000\"}",
+            .event = .{ .session_bound = .{ .native_id = native_uuid } },
         });
         try sess.recordNativeIdentity(io, native_uuid, relpath);
         try sess.markTurnAccepted(io);
 
         try testing.expectEqualStrings(native_uuid, sess.record.native_id.?);
-        try testing.expectEqualStrings(relpath, sess.record.rollout_relpath.?);
+        try testing.expectEqualStrings(relpath, sess.record.rolloutRelpath().?);
         try testing.expect(sess.record.active_turn.?.accepted);
 
         try sess.appendEvent(io, .{
             .turn = 1,
             .seq = 2,
             .ts_rfc3339 = "2026-12-17T01:00:01Z",
-            .kind = "turn.completed",
-            .data_json = "{\"ok\":true}",
+            .event = .{ .step_ended = .{ .status = .completed } },
         });
 
         const turn1_usage: agent.Usage = .{
@@ -371,7 +373,7 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
         try testing.expectEqualStrings("550e8400-e29b-41d4-a716-446655440000", sess.record.native_id.?);
         try testing.expectEqualStrings(
             "sessions/2026/12/17/rollout-2026-12-17-550e8400-e29b-41d4-a716-446655440000.jsonl",
-            sess.record.rollout_relpath.?,
+            sess.record.rolloutRelpath().?,
         );
 
         // Reject unsafe rollout_relpath updates
@@ -386,8 +388,7 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
             .turn = 2,
             .seq = 1,
             .ts_rfc3339 = "2026-12-17T01:02:00Z",
-            .kind = "turn.completed",
-            .data_json = "{\"ok\":true}",
+            .event = .{ .step_ended = .{ .status = .completed } },
         });
 
         const turn2_usage: agent.Usage = .{
@@ -870,14 +871,14 @@ test "store: running crash recovery refuses blind replay (SessionUncertain) and 
     // Subsequent resume continues to refuse.
     try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
 
-    // Close still works cleanly (and skips provider release because native_id == null).
+    // Close still works cleanly via beginClose + finishClose.
     var close_sess = try st.openForClose(io, gpa, &sid);
     defer close_sess.deinit(io);
-    var report = try close_sess.closeWithRelease(io, gpa, null);
-    defer report.deinit();
-    try testing.expect(!report.already_closed);
-    try testing.expect(report.release_confirmed);
-    try testing.expect(report.warning == null);
+    try close_sess.beginClose(io);
+    try close_sess.finishClose(io, false, "uncertain without native id");
+    try testing.expectEqual(store.Lifecycle.closed, close_sess.record.lifecycle);
+    try testing.expect(!close_sess.record.release_confirmed);
+    try testing.expectEqualStrings("uncertain without native id", close_sess.record.close_warning.?);
 }
 
 test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fallback, and CheckpointFailed" {
@@ -1024,38 +1025,12 @@ test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fa
     }
 }
 
-test "store: non-destructive close lifecycle (native_id == null, closing->closed retry, unconfirmed retry, idempotent)" {
+test "store: non-destructive close lifecycle via beginClose/finishClose (dir preserved, closing->closed retry, confirmed)" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
 
-    const MockRelease = struct {
-        calls: usize = 0,
-        succeed: bool = false,
-        last_native_id: [36]u8 = undefined,
-        last_native_len: usize = 0,
-
-        fn callback(self: *@This()) store.ReleaseCallback {
-            return .{
-                .context = self,
-                .release = releaseFn,
-            };
-        }
-
-        fn releaseFn(ctx: *anyopaque, native_id: []const u8) store.ReleaseOutcome {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.calls += 1;
-            const n = @min(native_id.len, self.last_native_id.len);
-            @memcpy(self.last_native_id[0..n], native_id[0..n]);
-            self.last_native_len = n;
-            if (self.succeed) {
-                return .{ .release_confirmed = true, .warning = null };
-            }
-            return .{ .release_confirmed = false, .warning = "archive command exited 1" };
-        }
-    };
-
-    // Case A: native_id == null -> release callback NOT called, closed + release_confirmed = true, dir preserved
+    // Case A: beginClose + finishClose(true, null) closes session and preserves dir/files.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1070,14 +1045,12 @@ test "store: non-destructive close lifecycle (native_id == null, closing->closed
         const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
         defer gpa.free(dir_path);
 
-        var mock: MockRelease = .{ .succeed = false };
-        var report = try sess.closeWithRelease(io, gpa, mock.callback());
-        defer report.deinit();
-
-        try testing.expectEqual(@as(usize, 0), mock.calls);
-        try testing.expect(!report.already_closed);
-        try testing.expect(report.release_confirmed);
-        try testing.expect(report.warning == null);
+        try sess.beginClose(io);
+        try testing.expectEqual(store.Lifecycle.closing, sess.record.lifecycle);
+        try sess.finishClose(io, true, null);
+        try testing.expectEqual(store.Lifecycle.closed, sess.record.lifecycle);
+        try testing.expect(sess.record.release_confirmed);
+        try testing.expect(sess.record.close_warning == null);
         sess.deinit(io);
 
         // Session directory and owner.lock are NEVER deleted.
@@ -1091,7 +1064,7 @@ test "store: non-destructive close lifecycle (native_id == null, closing->closed
         try testing.expectError(error.SessionClosed, st.openForResume(io, gpa, &sid));
     }
 
-    // Case B: crash during `closing` -> retry -> unconfirmed -> retry -> confirmed -> idempotent already_closed
+    // Case B: crash during `closing` -> retry -> unconfirmed -> retry -> confirmed.
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1124,47 +1097,30 @@ test "store: non-destructive close lifecycle (native_id == null, closing->closed
         try testing.expectError(error.SessionClosed, st.openForResume(io, gpa, &sid));
 
         // Retry 1: provider release fails -> persists `closed` with `release_confirmed = false` + warning.
-        var mock: MockRelease = .{ .succeed = false };
         {
             var sess = try st.openForClose(io, gpa, &sid);
             defer sess.deinit(io);
             try testing.expectEqual(store.Lifecycle.closing, sess.record.lifecycle);
 
-            var r1 = try sess.closeWithRelease(io, gpa, mock.callback());
-            defer r1.deinit();
-            try testing.expectEqual(@as(usize, 1), mock.calls);
-            try testing.expectEqualStrings(native_uuid, mock.last_native_id[0..mock.last_native_len]);
-            try testing.expect(!r1.already_closed);
-            try testing.expect(!r1.release_confirmed);
-            try testing.expectEqualStrings("archive command exited 1", r1.warning.?);
+            try sess.beginClose(io); // idempotent when already .closing
+            try sess.finishClose(io, false, "archive command exited 1");
+            try testing.expectEqual(store.Lifecycle.closed, sess.record.lifecycle);
+            try testing.expect(!sess.record.release_confirmed);
+            try testing.expectEqualStrings("archive command exited 1", sess.record.close_warning.?);
         }
 
-        // Retry 2: provider recovers -> re-running close retries release and confirms!
-        mock.succeed = true;
+        // Retry 2: provider recovers -> re-running beginClose + finishClose confirms!
         {
             var sess = try st.openForClose(io, gpa, &sid);
             defer sess.deinit(io);
             try testing.expectEqual(store.Lifecycle.closed, sess.record.lifecycle);
             try testing.expect(!sess.record.release_confirmed);
 
-            var r2 = try sess.closeWithRelease(io, gpa, mock.callback());
-            defer r2.deinit();
-            try testing.expectEqual(@as(usize, 2), mock.calls);
-            try testing.expect(!r2.already_closed);
-            try testing.expect(r2.release_confirmed);
-            try testing.expect(r2.warning == null);
-        }
-
-        // Retry 3: already closed AND confirmed -> skips release and returns `already_closed = true`.
-        {
-            var sess = try st.openForClose(io, gpa, &sid);
-            defer sess.deinit(io);
-            var r3 = try sess.closeWithRelease(io, gpa, mock.callback());
-            defer r3.deinit();
-            try testing.expectEqual(@as(usize, 2), mock.calls); // unchanged!
-            try testing.expect(r3.already_closed);
-            try testing.expect(r3.release_confirmed);
-            try testing.expect(r3.warning == null);
+            try sess.beginClose(io);
+            try sess.finishClose(io, true, null);
+            try testing.expectEqual(store.Lifecycle.closed, sess.record.lifecycle);
+            try testing.expect(sess.record.release_confirmed);
+            try testing.expect(sess.record.close_warning == null);
         }
 
         // Session directory and history remain intact on disk.
@@ -1205,7 +1161,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     // 2. Unknown key (Codec(SessionRecord) closed object — including removed "access" key)
     const unknown_key_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
+        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"extra\":1}}\n",
         .{&sid},
     );
     defer gpa.free(unknown_key_json);
@@ -1214,7 +1170,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
 
     const legacy_access_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        "{{\"version\":1,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"access\":\"full\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
         .{&sid},
     );
     defer gpa.free(legacy_access_json);
@@ -1224,7 +1180,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
     // 3. Unsupported schema version
     const bad_ver_json = try std.fmt.allocPrint(
         gpa,
-        "{{\"version\":99,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
+        "{{\"version\":99,\"id\":\"{s}\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{{\"type\":\"codex_exec\",\"codex_home\":\"/c\"}},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}}\n",
         .{&sid},
     );
     defer gpa.free(bad_ver_json);
@@ -1233,7 +1189,7 @@ test "store: corrupt session.json, unsupported version, and ID mismatch rejected
 
     // 4. Mismatched ID inside session.json
     const wrong_id_json =
-        "{\"version\":1,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"codex_home\":\"/c\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
+        "{\"version\":1,\"id\":\"session_00000000000000000000000000000000\",\"provider\":\"codex\",\"transport\":\"codex-exec\",\"model\":\"m\",\"workdir\":\"/w\",\"continuation\":{\"type\":\"codex_exec\",\"codex_home\":\"/c\"},\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n";
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, wrong_id_json, .{ .replace = true });
     try testing.expectError(error.CorruptSession, st.openForResume(io, gpa, &sid));
 }
@@ -1344,8 +1300,8 @@ test "store: state-machine guards, event line validation, and FD leak stability"
         );
 
         _ = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
-        var rep = try sess.closeWithRelease(io, gpa, null);
-        defer rep.deinit();
+        try sess.beginClose(io);
+        try sess.finishClose(io, true, null);
         // Closed handle refuses new turn
         try testing.expectError(error.SessionClosed, sess.beginTurn(io, null));
     }
@@ -1355,6 +1311,7 @@ test "store: state-machine guards, event line validation, and FD leak stability"
         var out = std.Io.Writer.Allocating.init(gpa);
         defer out.deinit();
         try store.SessionRecordCodec.writeSchema(&out.writer, .{});
+        try testing.expect(std.mem.indexOf(u8, out.written(), "\"continuation\"") != null);
         try testing.expect(std.mem.indexOf(u8, out.written(), "\"rollout_relpath\"") != null);
         try testing.expect(std.mem.indexOf(u8, out.written(), "\"lifecycle\"") != null);
     }
@@ -1371,8 +1328,8 @@ test "store: state-machine guards, event line validation, and FD leak stability"
         s.deinit(io);
 
         var r = try st.openForClose(io, gpa, &sid);
-        var rep = try r.closeWithRelease(io, gpa, null);
-        rep.deinit();
+        try r.beginClose(io);
+        try r.finishClose(io, true, null);
         r.deinit(io);
     }
     const fds_after = try countOpenFds(io);
@@ -1439,9 +1396,9 @@ test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and de
         var reopened = try st.openForClose(io, gpa, &sid);
         defer reopened.deinit(io);
         try testing.expectEqual(store.TurnState.uncertain, reopened.record.state);
-        var rep = try reopened.closeWithRelease(io, gpa, null);
-        defer rep.deinit();
-        try testing.expect(rep.release_confirmed);
+        try reopened.beginClose(io);
+        try reopened.finishClose(io, false, "uncertain without native id");
+        try testing.expect(!reopened.record.release_confirmed);
     }
 
     // 3. Non-OOM encode failure (e.g. invalid UTF-8 in usage model key) degrades cleanly
@@ -1482,7 +1439,7 @@ test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and de
     }
 }
 
-test "store: closeWithRelease duplicates callback warning borrowing native_id before replacing record arena (no UAF)" {
+test "store: finishClose duplicates warning borrowing native_id before replacing record arena (no UAF)" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1495,16 +1452,6 @@ test "store: closeWithRelease duplicates callback warning borrowing native_id be
     var st = try store.Store.init(gpa, state_root);
     defer st.deinit();
 
-    const BorrowingRelease = struct {
-        fn releaseFn(_: *anyopaque, native_id: []const u8) store.ReleaseOutcome {
-            // Deliberately borrow `native_id` directly from the old `record_arena`!
-            return .{
-                .release_confirmed = false,
-                .warning = native_id,
-            };
-        }
-    };
-
     const native_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
     defer sess.deinit(io);
@@ -1513,14 +1460,10 @@ test "store: closeWithRelease duplicates callback warning borrowing native_id be
     try sess.recordNativeIdentity(io, native_uuid, null);
     _ = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
 
-    var dummy: u8 = 0;
-    var report = try sess.closeWithRelease(io, gpa, .{
-        .context = &dummy,
-        .release = BorrowingRelease.releaseFn,
-    });
-    defer report.deinit();
+    // Deliberately pass a warning slice borrowing `sess.record.native_id` from the old `record_arena`!
+    try sess.beginClose(io);
+    try sess.finishClose(io, false, sess.record.native_id.?);
 
-    try testing.expect(!report.release_confirmed);
-    try testing.expectEqualStrings(native_uuid, report.warning.?);
+    try testing.expect(!sess.record.release_confirmed);
     try testing.expectEqualStrings(native_uuid, sess.record.close_warning.?);
 }

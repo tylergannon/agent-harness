@@ -4,8 +4,8 @@
 //! `prctl(PR_SET_PDEATHSIG, SIGTERM)`, `getppid` race check, signal reset,
 //! collision-safe `dup2`, `chdir`, `execve`, and an 8-byte `O_CLOEXEC`
 //! `err_pipe`), and supervises them in a single event-driven `poll()` loop
-//! multiplexing `err_pipe`, `stdin`, `stdout`, `stderr`, `pidfd`, a 1-byte
-//! async-signal-safe wake pipe, and an optional pipe-only `stdin_eof_fd`.
+//! multiplexing `err_pipe`, `stdin`, `stdout`, `stderr`, and `pidfd`, with
+//! cooperative `std.Io` cancellation checked on a bounded 50 ms tick.
 //!
 //! ## Platform support
 //! Linux is the qualified target. Non-Linux platforms compile a minimal stub
@@ -94,32 +94,19 @@ pub const SpawnFailure = struct {
 pub const StopReason = enum {
     /// Child leader exited without abort/cancel/timeout (check `term` for exit code/signal).
     exited,
-    /// Canceled via the 1-byte wake pipe (`wake_fd`).
+    /// Canceled cooperatively via `std.Io` cancellation (`io.checkCancel()`).
     canceled,
-    /// Canceled via pipe EOF on `stdin_eof_fd`.
-    stdin_eof,
     /// Overall monotonic deadline expired.
     timeout,
-    /// `on_stdout_line` returned `error.ProtocolError`.
+    /// Line sink returned `error.ProtocolError`.
     protocol_error,
-    /// `on_stdout_line` returned `error.ObserverFailed`.
-    observer_error,
     /// A stdout line exceeded `max_event_bytes`.
     stdout_line_too_long,
 };
 
-pub const CallbackError = error{
+pub const LineError = error{
     ProtocolError,
-    ObserverFailed,
     OutOfMemory,
-};
-
-/// Synchronous stdout line callback.
-/// The `line` slice (excluding trailing `\n`) is borrowed and valid only for
-/// the duration of `onLine`. Callers that retain bytes must copy them.
-pub const LineCallback = struct {
-    context: *anyopaque,
-    onLine: *const fn (ctx: *anyopaque, line: []const u8) CallbackError!void,
 };
 
 pub const RunError = error{
@@ -130,89 +117,6 @@ pub const RunError = error{
     SystemResources,
     Unexpected,
 };
-
-/// Thread-safe, async-signal-safe handle for triggering a `WakePipe`.
-pub const CancelHandle = struct {
-    write_fd: fd_t,
-
-    pub fn trigger(self: CancelHandle) void {
-        WakePipe.triggerFd(self.write_fd);
-    }
-};
-
-/// 1-byte nonblocking, `O_CLOEXEC` wake pipe for async-signal-safe and
-/// cross-thread cancellation without polling loops.
-pub const WakePipe = struct {
-    read_fd: fd_t = -1,
-    write_fd: fd_t = -1,
-
-    pub const InitError = error{
-        UnsupportedPlatform,
-        SystemResources,
-        Unexpected,
-    };
-
-    pub fn init() InitError!WakePipe {
-        if (!is_linux) return error.UnsupportedPlatform;
-        const linux = std.os.linux;
-        var fds: [2]linux.fd_t = .{ -1, -1 };
-        const rc = linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
-        switch (linux.errno(rc)) {
-            .SUCCESS => return .{ .read_fd = fds[0], .write_fd = fds[1] },
-            .MFILE, .NFILE, .NOMEM => return error.SystemResources,
-            else => return error.Unexpected,
-        }
-    }
-
-    pub fn deinit(self: *WakePipe) void {
-        closeAndInvalidate(&self.read_fd);
-        closeAndInvalidate(&self.write_fd);
-    }
-
-    pub fn handle(self: WakePipe) CancelHandle {
-        return .{ .write_fd = self.write_fd };
-    }
-
-    pub fn trigger(self: WakePipe) void {
-        triggerFd(self.write_fd);
-    }
-
-    pub fn drain(self: WakePipe) void {
-        drainFd(self.read_fd);
-    }
-
-    /// Async-signal-safe 1-byte write to `write_fd`. Ignores `EAGAIN`/`EPIPE`.
-    pub fn triggerFd(write_fd: fd_t) void {
-        if (!is_linux or write_fd < 0) return;
-        const linux = std.os.linux;
-        const byte: [1]u8 = .{1};
-        while (true) {
-            const rc = linux.write(write_fd, &byte, 1);
-            switch (linux.errno(rc)) {
-                .INTR => continue,
-                else => return,
-            }
-        }
-    }
-
-    /// Nonblocking drain of all pending wake bytes from `read_fd`.
-    pub fn drainFd(read_fd: fd_t) void {
-        if (!is_linux or read_fd < 0) return;
-        const linux = std.os.linux;
-        var buf: [64]u8 = undefined;
-        while (true) {
-            const rc = linux.read(read_fd, &buf, buf.len);
-            switch (linux.errno(rc)) {
-                .SUCCESS => if (rc == 0) return,
-                .INTR => continue,
-                .AGAIN => return,
-                else => return,
-            }
-        }
-    }
-};
-
-pub const CancelPipe = WakePipe;
 
 /// Optional fault-injection hooks for deterministic post-fork transport failure tests.
 /// Leave `null` in production.
@@ -234,12 +138,9 @@ pub const RunOptions = struct {
     parent_path: ?[]const u8 = null,
     /// Bytes written nonblockingly to child stdin after `execve` is confirmed, then closed.
     stdin_data: []const u8 = &.{},
-    /// Optional synchronous `\n`-terminated stdout line callback.
-    /// When null, stdout tail is captured up to `max_stdout_capture_bytes`.
-    on_stdout_line: ?LineCallback = null,
-    /// Maximum allowed bytes per stdout line when `on_stdout_line != null` (default 32 MiB).
+    /// Maximum allowed bytes per stdout line when a line sink is passed (default 32 MiB).
     max_event_bytes: usize = MAX_EVENT_BYTES,
-    /// Maximum stdout bytes retained when `on_stdout_line == null` (default 16 KiB).
+    /// Maximum stdout bytes retained when capture-only (`{}`) is passed (default 16 KiB).
     max_stdout_capture_bytes: usize = MAX_DIAGNOSTIC_BYTES,
     /// Maximum stderr tail bytes retained (default 16 KiB).
     max_diagnostic_bytes: usize = MAX_DIAGNOSTIC_BYTES,
@@ -248,11 +149,6 @@ pub const RunOptions = struct {
     deadline: ?std.Io.Timestamp = null,
     /// Relative timeout in milliseconds from `run()` entry (converted once to `.awake`).
     timeout_ms: ?u64 = null,
-    /// Optional nonblocking read end of a 1-byte wake pipe. Borrowed; NOT closed by `run()`.
-    wake_fd: ?fd_t = null,
-    /// Optional pipe stdin fd for `--cancel-on-stdin-eof`. Caller must verify it is a pipe/FIFO.
-    /// Borrowed; NOT closed by `run()`.
-    stdin_eof_fd: ?fd_t = null,
     /// Initial graceful signal sent to `-pgid` on abort/cancel/timeout (default `SIGTERM`).
     graceful_signal: Signal = .term,
     /// Grace window before unconditional `SIGKILL` to `-pgid` (default 5 s).
@@ -316,11 +212,24 @@ fn earlierDeadline(a: ?std.Io.Timestamp, b: ?std.Io.Timestamp) ?std.Io.Timestamp
 }
 
 /// Spawn and supervise a child process to completion, cancellation, or timeout.
+/// Pass `{}` for `line_sink` for capture-only mode (stdout tail up to `max_stdout_capture_bytes`),
+/// or any struct/pointer implementing `onLine(self, line: []const u8) LineError!void` (or `void`)
+/// for synchronous `\n`-delimited stdout line delivery.
 /// Every spawned child is guaranteed to be reaped exactly once before returning,
 /// and all internally created file descriptors are closed on every exit path.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!RunResult {
+pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: anytype) RunError!RunResult {
     if (!is_linux) return error.UnsupportedPlatform;
-    return runLinux(gpa, io, options);
+    return runLinux(gpa, io, options, line_sink);
+}
+
+fn isNoopSink(comptime S: type) bool {
+    return S == void or S == @TypeOf(.{});
+}
+
+fn callLineSink(sink: anytype, line: []const u8) LineError!void {
+    const res = sink.onLine(line);
+    if (@TypeOf(res) == void) return;
+    return res;
 }
 
 // ============================================================================
@@ -431,8 +340,9 @@ fn closeAndInvalidate(fd: *fd_t) void {
     }
 }
 
-fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!RunResult {
+fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: anytype) RunError!RunResult {
     const linux = std.os.linux;
+    const has_line_sink = comptime !isNoopSink(@TypeOf(line_sink));
 
     if (options.dispatched) |d| d.* = false;
 
@@ -458,6 +368,16 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
             }
         }
     }
+
+    // Cooperative pre-fork cancellation check: do not fork if already canceled.
+    io.checkCancel() catch {
+        io.recancel();
+        return .{
+            .exec_confirmed = false,
+            .stop_reason = .canceled,
+            .term = .{ .unknown = 0 },
+        };
+    };
 
     // Compute overall absolute monotonic deadline once at entry.
     const start_now = std.Io.Clock.awake.now(io);
@@ -610,7 +530,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
     var stderr_tail = RingTail.init(options.max_diagnostic_bytes);
     defer stderr_tail.deinit(gpa);
 
-    var stdout_tail = RingTail.init(if (options.on_stdout_line == null) options.max_stdout_capture_bytes else 0);
+    var stdout_tail = RingTail.init(if (!has_line_sink) options.max_stdout_capture_bytes else 0);
     defer stdout_tail.deinit(gpa);
 
     var line_buf: std.ArrayList(u8) = .empty;
@@ -630,16 +550,21 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
     var oom_error = false;
     var poll_iterations: u64 = 0;
 
-    // Local active poll descriptors (borrowed fds are never closed, only dropped from poll set).
+    // Local active poll descriptors.
     var active_pidfd: fd_t = child.pidfd;
-    var active_wake_fd: fd_t = options.wake_fd orelse -1;
-    var active_stdin_eof_fd: fd_t = options.stdin_eof_fd orelse -1;
 
     while (true) {
         // Exit loop once leader exited and all startup/stdio pipes reached EOF.
         if (leader_exited and child.err_fd < 0 and child.stdout_fd < 0 and child.stderr_fd < 0) {
             break;
         }
+
+        // Check cooperative std.Io cancellation before sleeping in poll().
+        io.checkCancel() catch {
+            io.recancel();
+            abort_reason = .canceled;
+            break;
+        };
 
         const now = std.Io.Clock.awake.now(io);
         // Check deadline expirations before sleeping in poll().
@@ -657,9 +582,11 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
         }
 
         const eff_deadline = earlierDeadline(overall_deadline, post_exit_deadline);
-        const timeout_ms = remainingTimeoutMs(now, eff_deadline);
+        const remaining_ms = remainingTimeoutMs(now, eff_deadline);
+        // Cap ONLY the active turn poll loop at 50 ms so std.Io cancellation is observed promptly.
+        const timeout_ms: i32 = if (remaining_ms < 0) 50 else @min(remaining_ms, 50);
 
-        var pfds: [7]linux.pollfd = undefined;
+        var pfds: [5]linux.pollfd = undefined;
         var n: usize = 0;
 
         var err_idx: ?usize = null;
@@ -686,18 +613,6 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
             pfds[n] = .{ .fd = child.stderr_fd, .events = linux.POLL.IN, .revents = 0 };
             n += 1;
         }
-        var wake_idx: ?usize = null;
-        if (active_wake_fd >= 0) {
-            wake_idx = n;
-            pfds[n] = .{ .fd = active_wake_fd, .events = linux.POLL.IN, .revents = 0 };
-            n += 1;
-        }
-        var stdin_eof_idx: ?usize = null;
-        if (active_stdin_eof_fd >= 0) {
-            stdin_eof_idx = n;
-            pfds[n] = .{ .fd = active_stdin_eof_fd, .events = linux.POLL.IN | linux.POLL.HUP, .revents = 0 };
-            n += 1;
-        }
         var pidfd_idx: ?usize = null;
         if (active_pidfd >= 0) {
             pidfd_idx = n;
@@ -716,10 +631,22 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
         poll_iterations += 1;
         const poll_rc = linux.poll(&pfds, n, timeout_ms);
         switch (linux.errno(poll_rc)) {
-            .INTR => continue, // Recompute remaining monotonic deadline on next iteration.
+            .INTR => {
+                io.checkCancel() catch {
+                    io.recancel();
+                    abort_reason = .canceled;
+                    break;
+                };
+                continue;
+            },
             .SUCCESS => {
                 if (poll_rc == 0) {
-                    // Timeout expired — determine which deadline fired.
+                    io.checkCancel() catch {
+                        io.recancel();
+                        abort_reason = .canceled;
+                        break;
+                    };
+                    // Tick or deadline expired — check monotonic deadlines.
                     const after = std.Io.Clock.awake.now(io);
                     if (overall_deadline) |dl| {
                         if (after.nanoseconds >= dl.nanoseconds) {
@@ -762,37 +689,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
             }
         }
 
-        // 5b. Check wake pipe (drain all bytes immediately so it never level-spins).
-        if (wake_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & linux.POLL.IN) != 0) {
-                WakePipe.drainFd(active_wake_fd);
-                active_wake_fd = -1;
-                abort_reason = .canceled;
-                break;
-            } else if ((rev & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                // Write end closed with no wake byte: stop polling so we never spin.
-                active_wake_fd = -1;
-            }
-        }
-
-        // 5c. Check optional stdin_eof_fd (drop immediately on first EOF/HUP fire).
-        if (stdin_eof_idx) |idx| {
-            const rev = pfds[idx].revents;
-            if ((rev & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
-                active_stdin_eof_fd = -1;
-                abort_reason = .stdin_eof;
-                break;
-            } else if ((rev & linux.POLL.IN) != 0) {
-                if (probeStdinEof(active_stdin_eof_fd)) {
-                    active_stdin_eof_fd = -1;
-                    abort_reason = .stdin_eof;
-                    break;
-                }
-            }
-        }
-
-        // 5d. Nonblocking stdin writes once exec is confirmed.
+        // 5b. Nonblocking stdin writes once exec is confirmed.
         if (stdin_idx) |idx| {
             const rev = pfds[idx].revents;
             if ((rev & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
@@ -803,14 +700,14 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
             }
         }
 
-        // 5e. Nonblocking stdout read + line framing or tail capture.
+        // 5c. Nonblocking stdout read + line framing or tail capture.
         if (stdout_idx) |idx| {
             const rev = pfds[idx].revents;
             if ((rev & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL)) != 0) {
                 switch (pumpStdout(
                     &child.stdout_fd,
                     gpa,
-                    options.on_stdout_line,
+                    line_sink,
                     options.max_event_bytes,
                     &line_buf,
                     &stdout_tail,
@@ -823,10 +720,6 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
                     },
                     .protocol_error => {
                         abort_reason = .protocol_error;
-                        break;
-                    },
-                    .observer_error => {
-                        abort_reason = .observer_error;
                         break;
                     },
                     .oom => {
@@ -885,7 +778,7 @@ fn runLinux(gpa: std.mem.Allocator, io: std.Io, options: RunOptions) RunError!Ru
     // Any unterminated bytes still buffered in `line_buf` when the poll loop exits
     // (whether via EOF, post-exit drain deadline expiry, or abort) mean stdout ended
     // with a truncated/partial line.
-    if (options.on_stdout_line != null and line_buf.items.len > 0) {
+    if (has_line_sink and line_buf.items.len > 0) {
         has_partial_stdout_line = true;
     }
 
@@ -1556,20 +1449,6 @@ fn decodeSpawnFailure(buf: [8]u8) SpawnFailure {
     };
 }
 
-fn probeStdinEof(fd: fd_t) bool {
-    const linux = std.os.linux;
-    var discard: [256]u8 = undefined;
-    while (true) {
-        const rc = linux.read(fd, &discard, discard.len);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return rc == 0,
-            .INTR => continue,
-            .AGAIN => return false,
-            else => return true,
-        }
-    }
-}
-
 fn pumpStdin(stdin_fd: *fd_t, data: []const u8, offset: *usize) void {
     const linux = std.os.linux;
     var written: usize = 0;
@@ -1610,20 +1489,20 @@ const StdoutPumpStatus = enum {
     ok,
     line_too_long,
     protocol_error,
-    observer_error,
     oom,
 };
 
 fn pumpStdout(
     stdout_fd: *fd_t,
     gpa: std.mem.Allocator,
-    callback: ?LineCallback,
+    line_sink: anytype,
     max_event_bytes: usize,
     line_buf: *std.ArrayList(u8),
     stdout_tail: *RingTail,
     has_partial_line: *bool,
 ) StdoutPumpStatus {
     const linux = std.os.linux;
+    const has_line_sink = comptime !isNoopSink(@TypeOf(line_sink));
     var chunk: [16 * 1024]u8 = undefined;
     var total_read: usize = 0;
     while (stdout_fd.* >= 0 and total_read < MAX_BYTES_PER_FD_PER_POLL) {
@@ -1633,15 +1512,15 @@ fn pumpStdout(
             .SUCCESS => {
                 if (rc == 0) {
                     closeAndInvalidate(stdout_fd);
-                    if (callback != null and line_buf.items.len > 0) {
+                    if (has_line_sink and line_buf.items.len > 0) {
                         has_partial_line.* = true;
                     }
                     return .ok;
                 }
                 total_read += rc;
                 const bytes = chunk[0..rc];
-                if (callback) |cb| {
-                    const status = processStdoutLines(gpa, cb, max_event_bytes, line_buf, bytes);
+                if (has_line_sink) {
+                    const status = processStdoutLines(gpa, line_sink, max_event_bytes, line_buf, bytes);
                     if (status != .ok) return status;
                 } else {
                     stdout_tail.append(gpa, bytes) catch return .oom;
@@ -1660,7 +1539,7 @@ fn pumpStdout(
 
 fn processStdoutLines(
     gpa: std.mem.Allocator,
-    cb: LineCallback,
+    line_sink: anytype,
     max_event_bytes: usize,
     line_buf: *std.ArrayList(u8),
     input: []const u8,
@@ -1673,17 +1552,17 @@ fn processStdoutLines(
 
             if (line_buf.items.len == 0) {
                 if (segment.len > max_event_bytes) return .line_too_long;
-                cb.onLine(cb.context, segment) catch |err| return mapCallbackError(err);
+                callLineSink(line_sink, segment) catch |err| return mapLineError(err);
             } else {
                 if (line_buf.items.len + segment.len > max_event_bytes) return .line_too_long;
                 line_buf.appendSlice(gpa, segment) catch return .oom;
-                const call_res = cb.onLine(cb.context, line_buf.items);
+                const call_res = callLineSink(line_sink, line_buf.items);
                 line_buf.clearRetainingCapacity();
                 if (line_buf.capacity > LINE_BUF_SHRINK_THRESHOLD) {
                     line_buf.clearAndFree(gpa);
                     line_buf.ensureTotalCapacity(gpa, LINE_BUF_TARGET_CAPACITY) catch {};
                 }
-                call_res catch |err| return mapCallbackError(err);
+                call_res catch |err| return mapLineError(err);
             }
         } else {
             if (line_buf.items.len + rest.len > max_event_bytes) return .line_too_long;
@@ -1694,10 +1573,9 @@ fn processStdoutLines(
     return .ok;
 }
 
-fn mapCallbackError(err: CallbackError) StdoutPumpStatus {
+fn mapLineError(err: LineError) StdoutPumpStatus {
     return switch (err) {
         error.ProtocolError => .protocol_error,
-        error.ObserverFailed => .observer_error,
         error.OutOfMemory => .oom,
     };
 }

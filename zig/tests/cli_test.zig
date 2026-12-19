@@ -229,7 +229,7 @@ fn runAgent(
         .max_stdout_capture_bytes = 256 * 1024,
         .max_diagnostic_bytes = 256 * 1024,
         .timeout_ms = 30_000,
-    });
+    }, .{});
     errdefer res.deinit(gpa);
 
     const out = try gpa.dupe(u8, res.stdout);
@@ -1765,7 +1765,7 @@ test "cli: regular-file stdout/stderr redirection (1>out.txt 2>err.txt) preserve
         .environ_map = &env,
         .parent_path = env.get("PATH"),
         .timeout_ms = 30_000,
-    });
+    }, .{});
     defer res.deinit(gpa);
 
     try testing.expectEqual(agent.proc.StopReason.exited, res.stop_reason);

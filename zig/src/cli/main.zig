@@ -1,6 +1,9 @@
 //! Single-process `agent` CLI entrypoint (`std.Io`, Zig 0.17.1).
 //!
-//! No `_turn` self-re-exec, no `pflag` quirks, no legacy `--mode`.
+//! Coordinates `SessionStore` turns, private POSIX signal self-pipe (`cli/signals.zig`),
+//! and optional piped-stdin EOF watching (`File.stdin().readStreaming`) via a single
+//! `std.Io.Select` coordinator per command.
+//!
 //! - Stdout: strictly final answer (with trailing `\n`), `--explain` JSON,
 //!   `--create-config` path, `--version`, or `--help`.
 //! - Stderr: session ID, state dir, selection summary, diagnostics, and
@@ -181,7 +184,7 @@ fn runClose(
     };
     defer if (codex_prog.owned) gpa.free(codex_prog.path);
 
-    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+    var store = agent.SessionStore.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
         error.MissingStateRoot => {
             writeErr(io, "agent: missing state directory\n");
             return 2;
@@ -193,12 +196,15 @@ fn runClose(
     };
     defer store.deinit();
 
-    var report = store.closeSession(io, gpa, c.session_id, .{
+    if (sigs.exitCode()) |code| return code;
+
+    const close_res = runCloseWithSignals(gpa, io, &store, c.session_id, .{
         .timeout_ms = c.timeout_ms,
-        .wake_fd = sigs.wakeFd(),
         .parent_env = env,
         .parent_path = env.get("PATH"),
-    }) catch |err| {
+    }, &sigs);
+
+    var report = close_res catch |err| {
         if (sigs.exitCode()) |code| return code;
         reportSessionError(io, "", err, c.session_id);
         return sessionErrorExitCode(err);
@@ -235,7 +241,7 @@ fn runFresh(
     f: args_mod.FreshArgs,
 ) u8 {
     // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE touching config or session store.
-    const stdin_eof_fd = verifyStdinEofFd(io, f.cancel_on_stdin_eof) orelse return 2;
+    if (!verifyStdinEofPipe(io, f.cancel_on_stdin_eof)) return 2;
 
     // 2. Load home config and resolve selection BEFORE creating any session dir.
     var err_msg: []const u8 = "";
@@ -296,7 +302,7 @@ fn runFresh(
     };
     defer if (codex_prog.owned) gpa.free(codex_prog.path);
 
-    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+    var store = agent.SessionStore.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
         error.MissingStateRoot => {
             writeErr(io, "agent: missing state directory\n");
             return 2;
@@ -308,7 +314,7 @@ fn runFresh(
     };
     defer store.deinit();
 
-    // 5. Preflight workdir, codex_home, prompt, and inline output_schema inside Store.start
+    // 5. Preflight workdir, codex_home, prompt, and inline output_schema inside SessionStore.start
     //    (creates NO session directory on preflight failure).
     freeErrMsg(gpa, &err_msg);
     var session = store.start(io, gpa, .{
@@ -340,7 +346,7 @@ fn runFresh(
         f.select.access,
         f.output_schema,
         f.timeout_ms,
-        stdin_eof_fd,
+        f.cancel_on_stdin_eof,
     );
 }
 
@@ -351,7 +357,7 @@ fn runResume(
     r: args_mod.ResumeArgs,
 ) u8 {
     // 1. Validate --cancel-on-stdin-eof pipe requirement BEFORE touching config or session store.
-    const stdin_eof_fd = verifyStdinEofFd(io, r.cancel_on_stdin_eof) orelse return 2;
+    if (!verifyStdinEofPipe(io, r.cancel_on_stdin_eof)) return 2;
 
     // 2. Load home config for per-invocation access & --role resolution BEFORE opening session store.
     var err_msg: []const u8 = "";
@@ -400,7 +406,7 @@ fn runResume(
     };
     defer if (codex_prog.owned) gpa.free(codex_prog.path);
 
-    var store = agent.Store.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
+    var store = agent.SessionStore.init(gpa, state_root.abs_path, codexOptions(codex_prog.path, env)) catch |err| switch (err) {
         error.MissingStateRoot => {
             writeErr(io, "agent: missing state directory\n");
             return 2;
@@ -462,7 +468,7 @@ fn runResume(
         r.access,
         r.output_schema,
         r.timeout_ms,
-        stdin_eof_fd,
+        r.cancel_on_stdin_eof,
     );
 }
 
@@ -479,25 +485,39 @@ fn executeTurn(
     explicit_access: ?agent.Access,
     output_schema: ?[]const u8,
     timeout_ms: u64,
-    stdin_eof_fd: ?agent.proc.fd_t,
+    cancel_on_stdin_eof: bool,
 ) u8 {
     rex_rep.report(io, .working);
 
+    if (sigs.exitCode()) |code| {
+        rex_rep.report(io, .idle);
+        if (session.isResumable()) {
+            writeContinuationCommand(io, session.idSlice(), state_root, explicit_access);
+        } else if (session.record().lifecycle != .closed) {
+            writeCloseCommand(io, session.idSlice(), state_root);
+        }
+        return code;
+    }
+
     var meta: agent.TurnMeta = .{};
-    var report = session.runTurn(io, gpa, .{
+    const turn_res = runTurnWithSelect(gpa, io, session, .{
         .prompt = prompt,
         .access = access,
         .output_schema = output_schema,
         .timeout_ms = timeout_ms,
-        .wake_fd = sigs.wakeFd(),
-        .stdin_eof_fd = stdin_eof_fd,
         .parent_env = env,
         .parent_path = env.get("PATH"),
         .meta_out = &meta,
-    }) catch |err| {
+    }, sigs, cancel_on_stdin_eof);
+
+    var report = turn_res catch |err| {
         if (sigs.exitCode()) |code| {
             rex_rep.report(io, .idle);
-            writeCloseCommand(io, session.idSlice(), state_root);
+            if (session.isResumable()) {
+                writeContinuationCommand(io, session.idSlice(), state_root, explicit_access);
+            } else if (session.record().lifecycle != .closed) {
+                writeCloseCommand(io, session.idSlice(), state_root);
+            }
             return code;
         }
         rex_rep.report(io, .@"error");
@@ -506,12 +526,12 @@ fn executeTurn(
     };
     defer report.deinit();
 
-    // Exit-code precedence (Sprint 0019 §3.7):
+    // Exit-code precedence:
     //   signal (129/130/143) > timeout (124) > outcome (0/1/2/3/4)
     const signal_exit = sigs.exitCode();
     var exit_code: u8 = if (signal_exit) |code|
         code
-    else if (meta.stop_reason == .timeout)
+    else if (meta.interruption == .timed_out)
         124
     else switch (report.outcome) {
         .completed => 0,
@@ -526,8 +546,6 @@ fn executeTurn(
 
     switch (report.outcome) {
         .completed => |c| {
-            // Once the turn durably settled `.completed`, always emit the stdout answer
-            // even if a signal arrived afterward; keep signal precedence for the exit code only.
             writeStdoutAnswer(io, c.output) catch {
                 writeErr(io, "agent: failed to write answer to stdout\n");
                 if (signal_exit == null) exit_code = 1;
@@ -571,6 +589,149 @@ fn executeTurn(
     }
 
     return exit_code;
+}
+
+// ============================================================================
+// Single-coordinator std.Io.Select orchestration (turn/close + signals + stdin EOF)
+// ============================================================================
+
+fn runTurnTask(
+    session: *agent.Session,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    opts: agent.TurnOptions,
+) agent.SessionError!agent.TurnReport {
+    return session.runTurn(io, gpa, opts);
+}
+
+fn runCloseTask(
+    store: *const agent.SessionStore,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    session_id: []const u8,
+    opts: agent.CloseOptions,
+) agent.SessionError!agent.CloseReport {
+    return store.closeSession(io, gpa, session_id, opts);
+}
+
+fn watchSignalTask(sigs: *const signals.SignalBridge, io: std.Io) void {
+    sigs.wait(io);
+}
+
+fn watchStdinEofTask(io: std.Io) void {
+    const stdin_file = std.Io.File.stdin();
+    var discard: [256]u8 = undefined;
+    while (true) {
+        const n = stdin_file.readStreaming(io, &.{&discard}) catch |err| switch (err) {
+            error.EndOfStream, error.Canceled => return,
+            else => return,
+        };
+        if (n == 0) return;
+    }
+}
+
+fn runTurnWithSelect(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    session: *agent.Session,
+    opts: agent.TurnOptions,
+    sigs: *const signals.SignalBridge,
+    cancel_on_stdin_eof: bool,
+) agent.SessionError!agent.TurnReport {
+    const SelectEvent = union(enum) {
+        turn: agent.SessionError!agent.TurnReport,
+        signal: void,
+        stdin_eof: void,
+    };
+
+    var sel_buf: [3]SelectEvent = undefined;
+    var sel = std.Io.Select(SelectEvent).init(io, &sel_buf);
+
+    sel.concurrent(.turn, runTurnTask, .{ session, io, gpa, opts }) catch {
+        return session.runTurn(io, gpa, opts);
+    };
+    sel.concurrent(.signal, watchSignalTask, .{ sigs, io }) catch {};
+    if (cancel_on_stdin_eof) {
+        sel.concurrent(.stdin_eof, watchStdinEofTask, .{io}) catch {};
+    }
+
+    var turn_result: ?(agent.SessionError!agent.TurnReport) = null;
+
+    if (sel.await()) |first| {
+        switch (first) {
+            .turn => |res| {
+                turn_result = res;
+                sel.cancelDiscard();
+            },
+            .signal, .stdin_eof => {
+                while (sel.cancel()) |ev| {
+                    switch (ev) {
+                        .turn => |res| turn_result = res,
+                        .signal, .stdin_eof => {},
+                    }
+                }
+            },
+        }
+    } else |_| {
+        while (sel.cancel()) |ev| {
+            switch (ev) {
+                .turn => |res| turn_result = res,
+                .signal, .stdin_eof => {},
+            }
+        }
+    }
+
+    return turn_result orelse error.Canceled;
+}
+
+fn runCloseWithSignals(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    store: *const agent.SessionStore,
+    session_id: []const u8,
+    opts: agent.CloseOptions,
+    sigs: *const signals.SignalBridge,
+) agent.SessionError!agent.CloseReport {
+    const CloseEvent = union(enum) {
+        close: agent.SessionError!agent.CloseReport,
+        signal: void,
+    };
+
+    var sel_buf: [2]CloseEvent = undefined;
+    var sel = std.Io.Select(CloseEvent).init(io, &sel_buf);
+
+    sel.concurrent(.close, runCloseTask, .{ store, io, gpa, session_id, opts }) catch {
+        return store.closeSession(io, gpa, session_id, opts);
+    };
+    sel.concurrent(.signal, watchSignalTask, .{ sigs, io }) catch {};
+
+    var close_result: ?(agent.SessionError!agent.CloseReport) = null;
+
+    if (sel.await()) |first| {
+        switch (first) {
+            .close => |res| {
+                close_result = res;
+                sel.cancelDiscard();
+            },
+            .signal => {
+                while (sel.cancel()) |ev| {
+                    switch (ev) {
+                        .close => |res| close_result = res,
+                        .signal => {},
+                    }
+                }
+            },
+        }
+    } else |_| {
+        while (sel.cancel()) |ev| {
+            switch (ev) {
+                .close => |res| close_result = res,
+                .signal => {},
+            }
+        }
+    }
+
+    return close_result orelse error.Canceled;
 }
 
 // ============================================================================
@@ -631,20 +792,18 @@ fn codexOptions(program: []const u8, env: *const std.process.Environ.Map) agent.
 }
 
 /// Verifies `--cancel-on-stdin-eof` has a pipe/FIFO stdin before dispatch.
-/// Returns `null` on validation error (after printing diagnostic to stderr).
-/// Returns `.{ null }` when the flag is disabled, or `.{ fd }` when enabled & verified.
-fn verifyStdinEofFd(io: std.Io, enabled: bool) ??agent.proc.fd_t {
-    if (!enabled) return @as(?agent.proc.fd_t, null);
+fn verifyStdinEofPipe(io: std.Io, enabled: bool) bool {
+    if (!enabled) return true;
     const stdin_file = std.Io.File.stdin();
     const st = stdin_file.stat(io) catch {
         writeErr(io, "agent: --cancel-on-stdin-eof requires stdin to be a pipe or FIFO\n");
-        return null;
+        return false;
     };
     if (st.kind != .named_pipe) {
         writeErrFmt(io, "agent: --cancel-on-stdin-eof requires stdin to be a pipe or FIFO (got {s})\n", .{@tagName(st.kind)});
-        return null;
+        return false;
     }
-    return @as(?agent.proc.fd_t, stdin_file.handle);
+    return true;
 }
 
 const ResolvedStateRoot = struct {

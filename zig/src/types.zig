@@ -62,8 +62,41 @@ pub const OutcomeKind = enum {
 /// Canonical session identifier: `"session_" ++ 32 lowercase hex`.
 pub const SessionId = [40]u8;
 
-/// Canonical native thread/conversation UUID (`8-4-4-4-12` lowercase hex).
-pub const NativeId = [36]u8;
+/// Provider-agnostic native session/thread/conversation identifier.
+/// Provider-specific syntax (such as Codex's 36-char UUID) is validated inside each provider.
+pub const NativeId = []const u8;
+
+/// Provider-owned opaque continuation state persisted inline inside `SessionRecord`
+/// so `store.zig` never imports `agent_harness.zig` or provider modules.
+pub const Continuation = union(enum) {
+    codex_exec: CodexExec,
+
+    pub const CodexExec = struct {
+        codex_home: []const u8,
+        thread_id: ?[]const u8 = null,
+        rollout_relpath: ?[]const u8 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    };
+
+    pub fn nativeId(self: Continuation) ?[]const u8 {
+        return switch (self) {
+            .codex_exec => |c| c.thread_id,
+        };
+    }
+
+    pub fn clone(self: Continuation, alloc: std.mem.Allocator) std.mem.Allocator.Error!Continuation {
+        return switch (self) {
+            .codex_exec => |c| .{
+                .codex_exec = .{
+                    .codex_home = try alloc.dupe(u8, c.codex_home),
+                    .thread_id = if (c.thread_id) |tid| try alloc.dupe(u8, tid) else null,
+                    .rollout_relpath = if (c.rollout_relpath) |rp| try alloc.dupe(u8, rp) else null,
+                },
+            },
+        };
+    }
+};
 
 pub const Capabilities = struct {
     resume_session: bool,
@@ -97,38 +130,6 @@ pub const Usage = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-/// Borrowed immutable event valid for the duration of a synchronous observer callback.
-/// Callers that retain an event past the callback must call `event.dupe(allocator)`.
-pub const Event = struct {
-    turn: u64,
-    seq: u64,
-    /// RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"` (wire string, never `[20]u8` array).
-    ts_rfc3339: []const u8,
-    kind: []const u8,
-    data_json: []const u8,
-
-    pub fn dupe(self: Event, gpa: std.mem.Allocator) std.mem.Allocator.Error!Event {
-        const ts = try gpa.dupe(u8, self.ts_rfc3339);
-        errdefer gpa.free(ts);
-        const kind = try gpa.dupe(u8, self.kind);
-        errdefer gpa.free(kind);
-        const data = try gpa.dupe(u8, self.data_json);
-        return .{
-            .turn = self.turn,
-            .seq = self.seq,
-            .ts_rfc3339 = ts,
-            .kind = kind,
-            .data_json = data,
-        };
-    }
-
-    pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
-        gpa.free(self.ts_rfc3339);
-        gpa.free(self.kind);
-        gpa.free(self.data_json);
-    }
-};
-
 pub const TurnOutcome = union(OutcomeKind) {
     completed: struct {
         output: []const u8,
@@ -159,7 +160,7 @@ pub const TurnOutcome = union(OutcomeKind) {
 pub const TurnReport = struct {
     arena: std.heap.ArenaAllocator,
     session_id: SessionId,
-    native_id: ?NativeId = null,
+    native_id: ?[]const u8 = null,
     resumable: bool,
     outcome: TurnOutcome,
 
@@ -186,16 +187,6 @@ pub const CloseReport = struct {
         self.arena.deinit();
         self.* = undefined;
     }
-};
-
-pub const ObserverError = error{
-    ObserverFailed,
-    OutOfMemory,
-};
-
-pub const EventObserver = struct {
-    context: *anyopaque,
-    onEvent: *const fn (ctx: *anyopaque, event: Event) ObserverError!void,
 };
 
 pub const SteerError = error{
@@ -227,19 +218,6 @@ pub fn parseSessionId(s: []const u8) ?SessionId {
 }
 
 pub fn isValidNativeId(s: []const u8) bool {
-    if (s.len != @sizeOf(NativeId)) return false;
-    for (s, 0..) |c, i| {
-        switch (i) {
-            8, 13, 18, 23 => if (c != '-') return false,
-            else => if (!isHex(c)) return false,
-        }
-    }
-    return true;
-}
-
-pub fn parseNativeId(s: []const u8) ?NativeId {
-    if (!isValidNativeId(s)) return null;
-    var out: NativeId = undefined;
-    @memcpy(&out, s);
-    return out;
+    if (s.len == 0) return false;
+    return std.unicode.utf8ValidateSlice(s);
 }

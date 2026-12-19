@@ -2,29 +2,29 @@
 //!
 //! Pure Zig 0.17.1, zero-libc on Linux. Implements:
 //! - Exact Codex CLI argv generation for fresh, resume, and archive invocations (explicit per-turn access).
+//! - Codex native-arg safety checks (`checkNativeArgs`) without importing `config.zig`.
 //! - Strict allowlisted child environment isolation (dropping unrelated secrets, pinning `CODEX_HOME` and `AGENT_CALLER=codex`).
-//! - One shared bounded `std.json.Value` parser (`.duplicate_field_behavior = .@"error"`) for JSONL events, `--output-schema`, and structured answers.
+//! - Typed `WireEvent` decoding via `std.json.parseFromSliceLeaky` into per-event `EventEnvelope` arenas for Owned-PULL `EventStream` delivery (or zero-queue inline folding when `events == null`).
 //! - Pure protocol `Fold` state machine + `LineFramer` over borrowed slices with per-line scratch arena reset and saturating `Usage.models` accounting.
-//! - Recursive rollout discovery under `<codex_home>/sessions/` (and `archived_sessions/`) with cached `rollout_relpath` fast `statx` check and `(size, mtime, ino)` mutation verification.
+//! - Recursive rollout discovery under `<codex_home>/sessions/` (and `archived_sessions/`) with cached `rollout_relpath` fast `Dir.statFile` check and `(size, mtime, ino)` mutation verification.
 //! - Conservative post-exec `.uncertain` classification vs definite pre-exec `.failed` / `.invalid_schema` and resumable `.invalid_output`.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const codec = @import("codec");
 const types = @import("../types.zig");
-const config = @import("../config.zig");
+const event_stream = @import("../event_stream.zig");
 const proc = @import("../transport/proc.zig");
 
 pub const Access = types.Access;
 pub const Effort = types.Effort;
-pub const NativeId = types.NativeId;
 pub const Usage = types.Usage;
 pub const ModelUsage = types.ModelUsage;
 pub const Tokens = types.Tokens;
 pub const CacheTokens = types.CacheTokens;
-pub const Event = types.Event;
-pub const EventObserver = types.EventObserver;
-pub const ObserverError = types.ObserverError;
+pub const Event = event_stream.Event;
+pub const EventEnvelope = event_stream.EventEnvelope;
+pub const EventStream = event_stream.EventStream;
 pub const TurnOutcome = types.TurnOutcome;
 pub const OutcomeKind = types.OutcomeKind;
 
@@ -64,6 +64,140 @@ pub const DEFAULT_ALLOWED_ENV: []const []const u8 = &.{
     "all_proxy",
 };
 
+/// Validates a canonical 36-character Codex thread UUID (`8-4-4-4-12` hex).
+pub fn isValidThreadId(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |c, i| {
+        switch (i) {
+            8, 13, 18, 23 => if (c != '-') return false,
+            else => if (!types.isHex(c)) return false,
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Codex native-arg safety validation (owned here so codex_cli never imports config.zig)
+// ============================================================================
+
+pub const NativeArgsError = error{
+    ForbiddenHarnessArg,
+    OutOfMemory,
+};
+
+const codex_owned_options = [_][]const u8{
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "-m",
+    "--model",
+    "--json",
+    "--output-schema",
+    "--full-auto",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-a",
+    "--ask-for-approval",
+};
+
+const codex_owned_config_keys = [_][]const u8{
+    "sandbox_mode",
+    "approval_policy",
+    "model",
+    "model_reasoning_effort",
+};
+
+/// Rejects Codex native `--harness-args` tokens that would redirect session routing or
+/// override any session-owned flag or `-c`/`--config` key in long, short,
+/// attached-short, `=value`, or separate-value form.
+pub fn checkNativeArgs(
+    args: []const []const u8,
+    err_alloc: std.mem.Allocator,
+    err_msg: ?*[]const u8,
+) NativeArgsError!void {
+    var expect_codex_config_val = false;
+
+    for (args) |arg| {
+        if (arg.len == 0) {
+            setErrFmt(err_alloc, err_msg, "native harness arguments must not contain empty tokens", .{});
+            return error.ForbiddenHarnessArg;
+        }
+        if (std.mem.indexOfScalar(u8, arg, 0) != null) {
+            setErrFmt(err_alloc, err_msg, "native harness arguments must not contain NUL bytes", .{});
+            return error.ForbiddenHarnessArg;
+        }
+
+        const config_val: ?[]const u8 = if (expect_codex_config_val)
+            arg
+        else if (std.mem.startsWith(u8, arg, "--config="))
+            arg["--config=".len..]
+        else if (arg.len > 2 and std.mem.startsWith(u8, arg, "-c") and !std.mem.startsWith(u8, arg, "--")) blk: {
+            const rest = arg[2..];
+            break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+        } else null;
+
+        if (config_val) |val| {
+            expect_codex_config_val = false;
+            const raw_key = if (std.mem.indexOfScalar(u8, val, '=')) |eq| val[0..eq] else val;
+            const trimmed = std.mem.trim(u8, raw_key, " \t\r\n");
+            const unquoted = std.mem.trim(u8, trimmed, "\"'");
+            if (sliceContains(&codex_owned_config_keys, unquoted)) {
+                setErrFmt(err_alloc, err_msg, "Codex exec argument -c {s} overrides a setting the session owns", .{unquoted});
+                return error.ForbiddenHarnessArg;
+            }
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "--") or
+            std.mem.eql(u8, arg, "resume") or
+            std.mem.eql(u8, arg, "fork") or
+            std.mem.eql(u8, arg, "review"))
+        {
+            setErrFmt(err_alloc, err_msg, "Codex exec argument \"{s}\" conflicts with Agent Harness session routing; use --flag=value when passing it as an option value", .{arg});
+            return error.ForbiddenHarnessArg;
+        }
+
+        if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
+            expect_codex_config_val = true;
+            continue;
+        }
+
+        const name = if (std.mem.indexOfScalar(u8, arg, '=')) |eq| arg[0..eq] else arg;
+        const key: []const u8 = if (name.len > 2 and name[0] == '-' and name[1] != '-')
+            name[0..2]
+        else
+            name;
+
+        if (sliceContains(&codex_owned_options, key)) {
+            setErrFmt(err_alloc, err_msg, "codex-exec: native argument {s} overrides a setting the session owns", .{name});
+            return error.ForbiddenHarnessArg;
+        }
+    }
+
+    if (expect_codex_config_val) {
+        setErrFmt(err_alloc, err_msg, "Codex exec argument -c/--config requires a key=value argument", .{});
+        return error.ForbiddenHarnessArg;
+    }
+}
+
+fn sliceContains(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (item.len == needle.len and std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn setErrFmt(
+    alloc: std.mem.Allocator,
+    err_msg: ?*[]const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    if (err_msg) |out| {
+        out.* = std.fmt.allocPrint(alloc, fmt, args) catch "";
+    }
+}
+
 // ============================================================================
 // Unified bounded std.json.Value parser + schema / structured-answer validation
 // ============================================================================
@@ -77,7 +211,7 @@ pub const JsonParseError = error{
 };
 
 /// Single shared bounded `std.json.Value` parser with `.duplicate_field_behavior = .@"error"`.
-/// Used for wire JSONL lines, inline `--output-schema`, and structured answer validation.
+/// Used for inline `--output-schema` and untyped structured answer syntax checks.
 /// All dynamic allocations live in `arena` so callers can reset or free them in bulk.
 pub fn parseBoundedJsonValue(
     arena: std.mem.Allocator,
@@ -147,7 +281,7 @@ pub const OutputValidationError = error{
     OutOfMemory,
 };
 
-/// Post-turn validation for structured answers when `--output-schema` was set:
+/// Post-turn validation for structured answers when raw `--output-schema` was set:
 /// must be a single valid UTF-8 JSON value with unique object keys.
 pub fn validateStructuredOutput(gpa: std.mem.Allocator, raw_output: []const u8) OutputValidationError!void {
     if (std.mem.trim(u8, raw_output, " \t\r\n").len == 0) {
@@ -177,7 +311,7 @@ pub fn outputValidationReason(err: OutputValidationError) []const u8 {
 }
 
 // ============================================================================
-// Codex CLI argv builder, harness-arg validation, and env isolation
+// Codex CLI argv builder and env isolation
 // ============================================================================
 
 pub fn sandboxMode(access: Access) []const u8 {
@@ -205,13 +339,10 @@ pub const TurnArgvSpec = struct {
     /// Validated extra args; emitted ONLY on opening turns (`native_id == null`).
     harness_args: []const []const u8 = &.{},
     /// Retained native thread UUID on resume turns; `null` on opening turns.
-    native_id: ?NativeId = null,
+    native_id: ?[]const u8 = null,
 };
 
 /// Build the exact Codex CLI argument vector for a turn into `arena`.
-/// Verified against `SPRINT-0019.md` §3.6 (and empirical `codex-cli 0.177.3` resume behavior):
-///   Fresh:  `codex exec --skip-git-repo-check -C <workdir> --sandbox <mode> --json --model <model> -c approval_policy=never [-c model_reasoning_effort="<effort>"] [--output-schema <path>] <harness_args...> -- -`
-///   Resume: `codex exec --skip-git-repo-check -C <workdir> --sandbox <mode> --json --model <model> -c approval_policy=never [-c model_reasoning_effort="<effort>"] [--output-schema <path>] resume -- <thread_id> -`
 pub fn buildTurnArgv(arena: std.mem.Allocator, spec: TurnArgvSpec) std.mem.Allocator.Error![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(arena);
@@ -250,7 +381,7 @@ pub fn buildTurnArgv(arena: std.mem.Allocator, spec: TurnArgvSpec) std.mem.Alloc
         try list.appendSlice(arena, &.{
             "resume",
             "--",
-            try arena.dupe(u8, &nid),
+            try arena.dupe(u8, nid),
             "-",
         });
     } else {
@@ -267,12 +398,12 @@ pub fn buildTurnArgv(arena: std.mem.Allocator, spec: TurnArgvSpec) std.mem.Alloc
 pub fn buildArchiveArgv(
     arena: std.mem.Allocator,
     program: []const u8,
-    native_id: NativeId,
+    native_id: []const u8,
 ) std.mem.Allocator.Error![]const []const u8 {
     const out = try arena.alloc([]const u8, 3);
     out[0] = try arena.dupe(u8, program);
     out[1] = "archive";
-    out[2] = try arena.dupe(u8, &native_id);
+    out[2] = try arena.dupe(u8, native_id);
     return out;
 }
 
@@ -323,8 +454,40 @@ fn isPinnedEnvKey(key: []const u8) bool {
 }
 
 // ============================================================================
-// Pure protocol Fold state machine & reusable LineFramer
+// Typed WireEvent decoding, Fold state machine, and reusable LineFramer
 // ============================================================================
+
+const WireItem = struct {
+    id: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    tool: ?[]const u8 = null,
+    aggregated_output: ?[]const u8 = null,
+    exit_code: ?i64 = null,
+};
+
+const WireUsage = struct {
+    input_tokens: ?std.json.Value = null,
+    cached_input_tokens: ?std.json.Value = null,
+    cache_write_input_tokens: ?std.json.Value = null,
+    output_tokens: ?std.json.Value = null,
+    reasoning_output_tokens: ?std.json.Value = null,
+    cost_usd: ?std.json.Value = null,
+};
+
+const WireError = struct {
+    message: ?[]const u8 = null,
+};
+
+const WireEvent = struct {
+    type: []const u8,
+    thread_id: ?[]const u8 = null,
+    item: ?WireItem = null,
+    usage: ?WireUsage = null,
+    @"error": ?WireError = null,
+    message: ?[]const u8 = null,
+};
 
 pub const FoldStepError = error{
     LineTooLong,
@@ -340,13 +503,17 @@ pub const StepResult = struct {
 };
 
 /// Pure Codex exec JSONL protocol state machine.
-/// Parses each line using one bounded `std.json.Value` parser into a reusable
-/// per-line scratch arena (reset after each line with a 64 KiB retain cap).
+/// Decodes upstream lines via `std.json.parseFromSliceLeaky(WireEvent, ...)`.
+/// When streaming to `EventStream`, decodes directly into each `EventEnvelope`'s arena
+/// with `.allocate = .alloc_always` so canonical `Event` slices live safely in `ev_arena`
+/// with zero dangling borrows into `proc.zig`'s line buffer.
 pub const Fold = struct {
     gpa: std.mem.Allocator,
     scratch: std.heap.ArenaAllocator,
-    expected_native_id: ?NativeId = null,
-    native_id: ?NativeId = null,
+    expected_native_id_buf: [36]u8 = undefined,
+    has_expected_native_id: bool = false,
+    native_id_buf: [36]u8 = undefined,
+    has_native_id: bool = false,
     thread_started: bool = false,
     turn_started: bool = false,
     completed: bool = false,
@@ -360,13 +527,20 @@ pub const Fold = struct {
     protocol_error: ?[]const u8 = null,
     max_event_bytes: usize = MAX_EVENT_BYTES,
 
-    pub fn init(gpa: std.mem.Allocator, expected_native_id: ?NativeId) Fold {
-        return .{
+    pub fn init(gpa: std.mem.Allocator, expected_native_id: ?[]const u8) Fold {
+        var f: Fold = .{
             .gpa = gpa,
             .scratch = std.heap.ArenaAllocator.init(gpa),
-            .expected_native_id = expected_native_id,
-            .native_id = expected_native_id,
         };
+        if (expected_native_id) |eid| {
+            if (isValidThreadId(eid)) {
+                @memcpy(&f.expected_native_id_buf, eid);
+                f.has_expected_native_id = true;
+                @memcpy(&f.native_id_buf, eid);
+                f.has_native_id = true;
+            }
+        }
+        return f;
     }
 
     pub fn deinit(self: *Fold) void {
@@ -376,51 +550,78 @@ pub const Fold = struct {
         self.* = undefined;
     }
 
+    pub fn nativeId(self: *const Fold) ?[]const u8 {
+        return if (self.has_native_id) &self.native_id_buf else null;
+    }
+
     /// Shrinks/resets the per-line scratch arena to at most 64 KiB.
     /// Call right after consuming the borrowed `StepResult.kind` from `step()`.
     pub fn resetScratch(self: *Fold) void {
         _ = self.scratch.reset(.{ .retain_with_limit = SCRATCH_RETAIN_LIMIT_BYTES });
     }
 
-    /// Fold one complete JSONL line (excluding trailing `\n`).
-    /// The returned `StepResult.kind` is borrowed from `line` or `self.scratch`
-    /// and remains valid until the next `step()`, `resetScratch()`, or `deinit()`.
+    /// Fold one complete JSONL line (excluding trailing `\n`) into `self.scratch`.
+    /// Used when `events == null` (inline single-thread, zero `EventEnvelope` allocs)
+    /// and by unit tests.
     pub fn step(self: *Fold, line: []const u8) FoldStepError!StepResult {
         self.resetScratch();
+        const decoded = try self.decodeAndFold(self.scratch.allocator(), line, .alloc_if_needed);
+        return .{
+            .kind = decoded.wire.type,
+            .identity_captured = decoded.identity_captured,
+        };
+    }
 
+    /// Decode one complete JSONL line directly into `ev_alloc` (an `EventEnvelope`'s arena)
+    /// using `.allocate = .alloc_always`, advance the protocol state machine, and build a
+    /// canonical `event_stream.Event` whose slices live solely in `ev_alloc`.
+    pub fn stepIntoEvent(
+        self: *Fold,
+        ev_alloc: std.mem.Allocator,
+        line: []const u8,
+    ) FoldStepError!Event {
+        const decoded = try self.decodeAndFold(ev_alloc, line, .alloc_always);
+        return try mapWireEvent(ev_alloc, decoded.wire, line, self.model_usage);
+    }
+
+    const DecodedStep = struct {
+        wire: WireEvent,
+        identity_captured: bool,
+    };
+
+    fn decodeAndFold(
+        self: *Fold,
+        alloc: std.mem.Allocator,
+        line: []const u8,
+        comptime alloc_mode: std.json.AllocWhen,
+    ) FoldStepError!DecodedStep {
         if (line.len > self.max_event_bytes) {
             self.setProtocolError("oversized Codex exec JSONL event");
             return error.LineTooLong;
         }
+        if (!std.unicode.utf8ValidateSlice(line)) {
+            self.setProtocolError("Codex exec stdout contained a non-protocol line");
+            return error.ProtocolViolation;
+        }
 
-        const val = parseBoundedJsonValue(self.scratch.allocator(), line, self.max_event_bytes) catch |err| switch (err) {
+        const wire = std.json.parseFromSliceLeaky(WireEvent, alloc, line, .{
+            .allocate = alloc_mode,
+            .ignore_unknown_fields = true,
+            .duplicate_field_behavior = .@"error",
+        }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge => {
-                self.setProtocolError("oversized Codex exec JSONL event");
-                return error.LineTooLong;
-            },
-            error.InvalidUtf8, error.DuplicateField, error.InvalidJson => {
+            else => {
                 self.setProtocolError("Codex exec stdout contained a non-protocol line");
                 return error.ProtocolViolation;
             },
         };
 
-        if (val != .object) {
+        if (wire.type.len == 0) {
             self.setProtocolError("Codex exec stdout contained a non-protocol line");
             return error.ProtocolViolation;
         }
-        const obj = val.object;
 
-        const kind_val = obj.get("type") orelse {
-            self.setProtocolError("Codex exec stdout contained a non-protocol line");
-            return error.ProtocolViolation;
-        };
-        if (kind_val != .string or kind_val.string.len == 0) {
-            self.setProtocolError("Codex exec stdout contained a non-protocol line");
-            return error.ProtocolViolation;
-        }
-        const kind = kind_val.string;
-
+        const kind = wire.type;
         var identity_captured = false;
 
         if (std.mem.eql(u8, kind, "thread.started")) {
@@ -428,25 +629,22 @@ pub const Fold = struct {
                 self.setProtocolError("Codex exec returned an unexpected thread identity");
                 return error.ProtocolViolation;
             }
-            const tid_val = obj.get("thread_id") orelse {
+            const tid = wire.thread_id orelse {
                 self.setProtocolError("Codex exec returned an unexpected thread identity");
                 return error.ProtocolViolation;
             };
-            if (tid_val != .string) {
+            if (!isValidThreadId(tid)) {
                 self.setProtocolError("Codex exec returned an unexpected thread identity");
                 return error.ProtocolViolation;
             }
-            const parsed_id = types.parseNativeId(tid_val.string) orelse {
-                self.setProtocolError("Codex exec returned an unexpected thread identity");
-                return error.ProtocolViolation;
-            };
-            if (self.expected_native_id) |expected| {
-                if (!std.mem.eql(u8, &expected, &parsed_id)) {
+            if (self.has_expected_native_id) {
+                if (!std.mem.eql(u8, &self.expected_native_id_buf, tid)) {
                     self.setProtocolError("Codex exec returned an unexpected thread identity");
                     return error.ProtocolViolation;
                 }
             }
-            self.native_id = parsed_id;
+            @memcpy(&self.native_id_buf, tid);
+            self.has_native_id = true;
             self.thread_started = true;
             identity_captured = true;
         } else if (std.mem.eql(u8, kind, "turn.started")) {
@@ -460,19 +658,14 @@ pub const Fold = struct {
                 self.setProtocolError("Codex exec returned an out-of-order item completion");
                 return error.ProtocolViolation;
             }
-            if (obj.get("item")) |item_val| {
-                if (item_val == .object) {
-                    const item_obj = item_val.object;
-                    const item_type = item_obj.get("type");
-                    const item_text = item_obj.get("text");
-                    if (item_type != null and item_type.? == .string and
-                        std.mem.eql(u8, item_type.?.string, "agent_message") and
-                        item_text != null and item_text.? == .string)
-                    {
-                        const copy = try self.gpa.dupe(u8, item_text.?.string);
-                        if (self.answer) |old| self.gpa.free(old);
-                        self.answer = copy;
-                    }
+            if (wire.item) |item| {
+                if (item.type != null and
+                    std.mem.eql(u8, item.type.?, "agent_message") and
+                    item.text != null)
+                {
+                    const copy = try self.gpa.dupe(u8, item.text.?);
+                    if (self.answer) |old| self.gpa.free(old);
+                    self.answer = copy;
                 }
             }
         } else if (std.mem.eql(u8, kind, "turn.completed")) {
@@ -482,56 +675,48 @@ pub const Fold = struct {
             }
             self.completed = true;
             self.has_usage = true;
-            if (obj.get("usage")) |usage_val| {
-                if (usage_val == .object) {
-                    const u_obj = usage_val.object;
-                    const input_tokens = extractJsonU64(u_obj, "input_tokens");
-                    const cached_input_tokens = extractJsonU64(u_obj, "cached_input_tokens");
-                    const cache_write_input_tokens = extractJsonU64(u_obj, "cache_write_input_tokens");
-                    const output_tokens = extractJsonU64(u_obj, "output_tokens");
-                    const reasoning_output_tokens = extractJsonU64(u_obj, "reasoning_output_tokens");
+            if (wire.usage) |u| {
+                const input_tokens = extractOptionalJsonU64(u.input_tokens);
+                const cached_input_tokens = extractOptionalJsonU64(u.cached_input_tokens);
+                const cache_write_input_tokens = extractOptionalJsonU64(u.cache_write_input_tokens);
+                const output_tokens = extractOptionalJsonU64(u.output_tokens);
+                const reasoning_output_tokens = extractOptionalJsonU64(u.reasoning_output_tokens);
 
-                    self.model_usage = .{
-                        .tokens = .{
-                            .input = input_tokens -| cached_input_tokens,
-                            .output = output_tokens -| reasoning_output_tokens,
-                            .reasoning = reasoning_output_tokens,
-                            .cache = .{
-                                .read = cached_input_tokens,
-                                .write = cache_write_input_tokens,
-                            },
+                self.model_usage = .{
+                    .tokens = .{
+                        .input = input_tokens -| cached_input_tokens,
+                        .output = output_tokens -| reasoning_output_tokens,
+                        .reasoning = reasoning_output_tokens,
+                        .cache = .{
+                            .read = cached_input_tokens,
+                            .write = cache_write_input_tokens,
                         },
-                        .cost_usd = extractJsonOptionalF64(u_obj, "cost_usd"),
-                    };
-                } else {
-                    self.model_usage = .{};
-                }
+                    },
+                    .cost_usd = extractOptionalJsonF64(u.cost_usd),
+                };
             } else {
                 self.model_usage = .{};
             }
         } else if (std.mem.eql(u8, kind, "turn.failed")) {
             // Diagnostic only: do NOT abort; a later turn.completed can still succeed.
-            if (obj.get("error")) |err_val| {
-                if (err_val == .object) {
-                    if (err_val.object.get("message")) |msg_val| {
-                        if (msg_val == .string and msg_val.string.len > 0) {
-                            try self.setDiagnosticFailure(msg_val.string);
-                        }
+            if (wire.@"error") |we| {
+                if (we.message) |msg| {
+                    if (msg.len > 0) {
+                        try self.setDiagnosticFailure(msg);
                     }
                 }
             }
         } else if (std.mem.eql(u8, kind, "error")) {
             // Diagnostic only: do NOT abort; a later turn.completed can still succeed.
-            if (obj.get("message")) |msg_val| {
-                if (msg_val == .string and msg_val.string.len > 0) {
-                    try self.setDiagnosticFailure(msg_val.string);
+            if (wire.message) |msg| {
+                if (msg.len > 0) {
+                    try self.setDiagnosticFailure(msg);
                 }
             }
         }
-        // Unknown valid JSON event types with non-empty string "type" are accepted verbatim.
 
         return .{
-            .kind = kind,
+            .wire = wire,
             .identity_captured = identity_captured,
         };
     }
@@ -569,6 +754,131 @@ pub const Fold = struct {
         self.diagnostic_failure = copy;
     }
 };
+
+fn mapWireEvent(
+    ev_alloc: std.mem.Allocator,
+    wire: WireEvent,
+    raw_line: []const u8,
+    model_usage: ModelUsage,
+) std.mem.Allocator.Error!Event {
+    const kind = wire.type;
+    if (std.mem.eql(u8, kind, "thread.started")) {
+        const tid = wire.thread_id.?;
+        return .{ .session_bound = .{
+            .native_id = tid,
+            .native = .{ .provider = .codex, .kind = kind, .id = tid },
+        } };
+    }
+    if (std.mem.eql(u8, kind, "turn.started")) {
+        return .{ .step_started = .{
+            .native = .{ .provider = .codex, .kind = kind },
+        } };
+    }
+    if (std.mem.eql(u8, kind, "turn.completed")) {
+        return .{ .step_ended = .{
+            .status = .completed,
+            .tokens = model_usage.tokens,
+            .cost_usd = model_usage.cost_usd,
+            .native = .{ .provider = .codex, .kind = kind },
+        } };
+    }
+    if (std.mem.eql(u8, kind, "turn.failed")) {
+        const msg: ?[]const u8 = if (wire.@"error") |we| we.message else null;
+        return .{ .step_ended = .{
+            .status = .failed,
+            .reason = msg,
+            .native = .{ .provider = .codex, .kind = kind },
+        } };
+    }
+    if (std.mem.eql(u8, kind, "error")) {
+        return .{ .diagnostic = .{
+            .severity = .@"error",
+            .message = wire.message orelse "Codex exec reported an error",
+            .native = .{ .provider = .codex, .kind = kind },
+        } };
+    }
+    if (std.mem.eql(u8, kind, "item.completed")) {
+        if (wire.item) |item| {
+            const itype = item.type orelse "";
+            if (std.mem.eql(u8, itype, "agent_message")) {
+                if (item.text) |txt| {
+                    return .{ .text_delta = .{
+                        .text = txt,
+                        .final = true,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                    } };
+                }
+            } else if (std.mem.eql(u8, itype, "reasoning")) {
+                if (item.text) |txt| {
+                    return .{ .reasoning_delta = .{
+                        .text = txt,
+                        .final = true,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                    } };
+                }
+            } else if (isToolItemType(itype)) {
+                return .{ .tool_finished = .{
+                    .call_id = item.id,
+                    .name = item.command orelse item.tool orelse itype,
+                    .ok = (item.exit_code orelse 0) == 0,
+                    .output = item.aggregated_output orelse item.text,
+                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                } };
+            }
+        }
+    } else if (std.mem.eql(u8, kind, "item.started")) {
+        if (wire.item) |item| {
+            const itype = item.type orelse "";
+            if (isToolItemType(itype)) {
+                return .{ .tool_started = .{
+                    .call_id = item.id,
+                    .name = item.command orelse item.tool orelse itype,
+                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                } };
+            }
+        }
+    } else if (std.mem.eql(u8, kind, "item.updated")) {
+        if (wire.item) |item| {
+            const itype = item.type orelse "";
+            if (std.mem.eql(u8, itype, "agent_message")) {
+                if (item.text) |txt| {
+                    return .{ .text_delta = .{
+                        .text = txt,
+                        .final = false,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                    } };
+                }
+            } else if (std.mem.eql(u8, itype, "reasoning")) {
+                if (item.text) |txt| {
+                    return .{ .reasoning_delta = .{
+                        .text = txt,
+                        .final = false,
+                        .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                    } };
+                }
+            } else if (isToolItemType(itype)) {
+                return .{ .tool_progress = .{
+                    .call_id = item.id,
+                    .name = item.command orelse item.tool orelse itype,
+                    .detail = item.aggregated_output orelse item.text orelse "",
+                    .native = .{ .provider = .codex, .kind = kind, .id = item.id },
+                } };
+            }
+        }
+    }
+
+    return .{ .raw_native = .{
+        .kind = kind,
+        .data_json = try ev_alloc.dupe(u8, raw_line),
+        .native = .{ .provider = .codex, .kind = kind },
+    } };
+}
+
+fn isToolItemType(itype: []const u8) bool {
+    return std.mem.eql(u8, itype, "command_execution") or
+        std.mem.eql(u8, itype, "mcp_tool_call") or
+        std.mem.eql(u8, itype, "tool_call");
+}
 
 /// Accumulate two optional `Usage` reports (`codec.Map(ModelUsage)`) into `arena`,
 /// saturating-adding token counts and summing optional `cost_usd` per model key.
@@ -627,13 +937,12 @@ fn mergeModelUsageEntry(
     });
 }
 
-fn extractJsonU64(obj: std.json.ObjectMap, key: []const u8) u64 {
-    const val = obj.get(key) orelse return 0;
+fn extractOptionalJsonU64(val_opt: ?std.json.Value) u64 {
+    const val = val_opt orelse return 0;
     return switch (val) {
         .integer => |i| if (i <= 0) 0 else @intCast(i),
         .float => |f| blk: {
             if (!std.math.isFinite(f) or f <= 0.0) break :blk 0;
-            // 2^64 as f64 is exact; anything >= 2^64 saturates to maxInt(u64).
             const two_to_64: f64 = 18446744073709551616.0;
             if (f >= two_to_64) break :blk std.math.maxInt(u64);
             break :blk @intFromFloat(f);
@@ -643,8 +952,8 @@ fn extractJsonU64(obj: std.json.ObjectMap, key: []const u8) u64 {
     };
 }
 
-fn extractJsonOptionalF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
-    const val = obj.get(key) orelse return null;
+fn extractOptionalJsonF64(val_opt: ?std.json.Value) ?f64 {
+    const val = val_opt orelse return null;
     return switch (val) {
         .float => |f| if (std.math.isFinite(f)) f else null,
         .integer => |i| @floatFromInt(i),
@@ -691,7 +1000,6 @@ pub const LineFramer = struct {
                 rest = rest[nl + 1 ..];
 
                 if (self.buf.items.len == 0) {
-                    // Fast path: full line already contiguous inside `chunk` — zero copy!
                     if (seg.len > self.max_line_bytes) {
                         fold.setProtocolError("oversized Codex exec JSONL event");
                         return error.LineTooLong;
@@ -732,19 +1040,17 @@ pub const LineFramer = struct {
 };
 
 // ============================================================================
-// Rollout discovery, cached relpath statx fast path, and mutation verification
+// Rollout discovery, cached relpath Dir.statFile fast path, and mutation verification
 // ============================================================================
 
 pub const RolloutStat = struct {
     size: u64,
-    mtime_sec: i64,
-    mtime_nsec: u32,
+    mtime_ns: i96,
     ino: u64,
 
     pub fn eql(a: RolloutStat, b: RolloutStat) bool {
         return a.size == b.size and
-            a.mtime_sec == b.mtime_sec and
-            a.mtime_nsec == b.mtime_nsec and
+            a.mtime_ns == b.mtime_ns and
             a.ino == b.ino;
     }
 
@@ -757,7 +1063,7 @@ pub const RolloutInfo = struct {
     /// Relative path under `<codex_home>/sessions/` or `<codex_home>/archived_sessions/`.
     relpath: []u8,
     stat: RolloutStat,
-    /// True when resolved via the O(1) cached-relpath `statx` fast path without walking.
+    /// True when resolved via the O(1) cached-relpath `statFile` fast path without walking.
     used_fast_path: bool = false,
 
     pub fn deinit(self: *RolloutInfo, gpa: std.mem.Allocator) void {
@@ -769,17 +1075,19 @@ pub const RolloutInfo = struct {
 /// Discover the rollout file for `native_id` under `<codex_home>/sessions/`
 /// (or `<codex_home>/archived_sessions/` when `archived == true`).
 ///
-/// When `!archived` and `cached_relpath != null`, performs a single `linux.statx`
+/// When `!archived` and `cached_relpath != null`, performs a single `base_dir.statFile`
 /// probe against `cached_relpath` first, falling back to a recursive directory walk
 /// if the file moved or was absent at the cached path.
 pub fn findRollout(
     gpa: std.mem.Allocator,
     io: std.Io,
     codex_home: []const u8,
-    native_id: NativeId,
+    native_id: []const u8,
     cached_relpath: ?[]const u8,
     archived: bool,
 ) std.mem.Allocator.Error!?RolloutInfo {
+    if (!isValidThreadId(native_id)) return null;
+
     const subdir = if (archived) "archived_sessions" else "sessions";
     const base_path = try std.fs.path.join(gpa, &.{ codex_home, subdir });
     defer gpa.free(base_path);
@@ -787,14 +1095,14 @@ pub fn findRollout(
     var base_dir = std.Io.Dir.cwd().openDir(io, base_path, .{ .iterate = true }) catch return null;
     defer base_dir.close(io);
 
-    var suffix_buf: [1 + @sizeOf(NativeId) + 6]u8 = undefined;
-    const suffix = std.fmt.bufPrint(&suffix_buf, "-{s}.jsonl", .{&native_id}) catch unreachable;
+    var suffix_buf: [1 + 36 + 6]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, "-{s}.jsonl", .{native_id}) catch unreachable;
 
-    // Fast path: single statx check on cached `rollout_relpath` (non-archived only).
+    // Fast path: single Dir.statFile check on cached `rollout_relpath` (non-archived only).
     if (!archived) {
         if (cached_relpath) |rel| {
             if (isSafeRolloutRelpath(rel, suffix)) {
-                if (statxRolloutFile(base_dir.handle, rel)) |st| {
+                if (statRolloutFile(io, base_dir, rel)) |st| {
                     return .{
                         .relpath = try gpa.dupe(u8, rel),
                         .stat = st,
@@ -806,8 +1114,6 @@ pub fn findRollout(
     }
 
     // Fallback: manual bounded recursive walk under `<codex_home>/<subdir>/`.
-    // Zig 0.17.1 `Dir.Walker.deinit()` frees stack storage without closing open nested
-    // directory descriptors on early return, so we manage the open dir stack explicitly.
     const WalkFrame = struct {
         dir: std.Io.Dir,
         owns_dir: bool,
@@ -876,7 +1182,7 @@ pub fn findRollout(
         else
             try std.fmt.allocPrint(gpa, "{s}/{s}", .{ top.prefix, entry.name });
 
-        if (statxRolloutFile(base_dir.handle, relpath)) |st| {
+        if (statRolloutFile(io, base_dir, relpath)) |st| {
             return .{
                 .relpath = relpath,
                 .stat = st,
@@ -902,33 +1208,13 @@ fn isSafeRolloutRelpath(rel: []const u8, expected_suffix: []const u8) bool {
     return std.mem.startsWith(u8, base, "rollout-") and std.mem.endsWith(u8, base, expected_suffix);
 }
 
-fn statxRolloutFile(dir_fd: proc.fd_t, relpath: []const u8) ?RolloutStat {
-    if (builtin.os.tag != .linux) return null;
-    if (relpath.len == 0 or relpath.len >= std.fs.max_path_bytes) return null;
-    if (std.mem.indexOfScalar(u8, relpath, 0) != null) return null;
-
-    const linux = std.os.linux;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    @memcpy(path_buf[0..relpath.len], relpath);
-    path_buf[relpath.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(path_buf[0..relpath.len :0]);
-
-    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(
-        dir_fd,
-        path_z,
-        linux.AT.SYMLINK_NOFOLLOW,
-        .{ .TYPE = true, .SIZE = true, .MTIME = true, .INO = true },
-        &stx,
-    );
-    if (linux.errno(rc) != .SUCCESS) return null;
-    if ((stx.mode & linux.S.IFMT) != linux.S.IFREG) return null;
-
+fn statRolloutFile(io: std.Io, base_dir: std.Io.Dir, relpath: []const u8) ?RolloutStat {
+    const st = base_dir.statFile(io, relpath, .{ .follow_symlinks = false }) catch return null;
+    if (st.kind != .file) return null;
     return .{
-        .size = stx.size,
-        .mtime_sec = stx.mtime.sec,
-        .mtime_nsec = stx.mtime.nsec,
-        .ino = stx.ino,
+        .size = st.size,
+        .mtime_ns = st.mtime.nanoseconds,
+        .ino = st.inode,
     };
 }
 
@@ -936,32 +1222,20 @@ fn statxRolloutFile(dir_fd: proc.fd_t, relpath: []const u8) ?RolloutStat {
 // Turn & Archive execution over transport/proc.zig
 // ============================================================================
 
-pub const IdentityError = error{
-    CheckpointFailed,
-    OutOfMemory,
-};
-
-/// Synchronous identity capture callback invoked immediately upon `thread.started`,
-/// BEFORE the `thread.started` event is forwarded to `EventObserver`.
-pub const IdentityCallback = struct {
-    context: *anyopaque,
-    onIdentity: *const fn (ctx: *anyopaque, native_id: NativeId) IdentityError!void,
-};
-
 pub const TurnRequest = struct {
     program: []const u8 = "codex",
     workdir: []const u8,
     codex_home: []const u8,
     model: []const u8,
     /// Access policy for this invocation, resolved per turn and always passed explicitly
-    /// on both fresh and resume turns (sessions never store an access policy across turns).
+    /// on both fresh and resume turns (no default).
     access: Access,
     effort: ?Effort = null,
     /// Validated extra harness args (applied on opening turn only).
     harness_args: []const []const u8 = &.{},
     /// Retained native thread UUID for resume turns; `null` on opening turns.
-    native_id: ?NativeId = null,
-    /// Cached relative rollout path under `<codex_home>/sessions/` for fast `statx` resume check.
+    native_id: ?[]const u8 = null,
+    /// Cached relative rollout path under `<codex_home>/sessions/` for fast `statFile` resume check.
     rollout_relpath: ?[]const u8 = null,
     /// Prompt sent via child stdin.
     prompt: []const u8,
@@ -975,15 +1249,11 @@ pub const TurnRequest = struct {
     parent_path: ?[]const u8 = null,
     /// Additional parent env keys forwarded (never overriding `CODEX_HOME` or `AGENT_CALLER`).
     pass_env: []const []const u8 = &.{},
-    turn_number: u64 = 1,
-    initial_seq: u64 = 1,
-    on_identity: ?IdentityCallback = null,
-    observer: ?EventObserver = null,
+    /// Optional Owned-PULL `EventStream`. When `null`, runs inline with zero queues/event allocs.
+    events: ?*EventStream = null,
     deadline: ?std.Io.Timestamp = null,
     timeout_ms: ?u64 = null,
-    wake_fd: ?proc.fd_t = null,
-    stdin_eof_fd: ?proc.fd_t = null,
-    graceful_signal: proc.Signal = .term,
+    graceful_signal: proc.Signal = .int,
     interrupt_grace_ms: u64 = DEFAULT_INTERRUPT_GRACE_MS,
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
@@ -995,13 +1265,14 @@ pub const TurnRequest = struct {
 pub const ProviderTurnResult = struct {
     arena: std.heap.ArenaAllocator,
     outcome: TurnOutcome,
-    native_id: ?NativeId = null,
+    native_id: ?[]const u8 = null,
     rollout_relpath: ?[]const u8 = null,
+    usage: ?Usage = null,
+    accepted: bool = false,
     dispatched: bool = false,
     exec_confirmed: bool = false,
     stop_reason: ?proc.StopReason = null,
     term: ?proc.Term = null,
-    next_seq: u64 = 1,
 
     pub fn deinit(self: *ProviderTurnResult) void {
         self.arena.deinit();
@@ -1013,10 +1284,11 @@ pub const ProviderTurnResult = struct {
 ///
 /// Guarantees:
 /// - Rejects blank prompts, invalid `--output-schema`, bad `--harness-args`, missing resume rollouts,
-///   and pre-launch cancellation BEFORE `fork`/`exec` (`exec_confirmed = false`).
+///   and pre-launch cancellation BEFORE `fork`/`exec` (`exec_confirmed = false`, `dispatched = false`).
 /// - Unlinks any temporary `0600` `--output-schema` file on every exit path.
-/// - Fires `on_identity` on `thread.started` BEFORE delivering the event to `observer`.
-/// - Delivers borrowed `Event` slices synchronously (zero 4 KiB stack chunk copies, zero background queues).
+/// - When `req.events == null`, folds inline on 1 thread with zero queues and zero event allocs.
+/// - When `req.events != null`, decodes each JSONL line directly into an `EventEnvelope` arena
+///   and pushes politely via `EventStream.push`.
 /// - Classifies definite pre-exec `SpawnFailed` as `.failed`, completed invalid structured output as
 ///   `.invalid_output` (resumable), and all ambiguous post-exec failures as `.uncertain`.
 pub fn runTurn(
@@ -1027,15 +1299,13 @@ pub fn runTurn(
     var result: ProviderTurnResult = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
         .outcome = .{ .failed = .{ .reason = "" } },
-        .native_id = req.native_id,
-        .rollout_relpath = null,
-        .exec_confirmed = false,
-        .stop_reason = null,
-        .term = null,
-        .next_seq = req.initial_seq,
     };
     errdefer result.deinit();
     const arena = result.arena.allocator();
+
+    if (req.native_id) |nid| {
+        result.native_id = try arena.dupe(u8, nid);
+    }
 
     // 1. Pre-dispatch validation (definite pre-exec failures — never spawns Codex).
     if (std.mem.trim(u8, req.prompt, " \t\r\n").len == 0) {
@@ -1045,6 +1315,13 @@ pub fn runTurn(
     if (req.workdir.len == 0 or req.codex_home.len == 0 or req.model.len == 0) {
         result.outcome = .{ .failed = .{ .reason = "workdir, codex_home, and model must be non-empty" } };
         return result;
+    }
+
+    if (req.native_id) |nid| {
+        if (!isValidThreadId(nid)) {
+            result.outcome = .{ .failed = .{ .reason = "invalid Codex thread ID" } };
+            return result;
+        }
     }
 
     if (req.output_schema) |raw_schema| {
@@ -1061,7 +1338,7 @@ pub fn runTurn(
 
     if (req.native_id == null and req.harness_args.len > 0) {
         var harness_err: []const u8 = "";
-        config.checkHarnessArgs(.@"codex-exec", req.harness_args, false, arena, &harness_err) catch |err| switch (err) {
+        checkNativeArgs(req.harness_args, arena, &harness_err) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ForbiddenHarnessArg => {
                 result.outcome = .{
@@ -1076,6 +1353,16 @@ pub fn runTurn(
             },
         };
     }
+
+    // Pre-dispatch cooperative std.Io cancellation check.
+    io.checkCancel() catch {
+        io.recancel();
+        result.stop_reason = .canceled;
+        result.outcome = .{
+            .failed = .{ .reason = "canceled before Codex exec dispatch" },
+        };
+        return result;
+    };
 
     // Snapshot existing rollout before resume; missing rollout fails pre-dispatch without submitting prompt.
     var before_rollout: ?RolloutInfo = null;
@@ -1092,18 +1379,6 @@ pub fn runTurn(
         result.rollout_relpath = try arena.dupe(u8, before_rollout.?.relpath);
     }
 
-    // Pre-dispatch cancellation probe (non-blocking 0ms poll on wake_fd).
-    if (req.wake_fd) |wfd| {
-        if (isWakeFdReadable(wfd)) {
-            proc.WakePipe.drainFd(wfd);
-            result.stop_reason = .canceled;
-            result.outcome = .{
-                .failed = .{ .reason = "canceled before Codex exec dispatch" },
-            };
-            return result;
-        }
-    }
-
     // 2. Write temporary private 0600 schema file when `--output-schema` is requested.
     var temp_schema: ?TempSchemaFile = null;
     defer if (temp_schema) |*ts| ts.cleanup(io, gpa);
@@ -1112,6 +1387,14 @@ pub fn runTurn(
         const schema_dir = req.schema_dir orelse req.codex_home;
         temp_schema = createTempSchemaFile(gpa, io, schema_dir, raw_schema) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                io.recancel();
+                result.stop_reason = .canceled;
+                result.outcome = .{
+                    .failed = .{ .reason = "canceled before Codex exec dispatch" },
+                };
+                return result;
+            },
             else => {
                 result.outcome = .{
                     .failed = .{ .reason = "failed to write private Codex output schema file" },
@@ -1144,18 +1427,15 @@ pub fn runTurn(
     const parent_path: ?[]const u8 = req.parent_path orelse
         (if (req.parent_env) |pe| pe.get("PATH") else null);
 
-    // 4. Supervise child process with synchronous borrowed-event Fold callback.
+    // 4. Supervise child process with comptime duck-typed line sink.
     var fold = Fold.init(gpa, req.native_id);
     defer fold.deinit();
     fold.max_event_bytes = req.max_event_bytes;
 
-    var stream_ctx: StreamCallbackCtx = .{
+    var line_sink: CodexLineSink = .{
         .io = io,
         .fold = &fold,
-        .turn_number = req.turn_number,
-        .next_seq = req.initial_seq,
-        .on_identity = req.on_identity,
-        .observer = req.observer,
+        .events = req.events,
     };
 
     var spawn_failure: proc.SpawnFailure = .{ .stage = .unknown, .errno_code = 0 };
@@ -1167,16 +1447,10 @@ pub fn runTurn(
         .environ_map = &child_env,
         .parent_path = parent_path,
         .stdin_data = req.prompt,
-        .on_stdout_line = .{
-            .context = &stream_ctx,
-            .onLine = StreamCallbackCtx.onLine,
-        },
         .max_event_bytes = req.max_event_bytes,
         .max_diagnostic_bytes = MAX_DIAGNOSTIC_BYTES,
         .deadline = req.deadline,
         .timeout_ms = req.timeout_ms,
-        .wake_fd = req.wake_fd,
-        .stdin_eof_fd = req.stdin_eof_fd,
         .graceful_signal = req.graceful_signal,
         .interrupt_grace_ms = req.interrupt_grace_ms,
         .post_exit_drain_ms = req.post_exit_drain_ms,
@@ -1184,10 +1458,9 @@ pub fn runTurn(
         .spawn_failure = &spawn_failure,
         .dispatched = &dispatched,
         .faults = req.proc_faults,
-    }) catch |err| switch (err) {
+    }, &line_sink) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SpawnFailed => {
-            // Confirmed pre-exec spawn failure: Codex never ran.
             const reason = try formatSpawnFailure(arena, req.program, spawn_failure);
             result.outcome = .{ .failed = .{ .reason = reason } };
             return result;
@@ -1203,12 +1476,11 @@ pub fn runTurn(
         error.SystemResources => {
             if (dispatched) {
                 result.dispatched = true;
-                result.native_id = fold.native_id;
-                result.next_seq = stream_ctx.next_seq;
-                const req_id = if (fold.native_id) |nid|
-                    try arena.dupe(u8, &nid)
-                else
-                    LOCAL_REQUEST_ID;
+                result.accepted = fold.turn_started;
+                if (fold.nativeId()) |nid| {
+                    result.native_id = try arena.dupe(u8, nid);
+                }
+                const req_id = result.native_id orelse LOCAL_REQUEST_ID;
                 result.outcome = .{
                     .uncertain = .{
                         .request_id = req_id,
@@ -1224,12 +1496,11 @@ pub fn runTurn(
         error.Unexpected => {
             if (dispatched) {
                 result.dispatched = true;
-                result.native_id = fold.native_id;
-                result.next_seq = stream_ctx.next_seq;
-                const req_id = if (fold.native_id) |nid|
-                    try arena.dupe(u8, &nid)
-                else
-                    LOCAL_REQUEST_ID;
+                result.accepted = fold.turn_started;
+                if (fold.nativeId()) |nid| {
+                    result.native_id = try arena.dupe(u8, nid);
+                }
+                const req_id = result.native_id orelse LOCAL_REQUEST_ID;
                 result.outcome = .{
                     .uncertain = .{
                         .request_id = req_id,
@@ -1249,30 +1520,22 @@ pub fn runTurn(
     result.exec_confirmed = proc_res.exec_confirmed;
     result.stop_reason = proc_res.stop_reason;
     result.term = proc_res.term;
-    result.native_id = fold.native_id;
-    result.next_seq = stream_ctx.next_seq;
+    result.accepted = fold.turn_started;
+    if (fold.nativeId()) |nid| {
+        result.native_id = try arena.dupe(u8, nid);
+    }
 
-    // 5. Emit optional stderr diagnostic event synchronously to observer (matching codex_exec.rs:645-658).
-    if (proc_res.stderr.len > 0 and req.observer != null and !stream_ctx.observer_failed) {
-        const obs = req.observer.?;
-        const encoded = try encodeJsonStringLossy(gpa, proc_res.stderr);
-        defer gpa.free(encoded);
+    // If proc.run stopped pre-fork due to cancellation, classify as definite pre-exec failure.
+    if (!dispatched and !proc_res.exec_confirmed and proc_res.stop_reason == .canceled) {
+        result.outcome = .{ .failed = .{ .reason = "canceled before Codex exec dispatch" } };
+        return result;
+    }
 
-        var ts_buf: [20]u8 = undefined;
-        const ts = formatRfc3339Utc(io, &ts_buf);
-        const ev: Event = .{
-            .turn = req.turn_number,
-            .seq = stream_ctx.next_seq,
-            .ts_rfc3339 = ts,
-            .kind = "codex.exec.diagnostic",
-            .data_json = encoded,
-        };
-        stream_ctx.next_seq += 1;
-        result.next_seq = stream_ctx.next_seq;
-        obs.onEvent(obs.context, ev) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ObserverFailed => stream_ctx.observer_failed = true,
-        };
+    // 5. Emit optional stderr diagnostic event onto EventStream when streaming.
+    if (proc_res.stderr.len > 0) {
+        if (req.events) |stream| {
+            emitDiagnosticEvent(stream, io, proc_res.stderr);
+        }
     }
 
     // 6. Conservative post-exec outcome classification.
@@ -1280,16 +1543,11 @@ pub fn runTurn(
         proc_res.stop_reason == .exited and
         proc_res.term.isZeroExit() and
         !proc_res.has_partial_stdout_line and
-        !stream_ctx.identity_failed and
-        !stream_ctx.observer_failed and
         fold.isComplete();
 
     if (!clean_protocol) {
-        const req_id = if (fold.native_id) |nid|
-            try arena.dupe(u8, &nid)
-        else
-            LOCAL_REQUEST_ID;
-        const reason = try buildUncertainReason(arena, &fold, &stream_ctx, &proc_res);
+        const req_id = result.native_id orelse LOCAL_REQUEST_ID;
+        const reason = try buildUncertainReason(arena, &fold, &proc_res);
         result.outcome = .{
             .uncertain = .{
                 .request_id = req_id,
@@ -1301,7 +1559,7 @@ pub fn runTurn(
     }
 
     // 7. Verify local rollout exists, is non-empty, and (on resume) mutated.
-    const final_nid = fold.native_id.?;
+    const final_nid = fold.nativeId().?;
     const cached_rel = if (before_rollout) |*br| br.relpath else req.rollout_relpath;
     var after_rollout = try findRollout(gpa, io, req.codex_home, final_nid, cached_rel, false);
     defer if (after_rollout) |*ar| ar.deinit(gpa);
@@ -1313,7 +1571,7 @@ pub fn runTurn(
         false;
 
     if (rollout_missing_or_empty or rollout_unchanged) {
-        const req_id = try arena.dupe(u8, &final_nid);
+        const req_id = result.native_id orelse LOCAL_REQUEST_ID;
         result.outcome = .{
             .uncertain = .{
                 .request_id = req_id,
@@ -1329,9 +1587,10 @@ pub fn runTurn(
 
     result.rollout_relpath = try arena.dupe(u8, after_rollout.?.relpath);
 
-    // 8. Finalize answer + usage and validate structured output when `--output-schema` was set.
+    // 8. Finalize answer + usage and validate structured output when raw `--output-schema` was set.
     const answer_copy = try arena.dupe(u8, fold.answer.?);
     const usage = try fold.buildUsage(arena, req.model);
+    result.usage = usage;
 
     if (req.output_schema != null) {
         validateStructuredOutput(gpa, answer_copy) catch |err| switch (err) {
@@ -1358,59 +1617,69 @@ pub fn runTurn(
     return result;
 }
 
-const StreamCallbackCtx = struct {
+const CodexLineSink = struct {
     io: std.Io,
     fold: *Fold,
-    turn_number: u64,
-    next_seq: u64,
-    on_identity: ?IdentityCallback,
-    observer: ?EventObserver,
-    identity_failed: bool = false,
-    observer_failed: bool = false,
+    events: ?*EventStream,
 
-    fn onLine(ctx_ptr: *anyopaque, line: []const u8) proc.CallbackError!void {
-        const self: *StreamCallbackCtx = @ptrCast(@alignCast(ctx_ptr));
+    pub fn onLine(self: *CodexLineSink, line: []const u8) proc.LineError!void {
+        if (self.events) |stream| {
+            var ev_arena = std.heap.ArenaAllocator.init(stream.allocator());
+            var arena_owned = true;
+            defer if (arena_owned) ev_arena.deinit();
 
-        const step_res = self.fold.step(line) catch |err| switch (err) {
+            const ev = self.fold.stepIntoEvent(ev_arena.allocator(), line) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    // Preserve authoritative fold state if possible; record dropped event on OOM.
+                    stream.recordDrop();
+                    _ = self.fold.step(line) catch |ferr| switch (ferr) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
+                    };
+                    self.fold.resetScratch();
+                    return;
+                },
+                error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
+            };
+
+            const env: EventEnvelope = .{
+                .arena = ev_arena.state,
+                .event = ev,
+            };
+            arena_owned = false;
+            stream.push(self.io, env);
+            return;
+        }
+
+        _ = self.fold.step(line) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
         };
-        defer self.fold.resetScratch();
-
-        // Durable identity checkpoint fires BEFORE forwarding `thread.started` to observer.
-        if (step_res.identity_captured) {
-            if (self.on_identity) |cb| {
-                cb.onIdentity(cb.context, self.fold.native_id.?) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CheckpointFailed => {
-                        self.identity_failed = true;
-                        return error.ProtocolError;
-                    },
-                };
-            }
-        }
-
-        if (self.observer) |obs| {
-            var ts_buf: [20]u8 = undefined;
-            const ts = formatRfc3339Utc(self.io, &ts_buf);
-            const ev: Event = .{
-                .turn = self.turn_number,
-                .seq = self.next_seq,
-                .ts_rfc3339 = ts,
-                .kind = step_res.kind,
-                .data_json = line,
-            };
-            self.next_seq += 1;
-            obs.onEvent(obs.context, ev) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ObserverFailed => {
-                    self.observer_failed = true;
-                    return error.ObserverFailed;
-                },
-            };
-        }
+        self.fold.resetScratch();
     }
 };
+
+fn emitDiagnosticEvent(stream: *EventStream, io: std.Io, stderr_bytes: []const u8) void {
+    var ev_arena = std.heap.ArenaAllocator.init(stream.allocator());
+    var arena_owned = true;
+    defer if (arena_owned) ev_arena.deinit();
+
+    const msg = sanitizeBoundUtf8(ev_arena.allocator(), stderr_bytes, MAX_DIAGNOSTIC_BYTES) catch {
+        stream.recordDrop();
+        return;
+    };
+
+    const env: EventEnvelope = .{
+        .arena = ev_arena.state,
+        .event = .{ .diagnostic = .{
+            .severity = .warning,
+            .message = msg,
+            .native = .{ .provider = .codex, .kind = "codex.exec.diagnostic" },
+        } },
+    };
+    arena_owned = false;
+    stream.push(io, env);
+}
 
 // ============================================================================
 // Close / Archive (`codex archive <thread_id>`)
@@ -1420,13 +1689,12 @@ pub const ArchiveRequest = struct {
     program: []const u8 = "codex",
     workdir: ?[]const u8 = null,
     codex_home: []const u8,
-    native_id: ?NativeId = null,
+    native_id: ?[]const u8 = null,
     parent_env: ?*const std.process.Environ.Map = null,
     parent_path: ?[]const u8 = null,
     pass_env: []const []const u8 = &.{},
     deadline: ?std.Io.Timestamp = null,
     timeout_ms: ?u64 = DEFAULT_ARCHIVE_TIMEOUT_MS,
-    wake_fd: ?proc.fd_t = null,
 };
 
 pub const ArchiveResult = struct {
@@ -1465,6 +1733,11 @@ pub fn archiveSession(
         return result;
     };
 
+    if (!isValidThreadId(nid)) {
+        result.warning = try std.fmt.allocPrint(arena, "archive Codex session: invalid thread ID \"{s}\"", .{nid});
+        return result;
+    }
+
     // Already archived? Confirm release without re-invoking Codex.
     if (try findRollout(gpa, io, req.codex_home, nid, null, true)) |*existing| {
         var mut_existing = existing.*;
@@ -1501,22 +1774,20 @@ pub fn archiveSession(
         .cwd = safe_cwd,
         .environ_map = &child_env,
         .parent_path = parent_path,
-        .on_stdout_line = null,
         .max_stdout_capture_bytes = MAX_DIAGNOSTIC_BYTES,
         .max_diagnostic_bytes = MAX_DIAGNOSTIC_BYTES,
         .deadline = req.deadline,
         .timeout_ms = req.timeout_ms,
-        .wake_fd = req.wake_fd,
         .spawn_failure = &spawn_failure,
-    }) catch |err| switch (err) {
+    }, {}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SpawnFailed => {
             const detail = try formatSpawnFailure(arena, req.program, spawn_failure);
-            result.warning = try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ &nid, detail });
+            result.warning = try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ nid, detail });
             return result;
         },
         else => {
-            result.warning = try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ &nid, @errorName(err) });
+            result.warning = try std.fmt.allocPrint(arena, "archive Codex session {s}: {s}", .{ nid, @errorName(err) });
             return result;
         },
     };
@@ -1528,22 +1799,178 @@ pub fn archiveSession(
     }
 
     // Even if archive exited non-zero, confirm release if rollout already moved into archived_sessions/.
-    if (try findRollout(gpa, io, req.codex_home, nid, null, true)) |*after| {
-        var mut_after = after.*;
-        mut_after.deinit(gpa);
-        result.release_confirmed = true;
-        return result;
+    if (proc_res.stop_reason != .canceled) {
+        if (try findRollout(gpa, io, req.codex_home, nid, null, true)) |*after| {
+            var mut_after = after.*;
+            mut_after.deinit(gpa);
+            result.release_confirmed = true;
+            return result;
+        }
     }
 
     result.stop_reason = switch (proc_res.stop_reason) {
         .timeout => .timed_out,
-        .canceled, .stdin_eof => .canceled,
+        .canceled => .canceled,
         else => null,
     };
 
-    const detail = try formatArchiveFailure(arena, &nid, &proc_res);
+    const detail = try formatArchiveFailure(arena, nid, &proc_res);
     result.warning = detail;
     return result;
+}
+
+// ============================================================================
+// Stateful CodexCli harness backing `AgentHarness.codex_exec`
+// ============================================================================
+
+pub const CodexCliOptions = struct {
+    program: []const u8 = "codex",
+    workdir: []const u8,
+    codex_home: []const u8,
+    model: []const u8,
+    effort: ?Effort = null,
+    harness_args: []const []const u8 = &.{},
+    thread_id: ?[]const u8 = null,
+    rollout_relpath: ?[]const u8 = null,
+    schema_dir: ?[]const u8 = null,
+    parent_env: ?*const std.process.Environ.Map = null,
+    parent_path: ?[]const u8 = null,
+    pass_env: []const []const u8 = &.{},
+    graceful_signal: proc.Signal = .int,
+    interrupt_grace_ms: u64 = DEFAULT_INTERRUPT_GRACE_MS,
+    post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
+    canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
+    max_event_bytes: usize = MAX_EVENT_BYTES,
+    proc_faults: ?*const proc.FaultHooks = null,
+};
+
+pub const CodexCli = struct {
+    gpa: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    program: []const u8,
+    workdir: []const u8,
+    codex_home: []const u8,
+    model: []const u8,
+    effort: ?Effort = null,
+    harness_args: []const []const u8 = &.{},
+    schema_dir: ?[]const u8 = null,
+    parent_env: ?*const std.process.Environ.Map = null,
+    parent_path: ?[]const u8 = null,
+    pass_env: []const []const u8 = &.{},
+    graceful_signal: proc.Signal = .int,
+    interrupt_grace_ms: u64 = DEFAULT_INTERRUPT_GRACE_MS,
+    post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
+    canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
+    max_event_bytes: usize = MAX_EVENT_BYTES,
+    proc_faults: ?*const proc.FaultHooks = null,
+    thread_id: ?[]u8 = null,
+    rollout_relpath: ?[]u8 = null,
+
+    pub fn init(gpa: std.mem.Allocator, opts: CodexCliOptions) std.mem.Allocator.Error!CodexCli {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const alloc = arena.allocator();
+
+        const owned_tid: ?[]u8 = if (opts.thread_id) |tid| try gpa.dupe(u8, tid) else null;
+        errdefer if (owned_tid) |t| gpa.free(t);
+
+        const owned_rel: ?[]u8 = if (opts.rollout_relpath) |rp| try gpa.dupe(u8, rp) else null;
+        errdefer if (owned_rel) |r| gpa.free(r);
+
+        const owned_program = try alloc.dupe(u8, opts.program);
+        const owned_workdir = try alloc.dupe(u8, opts.workdir);
+        const owned_codex_home = try alloc.dupe(u8, opts.codex_home);
+        const owned_model = try alloc.dupe(u8, opts.model);
+        const owned_harness_args = try dupeStringSlice(alloc, opts.harness_args);
+        const owned_schema_dir = if (opts.schema_dir) |sd| try alloc.dupe(u8, sd) else null;
+        const owned_parent_path = if (opts.parent_path) |pp| try alloc.dupe(u8, pp) else null;
+        const owned_pass_env = try dupeStringSlice(alloc, opts.pass_env);
+
+        return .{
+            .gpa = gpa,
+            .arena = arena,
+            .program = owned_program,
+            .workdir = owned_workdir,
+            .codex_home = owned_codex_home,
+            .model = owned_model,
+            .effort = opts.effort,
+            .harness_args = owned_harness_args,
+            .schema_dir = owned_schema_dir,
+            .parent_env = opts.parent_env,
+            .parent_path = owned_parent_path,
+            .pass_env = owned_pass_env,
+            .graceful_signal = opts.graceful_signal,
+            .interrupt_grace_ms = opts.interrupt_grace_ms,
+            .post_exit_drain_ms = opts.post_exit_drain_ms,
+            .canceled_drain_ms = opts.canceled_drain_ms,
+            .max_event_bytes = opts.max_event_bytes,
+            .proc_faults = opts.proc_faults,
+            .thread_id = owned_tid,
+            .rollout_relpath = owned_rel,
+        };
+    }
+
+    pub fn deinit(self: *CodexCli) void {
+        if (self.thread_id) |t| self.gpa.free(t);
+        if (self.rollout_relpath) |r| self.gpa.free(r);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn capabilities(_: *const CodexCli) types.Capabilities {
+        return .{
+            .resume_session = true,
+            .fork = false,
+            .steer = false,
+            .output_schema = true,
+        };
+    }
+
+    pub fn continuation(self: *const CodexCli) types.Continuation {
+        return .{
+            .codex_exec = .{
+                .codex_home = self.codex_home,
+                .thread_id = self.thread_id,
+                .rollout_relpath = self.rollout_relpath,
+            },
+        };
+    }
+
+    pub fn updateContinuation(
+        self: *CodexCli,
+        new_thread_id: ?[]const u8,
+        new_rollout_relpath: ?[]const u8,
+        clear_opening_args: bool,
+    ) std.mem.Allocator.Error!void {
+        if (new_thread_id) |tid| {
+            const need_update = if (self.thread_id) |cur| !std.mem.eql(u8, cur, tid) else true;
+            if (need_update) {
+                const copy = try self.gpa.dupe(u8, tid);
+                if (self.thread_id) |old| self.gpa.free(old);
+                self.thread_id = copy;
+            }
+        }
+        if (new_rollout_relpath) |rp| {
+            const need_update = if (self.rollout_relpath) |cur| !std.mem.eql(u8, cur, rp) else true;
+            if (need_update) {
+                const copy = try self.gpa.dupe(u8, rp);
+                if (self.rollout_relpath) |old| self.gpa.free(old);
+                self.rollout_relpath = copy;
+            }
+        }
+        if (clear_opening_args) {
+            self.harness_args = &.{};
+        }
+    }
+};
+
+fn dupeStringSlice(alloc: std.mem.Allocator, src: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
+    if (src.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, src.len);
+    for (src, 0..) |s, i| {
+        out[i] = try alloc.dupe(u8, s);
+    }
+    return out;
 }
 
 // ============================================================================
@@ -1627,17 +2054,6 @@ fn isExistingDir(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-fn isWakeFdReadable(fd: proc.fd_t) bool {
-    if (builtin.os.tag != .linux or fd < 0) return false;
-    const linux = std.os.linux;
-    var pfd = [_]linux.pollfd{
-        .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
-    };
-    const rc = linux.poll(&pfd, 1, 0);
-    if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
-    return (pfd[0].revents & linux.POLL.IN) != 0;
-}
-
 pub fn formatRfc3339Utc(io: std.Io, buf: *[20]u8) []const u8 {
     const now = std.Io.Clock.real.now(io);
     const secs_i: i64 = @intCast(@divFloor(now.nanoseconds, std.time.ns_per_s));
@@ -1693,7 +2109,6 @@ fn formatTerm(arena: std.mem.Allocator, term: proc.Term) std.mem.Allocator.Error
 fn buildUncertainReason(
     arena: std.mem.Allocator,
     fold: *const Fold,
-    ctx: *const StreamCallbackCtx,
     proc_res: *const proc.RunResult,
 ) std.mem.Allocator.Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
@@ -1702,12 +2117,6 @@ fn buildUncertainReason(
     if (fold.protocol_error) |pe| {
         try parts.append(arena, pe);
     }
-    if (ctx.identity_failed) {
-        try parts.append(arena, "save Codex exec identity checkpoint failed");
-    }
-    if (ctx.observer_failed) {
-        try parts.append(arena, "event observer failed");
-    }
     if (proc_res.has_partial_stdout_line) {
         try parts.append(arena, "Codex exec stdout ended with a partial JSONL event");
     }
@@ -1715,10 +2124,9 @@ fn buildUncertainReason(
     switch (proc_res.stop_reason) {
         .exited => {},
         .canceled => try parts.append(arena, "context canceled"),
-        .stdin_eof => try parts.append(arena, "canceled on stdin EOF"),
         .timeout => try parts.append(arena, "turn timed out"),
         .stdout_line_too_long => try parts.append(arena, "oversized Codex exec JSONL event"),
-        .protocol_error, .observer_error => {},
+        .protocol_error => {},
     }
 
     if (!proc_res.term.isZeroExit()) {
@@ -1753,13 +2161,12 @@ fn buildUncertainReason(
 
 fn formatArchiveFailure(
     arena: std.mem.Allocator,
-    nid: *const NativeId,
+    nid: []const u8,
     proc_res: *const proc.RunResult,
 ) std.mem.Allocator.Error![]const u8 {
     const status_str: []const u8 = switch (proc_res.stop_reason) {
         .timeout => "timed out",
         .canceled => "canceled",
-        .stdin_eof => "canceled on stdin EOF",
         else => try formatTerm(arena, proc_res.term),
     };
     const out_trim = std.mem.trim(u8, proc_res.stdout, " \t\r\n");
@@ -1816,7 +2223,6 @@ pub fn sanitizeBoundUtf8(
 
     if (truncated and max_bytes >= ellipsis.len) {
         while (out.items.len + ellipsis.len > max_bytes) {
-            // Drop one complete UTF-8 codepoint from the end.
             var cut = out.items.len - 1;
             while (cut > 0 and (out.items[cut] & 0xC0) == 0x80) {
                 cut -= 1;
@@ -1827,51 +2233,4 @@ pub fn sanitizeBoundUtf8(
     }
 
     return try out.toOwnedSlice(alloc);
-}
-
-fn encodeJsonStringLossy(gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-
-    try out.append(gpa, '"');
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const b = bytes[i];
-        if (b < 0x80) {
-            switch (b) {
-                '"' => try out.appendSlice(gpa, "\\\""),
-                '\\' => try out.appendSlice(gpa, "\\\\"),
-                '\n' => try out.appendSlice(gpa, "\\n"),
-                '\r' => try out.appendSlice(gpa, "\\r"),
-                '\t' => try out.appendSlice(gpa, "\\t"),
-                0x08 => try out.appendSlice(gpa, "\\b"),
-                0x0c => try out.appendSlice(gpa, "\\f"),
-                else => {
-                    if (b < 0x20) {
-                        var esc: [6]u8 = undefined;
-                        const hex = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{b}) catch unreachable;
-                        try out.appendSlice(gpa, hex);
-                    } else {
-                        try out.append(gpa, b);
-                    }
-                },
-            }
-            i += 1;
-        } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-                try out.appendSlice(gpa, "\u{FFFD}");
-                i += 1;
-                continue;
-            };
-            if (i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
-                try out.appendSlice(gpa, bytes[i .. i + seq_len]);
-                i += seq_len;
-            } else {
-                try out.appendSlice(gpa, "\u{FFFD}");
-                i += 1;
-            }
-        }
-    }
-    try out.append(gpa, '"');
-    return try out.toOwnedSlice(gpa);
 }
