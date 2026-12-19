@@ -2,6 +2,7 @@ const std = @import("std");
 
 const harness_suites = .{
     .{ "test-harness", "Run Wave 0 harness types, codec integration, and Linux syscall probes", "tests/harness.zig" },
+    .{ "test-os", "Run comptime OS platform layer (fs, ProcessGroup, SignalTrap, waitReadable) tests", "tests/os_test.zig" },
     .{ "test-catalog", "Run 16-family offline catalog tests", "tests/catalog_test.zig" },
     .{ "test-config", "Run config, starter, selection, and timeout tests", "tests/config_test.zig" },
     .{ "test-store", "Run private session store and durability tests", "tests/store_test.zig" },

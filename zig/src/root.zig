@@ -3,6 +3,7 @@
 
 pub const codec = @import("codec");
 pub const types = @import("types.zig");
+pub const os = @import("os.zig");
 pub const event_stream = @import("event_stream.zig");
 pub const catalog = @import("catalog.zig");
 pub const config = @import("config.zig");

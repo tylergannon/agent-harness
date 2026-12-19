@@ -4,21 +4,9 @@
 //! so `config.zig` never depends on `store.zig`.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const os = @import("os.zig");
 
-pub const is_linux = builtin.os.tag == .linux;
-
-pub const DirSyncError = error{
-    UnsupportedPlatform,
-    InputOutput,
-    NoSpaceLeft,
-    DiskQuota,
-    AccessDenied,
-    ReadOnlyFileSystem,
-    BadFileDescriptor,
-    Unexpected,
-    Canceled,
-};
+pub const DirSyncError = os.DirSyncError;
 
 pub const AtomicWriteOptions = struct {
     permissions: std.Io.File.Permissions = .fromMode(0o600),
@@ -34,7 +22,6 @@ pub const AtomicWriteOptions = struct {
 };
 
 pub const AtomicWriteError = error{
-    UnsupportedPlatform,
     PathAlreadyExists,
     AccessDenied,
     PermissionDenied,
@@ -55,74 +42,11 @@ pub const AtomicWriteError = error{
     Canceled,
 };
 
-/// Synchronizes directory metadata to durable storage.
-///
-/// - On Linux, invokes `std.os.linux.fsync` directly (zero-libc). Callers MUST open
-///   `dir` with `.iterate = true` so Linux does not open an `O_PATH` descriptor
-///   (which fails `fsync` with `EBADF` -> `error.BadFileDescriptor`).
-/// - On other POSIX platforms (including macOS), invokes POSIX `fsync(dir.handle)`.
-/// - On WASI, invokes `fd_sync(dir.handle)`.
-/// - On non-POSIX platforms without directory `fsync` (e.g. Windows), checks cancellation
-///   and returns cleanly.
+/// Synchronizes directory metadata to durable storage via the comptime-bound `os.fs` layer.
+/// Callers MUST open `dir` with `.iterate = true` so Linux does not open an `O_PATH`
+/// descriptor (which fails `fsync` with `EBADF` -> `error.BadFileDescriptor`).
 pub fn fsyncDir(io: std.Io, dir: std.Io.Dir) DirSyncError!void {
-    if (comptime is_linux) {
-        const linux = std.os.linux;
-        while (true) {
-            const rc = linux.fsync(dir.handle);
-            switch (linux.errno(rc)) {
-                .SUCCESS => return,
-                .INTR => {
-                    try io.checkCancel();
-                    continue;
-                },
-                .IO => return error.InputOutput,
-                .NOSPC => return error.NoSpaceLeft,
-                .DQUOT => return error.DiskQuota,
-                .ACCES, .PERM => return error.AccessDenied,
-                .ROFS => return error.ReadOnlyFileSystem,
-                .BADF, .INVAL => return error.BadFileDescriptor,
-                else => return error.Unexpected,
-            }
-        }
-    } else if (comptime (builtin.os.tag != .windows and builtin.os.tag != .wasi and @hasDecl(std.posix.system, "fsync"))) {
-        while (true) {
-            const rc = std.posix.system.fsync(dir.handle);
-            switch (std.posix.errno(rc)) {
-                .SUCCESS => return,
-                .INTR => {
-                    try io.checkCancel();
-                    continue;
-                },
-                .IO => return error.InputOutput,
-                .NOSPC => return error.NoSpaceLeft,
-                .DQUOT => return error.DiskQuota,
-                .ACCES, .PERM => return error.AccessDenied,
-                .ROFS => return error.ReadOnlyFileSystem,
-                .BADF, .INVAL => return error.BadFileDescriptor,
-                else => return error.Unexpected,
-            }
-        }
-    } else if (comptime builtin.os.tag == .wasi) {
-        while (true) {
-            switch (std.os.wasi.fd_sync(dir.handle)) {
-                .SUCCESS => return,
-                .INTR => {
-                    try io.checkCancel();
-                    continue;
-                },
-                .IO => return error.InputOutput,
-                .NOSPC => return error.NoSpaceLeft,
-                .DQUOT => return error.DiskQuota,
-                .ACCES, .PERM => return error.AccessDenied,
-                .ROFS => return error.ReadOnlyFileSystem,
-                .BADF, .INVAL => return error.BadFileDescriptor,
-                else => return error.Unexpected,
-            }
-        }
-    } else {
-        try io.checkCancel();
-        return;
-    }
+    return os.fs.syncDir(io, dir);
 }
 
 /// Atomically writes `data` to `name` in `dir`:
