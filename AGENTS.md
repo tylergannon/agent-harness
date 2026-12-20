@@ -1,17 +1,26 @@
-# Repository instructions
+# Agent Harness -- a unified tool for calling out to several supported agent harnesses.
 
-## One product, three implementations
+## Rules of Engagement
+
+1. ALL work must be driven by actual verification of the software actually working, *ACTUALLY WORKING*.  DO NOT propose merging software that has not been demonstrated to work.  Unit tests passing DOES NOT constitute working software.  Only DEMONSTRATED SOFTWARE, meaning *WORKING SOFTWARE*, is valid.  You *MAY* write unit tests as needed to assist development.  You *MAY NOT* use working unit tests as the demonstration that a feature works.  The feature must actually be demonstrated to work, using a REAL version of the ACTUAL software, against a REAL LLM, using REAL TOKENS, doing REAL TASKS.  Only upon actual demonstration of the definition of done, may the work be considered complete.
+2. DO NOT automate the proof of work.  The proof MUST BE COMPLETED by actually running the software and directly observing it.  I can't stress this hard enough.  You must actually directly see the software actually manifesting the feature.
+3. Build actual features before obsessing about edge cases.  You are not allowed to obsess about what will happen if the filesystem fails, before filling in the details of what happens when *nothing fails* and the software actually works.  There will be cases where you actually can't get a correct solution without mapping out error paths.  That's real.  But I don't want to see endless speculation about all the million things can go wrong, on software that doesn't demonstrate that it works yet.
 
 
-The previous Zig implementation is archived for reference under [inspiration/zig](inspiration/zig/). Use the [index](inspiration/index/README.md) to find examples. The next Zig 0.17.1 implementation will become the distributed `agent` CLI once it reaches best-in-class capability, qualification, and memory characteristics. Go and Rust remain supported. Keep product decisions, provider behavior, protocols, research, and reusable fixtures in one place. Keep language-specific architecture, dependencies, tests, and build instructions with their implementation. Any language may lead on a feature and there is no immediate requirement to implement it on the other languages.
+## Current task: Zig implementation
 
-## Keep designs simple
+The Go implementation is the only one we can really claim to work correctly.
 
-Prefer simple, local decisions throughout the project. **If you find yourself proposing graph algorithms, fixed-point calculations, dependency resolution machinery or combinatorial analysis, stop and reconsider the problem itself.** Look for a way to make the difficult question unnecessary. When a conservative answer or a simple fallback preserves the caller's guarantees, use it.
+Our current task is to develop the behavior in Zig.  Seek inspiration from the Go and Rust versions,
+which each have correct behavior in many respects.  No cargo-culting: quirks and idiosyncrasies and
+language-specific idioms and incidental behavior are not to be ported.  Everything must be re-evaluated
+for how to do it correctly in Zig.
+
+There was a failed Zig implementation that has been moved to an archived location
+under [inspiration/zig](inspiration/zig/). Use the [index](inspiration/index/README.md) to find examples.
 
 ## Feature decisions
 
-- **Never automatically implement a feature in all three languages.** A request for one implementation authorizes work in that language only. A feature landing elsewhere is a reason to consider it, never an instruction to port it.
 - Keep the [README feature grid](README.md#implementations-and-features) current when capabilities or versions change. Record provider limits and deliberate omissions accurately. The grid describes availability and carries no promise of parity.
 - **Design every feature explicitly for its target language. Never cargo-cult another implementation.** Before coding, consider how that language's idioms, libraries, and existing architecture should shape the design. Explain the choices that matter for ownership and lifetimes, error handling, concurrency, cancellation, or public APIs. Use other implementations to understand behavior and edge cases. Do not mechanically translate their types, control flow, abstractions, or tests.
 - **Nuanced product parity, zero quirk-for-quirk parity.** For Zig, match the union of Go and Rust product capabilities, `~/.agent/config.json`, provider wire protocols, and clean JSON contracts (discriminator first, remaining fields in declaration order — provided by [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig)). Do **not** mimic Go/Rust quirks (`pflag` parsing, Go `%q` formatting, legacy `--mode` flags, or internal Rust/Go transcript or diff quirks). Typed Zig structs are validated directly by `Codec(T)` from [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) (re-exported via `agent.codec` in [inspiration/zig/src/root.zig](inspiration/zig/src/root.zig)), not a third-party JSON Schema validator.
@@ -26,7 +35,7 @@ Do Zig development on Bob with the [pinned compiler](inspiration/zig/.zigversion
 
 - Go, Rust, and Zig each own their version, changelog, checks, qualification, artifacts, installation, and release schedule. Versions may diverge. Use language-prefixed tags for monorepo releases, for example `go/v0.6.0`, `rust/v0.1.0`, and `zig/v0.1.0`. Leave existing release tags intact.
 - Scope CI to affected implementations. For shared changes, check each affected consumer. Keep release paths separate so each language can qualify and publish independently.
-- **Never hold a release because another implementation lacks a feature.** An undecided, deferred, omitted, or unfinished port elsewhere cannot block shipping. Qualify the releasing implementation against its own requirements.
+- **Never hold a release because another implementation lacks a feature.** 
 
 ## Agent access
 
@@ -35,17 +44,12 @@ Assume read-write access on agent tasks unless specified read-only.  For example
 
 ## Task worktrees
 
-- **Check in-flight work first.** Before starting any task (code, sprint plan, chapter, or docs), run `git fetch origin dev` and `gh pr list --state open --base dev` so parallel work does not collide.
-- **Branch from `origin/dev` in a fresh worktree.** Create every task branch with [`just worktree-new <branch> [path]`](Justfile) (which branches from `origin/dev` with `--no-track`). Never work directly in the root `dev` checkout, and keep one scoped PR per branch.
 - **Zig.** Keep `just zig-watch` running in the background while editing. Check its output after changes and run `just zig-check` before delivery.
-- **Start the build immediately.** When starting a task that will compile or test Rust, launch `cargo build --workspace --locked` in the background from the task worktree as your first command there. Read the code and plan the change while Cargo compiles dependencies. Keep the build output and exit status available, then run the checks required for your finished changes. Use Cargo’s default worktree-local `target/`.
-- **Remove the task worktree before reporting the task complete.** Once its PR merges, or the human notifies you the session is done, stop any builds, watchers, and other processes you started there, then remove the worktree and delete the merged local branch.
+- **Remove the task worktree.** Once its PR merges, or the human notifies you the work is completed, clean up all resources and delete the work tree and its local branch.
 
 ## Pull requests and promotions
 
 Use the shared PR process below. Run [`just install-hooks`](Justfile) once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees. The current `agent` install and exact-commit qualification commands apply to Rust today; Zig will take over as the distributed `agent` CLI once it has its own qualified release path, and Go keeps its independent release path.
-
-**Forbidden on `dev` and `main`:** Never run `git commit`, `git merge`, `git cherry-pick`, or `git rebase` on `dev` or `main`. Never `git push` directly to `dev` or `main`. Never pass `--no-verify` to bypass `.githooks/`. Never alter GitHub repository settings, branch protections, or rulesets.
 
 1. **Open and squash-merge every PR into `dev`.** Start normal work from `origin/dev` in a task worktree (`just worktree-new`). Open feature, fix, planning, and documentation PRs targeting `dev` with [`just pr-open "<title>" [body-file]`](Justfile) (or `gh pr create --base dev`). Every PR into `dev` MUST be **squash-merged** on GitHub via [`just pr-merge [pr]`](Justfile) (or, if run manually from a worktree, `gh pr merge <pr> --squash --match-head-commit <sha>` — never `--merge`, `--rebase`, or `--delete-branch` inside a linked worktree).
 2. **Only call work "merged" or "landed" after verifying `origin/dev`.** Work is NOT merged until `gh pr view <pr>` shows `state: MERGED` against `dev` AND `git fetch origin dev` confirms the single-parent squash commit SHA is on `origin/dev` (`just pr-merge` checks both). Whenever you report work as merged or landed, include the PR link and the verified squash SHA on `origin/dev`. Never report local commits, pushed branches, or open PRs as merged.
