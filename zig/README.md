@@ -1,6 +1,6 @@
 # Agent Harness in Zig
 
-[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the `AgentHarness`, `EventStream`, `SessionStore`, `Workflow`, `agent` CLI, provider routes, embedded Pi runtime, Phase 1 Rex remote execution, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our pure-Zig zero-libc dependency stack and component boundaries, and [workflow-and-rex.md](docs/workflow-and-rex.md) specifies the `Workflow` API and Rex Phase 1 contract (with empirical preview observations in [rex-api-rev41-notes.md](docs/rex-api-rev41-notes.md)). The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the product goals for Zig 0.17.1 (the leading "tip" implementation): `AgentHarness`, `SessionStore`, `Workflow`, the `agent` CLI, five provider routes including embedded Pi, Phase 1 Rex remote execution, and a compiled sprint planner. Working design notes live in [architecture-and-libraries.md](docs/architecture-and-libraries.md) and [workflow-and-rex.md](docs/workflow-and-rex.md) (with empirical Rex observations in [rex-api-rev41-notes.md](docs/rex-api-rev41-notes.md)). The [feature grid](../README.md#implementations-and-features) tracks what is available today.
 
 ## Typed JSON answers
 
@@ -33,15 +33,13 @@ For the codec implementation, full API reference, tests, fuzzing, and cross-plat
 
 ## Workflows
 
-Write a sequential workflow as a Zig function over `agent.Workflow(Driver)`. The [two-turn example](examples/workflow_demo.zig) calls `session.prompt` for prose and `session.generate` for a typed answer on the same conversation. Run it from `zig/` with `zig build workflow-demo -- --mode tape` for offline rehearsal or `--mode live` for a real Codex CLI session. `RecordDriver` can wrap either driver to capture requests and outcomes.
+Write a workflow as ordinary Zig code that binds roles, sets context in lexical scopes, and calls `prompt` or `generate` on a session. The [two-turn example](examples/workflow_demo.zig) runs the same code offline on `--mode tape` or live on `--mode live` against Codex CLI (`zig build workflow-demo -- --mode tape`).
 
-Give each run a fresh evidence directory. The demo replaces only its default cache journal. An existing `run.jsonl` in a supplied `--evidence-dir` fails with `PathAlreadyExists`. Follow the journal with `tail -f` during a turn.
-
-Use `defer scope.end()` for child scopes and `defer run.deinit()` for the run. Answers and turn details default to the active scope’s arena. Pass `.result_alloc` for data that must survive scope exit. Only eligible wire rejections get a repair prompt, with three attempts total by default. See the [workflow contracts](docs/workflow-and-rex.md) for cleanup, uncertainty and planned PR 3 work (`fanOut`, `cmd` and `check`).
+Give each run a fresh evidence directory (`run.jsonl`). Scope teardown is owner-only (`defer scope.close()`), results default to the `Run` arena (with an opt-in `.result_alloc` override for bounded loop scratch storage), and wire-error repair runs up to three attempts strictly on eligible wire rejections. See the working design notes in [workflow-and-rex.md](docs/workflow-and-rex.md).
 
 ## Per-turn access
 
-Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` (`SESSION_RECORD_VERSION = 2`) carries no `access` field, `AgentHarness.runTurn` / `runTurnTyped` require an explicit `access` field on `HarnessTurnRequest` (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
+Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, `AgentHarness.runTurn` requires an explicit `access` field (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
 
 On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly before `resume` on every invocation.
 
@@ -62,28 +60,26 @@ Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.
 
 Start with a question the design has to answer. For example, who owns a provider event after the reader reuses its buffer?
 
-1. Use the [token-cache skill](../.agents/skills/token-cache/SKILL.md) in the checkout connected to Agent Harness’s Mission Control project. If a linked worktree lacks the local pointer, use the main checkout’s `.agents/token-cache.local.json`. Follow the index README to a task, then a leaf, then the cited source lines.
-2. Look for a worked example with the same constraints. Check the relevant API against the pinned Zig source and tests. Older projects, development builds and proposals can illustrate good designs even when their APIs differ.
-3. In the design discussion or PR, cite the example by revision, file and lines. Explain what you’ll adopt or change and why. If nothing fits, say where you looked and reason from the promises below. A missing example needn’t block the work.
+1. **Check pinned Zig `0.17.1` stdlib source (`/usr/lib/zig/std/`) first** so designs reflect actual stdlib APIs and behavior rather than assumptions or stale examples.
+2. When looking at external references, use the [token-cache skill](../.agents/skills/token-cache/SKILL.md) in the checkout connected to Agent Harness’s Mission Control project (or the main checkout’s `.agents/token-cache.local.json`).
+3. Reason from the actual code and the promises below; a missing example needn’t block the work.
 
-For instance, [Andrew Kelley’s queue example](https://codeberg.org/andrewrk/async-io-examples/src/commit/3b2e8ec165172e9115ee23383481df7d3caf0ff5/example9.zig#L6-L34) passes a slice backed by a string literal. That works for the example. A slice into a reusable network buffer has a shorter lifetime. Before letting the reader overwrite it, copy the bytes into storage the receiver owns or hand off the buffer itself.
+## Architecture guidelines
 
-Use Mission Control’s **Sources** page to add useful missing references and **Update index** to make them discoverable.
+Apply these principles through engineering judgment in design and code review (not mechanical `rg` checks or arbitrary LOC caps):
 
-## Architecture rules
-
-Every Zig module in `agent-harness/zig` follows these hard architectural constraints alongside the [three promises](#three-promises):
-
-- **No VTable objects.** Never build `*anyopaque` + vtable structs or hand-rolled dynamic trait objects (`rg -n 'anyopaque' zig/src` stays at `0`). Use a closed tagged union + `switch` for closed runtime dispatch (`AgentHarness` over supported upstream AI harnesses), and comptime duck typing at outer substitution boundaries where genuinely needed (`Workflow`'s `Driver`: `LiveDriver`, `TapeDriver`, `RecordDriver`).
-- **Use `std.Io` by default.** Do not drop to raw OS syscalls (`std.os.linux.*`, `std.posix.*`, raw `poll`, `wake_fd`, etc.) for anything Zig `0.17.1` `std.Io` already handles natively. Every kernel guarantee that `std.Io` cannot express (directory `fsync`, `statx`/`fstatat` `O_NOFOLLOW` confinement, `flock`, process-group spawn/teardown with Linux `PR_SET_PDEATHSIG` + `waitid(WNOWAIT)`, POSIX `sigaction` self-pipe, and `O_NONBLOCK` stdin readability polling) is isolated in [`src/os.zig`](src/os.zig) (`src/os/linux.zig` zero-libc + `src/os/macos.zig` `std.c`, zero `UnsupportedPlatform` stubs, zero leaked raw OS descriptors). `transport/proc.zig` runs portably on `os.ProcessGroup` + native `std.Io` concurrent pipe tasks with instant cancellation (zero 50 ms poll tick).
+- **Prefer closed tagged unions and simple comptime over VTable frameworks.** Avoid hand-rolled `*anyopaque` + vtable frameworks. Use closed tagged unions + `switch` or simple comptime generics wherever they keep the API cleanest.
+- **Use `std.Io` by default, with clean comptime abstractions for genuine OS calls.** Use Zig `0.17.1` `std.Io` / `std.process` natively first. Isolate genuine OS calls behind clean comptime platform abstractions that share common POSIX logic rather than duplicating per-OS implementations, and never leak raw OS descriptors into public APIs.
+- **Assume polite consumers.** Stream events inline (e.g., via a simple comptime `EventSink`) rather than inserting mandatory cross-thread queues or stalled-consumer backpressure killers. Keep async queues strictly opt-in if a caller actually needs one.
 - **Inactivity timeouts (`--idle-timeout`), never blanket wall-clock turn caps.** Turns use `--idle-timeout` (default `10m` on CLI, `null`/unlimited in library APIs) which resets on every stdout/stderr byte so active long-running agents are never guillotined. Users wanting a hard wall-clock ceiling wrap the invocation with OS `timeout` (e.g., `timeout 30m agent ...`).
-- **Pure Zig, zero `libc` on Linux, owned `Codec(T)` validation.** Keep zero C networking libraries and zero third-party JSON Schema validators.
+- **Lean pure-Zig dependency stack.** Keep zero C networking libraries and zero third-party JSON Schema validators (`Codec(T)` owns typed struct validation).
+- **No defensive review theater.** Never add test-only `FaultHooks` to public production structs, and never turn programmer misuse into recoverable error variants when a compile-time constraint or always-on `@panic`/assert is cleaner.
 
 ## Three promises
 
-1. **Allocate by lifetime.** Give temporary data a common owner, such as a turn or a workflow branch. Reclaim it together. Backing storage can outlive many uses, but no reference to the old contents survives a reset.
-2. **Communicate by value.** Borrow read-only inputs for the duration of a call. Copy retained data into the receiver's buffer or allocator, or transfer ownership outright. Include the bytes behind slices. Give mutable application state one owner.
-3. **Join before returning.** The operation that starts concurrent work waits for it on every exit path, including errors and cancellation. Cancellation asks workers to stop. Only after they finish can we release the state they use. Callbacks stay within the operation that invoked them.
+1. **Allocate by lifetime.** Give temporary data a common owner, such as a turn, run, or parallel branch. Reclaim it together without leaving silent use-after-free traps (e.g., do not default returned workflow results into an inner scope arena that frees on block exit) and without allocating an arena per event.
+2. **Communicate by value.** Borrow read-only inputs for the duration of a call. Copy retained data into the receiver's buffer or allocator, or transfer ownership outright. Include the bytes behind slices. Give mutable application state one owner. Do not deep-clone reports across synchronous calls just to satisfy a slogan.
+3. **Join before returning.** The operation that starts concurrent work waits for it on every exit path, including errors and cancellation. Cancellation asks workers to stop. Only after they finish can we release the state they use. Callbacks stay within the operation that invoked them. Owner-only sequential scopes do not need concurrent-teardown machinery.
 
 Keep worker creation and synchronization in the concurrency implementation. Call out new concurrency boundaries, shared mutable state or changes in ownership in review. First ask whether a narrower API would remove the need.
 
