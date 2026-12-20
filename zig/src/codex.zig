@@ -11,17 +11,7 @@ pub const Codex = struct {
     thread_id: ?[36]u8 = null,
     session_total: ?agent.Tokens = null,
 
-    pub fn threadId(value: []const u8) ![36]u8 {
-        if (value.len != 36) return error.InvalidThreadId;
-        for (value, 0..) |c, i| {
-            const valid = switch (i) {
-                8, 13, 18, 23 => c == '-',
-                else => std.ascii.isHex(c),
-            };
-            if (!valid) return error.InvalidThreadId;
-        }
-        return value[0..36].*;
-    }
+    pub const threadId = agent.nativeId;
 
     /// Archive only on explicit request. Dropping a harness leaves its thread resumable.
     pub fn archive(self: *Codex, io: Io) !void {
@@ -61,22 +51,10 @@ pub const Codex = struct {
             try args.appendSlice(gpa, &.{ "--", "-" });
         }
 
-        var child = try std.process.spawn(io, .{
-            .argv = args.items,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        defer child.kill(io);
-        try child.stdin.?.writeStreamingAll(io, turn.prompt);
-        child.stdin.?.close(io);
-        child.stdin = null;
-
         var stream: Stream = .{ .session = self, .resuming = self.thread_id != null };
         errdefer if (stream.answer) |a| gpa.free(a);
         errdefer self.session_total = null;
-        try stream.read(io, gpa, &child, turn.idle_timeout, sink);
-        const term = try child.wait(io);
+        const term = try @import("process.zig").run(io, gpa, args.items, .inherit, turn, &stream, sink);
         if (!term.success()) return error.CodexFailed;
         if (stream.phase != .completed) return error.IncompleteTurn;
         return .{ .output = stream.answer orelse return error.MissingAnswer, .usage = stream.usage };
@@ -115,36 +93,8 @@ const Stream = struct {
     answer: ?[]const u8 = null,
     usage: agent.Usage = .{},
 
-    fn read(self: *Stream, io: Io, gpa: Allocator, child: *std.process.Child, idle: ?Io.Duration, sink: anytype) !void {
-        var storage: Io.File.MultiReader.Buffer(2) = undefined;
-        var pipes: Io.File.MultiReader = undefined;
-        pipes.init(gpa, io, storage.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer pipes.deinit();
-        const out = pipes.reader(0);
-        const err = pipes.reader(1);
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        const timeout: Io.Timeout = if (idle) |d| .{ .duration = .{ .raw = d, .clock = .awake } } else .none;
-        while (pipes.fill(4096, timeout)) |_| {
-            while (std.mem.findScalar(u8, err.buffered(), '\n')) |end| {
-                try sink.onEvent(agent.Event{ .diagnostic = .{ .message = err.buffered()[0..end] } });
-                err.toss(end + 1);
-            }
-            while (std.mem.findScalar(u8, out.buffered(), '\n')) |end| {
-                const line = out.buffered()[0..end];
-                const event = try self.parse(gpa, scratch.allocator(), line);
-                try sink.onEvent(event);
-                _ = scratch.reset(.retain_capacity);
-                out.toss(end + 1);
-            }
-        } else |e| switch (e) {
-            error.EndOfStream => {},
-            error.Timeout => return error.IdleTimeout,
-            else => return e,
-        }
-        try pipes.checkAnyError();
-        if (err.bufferedLen() > 0) try sink.onEvent(agent.Event{ .diagnostic = .{ .message = err.buffered() } });
-        if (out.bufferedLen() != 0) return error.IncompleteTurn;
+    pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
+        try sink.onEvent(try self.parse(gpa, scratch, line));
     }
 
     fn parse(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8) !agent.Event {
