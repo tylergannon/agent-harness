@@ -9,26 +9,25 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-Go, Rust, and Zig build their offline model tables from the [shared catalog](catalog/README.md).
+Go and Rust build their offline model tables from the [shared catalog](catalog/README.md).
+The [Zig archive](inspiration/index/README.md) records the last prototype. Its column describes that snapshot.
 
-This repository is the shared home of Agent Harness in Go, Rust, and Zig. **Zig 0.17.1 is the leading ("tip") implementation** and is planned to become the distributed `agent` CLI once qualified with best-in-class capability and memory characteristics. Go and Rust remain supported. All three share product knowledge and make independent feature and release decisions.
-
-| Capability | Go | Rust | Zig |
+| Capability | Go | Rust | Zig (archived) |
 | --- | --- | --- | --- |
-| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) in development |
-| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
-| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`); app-server, Claude, and Antigravity planned |
+| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](inspiration/zig/build.zig.zon) |
+| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API & single-process CLI](inspiration/zig/src/root.zig) (`~/.agent/config.json`, `--create-config`, `--explain`, OSC 7501) |
+| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`) |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
-| Stream turn events and cancel a turn | Yes | Yes | Owned-PULL `EventStream` (`EventEnvelope` + 11-variant `Event`) and cooperative `std.Io` signal/timeout/stdin-EOF cancellation |
-| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](zig/README.md#typed-json-answers) and inline `--output-schema` JSON validation |
-| Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](zig/README.md#typed-json-answers) |
+| Stream turn events and cancel a turn | Yes | Yes | Inline event sink and cooperative cancellation |
+| Validate answers against JSON Schema | Yes | Yes | Typed structs via [`Codec(T)`](inspiration/zig/README.md#typed-json-answers) and `--output-schema` forwarded to Codex with local JSON syntax and duplicate-key checks |
+| Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [Codec(T)](inspiration/zig/README.md#typed-json-answers) |
 | Resume and close sessions across invocations | Yes | Yes | Single-dir session store (`owner.lock`, `session.json`, `events.jsonl`) with `--resume` and non-destructive `--close` |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | Per-invocation access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
-| Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | [`Workflow(Driver, Sink)`](zig/README.md#workflows) with Codex CLI, typed answers, wire repair, explicit verdicts and a watchable `run.jsonl`. `cmd` and `check` planned for PR 3 |
-| Offline workflow rehearsal | — | — | [`TapeDriver`](zig/examples/workflow_demo.zig) and optional `RecordDriver` |
-| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | `fanOut` planned for PR 3 |
+| Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | [`Workflow(Driver, Sink)`](inspiration/zig/README.md#workflows) with Codex CLI, typed answers, wire repair, explicit verdicts and a watchable `run.jsonl` |
+| Offline workflow rehearsal | — | — | [`TapeDriver`](inspiration/zig/examples/workflow_demo.zig) and optional `RecordDriver` |
+| Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
 
 The grid describes the versions above. A dash means no implementation is listed. Each language can ship on its own schedule, omit a feature, or offer it through a different API. See [how we choose features](AGENTS.md#feature-decisions).
 
@@ -38,7 +37,7 @@ The [Go implementation](go/README.md) provides the `github.com/tylergannon/agent
 
 ## Zig
 
-Zig 0.17.1 is the active leading ("tip") implementation of Agent Harness. It includes [Codec(T)](zig/README.md#typed-json-answers) (comptime decoder, declaration-order encoder with union discriminator first, owned struct-shape validator, and closed JSON Schema writer with `$defs`/`$ref`), the store-free `AgentHarness` closed tagged union (`codex_exec`) with single-pass `runTurnTyped(T)` and Owned-PULL `EventStream` (`EventEnvelope` + 11-variant `Event`), `~/.agent/config.json` with `--create-config` and `--explain`, the `SessionStore` transparent filesystem shim (`owner.lock`, `session.json` with inline `Continuation`, `Codec`-encoded `events.jsonl`), Linux in-process POSIX process supervision, and a single-process static pure-Zig `agent` CLI with OSC 7501 status reporting. [Sequential workflows](zig/README.md#workflows) run live on Codex CLI or offline on tape. PR 3 will add `fanOut`, `cmd` and `check`. Codex app-server, Claude Code, Antigravity, embedded Pi, forking/steering, and Phase 1 Rex distribution are planned in [CHAPTER-0002](docs/chapters/CHAPTER-0002-headless-zig-harness.md), the [Zig architecture & library alignment plan](zig/docs/architecture-and-libraries.md), and the [workflow & Rex design](zig/docs/workflow-and-rex.md). The [Zig development notes](zig/README.md) cover the pinned compiler, architecture rules, how to find worked examples, and our rules for ownership and parallel work.
+The [Zig source](inspiration/zig/) is preserved for reference at revision `4450374`. Start with the [index](inspiration/index/README.md) to trace a Codex turn or the [review example](inspiration/zig/examples/workflow_demo.zig) to see a draft, critique and revision.
 
 ## Rust
 

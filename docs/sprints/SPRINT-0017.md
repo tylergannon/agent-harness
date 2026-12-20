@@ -14,6 +14,6 @@ Sprint 0017 investigated storage planning, workspace reuse, and comptime reader 
 
 ## Current pointers
 
-- Codec overview and usage in this repository: [zig/README.md](../../zig/README.md#typed-json-answers) and [zig/src/root.zig](../../zig/src/root.zig) (`agent.codec`)
+- Codec overview and usage in this repository: [zig/README.md](../../inspiration/zig/README.md#typed-json-answers) and [zig/src/root.zig](../../inspiration/zig/src/root.zig) (`agent.codec`)
 - Chapter context: [CHAPTER-0002](../chapters/CHAPTER-0002-headless-zig-harness.md)
 - Standalone codec repository: [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig)

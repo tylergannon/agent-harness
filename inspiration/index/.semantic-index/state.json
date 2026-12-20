@@ -1,0 +1,78 @@
+{
+  "index_metrics": {
+    "balance_ratio": 1.5,
+    "benchmark_file_count": 2,
+    "breadth_by_level": {
+      "1": 4,
+      "2": 16,
+      "3": 1
+    },
+    "citation_count": 19,
+    "citation_density_per_leaf": 1.36,
+    "debt_marker_count": 4,
+    "exists": true,
+    "extension_counts": {
+      ".json": 1,
+      ".jsonl": 1,
+      ".md": 16
+    },
+    "fan_out": {
+      "max": 16,
+      "mean": 8.5,
+      "skewed_nodes": [],
+      "variance": 112.5
+    },
+    "file_count": 18,
+    "last_benchmark_at": "2026-12-20T20:59:54+00:00",
+    "likely_leaf_count": 14,
+    "max_file_depth": 3,
+    "mean_leaf_depth": 2,
+    "orphan_leaf_count": 0,
+    "orphan_leaves": [],
+    "path": "inspiration/index",
+    "routing_density": 4.75,
+    "routing_file_count": 4,
+    "routing_files": [
+      ".semantic-index/benchmarks/run-20261220T205954Z.json",
+      ".semantic-index/evals.jsonl",
+      "README.md",
+      "topics.md"
+    ],
+    "sample_likely_leaves": [
+      "sources/build.md",
+      "sources/catalog.md",
+      "sources/cli.md",
+      "sources/codex.md",
+      "sources/config.md",
+      "sources/demo.md",
+      "sources/design.md",
+      "sources/harness.md",
+      "sources/platform.md",
+      "sources/process.md",
+      "sources/replay.md",
+      "sources/session.md",
+      "sources/store.md",
+      "sources/workflow.md"
+    ]
+  },
+  "last_housekeeping_at": "2026-12-20T20:59:54+00:00",
+  "last_mode": "scratch-build",
+  "source": {
+    "exists": true,
+    "extension_counts": {
+      ".md": 4,
+      ".zig": 35,
+      ".zon": 1,
+      "[none]": 1
+    },
+    "file_count": 41,
+    "git_tree": "d72d81a161f07a4e484f3f170d31d488d4217481",
+    "path": "inspiration/zig"
+  },
+  "verification": {
+    "distinct_ranges": 340,
+    "line_references": 341,
+    "routes_checked": 18,
+    "source_files_cited": 41
+  }
+}

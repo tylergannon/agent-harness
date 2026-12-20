@@ -1,0 +1,314 @@
+{
+  "aggregate": {
+    "eval_count": 18,
+    "mean_citation_precision": 1.0,
+    "mean_path_length": 0.39,
+    "mean_tool_call_estimate": 10.39,
+    "misses": [],
+    "route_hit_rate": 1.0,
+    "success_at_1": 1.0,
+    "success_at_3": 1.0
+  },
+  "evals_path": "inspiration/index/.semantic-index/evals.jsonl",
+  "index": "inspiration/index",
+  "results": [
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/cli.md",
+        "sources/session.md"
+      ],
+      "files_read": 16,
+      "id": "q001",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Fresh CLI prompt to stdout and --resume hint",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 15
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/demo.md",
+        "sources/workflow.md"
+      ],
+      "files_read": 16,
+      "id": "q002",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Warm author revision after a typed critique",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 10
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/codex.md"
+      ],
+      "files_read": 16,
+      "id": "q003",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Codex exec argv and thread UUID",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 14
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/harness.md"
+      ],
+      "files_read": 16,
+      "id": "q004",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "Inline onEvent callback ownership",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 8
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/config.md",
+        "sources/harness.md"
+      ],
+      "files_read": 16,
+      "id": "q005",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Why can --explain select a provider that cannot run?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 15
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/catalog.md",
+        "sources/config.md"
+      ],
+      "files_read": 16,
+      "id": "q006",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "Which family pins affect model aliases?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 8
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/workflow.md",
+        "sources/demo.md"
+      ],
+      "files_read": 16,
+      "id": "q007",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "How does generate repair a rejected verdict?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 9
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/replay.md"
+      ],
+      "files_read": 16,
+      "id": "q008",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "RecordDriver replay after skipping a generation",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 8
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/replay.md",
+        "sources/demo.md"
+      ],
+      "files_read": 16,
+      "id": "q009",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How do I inspect run.jsonl and usage?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 13
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/store.md"
+      ],
+      "files_read": 16,
+      "id": "q010",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "SessionBusy and owner.lock",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 12
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/session.md",
+        "sources/cli.md"
+      ],
+      "files_read": 16,
+      "id": "q011",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Can I resume from a different workdir?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 16
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/process.md"
+      ],
+      "files_read": 16,
+      "id": "q012",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "Child stdout and stderr inactivity timeout",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 8
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/platform.md"
+      ],
+      "files_read": 16,
+      "id": "q013",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "macOS fork and signal handling",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 5
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/build.md"
+      ],
+      "files_read": 16,
+      "id": "q014",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Which Zig version and offline test targets?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 16
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/cli.md",
+        "sources/design.md"
+      ],
+      "files_read": 16,
+      "id": "q015",
+      "notes": null,
+      "path_length_to_first_hit": 1,
+      "query": "Rex OSC 7501 status versus remote execution",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 7
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/workflow.md"
+      ],
+      "files_read": 16,
+      "id": "q016",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "When does closing a child scope panic?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 9
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 1,
+      "expected_citations": [
+        "sources/codex.md"
+      ],
+      "files_read": 16,
+      "id": "q017",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "How are rollout token counts calculated?",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 6
+    },
+    {
+      "citation_precision": 1.0,
+      "citations_matched": 2,
+      "expected_citations": [
+        "sources/store.md",
+        "sources/platform.md"
+      ],
+      "files_read": 16,
+      "id": "q018",
+      "notes": null,
+      "path_length_to_first_hit": 0,
+      "query": "Atomic checkpoint replacement on disk",
+      "route_found": true,
+      "success_at_1": true,
+      "success_at_3": true,
+      "tool_call_estimate": 8
+    }
+  ],
+  "run_at": "2026-12-20T20:59:54+00:00"
+}
