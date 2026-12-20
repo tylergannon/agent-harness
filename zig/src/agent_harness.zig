@@ -276,7 +276,6 @@ pub const AgentHarness = union(enum) {
                     .post_exit_drain_ms = c.post_exit_drain_ms,
                     .canceled_drain_ms = c.canceled_drain_ms,
                     .max_event_bytes = c.max_event_bytes,
-                    .proc_faults = c.proc_faults,
                 });
                 errdefer prov.deinit();
 

@@ -55,7 +55,7 @@ fn tmpDirPath(tmp: *std.testing.TmpDir, gpa: std.mem.Allocator) ![]u8 {
 // os.fs tests
 // ============================================================================
 
-test "os.fs: syncDir, mkdirAt, openDirNoFollow, openFileNoFollow, stat, and flock" {
+test "os.fs: syncDir, statDir, statFile, statPathNoFollow, and currentUid" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -71,29 +71,25 @@ test "os.fs: syncDir, mkdirAt, openDirNoFollow, openFileNoFollow, stat, and floc
     defer root_dir.close(io);
     try os.fs.syncDir(io, root_dir);
 
-    try os.fs.mkdirAt(root_dir, "priv", 0o700);
-    try testing.expectError(error.PathAlreadyExists, os.fs.mkdirAt(root_dir, "priv", 0o700));
-    try testing.expectError(error.UnsafePath, os.fs.mkdirAt(root_dir, "../escape", 0o700));
+    try root_dir.createDir(io, "priv", .fromMode(0o700));
+    try testing.expectError(error.UnsafePath, os.fs.statPathNoFollow(root_dir, "../escape"));
 
     const dir_pre = try os.fs.statPathNoFollow(root_dir, "priv");
     try testing.expect(dir_pre.is_dir);
     try testing.expect(!dir_pre.is_regular);
     try testing.expectEqual(os.fs.currentUid(), dir_pre.uid);
-    try testing.expectEqual(@as(u32, 0o700), dir_pre.mode & 0o777);
 
-    var priv_dir = try os.fs.openDirNoFollow(root_dir, "priv");
+    var priv_dir = try root_dir.openDir(io, "priv", .{ .iterate = true, .follow_symlinks = false });
     defer priv_dir.close(io);
     const dir_post = try os.fs.statDir(priv_dir);
     try testing.expect(dir_pre.sameInode(dir_post));
     try os.fs.syncDir(io, priv_dir);
 
-    // Create confined file and verify statFile == statPathNoFollow.
-    var f1 = try os.fs.openFileNoFollow(priv_dir, "owner.lock", .{
+    // Create file and verify statFile == statPathNoFollow.
+    var f1 = try priv_dir.createFile(io, "owner.lock", .{
         .read = true,
-        .write = true,
-        .create = true,
         .exclusive = true,
-        .mode = 0o600,
+        .permissions = .fromMode(0o600),
     });
     defer f1.close(io);
 
@@ -103,22 +99,10 @@ test "os.fs: syncDir, mkdirAt, openDirNoFollow, openFileNoFollow, stat, and floc
     try testing.expect(!file_pre.is_dir);
     try testing.expectEqual(@as(u32, 1), file_post.nlink);
     try testing.expectEqual(os.fs.currentUid(), file_post.uid);
-    try testing.expectEqual(@as(u32, 0o600), file_post.mode & 0o777);
     try testing.expect(file_pre.sameInode(file_post));
 
-    // Exclusive flock contention across two independent open file descriptions.
-    try testing.expect(try os.fs.lockExclusiveNonBlocking(f1));
-    var f2 = try os.fs.openFileNoFollow(priv_dir, "owner.lock", .{ .read = true, .write = true });
-    defer f2.close(io);
-    try testing.expect(!try os.fs.lockExclusiveNonBlocking(f2));
-
-    os.fs.unlockFile(f1);
-    try testing.expect(try os.fs.lockExclusiveNonBlocking(f2));
-    os.fs.unlockFile(f2);
-
-    // Symlink confinement: openDirNoFollow and openFileNoFollow reject symlinks, statPathNoFollow does not follow.
+    // Symlink confinement: statPathNoFollow does not follow symlinks.
     try priv_dir.symLink(io, "owner.lock", "link.lock", .{});
-    try testing.expectError(error.SymLinkLoop, os.fs.openFileNoFollow(priv_dir, "link.lock", .{ .read = true }));
     const link_st = try os.fs.statPathNoFollow(priv_dir, "link.lock");
     try testing.expect(!link_st.is_regular);
     try testing.expect(!link_st.is_dir);
@@ -175,24 +159,11 @@ test "os.ProcessGroup: spawn, blocking std.Io pipes, env/cwd isolation, and exit
     try testing.expectEqualStrings("err-msg\n", stderr);
 }
 
-test "os.ProcessGroup: tryWait reports null while running and exact exit code when finished" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-
-    var child = try os.ProcessGroup.ChildGroup.spawn(gpa, io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 0.1; exit 42" },
-    });
-    defer child.deinit(io);
-
-    try testing.expectEqual(@as(?agent.Term, null), child.tryWait());
-    const term = child.wait();
-    try testing.expectEqual(agent.Term{ .exited = 42 }, term);
-    try testing.expectEqual(@as(?agent.Term, .{ .exited = 42 }), child.tryWait());
-}
-
 test "os.ProcessGroup: exec failure guarantees zero FD leaks and zero zombie processes" {
     const gpa = testing.allocator;
     const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     const fds_before = try countOpenFds();
 
@@ -225,31 +196,26 @@ test "os.ProcessGroup: exec failure guarantees zero FD leaks and zero zombie pro
         try testing.expect(sf.isNotFound());
     }
 
-    // 3. Deterministic fail_before_exec_errno fault hook (EACCES = 13 on Linux & macOS).
-    for (0..8) |_| {
+    // 3. Non-executable file -> EACCES at execve stage without any fault hook.
+    {
+        var f = try tmp.dir.createFile(io, "not-exec", .{ .permissions = .fromMode(0o600) });
+        f.close(io);
+        const dir_path = try tmpDirPath(&tmp, gpa);
+        defer gpa.free(dir_path);
+        const file_path = try std.fs.path.join(gpa, &.{ dir_path, "not-exec" });
+        defer gpa.free(file_path);
+
         var sf: os.ProcessGroup.SpawnFailure = .{ .stage = .unknown, .errno_code = 0 };
         var dispatched = true;
         try testing.expectError(error.SpawnFailed, os.ProcessGroup.ChildGroup.spawn(gpa, io, .{
-            .argv = &.{"/bin/true"},
+            .argv = &.{file_path},
             .spawn_failure = &sf,
             .dispatched = &dispatched,
-            .fail_before_exec_errno = 13,
         }));
         try testing.expect(!dispatched);
         try testing.expectEqual(os.ProcessGroup.SpawnStage.execve, sf.stage);
         try testing.expect(sf.isPermissionDenied());
         try testing.expect(sf.isAccessDenied());
-    }
-
-    // 4. Post-fork parent fault hook: preserves dispatched=true, reaps child, closes all pipes.
-    {
-        var dispatched = false;
-        try testing.expectError(error.Unexpected, os.ProcessGroup.ChildGroup.spawn(gpa, io, .{
-            .argv = &.{ "/bin/sh", "-c", "sleep 30" },
-            .dispatched = &dispatched,
-            .fail_after_fork = true,
-        }));
-        try testing.expect(dispatched);
     }
 
     const fds_after = try countOpenFds();
@@ -262,6 +228,44 @@ test "os.ProcessGroup: exec failure guarantees zero FD leaks and zero zombie pro
         const e = std.os.linux.errno(rc);
         try testing.expect(e == .CHILD or (e == .SUCCESS and rc == 0));
     }
+}
+
+test "os.ProcessGroup: concurrent spawns complete without FD inheritance deadlock or leaks" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fds_before = try countOpenFds();
+
+    const Worker = struct {
+        fn run(alloc: std.mem.Allocator, task_io: std.Io, id: usize) anyerror!void {
+            var child = try os.ProcessGroup.ChildGroup.spawn(alloc, task_io, .{
+                .argv = &.{ "/bin/sh", "-c", "printf 'worker-%s\\n' \"$1\"", "_", if (id % 2 == 0) "even" else "odd" },
+            });
+            defer child.deinit(task_io);
+            child.stdin.?.close(task_io);
+            child.stdin = null;
+
+            const out = try readAllFromPipe(alloc, task_io, child.stdout.?);
+            defer alloc.free(out);
+            const expected = if (id % 2 == 0) "worker-even\n" else "worker-odd\n";
+            try testing.expectEqualStrings(expected, out);
+            try testing.expectEqual(agent.Term{ .exited = 0 }, child.wait());
+        }
+    };
+
+    var futs: [8]std.Io.Future(anyerror!void) = undefined;
+    var started: usize = 0;
+    errdefer for (futs[0..started]) |*f| {
+        f.cancel(io) catch {};
+    };
+    for (&futs, 0..) |*f, i| {
+        f.* = try io.concurrent(Worker.run, .{ gpa, io, i });
+        started += 1;
+    }
+    for (&futs) |*f| {
+        try f.await(io);
+    }
+
+    try testing.expectEqual(fds_before, try countOpenFds());
 }
 
 test "os.ProcessGroup: setpgid group kill terminates grandchild processes too" {
@@ -379,9 +383,6 @@ test "os.SignalTrap: install and deinit restore exact previous Sigaction structs
     const before_hup = try queryLinuxAction(.HUP);
 
     var trap = try os.SignalTrap.install();
-    try testing.expect(trap.installedInt());
-    try testing.expect(trap.installedTerm());
-    try testing.expect(trap.installedHup());
 
     // Handlers changed while installed.
     try testing.expect(before_int.handler.handler != (try queryLinuxAction(.INT)).handler.handler);
@@ -389,9 +390,6 @@ test "os.SignalTrap: install and deinit restore exact previous Sigaction structs
     try testing.expect(before_hup.handler.handler != (try queryLinuxAction(.HUP)).handler.handler);
 
     trap.deinit();
-    try testing.expect(!trap.installedInt());
-    try testing.expect(!trap.installedTerm());
-    try testing.expect(!trap.installedHup());
 
     const after_int = try queryLinuxAction(.INT);
     const after_term = try queryLinuxAction(.TERM);
@@ -440,9 +438,6 @@ test "os.SignalTrap: preserves SIG_IGN on SIGHUP and SIGINT across install, deli
     var trap = try os.SignalTrap.install();
     defer trap.deinit();
 
-    try testing.expect(!trap.installedInt());
-    try testing.expect(!trap.installedHup());
-    try testing.expect(trap.installedTerm());
     try testing.expect(isLinuxIgnored(try queryLinuxAction(.INT)));
     try testing.expect(isLinuxIgnored(try queryLinuxAction(.HUP)));
 

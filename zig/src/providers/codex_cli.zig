@@ -1147,8 +1147,6 @@ pub const TurnRequest = struct {
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     max_event_bytes: usize = MAX_EVENT_BYTES,
-    /// Optional fault-injection hooks forwarded to `transport/proc.zig` for testing.
-    proc_faults: ?*const proc.FaultHooks = null,
 };
 
 pub const ProviderTurnResult = struct {
@@ -1377,7 +1375,6 @@ pub fn runTurn(
         .canceled_drain_ms = req.canceled_drain_ms,
         .spawn_failure = &spawn_failure,
         .dispatched = &dispatched,
-        .faults = req.proc_faults,
     }, &line_sink) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SpawnFailed => {
@@ -1802,8 +1799,6 @@ pub const CodexCliOptions = struct {
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     max_event_bytes: usize = MAX_EVENT_BYTES,
-    /// Borrowed fault-injection hooks for testing; MUST outlive the `CodexCli` / `AgentHarness` instance.
-    proc_faults: ?*const proc.FaultHooks = null,
     /// Optional initial dispatch state (used when reconstructing a harness from durable session state).
     dispatch_attempted: bool = false,
     /// Optional initial uncertain state (refuses new turns until closed).
@@ -1829,8 +1824,6 @@ pub const CodexCli = struct {
     post_exit_drain_ms: u64 = DEFAULT_POST_EXIT_DRAIN_MS,
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     max_event_bytes: usize = MAX_EVENT_BYTES,
-    /// Borrowed; caller guarantees lifetime exceeds `CodexCli`.
-    proc_faults: ?*const proc.FaultHooks = null,
     thread_id: ?[]u8 = null,
     rollout_relpath: ?[]u8 = null,
     /// Sticky once any turn dispatches a subprocess (needed on `close()` when `thread_id == null`).
@@ -1880,7 +1873,6 @@ pub const CodexCli = struct {
             .post_exit_drain_ms = opts.post_exit_drain_ms,
             .canceled_drain_ms = opts.canceled_drain_ms,
             .max_event_bytes = opts.max_event_bytes,
-            .proc_faults = opts.proc_faults,
             .thread_id = owned_tid,
             .rollout_relpath = owned_rel,
             .dispatch_attempted = opts.dispatch_attempted,

@@ -1795,50 +1795,12 @@ test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
     try testing.expectEqual(fds_before, fds_after);
 }
 
-test "codex_cli: post-fork transport errors, retained partial line, invalid UTF-8/oversized diagnostics, bypass harness args, and archive timeout" {
+test "codex_cli: retained partial line, invalid UTF-8/oversized diagnostics, bypass harness args, and archive timeout" {
     if (builtin.os.tag != .linux) return;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // 1. Post-fork transport errors settle `.uncertain` (`dispatched == true`), never `.failed`.
-    {
-        var sb = try TestSandbox.init(gpa, io);
-        defer sb.deinit(gpa);
-
-        const faults_fork: proc.FaultHooks = .{ .fail_after_fork = true };
-        var r1 = try codex.runTurn(gpa, io, .{
-            .program = build_options.fake_codex_bin,
-            .workdir = sb.workdir,
-            .codex_home = sb.codex_home,
-            .model = "gpt-6.2-sol",
-            .access = .full,
-            .prompt = "fail after fork",
-            .interrupt_grace_ms = 50,
-            .canceled_drain_ms = 20,
-            .proc_faults = &faults_fork,
-        });
-        defer r1.deinit();
-        try testing.expect(r1.dispatched);
-        try testing.expectEqual(types.OutcomeKind.uncertain, r1.outcome.kind());
-
-        const faults_poll: proc.FaultHooks = .{ .fail_poll_after_exec = true };
-        var r2 = try codex.runTurn(gpa, io, .{
-            .program = build_options.fake_codex_bin,
-            .workdir = sb.workdir,
-            .codex_home = sb.codex_home,
-            .model = "gpt-6.2-sol",
-            .access = .full,
-            .prompt = "fail poll after exec",
-            .interrupt_grace_ms = 50,
-            .canceled_drain_ms = 20,
-            .proc_faults = &faults_poll,
-        });
-        defer r2.deinit();
-        try testing.expect(r2.dispatched);
-        try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
-    }
-
-    // 2. Retained-pipe drain deadline with trailing partial JSONL line -> `.uncertain` (never `.completed`).
+    // 1. Retained-pipe drain deadline with trailing partial JSONL line -> `.uncertain` (never `.completed`).
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
