@@ -4,15 +4,17 @@
 //! - Exact Codex CLI argv generation for fresh, resume, and archive invocations (explicit per-turn access).
 //! - Codex native-arg safety checks (`checkNativeArgs`) without importing `config.zig`.
 //! - Strict allowlisted child environment isolation (dropping unrelated secrets, pinning `CODEX_HOME` and `AGENT_CALLER=codex`).
-//! - Typed `WireEvent` decoding via `std.json.parseFromSliceLeaky` into per-event `EventEnvelope` arenas for Owned-PULL `EventStream` delivery (or zero-queue inline folding when `events == null`).
-//! - Pure protocol `Fold` state machine over borrowed slices with per-line scratch arena reset and saturating `Usage.models` accounting.
+//! - Typed `WireEvent` decoding via `std.json.parseFromSliceLeaky` into `Fold`'s per-line scratch
+//!   arena, delivering canonical `Event`s inline to any comptime `EventSink` (borrowing slices for
+//!   the duration of `onEvent`).
+//! - Pure protocol `Fold` state machine with per-line scratch arena reset and saturating `Usage.models` accounting.
 //! - Recursive rollout discovery under `<codex_home>/sessions/` (and `archived_sessions/`) with cached `rollout_relpath` fast `Dir.statFile` check and `(size, mtime, ino)` mutation verification.
 //! - Conservative post-exec `.uncertain` classification vs definite pre-exec `.failed` / `.invalid_schema` and resumable `.invalid_output`.
 
 const std = @import("std");
 const codec = @import("codec");
 const types = @import("../types.zig");
-const event_stream = @import("../event_stream.zig");
+const events = @import("../events.zig");
 const proc = @import("../transport/proc.zig");
 
 pub const Access = types.Access;
@@ -21,9 +23,7 @@ pub const Usage = types.Usage;
 pub const ModelUsage = types.ModelUsage;
 pub const Tokens = types.Tokens;
 pub const CacheTokens = types.CacheTokens;
-pub const Event = event_stream.Event;
-pub const EventEnvelope = event_stream.EventEnvelope;
-pub const EventStream = event_stream.EventStream;
+pub const Event = events.Event;
 pub const TurnOutcome = types.TurnOutcome;
 pub const OutcomeKind = types.OutcomeKind;
 pub const Term = types.Term;
@@ -434,13 +434,14 @@ pub const StepResult = struct {
     kind: []const u8,
     /// True only on the single `thread.started` event that captured/confirmed `native_id`.
     identity_captured: bool = false,
+    /// Canonical `Event` borrowing slices from `Fold.scratch` or the input line,
+    /// valid until the next `Fold.step`, `Fold.resetScratch`, or `Fold.deinit`.
+    event: Event,
 };
 
 /// Pure Codex exec JSONL protocol state machine.
-/// Decodes upstream lines via `std.json.parseFromSliceLeaky(WireEvent, ...)`.
-/// When streaming to `EventStream`, decodes directly into each `EventEnvelope`'s arena
-/// with `.allocate = .alloc_always` so canonical `Event` slices live safely in `ev_arena`
-/// with zero dangling borrows into `proc.zig`'s line buffer.
+/// Decodes upstream lines via `std.json.parseFromSliceLeaky(WireEvent, ...)` into
+/// `self.scratch` and yields canonical `Event`s borrowing slices for inline sink delivery.
 pub const Fold = struct {
     gpa: std.mem.Allocator,
     scratch: std.heap.ArenaAllocator,
@@ -494,32 +495,18 @@ pub const Fold = struct {
         _ = self.scratch.reset(.{ .retain_with_limit = SCRATCH_RETAIN_LIMIT_BYTES });
     }
 
-    /// Fold one complete JSONL line (excluding trailing `\n`) into `self.scratch`.
-    /// Used when `events == null` (inline single-thread, zero `EventEnvelope` allocs)
-    /// and by unit tests.
+    /// Fold one complete JSONL line (excluding trailing `\n`) into `self.scratch`,
+    /// returning the borrowed event kind, identity capture flag, and canonical `Event`.
     pub fn step(self: *Fold, line: []const u8) FoldStepError!StepResult {
         self.resetScratch();
-        const decoded = try self.decodeAndFold(self.scratch.allocator(), line, .alloc_if_needed);
+        const scratch_alloc = self.scratch.allocator();
+        const decoded = try self.decodeAndFold(scratch_alloc, line);
+        const maybe_usage: ?ModelUsage = if (self.has_usage) self.model_usage else null;
+        const ev = try mapWireEvent(scratch_alloc, decoded.wire, line, maybe_usage);
         return .{
             .kind = decoded.wire.type,
             .identity_captured = decoded.identity_captured,
-        };
-    }
-
-    /// Decode one complete JSONL line directly into `ev_alloc` (an `EventEnvelope`'s arena)
-    /// using `.allocate = .alloc_always`, advance the protocol state machine, and build a
-    /// canonical `event_stream.Event` whose slices live solely in `ev_alloc`.
-    /// Returns `null` if `decodeAndFold` succeeded (fold state already committed) but building
-    /// the canonical `Event` hit OOM — callers must record a drop and MUST NOT re-step `fold`.
-    pub fn stepIntoEvent(
-        self: *Fold,
-        ev_alloc: std.mem.Allocator,
-        line: []const u8,
-    ) FoldStepError!?Event {
-        const decoded = try self.decodeAndFold(ev_alloc, line, .alloc_always);
-        const maybe_usage: ?ModelUsage = if (self.has_usage) self.model_usage else null;
-        return mapWireEvent(ev_alloc, decoded.wire, line, maybe_usage) catch |err| switch (err) {
-            error.OutOfMemory => null,
+            .event = ev,
         };
     }
 
@@ -532,7 +519,6 @@ pub const Fold = struct {
         self: *Fold,
         alloc: std.mem.Allocator,
         line: []const u8,
-        comptime alloc_mode: std.json.AllocWhen,
     ) FoldStepError!DecodedStep {
         if (line.len > self.max_event_bytes) {
             self.setProtocolError("oversized Codex exec JSONL event");
@@ -544,7 +530,7 @@ pub const Fold = struct {
         }
 
         const wire = std.json.parseFromSliceLeaky(WireEvent, alloc, line, .{
-            .allocate = alloc_mode,
+            .allocate = .alloc_if_needed,
             .ignore_unknown_fields = true,
             .duplicate_field_behavior = .@"error",
         }) catch |err| switch (err) {
@@ -842,7 +828,7 @@ fn mapWireEvent(
 
     return .{ .raw_native = .{
         .kind = kind,
-        .data_json = try ev_alloc.dupe(u8, raw_line),
+        .data_json = raw_line,
         .native = .{ .provider = .codex, .kind = kind },
     } };
 }
@@ -1051,27 +1037,6 @@ pub fn findRolloutCancelable(
     return null;
 }
 
-/// Compatibility wrapper over `findRolloutCancelable` that re-arms cancellation
-/// via `io.recancel()` and returns `null` on `error.Canceled`.
-/// Prefer `findRolloutCancelable` in new code so callers distinguish cancellation
-/// from a missing rollout.
-pub fn findRollout(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    codex_home: []const u8,
-    native_id: []const u8,
-    cached_relpath: ?[]const u8,
-    archived: bool,
-) std.mem.Allocator.Error!?RolloutInfo {
-    return findRolloutCancelable(gpa, io, codex_home, native_id, cached_relpath, archived) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => {
-            io.recancel();
-            return null;
-        },
-    };
-}
-
 fn isSafeRolloutRelpath(rel: []const u8, expected_suffix: []const u8) bool {
     if (rel.len == 0 or rel[0] == '/') return false;
     if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
@@ -1121,12 +1086,6 @@ pub const TurnRequest = struct {
     prompt: []const u8,
     /// Optional inline JSON Schema string for structured output.
     output_schema: ?[]const u8 = null,
-    /// When true, `runTurn` trusts `output_schema` as already valid JSON (e.g. generated
-    /// by `Codec(T).writeSchema`) and skips redundant `std.json.Value` re-parsing.
-    trusted_schema: bool = false,
-    /// When true, `runTurn` skips raw JSON syntax validation on the completed answer
-    /// so `AgentHarness.runTurnTyped(T)` can decode directly with `Codec(T)` diagnostics.
-    skip_raw_output_validation: bool = false,
     /// Directory where the private `0600` temporary schema file is created (defaults to `codex_home`).
     schema_dir: ?[]const u8 = null,
     /// Optional out-parameter set to `true` as soon as a subprocess is forked and not proven
@@ -1138,8 +1097,6 @@ pub const TurnRequest = struct {
     parent_path: ?[]const u8 = null,
     /// Additional parent env keys forwarded (never overriding `CODEX_HOME` or `AGENT_CALLER`).
     pass_env: []const []const u8 = &.{},
-    /// Optional Owned-PULL `EventStream`. When `null`, runs inline with zero queues/event allocs.
-    events: ?*EventStream = null,
     /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
     idle_timeout_ms: ?u64 = null,
     graceful_signal: proc.Signal = .int,
@@ -1167,21 +1124,23 @@ pub const ProviderTurnResult = struct {
     }
 };
 
-/// Execute one Codex CLI turn (fresh or resume) over `transport/proc.zig`.
+/// Execute one Codex CLI turn (fresh or resume) over `transport/proc.zig`,
+/// delivering canonical `Event`s inline to `sink` (borrowing from `Fold`'s scratch arena).
 ///
 /// Guarantees:
 /// - Rejects blank prompts, invalid `--output-schema`, bad `--harness-args`, missing resume rollouts,
 ///   and pre-launch cancellation BEFORE `fork`/`exec` (`exec_confirmed = false`, `dispatched = false`).
 /// - Unlinks any temporary `0600` `--output-schema` file on every exit path.
-/// - When `req.events == null`, folds inline on 1 thread with zero queues and zero event allocs.
-/// - When `req.events != null`, decodes each JSONL line directly into an `EventEnvelope` arena
-///   and pushes politely via `EventStream.push`.
+/// - Folds every JSONL line through one single `Fold` path, invoking `sink` inline.
 /// - Classifies definite pre-exec `SpawnFailed` as `.failed`, completed invalid structured output as
 ///   `.invalid_output` (resumable), and all ambiguous post-exec failures as `.uncertain`.
-pub fn runTurn(
+pub const runTurn = executeTurn;
+
+pub fn executeTurn(
     gpa: std.mem.Allocator,
     io: std.Io,
     req: TurnRequest,
+    sink: anytype,
 ) std.mem.Allocator.Error!ProviderTurnResult {
     var result: ProviderTurnResult = .{
         .arena = std.heap.ArenaAllocator.init(gpa),
@@ -1212,17 +1171,15 @@ pub fn runTurn(
     }
 
     if (req.output_schema) |raw_schema| {
-        if (!req.trusted_schema) {
-            validateOutputSchema(gpa, raw_schema) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    result.outcome = .{
-                        .invalid_schema = .{ .reason = schemaErrorReason(err) },
-                    };
-                    return result;
-                },
-            };
-        }
+        validateOutputSchema(gpa, raw_schema) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                result.outcome = .{
+                    .invalid_schema = .{ .reason = schemaErrorReason(err) },
+                };
+                return result;
+            },
+        };
     }
 
     if (req.native_id == null and req.harness_args.len > 0) {
@@ -1347,11 +1304,9 @@ pub fn runTurn(
     defer fold.deinit();
     fold.max_event_bytes = req.max_event_bytes;
 
-    var line_sink: CodexLineSink = .{
-        .io = io,
+    var line_sink: CodexLineSink(events.SinkStorage(@TypeOf(sink))) = .{
         .fold = &fold,
-        .events = req.events,
-        .idle_timeout_ms = req.idle_timeout_ms,
+        .sink = events.toSinkStorage(sink),
     };
 
     var spawn_failure: proc.SpawnFailure = .{ .stage = .unknown, .errno_code = 0 };
@@ -1450,11 +1405,17 @@ pub fn runTurn(
         }
     }
 
-    // 5. Emit optional stderr diagnostic event onto EventStream when streaming.
-    if (proc_res.stderr.len > 0) {
-        if (req.events) |stream| {
-            emitDiagnosticEvent(stream, io, proc_res.stderr);
-        }
+    // 5. Emit optional stderr diagnostic event inline to the sink (unless the sink already aborted).
+    if (proc_res.stderr.len > 0 and events.hasSink(sink) and !line_sink.sink_aborted) {
+        fold.resetScratch();
+        if (types.sanitizeBoundUtf8(fold.scratch.allocator(), proc_res.stderr, MAX_DIAGNOSTIC_BYTES)) |msg| {
+            _ = events.emitEvent(sink, .{ .diagnostic = .{
+                .severity = .warning,
+                .message = msg,
+                .native = .{ .provider = .codex, .kind = "codex.exec.diagnostic" },
+            } });
+        } else |_| {}
+        fold.resetScratch();
     }
 
     // 6. Conservative post-exec outcome classification.
@@ -1519,7 +1480,7 @@ pub fn runTurn(
     const usage = try fold.buildUsage(arena, req.model);
     result.usage = usage;
 
-    if (req.output_schema != null and !req.skip_raw_output_validation) {
+    if (req.output_schema != null) {
         validateStructuredOutput(gpa, answer_copy) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -1544,79 +1505,25 @@ pub fn runTurn(
     return result;
 }
 
-const CodexLineSink = struct {
-    io: std.Io,
-    fold: *Fold,
-    events: ?*EventStream,
-    idle_timeout_ms: ?u64 = null,
+fn CodexLineSink(comptime SinkType: type) type {
+    return struct {
+        fold: *Fold,
+        sink: SinkType,
+        sink_aborted: bool = false,
 
-    pub fn onLine(self: *CodexLineSink, line: []const u8) proc.LineError!bool {
-        if (self.events) |stream| {
-            var ev_arena = stream.initArena();
-            var arena_owned = true;
-            defer if (arena_owned) ev_arena.deinit();
-
-            const maybe_ev = self.fold.stepIntoEvent(ev_arena.allocator(), line) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    // Release failed event arena BEFORE falling back so scratch has maximum headroom.
-                    ev_arena.deinit();
-                    arena_owned = false;
-                    // `decodeAndFold` failed before mutating `fold`; preserve authoritative state.
-                    stream.recordDrop();
-                    _ = self.fold.step(line) catch |ferr| switch (ferr) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
-                    };
-                    self.fold.resetScratch();
-                    return true;
-                },
+        pub fn onLine(self: *@This(), line: []const u8) proc.LineError!bool {
+            defer self.fold.resetScratch();
+            const stepped = self.fold.step(line) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
                 error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
             };
-
-            const ev = maybe_ev orelse {
-                // `decodeAndFold` already committed state; only `mapWireEvent` OOMed.
-                stream.recordDrop();
-                return true;
-            };
-
-            const env = stream.createEnvelope(ev_arena.state, ev);
-            arena_owned = false;
-            const status = if (self.idle_timeout_ms) |ms|
-                stream.pushUntil(self.io, env, proc.deadlineFromMs(std.Io.Clock.awake.now(self.io), ms))
-            else
-                stream.pushStatus(self.io, env);
-            return switch (status) {
-                .pushed, .dropped_closed => true,
-                .dropped_canceled, .dropped_full => false,
-            };
+            if (!events.emitEvent(self.sink, stepped.event)) {
+                self.sink_aborted = true;
+                return false;
+            }
+            return true;
         }
-
-        _ = self.fold.step(line) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.LineTooLong, error.ProtocolViolation => return error.ProtocolError,
-        };
-        self.fold.resetScratch();
-        return true;
-    }
-};
-
-fn emitDiagnosticEvent(stream: *EventStream, io: std.Io, stderr_bytes: []const u8) void {
-    var ev_arena = stream.initArena();
-    var arena_owned = true;
-    defer if (arena_owned) ev_arena.deinit();
-
-    const msg = types.sanitizeBoundUtf8(ev_arena.allocator(), stderr_bytes, MAX_DIAGNOSTIC_BYTES) catch {
-        stream.recordDrop();
-        return;
     };
-
-    const env = stream.createEnvelope(ev_arena.state, .{ .diagnostic = .{
-        .severity = .warning,
-        .message = msg,
-        .native = .{ .provider = .codex, .kind = "codex.exec.diagnostic" },
-    } });
-    arena_owned = false;
-    _ = stream.tryPush(io, env);
 }
 
 // ============================================================================
@@ -1887,6 +1794,14 @@ pub const CodexCli = struct {
         self.* = undefined;
     }
 
+    pub fn isUncertain(self: *const CodexCli) bool {
+        return self.uncertain;
+    }
+
+    pub fn isClosed(self: *const CodexCli) bool {
+        return self.closed;
+    }
+
     pub fn capabilities(_: *const CodexCli) types.Capabilities {
         return .{
             .resume_session = true,
@@ -1897,7 +1812,7 @@ pub const CodexCli = struct {
     }
 
     /// Returns a borrowed `Continuation` whose slices point into `self`.
-    /// Valid only until the next mutating call (`runTurn` / `updateContinuation`) or `deinit()`.
+    /// Valid only until the next mutating call (`runTurn`) or `deinit()`.
     /// Use `continuation().clone(alloc)` (or `AgentHarness.cloneContinuation`) to retain a copy.
     pub fn continuation(self: *const CodexCli) types.Continuation {
         return .{
@@ -1909,41 +1824,176 @@ pub const CodexCli = struct {
         };
     }
 
-    pub fn updateContinuation(
+    /// Runs one raw Codex exec turn, updating continuation state atomically and delivering
+    /// canonical `Event`s inline to `sink`.
+    pub fn runTurn(
         self: *CodexCli,
-        new_thread_id: ?[]const u8,
-        new_rollout_relpath: ?[]const u8,
-        dispatched: bool,
-    ) std.mem.Allocator.Error!void {
-        const tid_copy: ?[]u8 = if (new_thread_id) |tid| blk: {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        req: types.HarnessTurnRequest,
+        sink: anytype,
+    ) types.HarnessTurnError!types.HarnessTurnReport {
+        if (self.closed) return error.SessionClosed;
+        if (self.uncertain) return error.SessionUncertain;
+
+        const is_opening = self.thread_id == null;
+        var turn_dispatched = false;
+        errdefer if (turn_dispatched) {
+            self.dispatch_attempted = true;
+            self.harness_args = &.{};
+            self.uncertain = true;
+        };
+
+        var prov = try executeTurn(gpa, io, .{
+            .program = self.program,
+            .workdir = self.workdir,
+            .codex_home = self.codex_home,
+            .model = self.model,
+            .access = req.access,
+            .effort = self.effort,
+            .harness_args = if (is_opening) self.harness_args else &.{},
+            .native_id = self.thread_id,
+            .rollout_relpath = self.rollout_relpath,
+            .prompt = req.prompt,
+            .output_schema = req.output_schema,
+            .schema_dir = self.schema_dir,
+            .dispatch_attempted_out = &turn_dispatched,
+            .parent_env = req.parent_env orelse self.parent_env,
+            .parent_path = req.parent_path orelse self.parent_path,
+            .pass_env = self.pass_env,
+            .idle_timeout_ms = req.idle_timeout_ms,
+            .graceful_signal = self.graceful_signal,
+            .interrupt_grace_ms = self.interrupt_grace_ms,
+            .post_exit_drain_ms = self.post_exit_drain_ms,
+            .canceled_drain_ms = self.canceled_drain_ms,
+            .max_event_bytes = self.max_event_bytes,
+        }, sink);
+        errdefer prov.deinit();
+
+        const dispatched = turn_dispatched or prov.dispatched or prov.exec_confirmed;
+        if (dispatched) turn_dispatched = true;
+
+        // Perform ALL fallible allocations BEFORE committing any mutation to `self`
+        // so OOM never leaves `CodexCli` in a partially mutated state.
+        const new_tid_copy: ?[]u8 = if (prov.native_id) |tid| blk: {
             const need_update = if (self.thread_id) |cur| !std.mem.eql(u8, cur, tid) else true;
             break :blk if (need_update) try self.gpa.dupe(u8, tid) else null;
         } else null;
-        errdefer if (tid_copy) |t| self.gpa.free(t);
+        errdefer if (new_tid_copy) |t| self.gpa.free(t);
 
-        const rel_copy: ?[]u8 = if (new_rollout_relpath) |rp| blk: {
+        const new_rel_copy: ?[]u8 = if (prov.rollout_relpath) |rp| blk: {
             const need_update = if (self.rollout_relpath) |cur| !std.mem.eql(u8, cur, rp) else true;
             break :blk if (need_update) try self.gpa.dupe(u8, rp) else null;
         } else null;
+        errdefer if (new_rel_copy) |r| self.gpa.free(r);
 
-        // Commit atomically after all fallible allocations succeed.
+        const next_cont: types.Continuation = .{
+            .codex_exec = .{
+                .codex_home = self.codex_home,
+                .thread_id = new_tid_copy orelse self.thread_id,
+                .rollout_relpath = new_rel_copy orelse self.rollout_relpath,
+            },
+        };
+        const cont_copy = try next_cont.clone(prov.arena.allocator());
+
+        // Infallible atomic state commit on `self`.
         if (dispatched) {
             self.dispatch_attempted = true;
             self.harness_args = &.{};
         }
-        if (tid_copy) |copy| {
+        if (new_tid_copy) |copy| {
             if (self.thread_id) |old| self.gpa.free(old);
             self.thread_id = copy;
         }
-        if (new_thread_id != null) {
+        if (prov.native_id != null) {
             self.harness_args = &.{};
         }
-        if (rel_copy) |copy| {
+        if (new_rel_copy) |copy| {
             if (self.rollout_relpath) |old| self.gpa.free(old);
             self.rollout_relpath = copy;
         }
+        if (prov.outcome == .uncertain) {
+            self.uncertain = true;
+        }
+
+        return .{
+            .arena = prov.arena,
+            .continuation = cont_copy,
+            .accepted = prov.accepted,
+            .dispatch_attempted = dispatched,
+            .exec_confirmed = prov.exec_confirmed,
+            .interruption = mapStopReason(prov.stop_reason),
+            .term = prov.term,
+            .usage = prov.usage,
+            .outcome = prov.outcome,
+        };
+    }
+
+    pub fn close(
+        self: *CodexCli,
+        io: std.Io,
+        opts: types.HarnessCloseOptions,
+    ) std.mem.Allocator.Error!types.HarnessCloseResult {
+        if (self.closed and self.release_confirmed) {
+            return .{
+                .arena = std.heap.ArenaAllocator.init(self.gpa),
+                .release_confirmed = true,
+                .skipped_no_native_id = self.thread_id == null,
+                .already_archived = self.thread_id != null,
+            };
+        }
+        self.closed = true;
+
+        if (self.thread_id == null and self.dispatch_attempted) {
+            var res_arena = std.heap.ArenaAllocator.init(self.gpa);
+            errdefer res_arena.deinit();
+            const warn = try res_arena.allocator().dupe(
+                u8,
+                "native Codex session identity was never captured before uncertain turn; native release cannot be confirmed",
+            );
+            return .{
+                .arena = res_arena,
+                .release_confirmed = false,
+                .skipped_no_native_id = true,
+                .warning = warn,
+            };
+        }
+
+        const arch = try archiveSession(self.gpa, io, .{
+            .program = self.program,
+            .workdir = self.workdir,
+            .codex_home = self.codex_home,
+            .native_id = self.thread_id,
+            .parent_env = opts.parent_env orelse self.parent_env,
+            .parent_path = opts.parent_path orelse self.parent_path,
+            .pass_env = self.pass_env,
+            .deadline = opts.deadline,
+            .timeout_ms = opts.timeout_ms,
+        });
+        if (arch.release_confirmed) {
+            self.release_confirmed = true;
+        }
+        return .{
+            .arena = arch.arena,
+            .release_confirmed = arch.release_confirmed,
+            .skipped_no_native_id = arch.skipped_no_native_id,
+            .already_archived = arch.already_archived,
+            .warning = arch.warning,
+            .stop_reason = arch.stop_reason,
+        };
     }
 };
+
+fn mapStopReason(sr: ?StopReason) types.HarnessInterruption {
+    const r = sr orelse return .none;
+    return switch (r) {
+        .exited => .none,
+        .canceled => .canceled,
+        .timeout, .idle_timeout => .timed_out,
+        .protocol_error => .protocol_error,
+        .stdout_line_too_long => .stdout_line_too_long,
+    };
+}
 
 fn dupeStringSlice(alloc: std.mem.Allocator, src: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
     if (src.len == 0) return &.{};

@@ -21,7 +21,7 @@
 const std = @import("std");
 const codec = @import("codec");
 const types = @import("types.zig");
-const event_stream = @import("event_stream.zig");
+const events = @import("events.zig");
 const fs = @import("fs.zig");
 const os = @import("os.zig");
 
@@ -54,8 +54,6 @@ pub const EVENTS_JSONL_NAME: []const u8 = "events.jsonl";
 
 pub const CRASHED_OWNER_REASON: []const u8 = "crashed_owner";
 pub const CHECKPOINT_WRITE_FAILED_REASON: []const u8 = "checkpoint_write_failed";
-pub const CHECKPOINT_DIR_SYNC_FAILED_REASON: []const u8 = "checkpoint_dir_sync_failed";
-pub const CHECKPOINT_ENCODE_FAILED_REASON: []const u8 = "checkpoint_encode_failed";
 
 pub const ActiveTurn = struct {
     turn: u64,
@@ -118,13 +116,13 @@ pub const SessionRecord = struct {
 };
 
 /// One JSONL row persisted to `events.jsonl` via `Codec(EventRow)`.
-/// Persistence fields live here outside canonical `event_stream.Event`.
+/// Persistence fields live here outside canonical `events.Event`.
 pub const EventRow = struct {
     turn: u64,
     seq: u64,
     /// RFC 3339 UTC timestamp `"YYYY-MM-DDTHH:MM:SSZ"`.
     ts_rfc3339: []const u8,
-    event: event_stream.Event,
+    event: events.Event,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
@@ -184,44 +182,6 @@ pub const VerifiedStat = struct {
         };
     }
 };
-
-/// Optional fault-injection hooks for deterministic crash/durability testing.
-/// Leave `null` in production.
-pub const FaultHooks = struct {
-    fail_events_append: bool = false,
-    fail_events_sync: bool = false,
-    fail_file_sync: bool = false,
-    fail_replace: bool = false,
-    /// Bitmask of `fsyncDir` calls to fail (bit 0 = 1st call, bit 1 = 2nd call, ...).
-    /// Shifted right by 1 on each `fsyncDir` attempt.
-    fail_dir_sync_mask: u8 = 0,
-    /// When true, faults only trigger during `settleTurn` (not `beginTurn`/`recordNativeIdentity`/`markTurnAccepted`).
-    settle_only: bool = false,
-
-    fn shouldFailDirSync(self: *FaultHooks) bool {
-        const fail = (self.fail_dir_sync_mask & 1) != 0;
-        self.fail_dir_sync_mask >>= 1;
-        return fail;
-    }
-};
-
-fn writeAtomicWithFaults(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-    data: []const u8,
-    published: *bool,
-    faults: ?*FaultHooks,
-) AtomicWriteError!void {
-    return fs.writeFileAtomic(io, dir, name, data, .{
-        .permissions = FILE_PERMISSIONS,
-        .replace = true,
-        .published = published,
-        .fail_file_sync = if (faults) |f| f.fail_file_sync else false,
-        .fail_replace = if (faults) |f| f.fail_replace else false,
-        .fail_dir_sync = if (faults) |f| f.shouldFailDirSync() else false,
-    });
-}
 
 /// Returns `true` iff `name` matches `Dir.createFileAtomic`'s 16-lowercase-hex temporary file pattern.
 pub fn isAtomicTempName(name: []const u8) bool {
@@ -591,13 +551,6 @@ pub const Store = struct {
         };
     }
 
-    pub fn initFromOptions(gpa: std.mem.Allocator, opts: StateRootOptions) error{ MissingStateRoot, OutOfMemory }!Store {
-        return .{
-            .gpa = gpa,
-            .state_root = try resolveStateRoot(gpa, opts),
-        };
-    }
-
     pub fn deinit(self: *Store) void {
         self.gpa.free(self.state_root);
         self.* = undefined;
@@ -720,7 +673,6 @@ pub const Store = struct {
             .recovered_from_crash = false,
             .truncated_torn_tail = false,
             .cleaned_stale_temps = 0,
-            .faults = null,
         };
     }
 
@@ -835,7 +787,6 @@ pub const Store = struct {
                 .recovered_from_crash = false,
                 .truncated_torn_tail = tail.truncated,
                 .cleaned_stale_temps = cleaned_temps,
-                .faults = null,
             };
         };
         errdefer handle.deinit(io);
@@ -866,15 +817,6 @@ pub const Store = struct {
     ) StoreError!SessionHandle {
         return self.openSession(io, gpa, id_str, .resume_turn);
     }
-
-    pub fn openForClose(
-        self: *const Store,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        id_str: []const u8,
-    ) StoreError!SessionHandle {
-        return self.openSession(io, gpa, id_str, .close);
-    }
 };
 
 /// Exclusive, locked handle to a single private session directory `<state_root>/sessions/<id>/`.
@@ -893,7 +835,6 @@ pub const SessionHandle = struct {
     recovered_from_crash: bool,
     truncated_torn_tail: bool,
     cleaned_stale_temps: usize,
-    faults: ?*FaultHooks = null,
 
     pub fn deinit(self: *SessionHandle, io: std.Io) void {
         self.events_file.close(io);
@@ -915,10 +856,6 @@ pub const SessionHandle = struct {
 
     pub fn sessionDirPath(self: *const SessionHandle) []const u8 {
         return self.dir_path;
-    }
-
-    pub fn setFaultHooks(self: *SessionHandle, hooks: ?*FaultHooks) void {
-        self.faults = hooks;
     }
 
     /// Checkpoint-before-dispatch (`idle -> running`):
@@ -1024,27 +961,6 @@ pub const SessionHandle = struct {
         try self.persistRecordStrict(io, next_record);
     }
 
-    /// Updates cached relative rollout path (`rollout_relpath`) inside `continuation` durably in `session.json`.
-    /// Returns `error.CorruptSession` without rewriting `session.json` when `continuation == null`.
-    pub fn updateRolloutRelpath(
-        self: *SessionHandle,
-        io: std.Io,
-        rollout_relpath: []const u8,
-    ) StoreError!void {
-        if (!isSafeRelPath(rollout_relpath)) return error.UnsafePath;
-        if (self.record.continuation == null) return error.CorruptSession;
-
-        const now_buf = nowRfc3339(io);
-        var next_record = self.record;
-        switch (next_record.continuation.?) {
-            .codex_exec => {
-                next_record.continuation.?.codex_exec.rollout_relpath = rollout_relpath;
-            },
-        }
-        next_record.updated_at = &now_buf;
-        try self.persistRecordStrict(io, next_record);
-    }
-
     /// Appends one typed `EventRow` (`{ turn, seq, ts_rfc3339, event }`) to `events.jsonl`
     /// via linear positional write under lock.
     pub fn appendEvent(self: *SessionHandle, io: std.Io, row: EventRow) StoreError!void {
@@ -1062,9 +978,6 @@ pub const SessionHandle = struct {
     /// Appends one single-line JSON record (without trailing `\n`) to `events.jsonl`
     /// using positional writes (`writePositionalAll`) at `self.events_offset`.
     pub fn appendEventLine(self: *SessionHandle, io: std.Io, json_line: []const u8) StoreError!void {
-        if (self.faults) |f| {
-            if (f.fail_events_append) return error.IoError;
-        }
         if (json_line.len > MAX_EVENT_LINE_BYTES) return error.EventTooLarge;
         if (std.mem.indexOfAny(u8, json_line, "\r\n") != null) return error.InvalidEventLine;
 
@@ -1089,47 +1002,17 @@ pub const SessionHandle = struct {
 
     /// Calls `fsync` on `events.jsonl` (milestones: checkpoint, identity capture, outcome settlement).
     pub fn syncEvents(self: *SessionHandle, io: std.Io) StoreError!void {
-        return self.syncEventsInternal(io, false);
-    }
-
-    fn syncEventsInternal(self: *SessionHandle, io: std.Io, is_settle: bool) StoreError!void {
-        if (self.faults) |f| {
-            if (f.fail_events_sync and (!f.settle_only or is_settle)) return error.IoError;
-        }
         self.events_file.sync(io) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return error.IoError,
         };
     }
 
-    /// Reads the current full contents of `events.jsonl` (caller owns returned slice).
-    pub fn readEventsRaw(self: *const SessionHandle, io: std.Io, gpa: std.mem.Allocator) StoreError![]u8 {
-        const len: usize = std.math.cast(usize, self.events_offset) orelse return error.OutOfMemory;
-        const buf = try gpa.alloc(u8, len);
-        errdefer gpa.free(buf);
-        if (len == 0) return buf;
-        const n = self.events_file.readPositionalAll(io, buf, 0) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-        if (n == len) return buf;
-        const shrunk = try gpa.realloc(buf, n);
-        return shrunk;
-    }
-
-    /// Final turn settlement (`running -> idle` or `running -> uncertain`) under cancel protection
-    /// with P0 failed-final-checkpoint safety (§3.4):
+    /// Final turn settlement (`running -> idle` or `running -> uncertain`) under cancel protection:
     ///
     /// - Best-effort `events.jsonl` sync failure sets `params.events_sync_warning` (if provided)
     ///   without overriding a known verdict to `.uncertain`.
-    /// - Failure BEFORE `af.replace` runs (write / flush / `file.sync` / `replace` error):
-    ///   `session.json` on disk still holds `state = .running` (which recovers conservatively to `.uncertain`).
-    ///   Marks in-memory state `.uncertain` and returns `.degraded_to_uncertain`.
-    /// - Failure AFTER `af.replace(.idle)` succeeded (only `fsyncDir` failed):
-    ///   Attempts ONE fallback atomic write recording `state = .uncertain`.
-    ///   If that fallback succeeds, returns `.degraded_to_uncertain`.
-    ///   If that fallback ALSO fails, returns `error.CheckpointFailed` so the harness NEVER
-    ///   silently returns `.uncertain` while leaving a resumable `.idle` record on disk.
+    /// - Atomic write failure marks in-memory state `.uncertain` and returns `.degraded_to_uncertain`.
     pub fn settleTurn(
         self: *SessionHandle,
         io: std.Io,
@@ -1157,7 +1040,7 @@ pub const SessionHandle = struct {
 
         // Step 1: best-effort sync of `events.jsonl` before writing `session.json`.
         // Sync failure latches a storage warning without overriding a known verdict to `.uncertain`.
-        self.syncEventsInternal(io, true) catch {
+        self.syncEvents(io) catch {
             if (params.events_sync_warning) |w| w.* = true;
         };
 
@@ -1195,150 +1078,22 @@ pub const SessionHandle = struct {
         };
 
         const cloned_record = try cloneRecord(next_arena.allocator(), candidate_src);
-        const encoded = encodeSessionRecord(self.gpa, cloned_record) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                // Non-OOM encode failure must never leave `session.json` stuck in `.running`.
-                return self.settleEncodeFallbackUncertain(io, active, &now_buf, params, identity);
-            },
-        };
+        const encoded = try encodeSessionRecord(self.gpa, cloned_record);
         defer self.gpa.free(encoded);
 
-        var published = false;
-        if (writeAtomicWithFaults(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            encoded,
-            &published,
-            self.faults,
-        )) {
+        if (writeFileAtomic(io, self.session_dir, SESSION_JSON_NAME, encoded, .{
+            .permissions = FILE_PERMISSIONS,
+            .replace = true,
+        })) {
             self.record_arena.deinit();
             self.record_arena = next_arena;
             next_arena_owned = false;
             self.record = cloned_record;
             return .{ .persisted = params.target_state };
         } else |_| {
-            if (!published) {
-                // Failed before `af.replace` ran: disk still has `state = .running`
-                // (recovers conservatively to `.uncertain` on next open).
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_WRITE_FAILED_REASON } };
-            }
-
-            if (params.target_state != .idle) {
-                // `af.replace` already published `.uncertain` (non-resumable); disk cannot be `.idle`.
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON } };
-            }
-
-            // CRITICAL P0 PATH: `af.replace(.idle)` succeeded and `fsyncDir` failed.
-            // Attempt ONE fallback atomic write recording `state = .uncertain`.
-            var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
-            var fb_arena_owned = true;
-            defer if (fb_arena_owned) fb_arena.deinit();
-
-            var fb_src = self.record;
-            fb_src.state = .uncertain;
-            fb_src.active_turn = null;
-            fb_src.updated_at = &now_buf;
-            fb_src.continuation = identity.continuation;
-            fb_src.native_id = identity.native_id;
-            fb_src.last_outcome = .{
-                .turn = active.turn,
-                .request_id = active.request_id,
-                .kind = .uncertain,
-                .accepted = params.accepted or active.accepted,
-                .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON,
-                .finished_at = &now_buf,
-                .usage = params.usage,
-            };
-
-            const fb_record = try cloneRecord(fb_arena.allocator(), fb_src);
-            const fb_encoded = try encodeSessionRecord(self.gpa, fb_record);
-            defer self.gpa.free(fb_encoded);
-
-            var fb_published = false;
-            if (writeAtomicWithFaults(
-                io,
-                self.session_dir,
-                SESSION_JSON_NAME,
-                fb_encoded,
-                &fb_published,
-                self.faults,
-            )) {
-                self.record_arena.deinit();
-                self.record_arena = fb_arena;
-                fb_arena_owned = false;
-                self.record = fb_record;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON } };
-            } else |_| {
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return error.CheckpointFailed;
-            }
-        }
-    }
-
-    fn settleEncodeFallbackUncertain(
-        self: *SessionHandle,
-        io: std.Io,
-        active: ActiveTurn,
-        now_buf: *const [20]u8,
-        params: SettleTurnParams,
-        identity: ResolvedIdentity,
-    ) StoreError!SettleResult {
-        var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
-        var fb_arena_owned = true;
-        defer if (fb_arena_owned) fb_arena.deinit();
-
-        var fb_src = self.record;
-        fb_src.state = .uncertain;
-        fb_src.active_turn = null;
-        fb_src.updated_at = now_buf;
-        fb_src.continuation = identity.continuation;
-        fb_src.native_id = identity.native_id;
-        fb_src.last_outcome = .{
-            .turn = active.turn,
-            .request_id = active.request_id,
-            .kind = .uncertain,
-            .accepted = params.accepted or active.accepted,
-            .reason = CHECKPOINT_ENCODE_FAILED_REASON,
-            .finished_at = now_buf,
-            .usage = null,
-        };
-
-        const fb_record = try cloneRecord(fb_arena.allocator(), fb_src);
-        const fb_encoded = encodeSessionRecord(self.gpa, fb_record) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
-            },
-        };
-        defer self.gpa.free(fb_encoded);
-
-        var fb_published = false;
-        if (writeAtomicWithFaults(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            fb_encoded,
-            &fb_published,
-            self.faults,
-        )) {
-            self.record_arena.deinit();
-            self.record_arena = fb_arena;
-            fb_arena_owned = false;
-            self.record = fb_record;
-            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
-        } else |_| {
             self.record.state = .uncertain;
             self.record.active_turn = null;
-            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
+            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_WRITE_FAILED_REASON } };
         }
     }
 
@@ -1421,19 +1176,10 @@ pub const SessionHandle = struct {
         const encoded = try encodeSessionRecord(self.gpa, cloned);
         defer self.gpa.free(encoded);
 
-        const active_faults: ?*FaultHooks = if (self.faults) |f|
-            (if (f.settle_only) null else f)
-        else
-            null;
-        var published = false;
-        writeAtomicWithFaults(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            encoded,
-            &published,
-            active_faults,
-        ) catch |err| return mapAtomicToStore(err);
+        writeFileAtomic(io, self.session_dir, SESSION_JSON_NAME, encoded, .{
+            .permissions = FILE_PERMISSIONS,
+            .replace = true,
+        }) catch |err| return mapAtomicToStore(err);
 
         self.record_arena.deinit();
         self.record_arena = next_arena;

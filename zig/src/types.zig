@@ -332,8 +332,72 @@ pub const CloseReport = struct {
     }
 };
 
-pub const SteerError = error{
-    Unsupported,
+pub const HarnessTurnError = error{
+    SessionUncertain,
+    SessionClosed,
+    OutOfMemory,
+};
+
+/// Clean post-dispatch stop/interruption classification decoupled from transport internals.
+pub const HarnessInterruption = enum {
+    none,
+    canceled,
+    timed_out,
+    protocol_error,
+    stdout_line_too_long,
+};
+
+/// Explicit per-turn request for store-free `AgentHarness` providers.
+/// `access` has NO default: library callers must always declare turn access explicitly.
+pub const HarnessTurnRequest = struct {
+    prompt: []const u8,
+    /// Required explicit per-turn filesystem/execution access policy.
+    access: Access,
+    /// Optional raw inline JSON Schema string (native forwarding + JSON syntax check).
+    output_schema: ?[]const u8 = null,
+    /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
+    idle_timeout_ms: ?u64 = null,
+    parent_env: ?*const std.process.Environ.Map = null,
+    parent_path: ?[]const u8 = null,
+};
+
+/// Authoritative turn settlement report returned by `AgentHarness.runTurn`.
+pub const HarnessTurnReport = struct {
+    arena: std.heap.ArenaAllocator,
+    continuation: Continuation,
+    accepted: bool,
+    dispatch_attempted: bool,
+    exec_confirmed: bool = false,
+    interruption: HarnessInterruption = .none,
+    term: ?Term = null,
+    usage: ?Usage = null,
+    outcome: TurnOutcome,
+
+    pub fn deinit(self: *HarnessTurnReport) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const HarnessCloseOptions = struct {
+    deadline: ?std.Io.Timestamp = null,
+    timeout_ms: ?u64 = 60_000,
+    parent_env: ?*const std.process.Environ.Map = null,
+    parent_path: ?[]const u8 = null,
+};
+
+pub const HarnessCloseResult = struct {
+    arena: std.heap.ArenaAllocator,
+    release_confirmed: bool,
+    skipped_no_native_id: bool = false,
+    already_archived: bool = false,
+    warning: ?[]const u8 = null,
+    stop_reason: ?CloseStopReason = null,
+
+    pub fn deinit(self: *HarnessCloseResult) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
 };
 
 pub fn isLowerHex(c: u8) bool {
