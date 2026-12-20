@@ -173,6 +173,13 @@ pub const AgentHarness = union(enum) {
         self.* = undefined;
     }
 
+    /// Remains true even if constructing the report failed after dispatch.
+    pub fn isUncertain(self: *const AgentHarness) bool {
+        return switch (self.*) {
+            .codex_exec => |*c| c.uncertain,
+        };
+    }
+
     pub fn capabilities(self: *const AgentHarness) Capabilities {
         return switch (self.*) {
             .codex_exec => |*c| c.capabilities(),
@@ -355,104 +362,20 @@ pub const AgentHarness = union(enum) {
         try self.checkRunnable();
 
         const gpa = self.allocator();
-        const C = codec.Codec(T);
 
-        // Throwaway per-attempt scratch arena for schema generation + decode workspace.
+        // Throwaway per-attempt scratch arena for schema generation.
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
 
         var schema_out = std.Io.Writer.Allocating.init(scratch.allocator());
-        C.writeSchema(&schema_out.writer, .{}) catch return error.OutOfMemory;
+        codec.Codec(T).writeSchema(&schema_out.writer, .{}) catch return error.OutOfMemory;
 
         var typed_req = req;
         typed_req.output_schema = schema_out.written();
 
         var raw_report = try self.runTurnInternal(io, typed_req, events, true, true);
         defer raw_report.deinit();
-
-        var out_arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer out_arena.deinit();
-        const oalloc = out_arena.allocator();
-
-        const cont_copy = try raw_report.continuation.clone(oalloc);
-        const usage_copy = try Usage.cloneOptional(oalloc, raw_report.usage);
-
-        const typed_outcome: TypedTurnOutcome(T) = switch (raw_report.outcome) {
-            .completed => |c| blk: {
-                var ws = codec.ExpandableWorkspace(C.Workspace.Cell).init(scratch.allocator());
-                defer ws.deinit();
-
-                var seg_buf: [codec.max_depth]codec.Segment = undefined;
-                var diag: codec.Diagnostic = .{ .storage = &seg_buf };
-
-                const value = C.decodeWithWorkspace(result_alloc, &ws, c.output, &diag) catch |err| switch (err) {
-                    // Local ResourceErrors leave `diag` completely untouched — propagate directly!
-                    error.OutOfMemory,
-                    error.PlanFull,
-                    error.DepthLimit,
-                    error.ProbeLimit,
-                    error.SizeOverflow,
-                    error.Inconsistent,
-                    => |re| return re,
-                    // WireError populates `diag` — classify as `.invalid_output` without auto-retry.
-                    else => {
-                        const out_copy = try oalloc.dupe(u8, c.output);
-                        const path_copy = try formatWirePath(oalloc, &diag);
-                        const reason = try formatWireDiagnostic(oalloc, path_copy, diag.offset, diag.reason);
-                        break :blk .{ .invalid_output = .{
-                            .output = out_copy,
-                            .reason = reason,
-                            .diagnostic = .{
-                                .reason = diag.reason,
-                                .offset = diag.offset,
-                                .path = path_copy,
-                            },
-                            .usage = usage_copy,
-                        } };
-                    },
-                };
-
-                // Notice `raw_report.deinit()` runs via `defer` right as we return,
-                // freeing the raw JSON string by construction on `.completed`!
-                break :blk .{ .completed = .{
-                    .value = value,
-                    .usage = usage_copy,
-                } };
-            },
-            .invalid_output => |inv| .{ .invalid_output = .{
-                .output = try oalloc.dupe(u8, inv.output),
-                .reason = try oalloc.dupe(u8, inv.reason),
-                .diagnostic = .{
-                    .reason = .Syntax,
-                    .offset = 0,
-                    .path = "$",
-                },
-                .usage = usage_copy,
-            } },
-            .invalid_schema => |s| .{ .invalid_schema = .{
-                .reason = try oalloc.dupe(u8, s.reason),
-            } },
-            .failed => |f| .{ .failed = .{
-                .reason = try oalloc.dupe(u8, f.reason),
-            } },
-            .uncertain => |u| .{ .uncertain = .{
-                .request_id = try oalloc.dupe(u8, u.request_id),
-                .accepted = u.accepted,
-                .reason = try oalloc.dupe(u8, u.reason),
-            } },
-        };
-
-        return .{
-            .arena = out_arena,
-            .continuation = cont_copy,
-            .accepted = raw_report.accepted,
-            .dispatch_attempted = raw_report.dispatch_attempted,
-            .exec_confirmed = raw_report.exec_confirmed,
-            .interruption = raw_report.interruption,
-            .term = raw_report.term,
-            .usage = usage_copy,
-            .outcome = typed_outcome,
-        };
+        return decodeTypedOutput(T, gpa, result_alloc, &raw_report);
     }
 
     pub fn close(
@@ -512,6 +435,110 @@ pub const AgentHarness = union(enum) {
         }
     }
 };
+
+/// Shared typed settlement for every driver that produces a raw `TurnReport` (`AgentHarness`
+/// live turns and `Workflow`'s `TapeDriver` replay): converts `raw` into a `TypedTurnReport(T)`
+/// whose arena is backed by `gpa`, decoding a `.completed` output directly into `result_alloc`
+/// via `Codec(T).decodeWithWorkspace`.
+///
+/// - Borrows `raw` for the call only; every retained slice is copied into the returned arena.
+/// - Local `codec.ResourceError` is returned directly without reading undefined `Diagnostic` fields.
+/// - Wire rejections become `.invalid_output` with a structured `WireDiagnostic`; never retries.
+pub fn decodeTypedOutput(
+    comptime T: type,
+    gpa: std.mem.Allocator,
+    result_alloc: std.mem.Allocator,
+    raw: *const TurnReport,
+) codec.ResourceError!TypedTurnReport(T) {
+    const C = codec.Codec(T);
+
+    var out_arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer out_arena.deinit();
+    const oalloc = out_arena.allocator();
+
+    // Drivers must latch raw .uncertain before decoding. Even this first
+    // clone can fail, leaving the caller without a typed report.
+    const cont_copy = try raw.continuation.clone(oalloc);
+    const usage_copy = try Usage.cloneOptional(oalloc, raw.usage);
+
+    const typed_outcome: TypedTurnOutcome(T) = switch (raw.outcome) {
+        .completed => |c| blk: {
+            // Throwaway per-attempt decode workspace.
+            var ws = codec.ExpandableWorkspace(C.Workspace.Cell).init(gpa);
+            defer ws.deinit();
+
+            var seg_buf: [codec.max_depth]codec.Segment = undefined;
+            var diag: codec.Diagnostic = .{ .storage = &seg_buf };
+
+            const value = C.decodeWithWorkspace(result_alloc, &ws, c.output, &diag) catch |err| switch (err) {
+                // Local ResourceErrors leave `diag` completely untouched — propagate directly!
+                error.OutOfMemory,
+                error.PlanFull,
+                error.DepthLimit,
+                error.ProbeLimit,
+                error.SizeOverflow,
+                error.Inconsistent,
+                => |re| return re,
+                // WireError populates `diag` — classify as `.invalid_output` without auto-retry.
+                else => {
+                    const out_copy = try oalloc.dupe(u8, c.output);
+                    const path_copy = try formatWirePath(oalloc, &diag);
+                    const reason = try formatWireDiagnostic(oalloc, path_copy, diag.offset, diag.reason);
+                    break :blk .{ .invalid_output = .{
+                        .output = out_copy,
+                        .reason = reason,
+                        .diagnostic = .{
+                            .reason = diag.reason,
+                            .offset = diag.offset,
+                            .path = path_copy,
+                        },
+                        .usage = usage_copy,
+                    } };
+                },
+            };
+
+            // The caller frees `raw` (and with it the raw JSON string) right after this
+            // returns, so raw provider bytes never outlive a `.completed` settlement.
+            break :blk .{ .completed = .{
+                .value = value,
+                .usage = usage_copy,
+            } };
+        },
+        .invalid_output => |inv| .{ .invalid_output = .{
+            .output = try oalloc.dupe(u8, inv.output),
+            .reason = try oalloc.dupe(u8, inv.reason),
+            .diagnostic = .{
+                .reason = .Syntax,
+                .offset = 0,
+                .path = "$",
+            },
+            .usage = usage_copy,
+        } },
+        .invalid_schema => |s| .{ .invalid_schema = .{
+            .reason = try oalloc.dupe(u8, s.reason),
+        } },
+        .failed => |f| .{ .failed = .{
+            .reason = try oalloc.dupe(u8, f.reason),
+        } },
+        .uncertain => |u| .{ .uncertain = .{
+            .request_id = try oalloc.dupe(u8, u.request_id),
+            .accepted = u.accepted,
+            .reason = try oalloc.dupe(u8, u.reason),
+        } },
+    };
+
+    return .{
+        .arena = out_arena,
+        .continuation = cont_copy,
+        .accepted = raw.accepted,
+        .dispatch_attempted = raw.dispatch_attempted,
+        .exec_confirmed = raw.exec_confirmed,
+        .interruption = raw.interruption,
+        .term = raw.term,
+        .usage = usage_copy,
+        .outcome = typed_outcome,
+    };
+}
 
 fn mapStopReason(sr: ?codex_cli.StopReason) Interruption {
     const r = sr orelse return .none;

@@ -12,6 +12,7 @@ pub const proc = @import("transport/proc.zig");
 pub const codex_cli = @import("providers/codex_cli.zig");
 pub const agent_harness = @import("agent_harness.zig");
 pub const session = @import("session.zig");
+pub const workflow = @import("workflow/root.zig");
 
 // Core value types
 pub const Access = types.Access;
@@ -80,3 +81,13 @@ pub const TurnOptions = session.TurnOptions;
 pub const TurnMeta = session.TurnMeta;
 pub const CloseOptions = session.CloseOptions;
 pub const SessionError = session.SessionError;
+
+// Workflow orchestration surface (comptime duck-typed `Driver`)
+pub const Workflow = workflow.Workflow;
+pub const RoleBinding = workflow.RoleBinding;
+pub const RoleEntry = workflow.RoleEntry;
+pub const RunOptions = workflow.RunOptions;
+pub const LiveDriver = workflow.LiveDriver;
+pub const TapeDriver = workflow.TapeDriver;
+pub const TapeStep = workflow.TapeStep;
+pub const RecordDriver = workflow.RecordDriver;

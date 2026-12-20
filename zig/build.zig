@@ -11,6 +11,7 @@ const harness_suites = .{
     .{ "test-agent-harness", "Run store-free AgentHarness, runTurnTyped, and cancel tests", "tests/agent_harness_test.zig" },
     .{ "test-codex-provider", "Run Codex CLI provider tests", "tests/codex_provider_test.zig" },
     .{ "test-session", "Run end-to-end Session API integration tests", "tests/session_test.zig" },
+    .{ "test-workflow", "Run Workflow Run/Scope/Session, TapeDriver, RecordDriver, and LiveDriver tests", "tests/workflow_test.zig" },
     .{ "test-cli-args", "Run CLI argument parser inline tests", "src/cli/args.zig" },
     .{ "test-cli-rex", "Run OSC 7501 Rex status emitter inline tests", "src/cli/rex.zig" },
     .{ "test-cli-signals", "Run CLI POSIX signal watcher inline tests", "src/cli/signals.zig" },
@@ -95,6 +96,22 @@ fn buildModeArtifacts(
     };
 }
 
+/// `examples/workflow_demo.zig`: one generic workflow function run on `TapeDriver` or `LiveDriver`.
+fn addWorkflowDemo(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    arts: ModeArtifacts,
+) *std.Build.Step.Compile {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("examples/workflow_demo.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("agent", arts.agent_mod);
+    return b.addExecutable(.{ .name = "workflow-demo", .root_module = mod });
+}
+
 fn addHarnessSuiteRun(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -132,6 +149,15 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the agent CLI");
     run_step.dependOn(&run_cmd.step);
 
+    // `zig build workflow-demo [-- --mode live ...]` installs and runs the demo (default `--mode tape`).
+    const demo_exe = addWorkflowDemo(b, target, optimize, primary);
+    b.installArtifact(demo_exe);
+    const demo_run = b.addRunArtifact(demo_exe);
+    demo_run.addPassthruArgs();
+    const demo_step = b.step("workflow-demo", "Run the Workflow demo (offline tape by default; `-- --mode live` for real codex)");
+    demo_step.dependOn(&b.addInstallArtifact(demo_exe, .{}).step);
+    demo_step.dependOn(&demo_run.step);
+
     const test_all = b.step("test", "Run all harness test suites");
 
     inline for (harness_suites) |suite| {
@@ -158,5 +184,11 @@ pub fn build(b: *std.Build) void {
             const run_tests = addHarnessSuiteRun(b, target, mode, mode_arts, src_path);
             check_step.dependOn(&run_tests.step);
         }
+
+        // Offline tape demo must pass with zero leaks in every checked mode.
+        const mode_demo = b.addRunArtifact(addWorkflowDemo(b, target, mode, mode_arts));
+        // The demo resets only its own default cache, isolated by optimization mode.
+        mode_demo.addArgs(&.{ "--mode", "tape" });
+        check_step.dependOn(&mode_demo.step);
     }
 }
