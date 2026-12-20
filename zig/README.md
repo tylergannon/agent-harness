@@ -33,9 +33,9 @@ For the codec implementation, full API reference, tests, fuzzing, and cross-plat
 
 ## Workflows
 
-Write a workflow as ordinary Zig code that binds roles, sets context in lexical scopes, and calls `prompt` or `generate` on a session. The [two-turn example](examples/workflow_demo.zig) runs the same code offline on `--mode tape` or live on `--mode live` against Codex CLI (`zig build workflow-demo -- --mode tape`).
+Write a workflow as ordinary Zig code that binds roles, sets context in lexical scopes, and calls `prompt` or `generate` on a session. The [author/critic review example](examples/workflow_demo.zig) runs the same code offline on `--mode tape` or live on `--mode live` against Codex CLI (`zig build workflow-demo -- --mode tape`); `zig build check` runs the tape mode in Debug and ReleaseSafe.
 
-Give each run a fresh evidence directory (`run.jsonl`). Scope teardown is owner-only (`defer scope.close()`), results default to the `Run` arena (with an opt-in `.result_alloc` override for bounded loop scratch storage), and wire-error repair runs up to three attempts strictly on eligible wire rejections. See the working design notes in [workflow-and-rex.md](docs/workflow-and-rex.md).
+Give each run a fresh evidence directory: `run.jsonl` is created exclusively, every turn is announced by a write-ahead `turn_started` row before dispatch, and `scope.fail(...)` / `run.finish(...)` record explicit verdicts. Scope teardown is owner-only (`defer scope.close()`), results default to the `Run` arena (with an opt-in `.result_alloc` override for bounded loop scratch storage), and wire-error repair runs up to three attempts strictly on eligible wire rejections. See the working design notes in [workflow-and-rex.md](docs/workflow-and-rex.md).
 
 ## Per-turn access
 

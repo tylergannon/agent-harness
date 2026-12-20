@@ -26,7 +26,7 @@ This repository is the shared home of Agent Harness in Go, Rust, and Zig. **Zig 
 | Resume and close sessions across invocations | Yes | Yes | Single-dir session store (`owner.lock`, `session.json`, `events.jsonl`) with `--resume` and non-destructive `--close` |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
 | Control agent access | Run and plan modes | Access levels and role tool filters | Per-invocation access levels (`full`, `workspace`, `read-only`) on Codex CLI; role tool filters rejected preflight |
-| Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | [`Workflow(Driver)`](zig/README.md#workflows) with Codex CLI, typed answers and `run.jsonl`. `cmd` and `check` planned for PR 3 |
+| Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | [`Workflow(Driver, Sink)`](zig/README.md#workflows) with Codex CLI, typed answers, wire repair, explicit verdicts and a watchable `run.jsonl`. `cmd` and `check` planned for PR 3 |
 | Offline workflow rehearsal | — | — | [`TapeDriver`](zig/examples/workflow_demo.zig) and optional `RecordDriver` |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | `fanOut` planned for PR 3 |
 
