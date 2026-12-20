@@ -1,0 +1,41 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const agent = b.addModule("agent", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    agent.addImport("codec", b.dependency("json", .{ .target = target, .optimize = optimize }).module("json"));
+
+    const cli = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli.addImport("agent", agent);
+    cli.addAnonymousImport("catalog", .{ .root_source_file = b.path("../catalog/models.json") });
+    const exe = b.addExecutable(.{ .name = "agent", .root_module = cli });
+    b.installArtifact(exe);
+
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step("run", "Run the harness").dependOn(&run.step);
+
+    const example = b.createModule(.{
+        .root_source_file = b.path("examples/chat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    example.addImport("agent", agent);
+    const chat = b.addExecutable(.{ .name = "chat", .root_module = example });
+    b.step("chat", "Build the interactive example").dependOn(&b.addInstallArtifact(chat, .{}).step);
+
+    const check = b.step("check", "Build the CLI and run tests");
+    check.dependOn(&exe.step);
+    check.dependOn(&chat.step);
+    const tests = b.addTest(.{ .root_module = agent });
+    check.dependOn(&b.addRunArtifact(tests).step);
+}

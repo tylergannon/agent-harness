@@ -1,0 +1,13 @@
+.{
+    .name = .agent_harness,
+    .fingerprint = 0xef27534e19326b9f,
+    .version = "0.1.0-dev",
+    .dependencies = .{
+        .json = .{
+            .url = "https://github.com/tylergannon/json.zig/archive/916c208db364ab22761739002fc92336bed5ecc4.tar.gz",
+            .hash = "json-0.1.0-SXzS3WM3BwA6tHeEiK3sX-fpMYFIiPfSpIrJNGFd4-3I",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "examples" },
+}

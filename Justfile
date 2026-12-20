@@ -11,18 +11,18 @@ check:
 
 [private]
 zig-pin:
-    @set -e; expected=$(cat inspiration/zig/.zigversion); actual=$(zig version); \
+    @set -e; expected=$(cat zig/.zigversion); actual=$(zig version); \
     if [ "$actual" != "$expected" ]; then \
         echo "Expected Zig $expected, found $actual" >&2; exit 1; \
     fi
 
-# Watch the archived Zig snapshot with its pinned compiler.
+# Build the Zig CLI and run Debug tests on save.
 zig-watch: zig-pin
-    cd inspiration/zig && exec zig build -fincremental --watch --debounce 5
+    cd zig && exec zig build check -fincremental --watch --debounce 5
 
-# Run the archived Zig suite in Debug and ReleaseSafe.
+# Build and test Zig in Debug and ReleaseSafe.
 zig-check: zig-pin
-    cd inspiration/zig && exec zig build check --summary all
+    cd zig && zig build check --summary all && zig build check -Doptimize=ReleaseSafe --summary all
 
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: (smoke "fixture")
