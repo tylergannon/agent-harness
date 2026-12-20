@@ -9,21 +9,21 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-Go and Rust build offline tables from the [shared catalog](catalog/README.md). The Zig CLI embeds the same snapshot for Codex model selection.
+Go and Rust build offline tables from the [shared catalog](catalog/README.md). The Zig CLI embeds the same snapshot for Codex and Claude model selection.
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
 | **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) |
-| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) for Codex exec |
-| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (`codex-exec`) |
+| Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) |
+| Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (exec) and Claude Code |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
-| Stream turn events and cancel a turn | Yes | Yes | Inline events. Sink errors stop the local Codex child |
-| Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to Codex. No local schema validator |
+| Stream turn events and cancel a turn | Yes | Yes | Inline events. Sink errors stop the local provider child |
+| Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to either provider. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
-| Resume and close sessions across invocations | Yes | Yes | Codex thread ID via `--resume` and `--close` (archive) |
-| Fork sessions and steer active turns | Provider dependent | Provider dependent | — |
-| Control agent access | Run and plan modes | Access levels and role tool filters | Per turn (`full`, `workspace`, `read-only`). No role filters |
+| Resume and close sessions across invocations | Yes | Yes | Native `--resume` for both. `--close` archives Codex only |
+| Fork sessions and steer active turns | Provider dependent | Provider dependent | Claude `--fork`. No steering |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per turn, full or read-only (Claude plan mode). Workspace on Codex only. No role filters |
 | Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | — |
 | Offline workflow rehearsal | — | — | — |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
@@ -36,11 +36,12 @@ The [Go implementation](go/README.md) provides the `github.com/tylergannon/agent
 
 ## Zig
 
-The [Zig harness](zig/README.md) runs Codex CLI. Build it with Zig 0.17.1 and use an authenticated `codex` on your path.
+The [Zig harness](zig/README.md) runs Codex CLI by default or Claude Code with `--provider claude`. Build it with Zig 0.17.1 and authenticate the chosen CLI on your path.
 
 ```sh
 (cd zig && zig build)
 zig/zig-out/bin/agent --events --access read-only 'Find the entry point for this project.'
+zig/zig-out/bin/agent --provider claude --access read-only 'Find the entry point for this project.'
 ```
 
 The [prototype index](inspiration/index/README.md) covers the separate snapshot at `4450374`.

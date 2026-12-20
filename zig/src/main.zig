@@ -5,21 +5,25 @@ const eql = std.mem.eql;
 
 const help =
     \\Usage: agent [options] PROMPT
-    \\  --resume ID           Continue a native Codex thread
+    \\  --provider NAME       codex (default) or claude
+    \\  --resume ID           Continue a native conversation
+    \\  --fork ID             Branch a Claude conversation
     \\  --close ID            Archive a native Codex thread and exit
-    \\  --model NAME          Codex model ID or catalog family
-    \\  --effort LEVEL        Codex reasoning effort
-    \\  --access LEVEL        full, workspace or read-only
+    \\  --model NAME          Native model ID or catalog family
+    \\  --effort LEVEL        Model reasoning effort
+    \\  --access LEVEL        full, read-only or workspace (Codex only)
     \\  --idle-timeout TIME   Silence on both pipes (default 10m, units s/m/h)
-    \\  --output-schema PATH  Forward a JSON schema to Codex
+    \\  --output-schema PATH  Forward a JSON schema to the provider
     \\  --events              Write JSONL events to stderr
     \\  -C DIR                Work in DIR
     \\Use - for a prompt from stdin.
     \\
 ;
 
+const Provider = enum { codex, claude };
+
 const Config = struct {
-    providers: struct { codex: ?[]const u8 = null } = .{},
+    providers: struct { codex: ?[]const u8 = null, claude: ?[]const u8 = null } = .{},
     aliases: std.json.ArrayHashMap([]const u8) = .{},
     access: agent.Access = .full,
 
@@ -34,7 +38,7 @@ const Config = struct {
         return std.json.parseFromSliceLeaky(Config, arena, data, .{ .ignore_unknown_fields = true });
     }
 
-    fn model(self: Config, arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    fn model(self: Config, arena: std.mem.Allocator, provider: Provider, name: []const u8) ![]const u8 {
         if (self.aliases.map.get(name)) |pin| return pin;
         const Catalog = struct {
             families: []const struct {
@@ -48,7 +52,7 @@ const Config = struct {
             if (!eql(u8, name, family.name)) continue;
             for (family.members) |member| {
                 if (!eql(u8, member.version, family.latest)) continue;
-                if (!eql(u8, member.provider, "codex")) return error.NotCodexModel;
+                if (!eql(u8, member.provider, @tagName(provider))) return error.ModelProviderMismatch;
                 return member.id;
             }
         }
@@ -58,6 +62,7 @@ const Config = struct {
 
 const Sink = struct {
     events: bool,
+    provider: Provider = .codex,
     writer: *Io.Writer,
 
     pub fn onEvent(self: Sink, event: agent.Event) !void {
@@ -65,7 +70,7 @@ const Sink = struct {
             try agent.codec.Codec(agent.Event).encode(self.writer, event);
             try self.writer.writeByte('\n');
         } else switch (event) {
-            .session_bound => |bound| try self.writer.print("Resume with --resume {s}\n", .{bound.native_id}),
+            .session_bound => |bound| try self.writer.print("Resume with --provider {t} --resume {s}\n", .{ self.provider, bound.native_id }),
             .diagnostic => |d| try self.writer.print("{s}\n", .{d.message}),
             else => return,
         }
@@ -102,7 +107,12 @@ fn run(init: std.process.Init, sink: *Sink) !void {
     var args = try init.minimal.args.iterateAllocator(arena);
     defer args.deinit();
     _ = args.next();
-    var codex: agent.Codex = .{};
+    var workdir: []const u8 = ".";
+    var model: ?[]const u8 = null;
+    var effort: ?agent.Effort = null;
+    var id: ?[36]u8 = null;
+    var fork = false;
+    var close = false;
     var turn: agent.Turn = .{ .access = .full, .idle_timeout = .fromSeconds(600), .prompt = "" };
     var access: ?agent.Access = null;
     while (args.next()) |arg| {
@@ -117,16 +127,17 @@ fn run(init: std.process.Init, sink: *Sink) !void {
             break;
         }
         const value = args.next() orelse return error.MissingOptionValue;
-        if (eql(u8, arg, "--close")) {
-            if (args.next() != null or codex.thread_id != null) return error.UnexpectedArgument;
-            codex.thread_id = try agent.Codex.threadId(value);
-            return codex.archive(io);
-        } else if (eql(u8, arg, "--resume")) {
-            codex.thread_id = try agent.Codex.threadId(value);
+        if (eql(u8, arg, "--provider")) {
+            sink.provider = std.meta.stringToEnum(Provider, value) orelse return error.UnknownProvider;
+        } else if (eql(u8, arg, "--resume") or eql(u8, arg, "--fork") or eql(u8, arg, "--close")) {
+            if (id != null) return error.UnexpectedArgument;
+            id = try agent.nativeId(value);
+            fork = eql(u8, arg, "--fork");
+            close = eql(u8, arg, "--close");
         } else if (eql(u8, arg, "--model")) {
-            codex.model = value;
+            model = value;
         } else if (eql(u8, arg, "--effort")) {
-            codex.effort = std.meta.stringToEnum(agent.Effort, value) orelse return error.InvalidEffort;
+            effort = std.meta.stringToEnum(agent.Effort, value) orelse return error.InvalidEffort;
         } else if (eql(u8, arg, "--access")) {
             access = std.meta.stringToEnum(agent.Access, value) orelse return error.InvalidAccess;
         } else if (eql(u8, arg, "--idle-timeout")) {
@@ -134,9 +145,16 @@ fn run(init: std.process.Init, sink: *Sink) !void {
         } else if (eql(u8, arg, "--output-schema")) {
             turn.schema_path = value;
         } else if (eql(u8, arg, "-C")) {
-            codex.workdir = value;
+            workdir = value;
         } else return error.UnknownOption;
     }
+    if (close) {
+        if (sink.provider != .codex) return error.ClaudeArchiveUnsupported;
+        if (turn.prompt.len != 0) return error.UnexpectedArgument;
+        var codex: agent.Codex = .{ .thread_id = id };
+        return codex.archive(io);
+    }
+    if (fork and sink.provider != .claude) return error.CodexForkUnsupported;
     if (eql(u8, turn.prompt, "-")) {
         var buf: [4096]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
@@ -145,8 +163,20 @@ fn run(init: std.process.Init, sink: *Sink) !void {
     if (turn.prompt.len == 0) return error.MissingPrompt;
     const config = try Config.load(init);
     turn.access = access orelse config.access;
-    if (codex.model orelse config.providers.codex) |m| codex.model = try config.model(arena, m);
-    var harness: agent.AgentHarness = .{ .codex_exec = codex };
+    const default_model = switch (sink.provider) {
+        .codex => config.providers.codex,
+        .claude => config.providers.claude,
+    };
+    if (model orelse default_model) |m| model = try config.model(arena, sink.provider, m);
+    var harness: agent.AgentHarness = switch (sink.provider) {
+        .codex => .{ .codex_exec = .{ .workdir = workdir, .model = model, .effort = effort, .thread_id = id } },
+        .claude => .{ .claude = .{
+            .workdir = workdir,
+            .model = model,
+            .effort = effort,
+            .session = if (id) |native| (if (fork) .{ .fork = native } else .{ .existing = native }) else .fresh,
+        } },
+    };
     const result = try harness.runTurn(io, init.gpa, turn, sink);
     defer result.deinit(init.gpa);
     try Io.File.stdout().writeStreamingAll(io, result.output);

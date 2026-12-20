@@ -14,7 +14,14 @@ const Observer = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
+    defer args.deinit();
+    _ = args.next();
     var harness: agent.AgentHarness = .{ .codex_exec = .{} };
+    if (args.next()) |provider| {
+        if (!std.mem.eql(u8, provider, "claude") or args.next() != null) return error.ExpectedOptionalClaudeArgument;
+        harness = .{ .claude = .{} };
+    }
     var buf: [8192]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buf);
     while (true) {
@@ -24,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
         const result = try harness.runTurn(init.io, init.gpa, .{
             .prompt = prompt,
             .access = .@"read-only",
+            .idle_timeout = .fromSeconds(600),
         }, Observer{});
         defer result.deinit(init.gpa);
         std.debug.print("{s}\n", .{result.output});
