@@ -13,13 +13,19 @@ pub fn run(
     stream: anytype,
     sink: anytype,
 ) !std.process.Child.Term {
-    var child = try std.process.spawn(io, .{
+    var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = cwd,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        // No child received stdin. Preserve the OS diagnostic and distinguish
+        // this from the same I/O errors after delivery has begun.
+        try sink.onEvent(agent.Event{ .diagnostic = .{ .message = @errorName(err) } });
+        return error.ProviderLaunchFailed;
+    };
     defer child.kill(io);
     try child.stdin.?.writeStreamingAll(io, turn.prompt);
     child.stdin.?.close(io);

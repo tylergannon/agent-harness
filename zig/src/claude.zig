@@ -11,20 +11,23 @@ pub const Claude = struct {
     /// Once Claude binds a session, subsequent turns resume that ID.
     session: union(enum) { fresh, existing: [36]u8, fork: [36]u8 } = .fresh,
 
+    pub fn validate(access: agent.Access, effort: ?agent.Effort) !void {
+        if (access == .workspace) return error.ClaudeWorkspaceUnsupported;
+        if (effort == .none or effort == .minimal) return error.InvalidEffort;
+    }
+
     pub fn runTurn(self: *Claude, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
+        try validate(turn.access, self.effort);
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "claude", "-p", "--verbose", "--output-format", "stream-json" });
         switch (turn.access) {
             .full => try args.append(gpa, "--dangerously-skip-permissions"),
             .@"read-only" => try args.appendSlice(gpa, &.{ "--permission-mode", "plan" }),
-            .workspace => return error.ClaudeWorkspaceUnsupported,
+            .workspace => unreachable,
         }
         if (self.model) |model| try args.appendSlice(gpa, &.{ "--model", model });
-        if (self.effort) |effort| switch (effort) {
-            .none, .minimal => return error.InvalidEffort,
-            else => try args.appendSlice(gpa, &.{ "--effort", @tagName(effort) }),
-        };
+        if (self.effort) |effort| try args.appendSlice(gpa, &.{ "--effort", @tagName(effort) });
         switch (self.session) {
             .fresh => {},
             .existing => |*id| try args.appendSlice(gpa, &.{ "--resume", id }),

@@ -1,6 +1,6 @@
 # Zig Agent Harness
 
-Run one turn, observe its events and keep the native ID for the next prompt. Requires Zig 0.17.1 and an authenticated `codex` or `claude` on PATH. Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
+Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and an authenticated `codex` or `claude` on PATH. Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
 
 ## CLI
 
@@ -8,25 +8,41 @@ From the repository root, build and run the local binary. These commands use liv
 
 ```sh
 (cd zig && zig build)
-zig/zig-out/bin/agent --provider claude --events --access read-only 'Find the entry point for this project.'
-zig/zig-out/bin/agent --provider claude --resume SESSION_ID --access read-only 'Which module does it call first?'
-zig/zig-out/bin/agent --provider claude --fork SESSION_ID --access read-only 'Suggest a different entry point.'
+zig/zig-out/bin/agent --events --access read-only 'Find the entry point for this project.'
+zig/zig-out/bin/agent --resume SESSION_ID --access read-only 'Which module does it call first?'
+zig/zig-out/bin/agent --close SESSION_ID
 ```
 
-Replace `SESSION_ID` with the ID from stderr. Use the same provider, account and working directory. A Claude fork starts from the parent conversation and returns a new ID. Use that ID to continue the branch. The harness keeps no separate history.
+Replace `SESSION_ID` with the `session_…` ID from stderr. This replaces the old CLI's native UUID interface. Start a new session to use the retained CLI. It cannot import native UUIDs, run IDs or other implementations' sessions. The [library](#library) still accepts native continuations.
 
-Codex is the default. Only Codex supports archiving through the harness.
+**Access is chosen again on every turn.** With no restriction configured, plain resume or fork requests **full**, even after a read-only turn. Repeat the flag or set the default in your home configuration. See the [decision and native evidence](../docs/zig-resume.md).
+
+Codex exec is the default. For Claude, start with `--provider claude`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
 
 ```sh
-zig/zig-out/bin/agent --access read-only 'Find the entry point for this project.'
-zig/zig-out/bin/agent --resume THREAD_ID --access read-only 'Which module does it call first?'
-zig/zig-out/bin/agent --close THREAD_ID
+zig/zig-out/bin/agent --provider claude --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
+zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
 
-- The final answer goes to stdout. Add `--events` for JSONL on stderr. A `text` event is a complete message or content block and can be an interim update. Claude reports tool starts and results, plus completed file changes when Write or Edit returns file metadata. Nested agent messages and unmapped frames pass through as `raw_native`.
+## Retained state
+
+Keep the same state root and provider account. Choose the root with `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`. You can resume from a different directory. The CLI restores the original canonical workspace, route, resolved model and effort. A provider-selected default can drift. Explicit selection flags must agree with the saved values. The CLI checks the provider home, but cannot detect account changes inside it or within external launchers.
+
+Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Keep it private even after close. Prompts, answers, diagnostic messages and tool output can contain sensitive data.
+
+- `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
+- `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically.
+- `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and available token counts. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
+- `runs/RUN_ID/events.jsonl` streams progress in both output modes, including private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
+- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. Retry a failed archive with explicit close. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
+
+### Turn options
+
+- The final answer goes to stdout. Stderr includes IDs, absolute paths and a continuation command. With `--events`, stderr is JSONL starting with `run_started` on admission. Public `session_bound` identifies the harness session. A `text` event may be an interim update. Native frames stay in the private log.
 - Pass a quoted prompt or `-` for stdin. Use `-C DIR` to choose the working directory.
 - `--output-schema PATH` forwards a file to Codex. For Claude the harness reads the file relative to the caller, passes its contents to `--json-schema` and returns the native `structured_output` as JSON. Missing structured output fails the turn.
-- `--access` overrides `access` in `~/.agent/config.json` on every turn, including resumes and forks. The fallback is **full**, which bypasses Claude permission prompts. Claude uses native plan mode for `read-only`. Only Codex supports `workspace`.
+- `--access` overrides `access` in `~/.agent/config.json` on every turn, including resumes and forks. The fallback is **full**, which bypasses Claude permission prompts. Claude uses native plan mode for `read-only`. Only Codex supports `workspace`. See [why Zig explicitly passes access on every invocation](../docs/zig-resume.md).
 - `--model` overrides `providers.codex` or `providers.claude`. The CLI resolves alias pins and unversioned catalog families such as `sol` and `sonnet`. Otherwise it passes the native ID through. With neither setting, the provider chooses. Claude accepts `--effort` levels `low`, `medium`, `high`, `xhigh` and `max` subject to model support. The CLI does not resolve roles.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
 
@@ -52,7 +68,7 @@ Each successful result owns its answer. Call `result.deinit(gpa)` when finished.
 
 Claude reports `usage.turn` from its final result, including on resume. Cache reads and writes are separate from uncached input. Reported thinking tokens are separated from output. `usage.session_total` is null.
 
-Codex 0.177.3 reports cumulative usage on resume. `usage.session_total` is that snapshot with cached reads and reasoning separated out. `usage.turn` is the difference between consecutive snapshots when one harness owns the conversation. A new process resuming by ID has no baseline, so its first turn count is null. Never add session totals together.
+Codex 0.177.3 reports cumulative usage on resume. `usage.session_total` is that snapshot with cached reads and reasoning separated out. `usage.turn` is the difference between consecutive snapshots when one harness owns the conversation. The CLI retains a baseline across processes. A bare library resume by native ID has no baseline. Missing or regressing counters leave the turn count unknown. Never add session totals together.
 
 ## Development
 

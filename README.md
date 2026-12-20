@@ -21,7 +21,7 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Stream turn events and cancel a turn | Yes | Yes | Inline events. Sink errors stop the local provider child |
 | Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to either provider. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
-| Resume and close sessions across invocations | Yes | Yes | Native `--resume` for both. `--close` archives Codex only |
+| Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state) for both. Close archives Codex and retires Claude locally |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | Claude `--fork`. No steering |
 | Control agent access | Run and plan modes | Access levels and role tool filters | Per turn, full or read-only (Claude plan mode). Workspace on Codex only. No role filters |
 | Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | — |
@@ -43,6 +43,8 @@ The [Zig harness](zig/README.md) runs Codex CLI by default or Claude Code with `
 zig/zig-out/bin/agent --events --access read-only 'Find the entry point for this project.'
 zig/zig-out/bin/agent --provider claude --access read-only 'Find the entry point for this project.'
 ```
+
+Use the printed `session_…` ID with `--resume` or `--close`. Zig resolves access afresh on every turn, including Claude forks. Repeat `--access read-only` or set it in `~/.agent/config.json` to keep that restriction. The fallback is **full**.
 
 The [prototype index](inspiration/index/README.md) covers the separate snapshot at `4450374`.
 

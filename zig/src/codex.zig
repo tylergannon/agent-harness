@@ -19,6 +19,8 @@ pub const Codex = struct {
         var child = try std.process.spawn(io, .{
             .argv = &.{ "codex", "archive", &id },
             .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
         });
         defer child.kill(io);
         if (!(try child.wait(io)).success()) return error.ArchiveFailed;
@@ -60,6 +62,18 @@ pub const Codex = struct {
         return .{ .output = stream.answer orelse return error.MissingAnswer, .usage = stream.usage };
     }
 };
+
+// A reset in even one counter breaks the consecutive snapshot baseline.
+fn delta(prev: agent.Tokens, total: agent.Tokens) ?agent.Tokens {
+    if (total.input < prev.input or total.output < prev.output or total.reasoning < prev.reasoning or
+        total.cache.read < prev.cache.read or total.cache.write < prev.cache.write) return null;
+    return .{
+        .input = total.input - prev.input,
+        .output = total.output - prev.output,
+        .reasoning = total.reasoning - prev.reasoning,
+        .cache = .{ .read = total.cache.read - prev.cache.read, .write = total.cache.write - prev.cache.write },
+    };
+}
 
 const Wire = struct {
     type: []const u8,
@@ -125,12 +139,7 @@ const Stream = struct {
                 .cache = .{ .read = u.cached_input_tokens, .write = u.cache_write_input_tokens },
             };
             if (self.usage.session_total) |total| {
-                self.usage.turn = if (!self.resuming) total else if (self.session.session_total) |prev| .{
-                    .input = total.input -| prev.input,
-                    .output = total.output -| prev.output,
-                    .reasoning = total.reasoning -| prev.reasoning,
-                    .cache = .{ .read = total.cache.read -| prev.cache.read, .write = total.cache.write -| prev.cache.write },
-                } else null;
+                self.usage.turn = if (!self.resuming) total else if (self.session.session_total) |prev| delta(prev, total) else null;
             }
             self.session.session_total = self.usage.session_total;
             return .{ .step_ended = self.usage };
@@ -193,6 +202,7 @@ test "Codex resume reports cumulative tokens, with a delta only from a known bas
     try std.testing.expectEqual(28, b.turn.?.output);
     try std.testing.expectEqual(17739, b.turn.?.cache.read);
 
+    try std.testing.expect(delta(b.session_total.?, a.session_total.?) == null);
     session.session_total = null;
     var detached: Stream = .{ .session = &session, .resuming = true, .phase = .running };
     const c = (try detached.parse(gpa, scratch.allocator(), resumed)).step_ended;
