@@ -3,6 +3,6 @@
 /target/
 /ephemeral/chapter-runs/
 
-/zig/.zig-cache/
-/zig/zig-out/
-/zig/zig-pkg/
+/inspiration/zig/.zig-cache/
+/inspiration/zig/zig-out/
+/inspiration/zig/zig-pkg/

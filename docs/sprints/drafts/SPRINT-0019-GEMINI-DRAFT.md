@@ -1,6 +1,6 @@
 # Sprint 0019 Plan · Gemini Draft (Zig 0.17.1 Vertical Slice 1)
 
-Chapter: [CHAPTER-0002](../../chapters/CHAPTER-0002-headless-zig-harness.md) · Architecture: [zig/docs/architecture-and-libraries.md](../../../zig/docs/architecture-and-libraries.md) · Intent: [SPRINT-0019-INTENT.md](SPRINT-0019-INTENT.md)
+Chapter: [CHAPTER-0002](../../chapters/CHAPTER-0002-headless-zig-harness.md) · Architecture: [zig/docs/architecture-and-libraries.md](../../../inspiration/zig/docs/architecture-and-libraries.md) · Intent: [SPRINT-0019-INTENT.md](SPRINT-0019-INTENT.md)
 
 ---
 
