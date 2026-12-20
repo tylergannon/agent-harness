@@ -4,7 +4,7 @@
 pub const codec = @import("codec");
 pub const types = @import("types.zig");
 pub const os = @import("os.zig");
-pub const event_stream = @import("event_stream.zig");
+pub const events = @import("events.zig");
 pub const catalog = @import("catalog.zig");
 pub const config = @import("config.zig");
 pub const store = @import("store.zig");
@@ -12,7 +12,6 @@ pub const proc = @import("transport/proc.zig");
 pub const codex_cli = @import("providers/codex_cli.zig");
 pub const agent_harness = @import("agent_harness.zig");
 pub const session = @import("session.zig");
-pub const workflow = @import("workflow/root.zig");
 
 // Core value types
 pub const Access = types.Access;
@@ -36,16 +35,14 @@ pub const TurnOutcome = types.TurnOutcome;
 pub const TurnReport = types.TurnReport;
 pub const CloseStopReason = types.CloseStopReason;
 pub const CloseReport = types.CloseReport;
-pub const SteerError = types.SteerError;
 
-// Owned-PULL EventStream surface
-pub const EventStream = event_stream.EventStream;
-pub const EventEnvelope = event_stream.EventEnvelope;
-pub const Event = event_stream.Event;
-pub const NativeRef = event_stream.NativeRef;
-pub const StepStatus = event_stream.StepStatus;
-pub const Severity = event_stream.Severity;
-pub const PushStatus = event_stream.PushStatus;
+// Canonical Event & inline EventSink surface
+pub const Event = events.Event;
+pub const NativeRef = events.NativeRef;
+pub const StepStatus = events.StepStatus;
+pub const Severity = events.Severity;
+pub const NoopEventSink = events.NoopEventSink;
+pub const emitEvent = events.emitEvent;
 
 // Store-free AgentHarness surface
 pub const AgentHarness = agent_harness.AgentHarness;
@@ -54,10 +51,6 @@ pub const HarnessTurnRequest = agent_harness.TurnRequest;
 pub const HarnessTurnReport = agent_harness.TurnReport;
 pub const HarnessTurnError = agent_harness.TurnError;
 pub const HarnessInterruption = agent_harness.Interruption;
-pub const TypedTurnReport = agent_harness.TypedTurnReport;
-pub const TypedTurnOutcome = agent_harness.TypedTurnOutcome;
-pub const TypedTurnError = agent_harness.TypedTurnError;
-pub const WireDiagnostic = agent_harness.WireDiagnostic;
 pub const HarnessCloseOptions = agent_harness.CloseOptions;
 pub const HarnessCloseResult = agent_harness.CloseResult;
 
@@ -81,13 +74,3 @@ pub const TurnOptions = session.TurnOptions;
 pub const TurnMeta = session.TurnMeta;
 pub const CloseOptions = session.CloseOptions;
 pub const SessionError = session.SessionError;
-
-// Workflow orchestration surface (comptime duck-typed `Driver`)
-pub const Workflow = workflow.Workflow;
-pub const RoleBinding = workflow.RoleBinding;
-pub const RoleEntry = workflow.RoleEntry;
-pub const RunOptions = workflow.RunOptions;
-pub const LiveDriver = workflow.LiveDriver;
-pub const TapeDriver = workflow.TapeDriver;
-pub const TapeStep = workflow.TapeStep;
-pub const RecordDriver = workflow.RecordDriver;

@@ -1,21 +1,17 @@
-//! Public `SessionStore` + `Session` lifecycle shim above `AgentHarness` and `EventStream`.
+//! Public `SessionStore` + `Session` lifecycle shim above `AgentHarness` and inline `EventSink`.
 //!
-//! ## Three Promises (Ownership & Concurrency)
-//! 1. **Allocate by lifetime:** `SessionStore`, `Session`, `TurnReport`, and `CloseReport`
-//!    each own an explicit `ArenaAllocator` backed by the caller's `gpa`.
-//! 2. **Communicate by value:** `Session` copies `Selection` strings and runtime options into
-//!    session-owned storage on `start`/`resumeSession`. Events flow as owned `EventEnvelope`
-//!    values over `EventStream` (zero type-erased callbacks).
-//! 3. **Join before returning:** `Session.runTurn` launches `AgentHarness.runTurn` via
-//!    `io.concurrent`, drains `EventStream` to `session.json` + `events.jsonl`, and always
-//!    closes and joins the worker on every exit path (including errors and cancellation).
+//! - `SessionStore`, `Session`, `TurnReport`, and `CloseReport` each own an explicit
+//!   `ArenaAllocator` backed by the caller's `gpa`.
+//! - `Session.runTurn` / `Session.runTurnWithSink` drives `AgentHarness.runTurn` inline on 1 thread
+//!   with a `SessionEventSink` that persists `session.json` milestones, writes `events.jsonl`
+//!   (cancel-protected, best-effort), and forwards events inline to any caller-supplied sink.
 
 const std = @import("std");
 const codec = @import("codec");
 const types = @import("types.zig");
 const config = @import("config.zig");
 const store = @import("store.zig");
-const event_stream = @import("event_stream.zig");
+const events = @import("events.zig");
 const proc = @import("transport/proc.zig");
 const codex_cli = @import("providers/codex_cli.zig");
 const agent_harness = @import("agent_harness.zig");
@@ -33,14 +29,11 @@ pub const NativeId = types.NativeId;
 pub const Continuation = types.Continuation;
 pub const Usage = types.Usage;
 pub const ModelUsage = types.ModelUsage;
-pub const Event = event_stream.Event;
-pub const EventEnvelope = event_stream.EventEnvelope;
-pub const EventStream = event_stream.EventStream;
+pub const Event = events.Event;
 pub const TurnOutcome = types.TurnOutcome;
 pub const TurnReport = types.TurnReport;
 pub const CloseStopReason = types.CloseStopReason;
 pub const CloseReport = types.CloseReport;
-pub const SteerError = types.SteerError;
 pub const AgentHarness = agent_harness.AgentHarness;
 pub const Interruption = agent_harness.Interruption;
 
@@ -136,16 +129,6 @@ pub const TurnOptions = struct {
     output_schema: ?[]const u8 = null,
     /// Optional explicit turn request ID (defaults to CSPRNG `"req_<32 hex>"`).
     request_id: ?[]const u8 = null,
-    /// Optional caller-owned `EventStream` to receive owned `EventEnvelope`s after `SessionStore`
-    /// has durably persisted `session.json` milestones and `events.jsonl`.
-    ///
-    /// Allocator & concurrency contract (Promise #2):
-    /// - `events.allocator()` MUST be thread-safe: the concurrent `AgentHarness` worker allocates
-    ///   per-event arenas from `events.allocator()`, and `Session.runTurn` moves ownership into
-    ///   `events` zero-copy so envelopes never cross allocators.
-    /// - Callers MUST drain `events` concurrently (e.g., via `io.concurrent`) and call
-    ///   `events.close(io)` on early exit. `Session.runTurn` closes `events` before returning.
-    events: ?*EventStream = null,
     /// Optional inactivity timeout in milliseconds with zero agent output (`null` = unlimited).
     idle_timeout_ms: ?u64 = null,
     /// Optional per-turn override of parent environment map (borrowed for the duration of `runTurn`).
@@ -167,7 +150,7 @@ pub const CloseOptions = struct {
     parent_path: ?[]const u8 = null,
 };
 
-pub const SessionError = store.StoreError || config.DispatchSupportError || agent_harness.TurnError || std.Io.ConcurrentError || error{
+pub const SessionError = store.StoreError || config.DispatchSupportError || agent_harness.TurnError || error{
     UnsupportedToolFilter,
     HarnessArgsRequiresFullAccess,
     ForbiddenHarnessArg,
@@ -181,7 +164,7 @@ pub const SessionError = store.StoreError || config.DispatchSupportError || agen
 };
 
 /// Public durable session store rooted at `<state_root>` (`--state-dir` -> `AGENT_STATE_DIR` -> `$HOME/.agent`).
-/// Transparent filesystem shim above store-free `AgentHarness` and `EventStream`.
+/// Transparent filesystem shim above store-free `AgentHarness`.
 pub const SessionStore = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -194,26 +177,6 @@ pub const SessionStore = struct {
         codex_opts: CodexOptions,
     ) error{ MissingStateRoot, OutOfMemory }!SessionStore {
         var inner = try store.Store.init(gpa, state_root);
-        errdefer inner.deinit();
-
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-
-        const owned_codex = try cloneCodexOptions(arena.allocator(), codex_opts);
-        return .{
-            .gpa = gpa,
-            .arena = arena,
-            .inner = inner,
-            .codex = owned_codex,
-        };
-    }
-
-    pub fn initFromOptions(
-        gpa: std.mem.Allocator,
-        root_opts: store.StateRootOptions,
-        codex_opts: CodexOptions,
-    ) error{ MissingStateRoot, OutOfMemory }!SessionStore {
-        var inner = try store.Store.initFromOptions(gpa, root_opts);
         errdefer inner.deinit();
 
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -581,40 +544,33 @@ pub const Session = struct {
             self.nativeId() != null;
     }
 
-    pub fn supportsSteering(self: *const Session) bool {
-        _ = self;
-        return false;
-    }
-
-    pub fn steer(self: *Session, io: std.Io, message: []const u8) SteerError!void {
-        _ = self;
-        _ = io;
-        _ = message;
-        return error.Unsupported;
-    }
-
-    /// Optional fault-injection hook forwarded to the underlying store handle for testing.
-    pub fn setFaultHooks(self: *Session, hooks: ?*store.FaultHooks) void {
-        self.handle.setFaultHooks(hooks);
-    }
-
-    /// Executes one turn under the exclusive session lock via `AgentHarness` + `EventStream`:
-    /// 1. Validates pre-dispatch constraints (blank prompt, inline `--output-schema`, rollout existence,
-    ///    pre-launch `std.Io` cancellation, expired deadline) WITHOUT mutating `session.json`.
-    /// 2. Persists intent (`idle -> running` + fsync) BEFORE launching `AgentHarness`.
-    /// 3. Runs `AgentHarness.runTurn` concurrently via `io.concurrent` while draining `EventStream`:
-    ///    persists `session.json` on `session_bound`/`step_started` BEFORE `events.jsonl` append,
-    ///    wraps `events.jsonl` appends in `io.swapCancelProtection(.blocked)`, and on write failure
-    ///    latches a warning and keeps draining until `error.Closed` without erasing `accepted` or
-    ///    poisoning a known `AgentHarness` verdict.
-    /// 4. Settles durably from authoritative `AgentHarness.TurnReport` BEFORE returning.
+    /// Executes one turn under the exclusive session lock via `AgentHarness` inline on 1 thread.
     pub fn runTurn(
         self: *Session,
         io: std.Io,
         gpa: std.mem.Allocator,
         opts: TurnOptions,
     ) SessionError!TurnReport {
-        defer if (opts.events) |out_stream| out_stream.close(io);
+        return self.runTurnWithSink(io, gpa, opts, {});
+    }
+
+    /// Executes one turn under the exclusive session lock via `AgentHarness` inline on 1 thread,
+    /// forwarding canonical `Event`s to `sink` after persisting `session.json` milestones and
+    /// `events.jsonl`:
+    /// 1. Validates pre-dispatch constraints (blank prompt, inline `--output-schema`, rollout existence,
+    ///    pre-launch `std.Io` cancellation, zero idle timeout) WITHOUT mutating `session.json`.
+    /// 2. Persists intent (`idle -> running` + fsync) BEFORE launching `AgentHarness`.
+    /// 3. Drives `AgentHarness.runTurn` inline with `SessionEventSink`: persists `session.json`
+    ///    on `session_bound` (aborting on failure) and `step_started` BEFORE `events.jsonl` append
+    ///    and caller sink forwarding; `events.jsonl` writes are cancel-protected and best-effort.
+    /// 4. Settles durably from authoritative `AgentHarness.TurnReport` BEFORE returning.
+    pub fn runTurnWithSink(
+        self: *Session,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        opts: TurnOptions,
+        sink: anytype,
+    ) SessionError!TurnReport {
         if (opts.meta_out) |m| m.* = .{};
 
         // 0. State & transport guards (no side effects).
@@ -803,15 +759,14 @@ pub const Session = struct {
         var settled = false;
         var dispatched = false;
         var saw_step_started = false;
-        // Declared before `errdefer` so LIFO unwinding joins/captures `turn_fut`'s `TurnReport`
-        // BEFORE `errdefer` settles `.uncertain`, and frees `captured_prov` AFTER `errdefer`.
-        var captured_prov: ?agent_harness.TurnReport = null;
-        defer if (captured_prov) |*p| p.deinit();
+        // Declared before `errdefer` so LIFO unwinding sees `prov_slot` before freeing it.
+        var prov_slot: ?agent_harness.TurnReport = null;
+        defer if (prov_slot) |*p| p.deinit();
 
         errdefer if (!settled and self.handle.record.state == .running) {
             const prev_cancel = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(prev_cancel);
-            if (!dispatched) {
+            if (!dispatched and !harness.isUncertain()) {
                 self.handle.abortUnstartedTurn(io, prev_last_turn_id) catch {
                     // Rollback failed: never leave in-memory state pretending `.idle` or stuck `.running`.
                     _ = self.handle.settleTurn(io, .{
@@ -828,9 +783,9 @@ pub const Session = struct {
                     };
                 };
             } else {
-                const prov_accepted = if (captured_prov) |p| p.accepted else false;
-                const prov_cont: ?Continuation = if (captured_prov) |p| p.continuation else null;
-                const prov_nid: ?[]const u8 = if (captured_prov) |p|
+                const prov_accepted = if (prov_slot) |p| p.accepted else false;
+                const prov_cont: ?Continuation = if (prov_slot) |p| p.continuation else null;
+                const prov_nid: ?[]const u8 = if (prov_slot) |p|
                     (p.continuation.nativeId() orelse self.nativeId())
                 else
                     self.nativeId();
@@ -853,216 +808,26 @@ pub const Session = struct {
         const request_id = try ralloc.dupe(u8, active.request_id);
         if (opts.meta_out) |m| m.turn_number = turn_number;
 
-        // 4. Launch AgentHarness.runTurn concurrently while draining EventStream.
-        // Allocate envelopes from `opts.events.allocator()` when forwarding so zero-copy
-        // handoff never crosses allocators.
-        const stream_gpa = if (opts.events) |out_stream| out_stream.allocator() else gpa;
-        var internal_ring: [event_stream.default_capacity]EventEnvelope = undefined;
-        var internal_stream = EventStream.init(stream_gpa, &internal_ring);
-        defer internal_stream.deinit(io);
-
-        var turn_fut = io.concurrent(runHarnessTask, .{ &harness, io, harness_req, &internal_stream }) catch |err| {
-            const prev_cancel = io.swapCancelProtection(.blocked);
-            defer _ = io.swapCancelProtection(prev_cancel);
-            self.handle.abortUnstartedTurn(io, prev_last_turn_id) catch {
-                _ = self.handle.settleTurn(io, .{
-                    .target_state = .uncertain,
-                    .outcome_kind = .uncertain,
-                    .accepted = false,
-                    .reason = "failed to roll back unstarted turn after ConcurrencyUnavailable",
-                    .usage = null,
-                    .native_id = self.nativeId(),
-                    .continuation = null,
-                }) catch {
-                    self.handle.record.state = .uncertain;
-                    self.handle.record.active_turn = null;
-                };
-                settled = true;
-                return error.CheckpointFailed;
-            };
-            settled = true;
-            return err;
-        };
-        dispatched = true;
-        var turn_joined = false;
-        defer if (!turn_joined) {
-            internal_stream.close(io);
-            if (turn_fut.cancel(io)) |report| {
-                captured_prov = report;
-            } else |_| {}
-        };
-
-        const DrainCtx = struct {
-            session: *Session,
-            io: std.Io,
-            stream_gpa: std.mem.Allocator,
-            turn_number: u64,
-            out_events: ?*EventStream,
-            idle_timeout_ms: ?u64,
-            seq: u64 = 1,
-            saw_step_started: *bool,
-            identity_persist_failed: bool = false,
-            milestone_write_failed: bool = false,
-            event_write_failed: bool = false,
-
-            const StepResult = enum {
-                continued,
-                abort_identity,
-                canceled_out,
-            };
-
-            fn handleEnvelope(
-                ctx: *@This(),
-                envelope: EventEnvelope,
-                nonblocking_forward: bool,
-            ) error{OutOfMemory}!StepResult {
-                var env = envelope;
-                var env_owned = true;
-                defer if (env_owned) env.deinit(ctx.stream_gpa);
-
-                // Persist `session.json` milestones BEFORE appending `events.jsonl` or forwarding.
-                switch (env.event) {
-                    .session_bound => |sb| {
-                        const needs_persist = if (ctx.session.handle.record.native_id) |existing|
-                            !std.mem.eql(u8, existing, sb.native_id)
-                        else
-                            true;
-                        if (needs_persist) {
-                            const prev_cancel = ctx.io.swapCancelProtection(.blocked);
-                            defer _ = ctx.io.swapCancelProtection(prev_cancel);
-                            ctx.session.handle.recordNativeIdentity(ctx.io, sb.native_id, null) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                else => {
-                                    ctx.identity_persist_failed = true;
-                                    return .abort_identity;
-                                },
-                            };
-                        }
-                    },
-                    .step_started => {
-                        ctx.saw_step_started.* = true;
-                        const prev_cancel = ctx.io.swapCancelProtection(.blocked);
-                        defer _ = ctx.io.swapCancelProtection(prev_cancel);
-                        ctx.session.handle.markTurnAccepted(ctx.io) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => ctx.milestone_write_failed = true,
-                        };
-                    },
-                    else => {},
-                }
-
-                // Wrap `events.jsonl` appends in cancel protection; on any write/encode error latch a
-                // storage warning and KEEP draining until `error.Closed` without erasing `accepted`
-                // or poisoning a known `AgentHarness` verdict.
-                if (!ctx.event_write_failed) {
-                    const prev_cancel = ctx.io.swapCancelProtection(.blocked);
-                    defer _ = ctx.io.swapCancelProtection(prev_cancel);
-                    const now_buf = store.nowRfc3339(ctx.io);
-                    ctx.session.handle.appendEvent(ctx.io, .{
-                        .turn = ctx.turn_number,
-                        .seq = ctx.seq,
-                        .ts_rfc3339 = &now_buf,
-                        .event = env.event,
-                    }) catch {
-                        ctx.event_write_failed = true;
-                    };
-                    ctx.seq += 1;
-
-                    if (!ctx.event_write_failed and env.event == .session_bound) {
-                        ctx.session.handle.syncEvents(ctx.io) catch {
-                            ctx.event_write_failed = true;
-                        };
-                    }
-                }
-
-                // Forward owned envelope to optional caller stream (zero-copy ownership move).
-                if (ctx.out_events) |out_stream| {
-                    env_owned = false;
-                    if (nonblocking_forward) {
-                        _ = out_stream.tryPush(ctx.io, env);
-                    } else {
-                        const status = if (ctx.idle_timeout_ms) |ms|
-                            out_stream.pushUntil(ctx.io, env, proc.deadlineFromMs(std.Io.Clock.awake.now(ctx.io), ms))
-                        else
-                            out_stream.pushStatus(ctx.io, env);
-                        if (status == .dropped_canceled) {
-                            return .canceled_out;
-                        }
-                    }
-                }
-                return .continued;
-            }
-
-            fn drainBuffered(ctx: *@This(), stream: *EventStream) error{OutOfMemory}!void {
-                while (stream.tryNext(ctx.io)) |env| {
-                    const res = try ctx.handleEnvelope(env, true);
-                    if (res == .abort_identity) return;
-                }
-            }
-        };
-
-        var drain: DrainCtx = .{
+        // 4. Drive AgentHarness.runTurn inline on 1 thread with SessionEventSink.
+        var session_sink: SessionEventSink(events.SinkStorage(@TypeOf(sink))) = .{
             .session = self,
             .io = io,
-            .stream_gpa = stream_gpa,
             .turn_number = turn_number,
-            .out_events = opts.events,
-            .idle_timeout_ms = opts.idle_timeout_ms,
+            .user_sink = events.toSinkStorage(sink),
             .saw_step_started = &saw_step_started,
         };
-        var canceled_in_drain = false;
 
-        while (true) {
-            const env = internal_stream.next(io) catch |err| switch (err) {
-                error.Closed => break,
-                error.Canceled => {
-                    canceled_in_drain = true;
-                    io.recancel();
-                    try drain.drainBuffered(&internal_stream);
-                    break;
-                },
-            };
-            switch (try drain.handleEnvelope(env, false)) {
-                .continued => {},
-                .abort_identity => break,
-                .canceled_out => {
-                    canceled_in_drain = true;
-                    try drain.drainBuffered(&internal_stream);
-                    break;
-                },
-            }
-        }
-
-        // Join the concurrent AgentHarness worker before touching its report.
-        // On identity persistence failure, close `internal_stream` and abort the child immediately.
-        // On cancellation, keep `internal_stream` open until `turn_fut.cancel(io)` completes so
-        // `codex_cli`'s teardown `emitDiagnosticEvent` (`tryPush`) can enqueue stderr diagnostics.
-        if (drain.identity_persist_failed) {
-            internal_stream.close(io);
-        }
-        captured_prov = if (canceled_in_drain or drain.identity_persist_failed) blk: {
-            turn_joined = true;
-            break :blk try turn_fut.cancel(io);
-        } else blk: {
-            turn_joined = true;
-            break :blk try turn_fut.await(io);
-        };
-        const prov = &captured_prov.?;
-
-        // Final uncancelable drain pass after worker teardown to persist/forward any
-        // teardown diagnostics enqueued before `runHarnessTask` closed `internal_stream`.
-        if (!drain.identity_persist_failed) {
-            try drain.drainBuffered(&internal_stream);
-        }
-        internal_stream.close(io);
+        prov_slot = try harness.runTurn(io, gpa, harness_req, &session_sink);
+        const prov = &prov_slot.?;
+        dispatched = prov.dispatch_attempted or prov.exec_confirmed;
+        if (session_sink.oom_failed) return error.OutOfMemory;
 
         // Capture monotonic `accepted` before any fallible report allocations so an OOM
         // in `errdefer` never loses provider-confirmed acceptance.
         if (prov.accepted) saw_step_started = true;
         const monotonic_accepted = saw_step_started;
-        const base_storage_warning = drain.event_write_failed or
-            drain.milestone_write_failed or
-            (internal_stream.droppedCount() > 0);
+        const base_storage_warning = session_sink.event_write_failed or
+            session_sink.milestone_write_failed;
 
         if (opts.meta_out) |m| {
             m.exec_confirmed = prov.exec_confirmed;
@@ -1087,7 +852,7 @@ pub const Session = struct {
             outcome: TurnOutcome,
             accepted: bool,
         } = blk: {
-            if (drain.identity_persist_failed) {
+            if (session_sink.identity_persist_failed) {
                 const reason = "failed to persist native session identity";
                 break :blk .{
                     .params = .{
@@ -1422,14 +1187,83 @@ pub const Session = struct {
     }
 };
 
-fn runHarnessTask(
-    harness: *AgentHarness,
-    io: std.Io,
-    req: agent_harness.TurnRequest,
-    stream: *EventStream,
-) agent_harness.TurnError!agent_harness.TurnReport {
-    defer stream.close(io);
-    return harness.runTurn(io, req, stream);
+fn SessionEventSink(comptime UserSink: type) type {
+    return struct {
+        session: *Session,
+        io: std.Io,
+        turn_number: u64,
+        user_sink: UserSink,
+        seq: u64 = 1,
+        saw_step_started: *bool,
+        identity_persist_failed: bool = false,
+        milestone_write_failed: bool = false,
+        event_write_failed: bool = false,
+        oom_failed: bool = false,
+
+        pub fn onEvent(ctx: *@This(), event: Event) bool {
+            // Persist `session.json` milestones BEFORE appending `events.jsonl` or forwarding.
+            switch (event) {
+                .session_bound => |sb| {
+                    const needs_persist = if (ctx.session.handle.record.native_id) |existing|
+                        !std.mem.eql(u8, existing, sb.native_id)
+                    else
+                        true;
+                    if (needs_persist) {
+                        const prev_cancel = ctx.io.swapCancelProtection(.blocked);
+                        defer _ = ctx.io.swapCancelProtection(prev_cancel);
+                        ctx.session.handle.recordNativeIdentity(ctx.io, sb.native_id, null) catch |err| switch (err) {
+                            error.OutOfMemory => {
+                                ctx.oom_failed = true;
+                                return false;
+                            },
+                            else => {
+                                ctx.identity_persist_failed = true;
+                                return false;
+                            },
+                        };
+                    }
+                },
+                .step_started => {
+                    ctx.saw_step_started.* = true;
+                    const prev_cancel = ctx.io.swapCancelProtection(.blocked);
+                    defer _ = ctx.io.swapCancelProtection(prev_cancel);
+                    ctx.session.handle.markTurnAccepted(ctx.io) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            ctx.oom_failed = true;
+                            return false;
+                        },
+                        else => ctx.milestone_write_failed = true,
+                    };
+                },
+                else => {},
+            }
+
+            // Append to `events.jsonl` under cancel protection; latch warning on write failure
+            // without erasing `accepted` or poisoning a known `AgentHarness` verdict.
+            if (!ctx.event_write_failed) {
+                const prev_cancel = ctx.io.swapCancelProtection(.blocked);
+                defer _ = ctx.io.swapCancelProtection(prev_cancel);
+                const now_buf = store.nowRfc3339(ctx.io);
+                ctx.session.handle.appendEvent(ctx.io, .{
+                    .turn = ctx.turn_number,
+                    .seq = ctx.seq,
+                    .ts_rfc3339 = &now_buf,
+                    .event = event,
+                }) catch {
+                    ctx.event_write_failed = true;
+                };
+                ctx.seq += 1;
+
+                if (!ctx.event_write_failed and event == .session_bound) {
+                    ctx.session.handle.syncEvents(ctx.io) catch {
+                        ctx.event_write_failed = true;
+                    };
+                }
+            }
+
+            return events.emitEvent(ctx.user_sink, event);
+        }
+    };
 }
 
 // ============================================================================

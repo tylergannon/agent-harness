@@ -709,14 +709,14 @@ test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move
     try sb.writeCodexFile(io, gpa, "sessions/" ++ rel1, "{\"turn\":1}\n");
 
     // 1. First lookup (no cache) uses recursive walk.
-    var found1 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, null, false)).?;
+    var found1 = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, sample_uuid, null, false)).?;
     defer found1.deinit(gpa);
     try testing.expect(!found1.used_fast_path);
     try testing.expectEqualStrings(rel1, found1.relpath);
     try testing.expect(found1.stat.size > 0);
 
     // 2. Second lookup with cached relpath hits single Dir.statFile fast path.
-    var found2 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, found1.relpath, false)).?;
+    var found2 = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, sample_uuid, found1.relpath, false)).?;
     defer found2.deinit(gpa);
     try testing.expect(found2.used_fast_path);
     try testing.expectEqualStrings(rel1, found2.relpath);
@@ -724,7 +724,7 @@ test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move
 
     // 3. Mutating rollout (appending bytes) changes stat.
     try sb.writeCodexFile(io, gpa, "sessions/" ++ rel1, "{\"turn\":1}\n{\"turn\":2}\n");
-    var found3 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, found1.relpath, false)).?;
+    var found3 = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, sample_uuid, found1.relpath, false)).?;
     defer found3.deinit(gpa);
     try testing.expect(found3.used_fast_path);
     try testing.expect(found1.stat.isMutated(found3.stat));
@@ -740,13 +740,13 @@ test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move
     defer gpa.free(new_abs);
     try std.Io.Dir.cwd().rename(old_abs, .cwd(), new_abs, io);
 
-    var found4 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, rel1, false)).?;
+    var found4 = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, sample_uuid, rel1, false)).?;
     defer found4.deinit(gpa);
     try testing.expect(!found4.used_fast_path);
     try testing.expectEqualStrings(rel2, found4.relpath);
 
     // 5. Path traversal cached relpath is ignored safely (falls back to walk).
-    var found5 = (try codex.findRollout(gpa, io, sb.codex_home, sample_uuid, "../escape", false)).?;
+    var found5 = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, sample_uuid, "../escape", false)).?;
     defer found5.deinit(gpa);
     try testing.expect(!found5.used_fast_path);
     try testing.expectEqualStrings(rel2, found5.relpath);
@@ -756,7 +756,7 @@ test "codex_cli: findRollout recursive walk, cached Dir.statFile fast path, move
 // 5. End-to-end fake-codex integration tests
 // ============================================================================
 
-test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on resume, and archive" {
+test "codex_cli e2e: start, inline EventSink ordering, trace argv, per-turn access on resume, and archive" {
     if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
@@ -768,56 +768,29 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
     var parent_env = try buildParentEnvWithSecrets(gpa);
     defer parent_env.deinit();
 
-    var ring: [16]agent.EventEnvelope = undefined;
-    var stream = agent.EventStream.init(gpa, &ring);
-    defer stream.deinit(io);
+    const EventTag = std.meta.Tag(agent.Event);
+    const KindSink = struct {
+        gpa: std.mem.Allocator,
+        kinds: std.ArrayList(EventTag) = .empty,
 
-    const Turn1Worker = struct {
-        fn run(
-            alloc: std.mem.Allocator,
-            w_io: std.Io,
-            sbox: *const TestSandbox,
-            penv: *const std.process.Environ.Map,
-            ev_stream: *agent.EventStream,
-        ) !codex.ProviderTurnResult {
-            defer ev_stream.close(w_io);
-            return codex.runTurn(alloc, w_io, .{
-                .program = build_options.fake_codex_bin,
-                .workdir = sbox.workdir,
-                .codex_home = sbox.codex_home,
-                .model = "gpt-6.2-sol",
-                .access = .full,
-                .effort = .medium,
-                .harness_args = &.{ "--enable", "test_feature" },
-                .prompt = "hello turn 1",
-                .parent_env = penv,
-                .events = ev_stream,
-            });
+        pub fn onEvent(self: *@This(), ev: agent.Event) void {
+            self.kinds.append(self.gpa, std.meta.activeTag(ev)) catch {};
         }
     };
+    var sink: KindSink = .{ .gpa = gpa };
+    defer sink.kinds.deinit(gpa);
 
-    var fut = try io.concurrent(Turn1Worker.run, .{ gpa, io, &sb, &parent_env, &stream });
-    var fut_joined = false;
-    defer if (!fut_joined) {
-        stream.close(io);
-        var discarded = fut.cancel(io) catch null;
-        if (discarded) |*r| r.deinit();
-    };
-    const EventTag = std.meta.Tag(agent.Event);
-    var kinds: std.ArrayList(EventTag) = .empty;
-    defer kinds.deinit(gpa);
-
-    while (stream.next(io)) |env_val| {
-        var env = env_val;
-        defer env.deinit(gpa);
-        try kinds.append(gpa, std.meta.activeTag(env.event));
-    } else |err| switch (err) {
-        error.Closed => {},
-        error.Canceled => return err,
-    }
-
-    fut_joined = true;
-    var r1 = try fut.await(io);
+    var r1 = try codex.runTurn(gpa, io, .{
+        .program = build_options.fake_codex_bin,
+        .workdir = sb.workdir,
+        .codex_home = sb.codex_home,
+        .model = "gpt-6.2-sol",
+        .access = .full,
+        .effort = .medium,
+        .harness_args = &.{ "--enable", "test_feature" },
+        .prompt = "hello turn 1",
+        .parent_env = &parent_env,
+    }, &sink);
     defer r1.deinit();
 
     try testing.expect(r1.exec_confirmed);
@@ -825,11 +798,11 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
     try testing.expectEqualStrings("answer 1", r1.outcome.completed.output);
     try testing.expect(r1.native_id != null);
     try testing.expect(r1.rollout_relpath != null);
-    try testing.expectEqual(@as(usize, 4), kinds.items.len);
-    try testing.expectEqual(EventTag.session_bound, kinds.items[0]);
-    try testing.expectEqual(EventTag.step_started, kinds.items[1]);
-    try testing.expectEqual(EventTag.text_delta, kinds.items[2]);
-    try testing.expectEqual(EventTag.step_ended, kinds.items[3]);
+    try testing.expectEqual(@as(usize, 4), sink.kinds.items.len);
+    try testing.expectEqual(EventTag.session_bound, sink.kinds.items[0]);
+    try testing.expectEqual(EventTag.step_started, sink.kinds.items[1]);
+    try testing.expectEqual(EventTag.text_delta, sink.kinds.items[2]);
+    try testing.expectEqual(EventTag.step_ended, sink.kinds.items[3]);
 
     // Check usage math from fake-codex (input=10, cached=4, output=7, reasoning=2).
     const usage1 = r1.outcome.completed.usage.?;
@@ -858,7 +831,7 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
         .rollout_relpath = cached_rel,
         .prompt = "hello turn 2",
         .parent_env = &parent_env,
-    });
+    }, {});
     defer r2.deinit();
 
     try testing.expect(r2.exec_confirmed);
@@ -878,7 +851,7 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
         .rollout_relpath = r2.rollout_relpath,
         .prompt = "hello turn 3",
         .parent_env = &parent_env,
-    });
+    }, {});
     defer r3.deinit();
 
     try testing.expect(r3.exec_confirmed);
@@ -980,7 +953,7 @@ test "codex_cli e2e: start, EventStream ordering, trace argv, per-turn access on
     try testing.expect(arch2.already_archived);
 }
 
-test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership across buffer reuse" {
+test "codex_cli e2e: live inline EventSink delivery observes events while child is running" {
     if (builtin.os.tag != .linux) return;
 
     const gpa = testing.allocator;
@@ -991,60 +964,40 @@ test "codex_cli e2e: live EventStream delivery and EventEnvelope ownership acros
 
     try sb.writeCodexFile(io, gpa, "mode", "stream");
 
-    var ring: [16]agent.EventEnvelope = undefined;
-    var stream = agent.EventStream.init(gpa, &ring);
-    defer stream.deinit(io);
+    const LiveSink = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        sb: *const TestSandbox,
+        count: usize = 0,
+        last_tag: ?std.meta.Tag(agent.Event) = null,
 
-    const StreamWorker = struct {
-        fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox, s: *agent.EventStream) !codex.ProviderTurnResult {
-            defer s.close(w_io);
-            return codex.runTurn(alloc, w_io, .{
-                .program = build_options.fake_codex_bin,
-                .workdir = sbox.workdir,
-                .codex_home = sbox.codex_home,
-                .model = "gpt-6.2-sol",
-                .access = .workspace,
-                .prompt = "stream live",
-                .events = s,
-            });
+        pub fn onEvent(self: *@This(), ev: agent.Event) void {
+            self.count += 1;
+            self.last_tag = std.meta.activeTag(ev);
+            if (ev == .step_started) {
+                // Signal fake-codex live while the child is still running!
+                self.sb.writeCodexFile(self.io, self.gpa, "observed", "1\n") catch {};
+            }
         }
     };
 
-    var fut = try io.concurrent(StreamWorker.run, .{ gpa, io, &sb, &stream });
-    var fut_joined = false;
-    defer if (!fut_joined) {
-        stream.close(io);
-        var discarded = fut.cancel(io) catch null;
-        if (discarded) |*r| r.deinit();
-    };
-    var saved: std.ArrayList(agent.EventEnvelope) = .empty;
-    defer {
-        for (saved.items) |*e| e.deinit(gpa);
-        saved.deinit(gpa);
-    }
-
-    while (stream.next(io)) |env| {
-        const is_started = env.event == .step_started;
-        try saved.append(gpa, env);
-        if (is_started) {
-            // Signal fake-codex live while the child is still running!
-            try sb.writeCodexFile(io, gpa, "observed", "1\n");
-        }
-    } else |err| switch (err) {
-        error.Closed => {},
-        error.Canceled => return err,
-    }
-
-    fut_joined = true;
-    var res = try fut.await(io);
+    var sink: LiveSink = .{ .io = io, .gpa = gpa, .sb = &sb };
+    var res = try codex.runTurn(gpa, io, .{
+        .program = build_options.fake_codex_bin,
+        .workdir = sb.workdir,
+        .codex_home = sb.codex_home,
+        .model = "gpt-6.2-sol",
+        .access = .workspace,
+        .prompt = "stream live",
+    }, &sink);
     defer res.deinit();
 
     try testing.expectEqual(types.OutcomeKind.completed, res.outcome.kind());
     const streamed = try sb.readCodexFile(io, gpa, "streamed");
     defer gpa.free(streamed);
     try testing.expectEqualStrings("yes\n", streamed);
-    try testing.expectEqual(@as(usize, 4), saved.items.len);
-    try testing.expectEqual(std.meta.Tag(agent.Event).step_ended, std.meta.activeTag(saved.items[3].event));
+    try testing.expectEqual(@as(usize, 4), sink.count);
+    try testing.expectEqual(@as(?std.meta.Tag(agent.Event), .step_ended), sink.last_tag);
 }
 
 test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-before-thread, turn-failed, partial-line -> uncertain" {
@@ -1066,7 +1019,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expect(r.outcome.uncertain.accepted);
@@ -1085,7 +1038,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "turn 1",
-        });
+        }, {});
         defer r1.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r1.outcome.kind());
 
@@ -1099,7 +1052,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .native_id = r1.native_id,
             .rollout_relpath = r1.rollout_relpath,
             .prompt = "turn 2",
-        });
+        }, {});
         defer r2.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
         try testing.expect(r2.outcome.uncertain.accepted);
@@ -1119,7 +1072,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expect(r.outcome.uncertain.accepted);
@@ -1141,7 +1094,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
@@ -1163,7 +1116,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expect(r.outcome.uncertain.accepted);
@@ -1183,7 +1136,7 @@ test "codex_cli e2e: unchanged-rollout, norollout, crash-after-thread, crash-bef
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
     }
@@ -1207,7 +1160,7 @@ test "codex_cli e2e: diagnostic error-then-complete and unknown-event succeed" {
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
         try testing.expectEqualStrings("answer 1", r.outcome.completed.output);
@@ -1232,7 +1185,7 @@ test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing r
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "hello",
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(!r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
@@ -1248,7 +1201,7 @@ test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing r
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "   \t\n ",
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(!r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
@@ -1265,7 +1218,7 @@ test "codex_cli e2e: definite pre-exec failures (ENOENT, blank prompt, missing r
             .access = .full,
             .native_id = sample_uuid,
             .prompt = "resume missing",
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(!r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
@@ -1297,7 +1250,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
             .prompt = "hello",
             .output_schema = "{\"type\":\"object\",\"type\":\"object\"}",
             .schema_dir = schema_dir,
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(!r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.invalid_schema, r.outcome.kind());
@@ -1316,7 +1269,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
             .prompt = "give json",
             .output_schema = "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}",
             .schema_dir = schema_dir,
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
@@ -1336,7 +1289,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
             .prompt = "give broken json",
             .output_schema = "{\"type\":\"object\"}",
             .schema_dir = schema_dir,
-        });
+        }, {});
         defer r.deinit();
         try testing.expect(r.exec_confirmed);
         try testing.expectEqual(types.OutcomeKind.invalid_output, r.outcome.kind());
@@ -1359,7 +1312,7 @@ test "codex_cli e2e: --output-schema valid, invalid_schema pre-launch, and inval
             .prompt = "retry valid json",
             .output_schema = "{\"type\":\"object\"}",
             .schema_dir = schema_dir,
-        });
+        }, {});
         defer r_next.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r_next.outcome.kind());
         try testing.expectEqualStrings("{\"ok\":true}", r_next.outcome.completed.output);
@@ -1388,7 +1341,7 @@ test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete 
             .access = .full,
             .prompt = "retained output",
             .post_exit_drain_ms = 120,
-        });
+        }, {});
         defer r.deinit();
         const elapsed_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds, std.time.ns_per_ms));
 
@@ -1420,7 +1373,7 @@ test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete 
             .access = .full,
             .prompt = "retained input",
             .post_exit_drain_ms = 120,
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
 
@@ -1439,47 +1392,32 @@ test "codex_cli e2e: retained-output, retained-input, and stderr-flood complete 
         defer sb.deinit(gpa);
         try sb.writeCodexFile(io, gpa, "mode", "stderr-flood");
 
-        var ring: [16]agent.EventEnvelope = undefined;
-        var stream = agent.EventStream.init(gpa, &ring);
-        defer stream.deinit(io);
+        const DiagSink = struct {
+            saw_diag: bool = false,
+            diag_len: usize = 0,
 
-        const FloodWorker = struct {
-            fn run(alloc: std.mem.Allocator, w_io: std.Io, sbox: *const TestSandbox, s: *agent.EventStream) !codex.ProviderTurnResult {
-                defer s.close(w_io);
-                return codex.runTurn(alloc, w_io, .{
-                    .program = build_options.fake_codex_bin,
-                    .workdir = sbox.workdir,
-                    .codex_home = sbox.codex_home,
-                    .model = "gpt-6.2-sol",
-                    .access = .full,
-                    .prompt = "flood stderr",
-                    .events = s,
-                });
+            pub fn onEvent(self: *@This(), ev: agent.Event) void {
+                if (ev == .diagnostic) {
+                    self.saw_diag = true;
+                    self.diag_len = ev.diagnostic.message.len;
+                }
             }
         };
 
-        var fut = try io.concurrent(FloodWorker.run, .{ gpa, io, &sb, &stream });
-        var saw_diag = false;
-        var diag_len: usize = 0;
-
-        while (stream.next(io)) |env_val| {
-            var env = env_val;
-            defer env.deinit(gpa);
-            if (env.event == .diagnostic) {
-                saw_diag = true;
-                diag_len = env.event.diagnostic.message.len;
-            }
-        } else |err| switch (err) {
-            error.Closed => {},
-            error.Canceled => return err,
-        }
-
-        var r = try fut.await(io);
+        var diag_sink: DiagSink = .{};
+        var r = try codex.runTurn(gpa, io, .{
+            .program = build_options.fake_codex_bin,
+            .workdir = sb.workdir,
+            .codex_home = sb.codex_home,
+            .model = "gpt-6.2-sol",
+            .access = .full,
+            .prompt = "flood stderr",
+        }, &diag_sink);
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
-        try testing.expect(saw_diag);
-        try testing.expect(diag_len > 0);
-        try testing.expect(diag_len <= codex.MAX_DIAGNOSTIC_BYTES);
+        try testing.expect(diag_sink.saw_diag);
+        try testing.expect(diag_sink.diag_len > 0);
+        try testing.expect(diag_sink.diag_len <= codex.MAX_DIAGNOSTIC_BYTES);
     }
 }
 
@@ -1508,7 +1446,7 @@ test "codex_cli e2e: hang-ignore-term cancellation kills TERM-ignoring grandchil
                 .prompt = "hang forever",
                 .interrupt_grace_ms = 150,
                 .canceled_drain_ms = 50,
-            });
+            }, {});
         }
     };
 
@@ -1591,7 +1529,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "turn 1",
-        });
+        }, {});
         defer r1.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r1.outcome.kind());
 
@@ -1605,7 +1543,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .native_id = r1.native_id,
             .rollout_relpath = r1.rollout_relpath,
             .prompt = "turn 2 wrong id",
-        });
+        }, {});
         defer r2.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
         try testing.expect(std.mem.indexOf(u8, r2.outcome.uncertain.reason, "unexpected thread identity") != null);
@@ -1627,7 +1565,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .prompt = "slow turn",
             .idle_timeout_ms = 120,
             .interrupt_grace_ms = 100,
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expectEqual(proc.StopReason.idle_timeout, r.stop_reason.?);
@@ -1651,7 +1589,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
                     .model = "gpt-6.2-sol",
                     .access = .full,
                     .prompt = "canceled before launch",
-                });
+                }, {});
             }
         };
 
@@ -1685,7 +1623,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .access = .full,
             .prompt = "dup key json",
             .output_schema = "{\"type\":\"object\"}",
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.invalid_output, r.outcome.kind());
         try testing.expect(std.mem.indexOf(u8, r.outcome.invalid_output.reason, "duplicate") != null);
@@ -1709,7 +1647,7 @@ test "codex_cli e2e: wrong-thread-id on resume, timeout, pre-dispatch cancel, du
             .prompt = "probe env",
             .parent_env = &parent_env,
             .pass_env = &.{"CUSTOM_PASS"},
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.completed, r.outcome.kind());
         try testing.expect(!try sb.codexFileExists(io, gpa, "leaks"));
@@ -1786,7 +1724,7 @@ test "codex_cli: findRollout recursive walk leaks zero FDs on early return" {
 
     const fds_before = try countOpenFds(io);
     for (0..25) |_| {
-        var found = (try codex.findRollout(gpa, io, sb.codex_home, nid, null, false)) orelse return error.TestUnexpectedResult;
+        var found = (try codex.findRolloutCancelable(gpa, io, sb.codex_home, nid, null, false)) orelse return error.TestUnexpectedResult;
         defer found.deinit(gpa);
         try testing.expect(!found.used_fast_path);
         try testing.expectEqualStrings("2026/12/09/rollout-2026-12-09T00-00-00-22222222-3333-4444-8555-666666666666.jsonl", found.relpath);
@@ -1815,7 +1753,7 @@ test "codex_cli: retained partial line, invalid UTF-8/oversized diagnostics, byp
             .access = .full,
             .prompt = "retained partial line",
             .post_exit_drain_ms = 50,
-        });
+        }, {});
         defer r.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r.outcome.kind());
         try testing.expect(std.mem.indexOf(u8, r.outcome.uncertain.reason, "partial JSONL") != null);
@@ -1842,7 +1780,7 @@ test "codex_cli: retained partial line, invalid UTF-8/oversized diagnostics, byp
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "invalid utf8 stderr",
-        });
+        }, {});
         defer r1.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r1.outcome.kind());
         try testing.expect(std.unicode.utf8ValidateSlice(r1.outcome.uncertain.reason));
@@ -1857,7 +1795,7 @@ test "codex_cli: retained partial line, invalid UTF-8/oversized diagnostics, byp
             .model = "gpt-6.2-sol",
             .access = .full,
             .prompt = "oversized error",
-        });
+        }, {});
         defer r2.deinit();
         try testing.expectEqual(types.OutcomeKind.uncertain, r2.outcome.kind());
         try testing.expect(std.unicode.utf8ValidateSlice(r2.outcome.uncertain.reason));
@@ -1884,7 +1822,7 @@ test "codex_cli: retained partial line, invalid UTF-8/oversized diagnostics, byp
                 .access = .full,
                 .harness_args = args,
                 .prompt = "bypass",
-            });
+            }, {});
             defer r.deinit();
             try testing.expect(!r.dispatched);
             try testing.expectEqual(types.OutcomeKind.failed, r.outcome.kind());
@@ -1929,52 +1867,47 @@ test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json
         const a = ev_arena.allocator();
 
         // session_bound
-        const e_bound = (try fold.stepIntoEvent(a, "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}")).?;
+        const e_bound = (try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}")).event;
         try testing.expectEqualStrings(sample_uuid_str, e_bound.session_bound.native_id);
 
         // step_started
-        const e_start = (try fold.stepIntoEvent(a, "{\"type\":\"turn.started\"}")).?;
+        const e_start = (try fold.step("{\"type\":\"turn.started\"}")).event;
         try testing.expect(e_start == .step_started);
 
         // tool_started with real codex-cli 0.177.3 command_execution shape -> populates input_json
-        const e_tool_cmd = (try fold.stepIntoEvent(
-            a,
+        const e_tool_cmd = (try fold.step(
             "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"/usr/bin/bash -lc 'echo probe_ok'\",\"aggregated_output\":\"\",\"exit_code\":null,\"status\":\"in_progress\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("item_1", e_tool_cmd.tool_started.call_id.?);
         try testing.expectEqualStrings("/usr/bin/bash -lc 'echo probe_ok'", e_tool_cmd.tool_started.name);
         try testing.expectEqualStrings("{\"command\":\"/usr/bin/bash -lc 'echo probe_ok'\"}", e_tool_cmd.tool_started.input_json.?);
 
         // tool_started with mcp_tool_call arguments object -> JSON-encoded input_json
-        const e_tool_mcp = (try fold.stepIntoEvent(
-            a,
+        const e_tool_mcp = (try fold.step(
             "{\"type\":\"item.started\",\"item\":{\"id\":\"item_2\",\"type\":\"mcp_tool_call\",\"tool\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("read_file", e_tool_mcp.tool_started.name);
         try testing.expectEqualStrings("{\"path\":\"README.md\"}", e_tool_mcp.tool_started.input_json.?);
 
         // tool_progress
-        const e_tool_prog = (try fold.stepIntoEvent(
-            a,
+        const e_tool_prog = (try fold.step(
             "{\"type\":\"item.updated\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"echo hi\",\"aggregated_output\":\"hi\\n\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("item_1", e_tool_prog.tool_progress.call_id.?);
         try testing.expectEqualStrings("hi\n", e_tool_prog.tool_progress.detail);
 
         // tool_finished matrix:
         // (a) exit_code == 0 -> ok == true
-        const e_tf_zero = (try fold.stepIntoEvent(
-            a,
+        const e_tf_zero = (try fold.step(
             "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"echo ok\",\"aggregated_output\":\"ok\\n\",\"exit_code\":0,\"status\":\"completed\"}}",
-        )).?;
+        )).event;
         try testing.expect(e_tf_zero.tool_finished.ok);
         try testing.expectEqualStrings("ok\n", e_tf_zero.tool_finished.output.?);
 
         // (b) exit_code == 1 -> ok == false
-        const e_tf_one = (try fold.stepIntoEvent(
-            a,
+        const e_tf_one = (try fold.step(
             "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1b\",\"type\":\"command_execution\",\"command\":\"false\",\"aggregated_output\":\"\",\"exit_code\":1,\"status\":\"failed\"}}",
-        )).?;
+        )).event;
         try testing.expect(!e_tf_one.tool_finished.ok);
 
         // (c) exit_code absent/null + status "completed"/"succeeded"/"ok" -> ok == true
@@ -1984,7 +1917,7 @@ test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json
                 "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\",\"exit_code\":null,\"status\":\"{s}\"}}}}",
                 .{good_status},
             );
-            const ev = (try fold.stepIntoEvent(a, line)).?;
+            const ev = (try fold.step(line)).event;
             try testing.expect(ev.tool_finished.ok);
         }
 
@@ -1995,75 +1928,66 @@ test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json
                 "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\",\"exit_code\":null,\"status\":\"{s}\"}}}}",
                 .{bad_status},
             );
-            const ev = (try fold.stepIntoEvent(a, line)).?;
+            const ev = (try fold.step(line)).event;
             try testing.expect(!ev.tool_finished.ok);
         }
-        const e_tf_no_status = (try fold.stepIntoEvent(
-            a,
+        const e_tf_no_status = (try fold.step(
             "{\"type\":\"item.completed\",\"item\":{\"id\":\"t\",\"type\":\"tool_call\",\"tool\":\"x\"}}",
-        )).?;
+        )).event;
         try testing.expect(!e_tf_no_status.tool_finished.ok);
 
         // reasoning_delta (non-final + final)
-        const e_r_part = (try fold.stepIntoEvent(
-            a,
+        const e_r_part = (try fold.step(
             "{\"type\":\"item.updated\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"step 1\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("step 1", e_r_part.reasoning_delta.text);
         try testing.expect(!e_r_part.reasoning_delta.final);
 
-        const e_r_fin = (try fold.stepIntoEvent(
-            a,
+        const e_r_fin = (try fold.step(
             "{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"done thinking\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("done thinking", e_r_fin.reasoning_delta.text);
         try testing.expect(e_r_fin.reasoning_delta.final);
 
         // text_delta (non-final + final with real codex-cli phase field)
-        const e_t_part = (try fold.stepIntoEvent(
-            a,
+        const e_t_part = (try fold.step(
             "{\"type\":\"item.updated\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"draft\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("draft", e_t_part.text_delta.text);
         try testing.expect(!e_t_part.text_delta.final);
 
-        const e_t_fin = (try fold.stepIntoEvent(
-            a,
+        const e_t_fin = (try fold.step(
             "{\"type\":\"item.completed\",\"item\":{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"final\",\"phase\":\"final_answer\"}}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("final", e_t_fin.text_delta.text);
         try testing.expect(e_t_fin.text_delta.final);
 
         // error event with fallback error.message object (aligns decodeAndFold + mapWireEvent)
-        const e_err = (try fold.stepIntoEvent(
-            a,
+        const e_err = (try fold.step(
             "{\"type\":\"error\",\"error\":{\"message\":\"nested error payload\"}}",
-        )).?;
+        )).event;
         try testing.expectEqual(agent.Severity.@"error", e_err.diagnostic.severity);
         try testing.expectEqualStrings("nested error payload", e_err.diagnostic.message);
         try testing.expectEqualStrings("nested error payload", fold.diagnostic_failure.?);
 
         // turn.failed event -> diagnostic
-        const e_tf = (try fold.stepIntoEvent(
-            a,
+        const e_tf = (try fold.step(
             "{\"type\":\"turn.failed\",\"error\":{\"message\":\"transient fail\"}}",
-        )).?;
+        )).event;
         try testing.expectEqual(agent.Severity.@"error", e_tf.diagnostic.severity);
         try testing.expectEqualStrings("transient fail", e_tf.diagnostic.message);
         try testing.expectEqualStrings("transient fail", fold.diagnostic_failure.?);
 
         // Unexpected upstream JSON shapes on unknown/custom events NEVER abort the turn
-        const e_lenient = (try fold.stepIntoEvent(
-            a,
+        const e_lenient = (try fold.step(
             "{\"type\":\"custom.telemetry\",\"thread_id\":123,\"message\":{\"nested\":true},\"usage\":[1,2,3]}",
-        )).?;
+        )).event;
         try testing.expectEqualStrings("custom.telemetry", e_lenient.raw_native.kind);
 
         // turn.completed with real codex-cli 0.177.3 5-field usage
-        const e_done = (try fold.stepIntoEvent(
-            a,
+        const e_done = (try fold.step(
             "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":13371,\"cached_input_tokens\":9472,\"cache_write_input_tokens\":100,\"output_tokens\":61,\"reasoning_output_tokens\":54}}",
-        )).?;
+        )).event;
         try testing.expectEqual(agent.StepStatus.completed, e_done.step_ended.status);
         const tok = e_done.step_ended.tokens.?;
         try testing.expectEqual(@as(u64, 13371 - 9472), tok.input);
@@ -2086,10 +2010,10 @@ test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json
         defer ev_arena.deinit();
         const a = ev_arena.allocator();
 
-        _ = (try fold.stepIntoEvent(a, "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}")).?;
-        _ = (try fold.stepIntoEvent(a, "{\"type\":\"turn.started\"}")).?;
-        _ = (try fold.stepIntoEvent(a, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}")).?;
-        const e_done = (try fold.stepIntoEvent(a, completed_line)).?;
+        _ = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}");
+        _ = try fold.step("{\"type\":\"turn.started\"}");
+        _ = try fold.step("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}");
+        const e_done = (try fold.step(completed_line)).event;
         try testing.expectEqual(agent.StepStatus.completed, e_done.step_ended.status);
         try testing.expect(e_done.step_ended.tokens == null);
         try testing.expect(e_done.step_ended.cost_usd == null);
@@ -2102,57 +2026,6 @@ test "codex_cli: mapWireEvent covers canonical variants, tool_started input_json
         var fold = codex.Fold.init(gpa, null);
         defer fold.deinit();
         try testing.expectError(error.ProtocolViolation, fold.step("{\"type\":\"thread.started\",\"thread_id\":123}"));
-    }
-}
-
-test "codex_cli: Fold.stepIntoEvent OOM fallback preserves fold state" {
-    const gpa = testing.allocator;
-
-    // Case A: ev_alloc fails during decodeAndFold -> returns OutOfMemory without mutating fold;
-    // releasing failed arena and falling back to fold.step succeeds cleanly.
-    {
-        var fold = codex.Fold.init(gpa, null);
-        defer fold.deinit();
-
-        const line = "{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}";
-        var fail0 = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, fold.stepIntoEvent(fail0.allocator(), line));
-        try testing.expect(!fold.thread_started);
-
-        const sr = try fold.step(line);
-        try testing.expect(sr.identity_captured);
-        try testing.expect(fold.thread_started);
-        try testing.expectEqualStrings(sample_uuid_str, fold.nativeId().?);
-    }
-
-    // Case B: decodeAndFold succeeds, mapWireEvent hits OOM (on raw_native dupe) -> returns null,
-    // while fold state remains valid and committed!
-    {
-        var fold = codex.Fold.init(gpa, null);
-        defer fold.deinit();
-        _ = try fold.step("{\"type\":\"thread.started\",\"thread_id\":\"" ++ sample_uuid_str ++ "\"}");
-        _ = try fold.step("{\"type\":\"turn.started\"}");
-
-        const custom_line = "{\"type\":\"custom.big\",\"note\":\"hello\"}";
-        // Find the exact allocation index where decodeAndFold finishes and mapWireEvent's dupe fails.
-        var saw_null_fallback = false;
-        var fail_idx: usize = 0;
-        while (fail_idx < 32) : (fail_idx += 1) {
-            var ev_arena = std.heap.ArenaAllocator.init(gpa);
-            defer ev_arena.deinit();
-            var failing = testing.FailingAllocator.init(ev_arena.allocator(), .{ .fail_index = fail_idx });
-            const maybe_ev = fold.stepIntoEvent(failing.allocator(), custom_line) catch |err| switch (err) {
-                error.OutOfMemory => continue,
-                else => return err,
-            };
-            if (maybe_ev == null) {
-                saw_null_fallback = true;
-                break;
-            }
-            break;
-        }
-        try testing.expect(saw_null_fallback);
-        try testing.expect(fold.protocol_error == null);
     }
 }
 
@@ -2174,7 +2047,7 @@ test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .id
             .access = .full,
             .prompt = "zero idle timeout turn",
             .idle_timeout_ms = 0,
-        });
+        }, {});
         defer r.deinit();
 
         try testing.expect(!r.dispatched);
@@ -2211,8 +2084,7 @@ test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .id
         try testing.expectError(error.Canceled, fut.cancel(io));
     }
 
-    // 3. emitDiagnosticEvent uses non-blocking uncancelable tryPush so teardown stderr diagnostic
-    //    is delivered even on a canceled turn and never deadlocks.
+    // 3. Inline diagnostic delivery emits teardown stderr diagnostic even on a canceled turn.
     {
         var sb = try TestSandbox.init(gpa, io);
         defer sb.deinit(gpa);
@@ -2234,9 +2106,26 @@ test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .id
             try f.writeStreamingAll(io, script_body);
         }
 
-        var ring: [16]agent.EventEnvelope = undefined;
-        var stream = agent.EventStream.init(gpa, &ring);
-        defer stream.deinit(io);
+        const CancelDiagSink = struct {
+            io: std.Io,
+            started: *std.Io.Event,
+            saw_stderr_diag: std.atomic.Value(bool) = .init(false),
+
+            pub fn onEvent(self: *@This(), ev: agent.Event) void {
+                switch (ev) {
+                    .step_started => self.started.set(self.io),
+                    .diagnostic => |d| {
+                        if (std.mem.indexOf(u8, d.message, "teardown-stderr-on-cancel") != null) {
+                            self.saw_stderr_diag.store(true, .release);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        };
+
+        var started_ev: std.Io.Event = .unset;
+        var diag_sink: CancelDiagSink = .{ .io = io, .started = &started_ev };
 
         const CancelDiagTask = struct {
             fn run(
@@ -2244,7 +2133,7 @@ test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .id
                 task_io: std.Io,
                 prog: []const u8,
                 sbox: *const TestSandbox,
-                ev_stream: *agent.EventStream,
+                sink: *CancelDiagSink,
             ) std.mem.Allocator.Error!codex.ProviderTurnResult {
                 return codex.runTurn(alloc, task_io, .{
                     .program = prog,
@@ -2253,38 +2142,19 @@ test "codex_cli: pre-fork zero idle_timeout_ms returns definite .failed with .id
                     .model = "gpt-6.2-sol",
                     .access = .full,
                     .prompt = "cancel with stderr",
-                    .events = ev_stream,
                     .interrupt_grace_ms = 100,
                     .canceled_drain_ms = 50,
-                });
+                }, sink);
             }
         };
 
-        var fut = try io.concurrent(CancelDiagTask.run, .{ gpa, io, script_path, &sb, &stream });
-        // Wait for step_started so stderr has been flushed before we cancel.
-        while (stream.next(io)) |env_val| {
-            var env = env_val;
-            const is_started = env.event == .step_started;
-            env.deinit(gpa);
-            if (is_started) break;
-        } else |_| {}
+        var fut = try io.concurrent(CancelDiagTask.run, .{ gpa, io, script_path, &sb, &diag_sink });
+        try started_ev.wait(io);
         try io.sleep(.fromMilliseconds(20), .awake);
 
         var r = try fut.cancel(io);
         defer r.deinit();
         try testing.expectEqual(@as(?proc.StopReason, .canceled), r.stop_reason);
-
-        // Drain buffered teardown diagnostic via tryNext (uncancelable).
-        var saw_stderr_diag = false;
-        while (stream.tryNext(io)) |env_val| {
-            var env = env_val;
-            defer env.deinit(gpa);
-            if (env.event == .diagnostic) {
-                if (std.mem.indexOf(u8, env.event.diagnostic.message, "teardown-stderr-on-cancel") != null) {
-                    saw_stderr_diag = true;
-                }
-            }
-        }
-        try testing.expect(saw_stderr_diag);
+        try testing.expect(diag_sink.saw_stderr_diag.load(.acquire));
     }
 }

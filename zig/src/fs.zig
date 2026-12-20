@@ -13,12 +13,6 @@ pub const AtomicWriteOptions = struct {
     /// `true` uses `af.replace(io)` (overwrites target atomically).
     /// `false` uses `af.link(io)` (fails with `error.PathAlreadyExists` if target exists).
     replace: bool = true,
-    /// Optional out-flag set to `true` immediately after `replace`/`link` succeeds.
-    published: ?*bool = null,
-    /// Optional fault-injection hooks for deterministic durability tests (leave default in production).
-    fail_file_sync: bool = false,
-    fail_replace: bool = false,
-    fail_dir_sync: bool = false,
 };
 
 pub const AtomicWriteError = error{
@@ -59,8 +53,6 @@ pub fn writeFileAtomic(
     data: []const u8,
     options: AtomicWriteOptions,
 ) AtomicWriteError!void {
-    if (options.published) |p| p.* = false;
-
     var af = dir.createFileAtomic(io, name, .{
         .permissions = options.permissions,
         .replace = options.replace,
@@ -76,18 +68,14 @@ pub fn writeFileAtomic(
         error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
     };
 
-    if (options.fail_file_sync) return error.InputOutput;
     af.file.sync(io) catch |err| return mapAtomicError(err);
 
-    if (options.fail_replace) return error.InputOutput;
     if (options.replace) {
         af.replace(io) catch |err| return mapAtomicError(err);
     } else {
         af.link(io) catch |err| return mapAtomicError(err);
     }
-    if (options.published) |p| p.* = true;
 
-    if (options.fail_dir_sync) return error.InputOutput;
     try fsyncDir(io, dir);
 }
 

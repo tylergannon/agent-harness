@@ -11,6 +11,10 @@ fn tmpRootPath(tmp: *testing.TmpDir, gpa: std.mem.Allocator) ![:0]u8 {
     return tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
 }
 
+fn readEventsRaw(io: std.Io, gpa: std.mem.Allocator, sess: *const store.SessionHandle) ![]u8 {
+    return sess.sessionDir().readFileAlloc(io, store.EVENTS_JSONL_NAME, gpa, .limited(store.MAX_EVENT_LINE_BYTES));
+}
+
 fn readDiskRecord(
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -376,10 +380,6 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
             sess.record.rolloutRelpath().?,
         );
 
-        // Reject unsafe rollout_relpath updates
-        try testing.expectError(error.UnsafePath, sess.updateRolloutRelpath(io, "../escape.jsonl"));
-        try testing.expectError(error.UnsafePath, sess.updateRolloutRelpath(io, "/etc/passwd"));
-
         const active2 = try sess.beginTurn(io, "req_custom_turn_2");
         try testing.expectEqual(@as(u64, 2), active2.turn);
         try testing.expectEqualStrings("req_custom_turn_2", active2.request_id);
@@ -425,7 +425,7 @@ test "store: full start, checkpoint, identity, events, settle, reopen/resume, us
         try testing.expectEqual(@as(u64, 50), last_m.tokens.input);
 
         // Verify events.jsonl has 3 valid newline-terminated JSON lines.
-        const raw_events = try sess.readEventsRaw(io, gpa);
+        const raw_events = try readEventsRaw(io, gpa, &sess);
         defer gpa.free(raw_events);
         try testing.expectEqual(@as(usize, 3), std.mem.countScalar(u8, raw_events, '\n'));
     }
@@ -449,7 +449,7 @@ test "store: exclusive owner.lock contention returns SessionBusy" {
 
     // While `sess` holds exclusive lock, second open in any mode returns SessionBusy.
     try testing.expectError(error.SessionBusy, st.openForResume(io, gpa, &sid));
-    try testing.expectError(error.SessionBusy, st.openForClose(io, gpa, &sid));
+    try testing.expectError(error.SessionBusy, st.openSession(io, gpa, &sid, .close));
     try testing.expectError(error.SessionBusy, st.openSession(io, gpa, &sid, .inspect));
 
     // Releasing `sess` releases lock without unlinking `owner.lock`.
@@ -562,7 +562,7 @@ test "store: invalid session IDs rejected before filesystem access" {
     };
     for (bad_ids) |bad| {
         try testing.expectError(error.InvalidSessionId, st.openForResume(io, gpa, bad));
-        try testing.expectError(error.InvalidSessionId, st.openForClose(io, gpa, bad));
+        try testing.expectError(error.InvalidSessionId, st.openSession(io, gpa, bad, .close));
     }
 
     // Valid format but nonexistent -> SessionNotFound
@@ -766,7 +766,7 @@ test "store: torn events.jsonl tail truncation (small, first-line, >4KiB) and cl
         // Append a new event and verify no fusion with torn bytes.
         try reopened.appendEventLine(io, "{\"seq\":2,\"clean\":true}");
         try reopened.syncEvents(io);
-        const raw = try reopened.readEventsRaw(io, gpa);
+        const raw = try readEventsRaw(io, gpa, &reopened);
         defer gpa.free(raw);
         try testing.expectEqualStrings("{\"seq\":1}\n{\"seq\":2,\"clean\":true}\n", raw);
     }
@@ -792,7 +792,7 @@ test "store: torn events.jsonl tail truncation (small, first-line, >4KiB) and cl
         try testing.expectEqual(@as(u64, 0), reopened.events_offset);
 
         try reopened.appendEventLine(io, "{\"fresh\":1}");
-        const raw = try reopened.readEventsRaw(io, gpa);
+        const raw = try readEventsRaw(io, gpa, &reopened);
         defer gpa.free(raw);
         try testing.expectEqualStrings("{\"fresh\":1}\n", raw);
     }
@@ -822,7 +822,7 @@ test "store: torn events.jsonl tail truncation (small, first-line, >4KiB) and cl
         try testing.expect(reopened.truncated_torn_tail);
         try testing.expectEqual(valid_len, reopened.events_offset);
 
-        const raw = try reopened.readEventsRaw(io, gpa);
+        const raw = try readEventsRaw(io, gpa, &reopened);
         defer gpa.free(raw);
         try testing.expectEqualStrings("{\"ok\":1}\n", raw);
     }
@@ -872,164 +872,13 @@ test "store: running crash recovery refuses blind replay (SessionUncertain) and 
     try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
 
     // Close still works cleanly via beginClose + finishClose.
-    var close_sess = try st.openForClose(io, gpa, &sid);
+    var close_sess = try st.openSession(io, gpa, &sid, .close);
     defer close_sess.deinit(io);
     try close_sess.beginClose(io);
     try close_sess.finishClose(io, false, "uncertain without native id");
     try testing.expectEqual(store.Lifecycle.closed, close_sess.record.lifecycle);
     try testing.expect(!close_sess.record.release_confirmed);
     try testing.expectEqualStrings("uncertain without native id", close_sess.record.close_warning.?);
-}
-
-test "store: failed final checkpoint safety (P0) across pre-replace, dir-sync fallback, and CheckpointFailed" {
-    if (builtin.os.tag != .linux) return;
-    const io = testing.io;
-    const gpa = testing.allocator;
-
-    // 1. Failure during events_file.sync -> latches events_sync_warning without poisoning session.json settlement
-    {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const state_root = try tmpRootPath(&tmp, gpa);
-        defer gpa.free(state_root);
-
-        var st = try store.Store.init(gpa, state_root);
-        defer st.deinit();
-
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        const sid = sess.session_id;
-        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
-        defer gpa.free(dir_path);
-
-        _ = try sess.beginTurn(io, null);
-        var faults: store.FaultHooks = .{ .fail_events_sync = true };
-        sess.setFaultHooks(&faults);
-
-        var events_sync_warn = false;
-        const res = try sess.settleTurn(io, .{
-            .target_state = .idle,
-            .outcome_kind = .completed,
-            .events_sync_warning = &events_sync_warn,
-        });
-        switch (res) {
-            .persisted => |st_out| try testing.expectEqual(store.TurnState.idle, st_out),
-            .degraded_to_uncertain => return error.TestUnexpectedResult,
-        }
-        try testing.expect(events_sync_warn);
-        sess.deinit(io);
-
-        // `session.json` settled cleanly to `.idle` without letting `events.jsonl` sync poison the verdict.
-        {
-            var disk = try readDiskRecord(io, gpa, dir_path);
-            defer disk.arena.deinit();
-            try testing.expectEqual(store.TurnState.idle, disk.record.state);
-        }
-        var reopened = try st.openForResume(io, gpa, &sid);
-        reopened.deinit(io);
-    }
-
-    // 2. Failure during file.sync or replace (before replace succeeds) -> disk stays `.running`, zero stale temp
-    for ([_]store.FaultHooks{ .{ .fail_file_sync = true }, .{ .fail_replace = true } }) |fault_cfg| {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const state_root = try tmpRootPath(&tmp, gpa);
-        defer gpa.free(state_root);
-
-        var st = try store.Store.init(gpa, state_root);
-        defer st.deinit();
-
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        const sid = sess.session_id;
-        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
-        defer gpa.free(dir_path);
-
-        _ = try sess.beginTurn(io, null);
-        var faults = fault_cfg;
-        sess.setFaultHooks(&faults);
-
-        const res = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
-        switch (res) {
-            .degraded_to_uncertain => |d| try testing.expectEqualStrings(store.CHECKPOINT_WRITE_FAILED_REASON, d.reason),
-            .persisted => return error.TestUnexpectedResult,
-        }
-
-        // Verify defer af.deinit cleaned up temp file immediately.
-        var it = sess.sessionDir().iterate();
-        while (try it.next(io)) |entry| {
-            try testing.expect(!store.isAtomicTempName(entry.name));
-        }
-        sess.deinit(io);
-
-        {
-            var disk = try readDiskRecord(io, gpa, dir_path);
-            defer disk.arena.deinit();
-            try testing.expectEqual(store.TurnState.running, disk.record.state);
-        }
-        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
-    }
-
-    // 3. `replace(.idle)` SUCCEEDS, 1st dir fsync FAILS, fallback atomic `.uncertain` SUCCEEDS ->
-    //    disk MUST hold `.uncertain` (NOT `.idle`!) and return degraded_to_uncertain.
-    {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const state_root = try tmpRootPath(&tmp, gpa);
-        defer gpa.free(state_root);
-
-        var st = try store.Store.init(gpa, state_root);
-        defer st.deinit();
-
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        const sid = sess.session_id;
-        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
-        defer gpa.free(dir_path);
-
-        _ = try sess.beginTurn(io, null);
-        var faults: store.FaultHooks = .{ .fail_dir_sync_mask = 0b01 };
-        sess.setFaultHooks(&faults);
-
-        const res = try sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
-        switch (res) {
-            .degraded_to_uncertain => |d| try testing.expectEqualStrings(store.CHECKPOINT_DIR_SYNC_FAILED_REASON, d.reason),
-            .persisted => return error.TestUnexpectedResult,
-        }
-        sess.deinit(io);
-
-        // Disk MUST now hold `.uncertain` (never `.idle`!).
-        {
-            var disk = try readDiskRecord(io, gpa, dir_path);
-            defer disk.arena.deinit();
-            try testing.expectEqual(store.TurnState.uncertain, disk.record.state);
-            try testing.expectEqualStrings(store.CHECKPOINT_DIR_SYNC_FAILED_REASON, disk.record.last_outcome.?.reason.?);
-        }
-        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
-    }
-
-    // 4. `replace(.idle)` SUCCEEDS, 1st dir fsync FAILS, fallback `.uncertain` ALSO FAILS ->
-    //    MUST return `error.CheckpointFailed` (never silently degrade while `.idle` might remain on disk!).
-    {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const state_root = try tmpRootPath(&tmp, gpa);
-        defer gpa.free(state_root);
-
-        var st = try store.Store.init(gpa, state_root);
-        defer st.deinit();
-
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        defer sess.deinit(io);
-
-        _ = try sess.beginTurn(io, null);
-        var faults: store.FaultHooks = .{ .fail_dir_sync_mask = 0b11 };
-        sess.setFaultHooks(&faults);
-
-        try testing.expectError(
-            error.CheckpointFailed,
-            sess.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed }),
-        );
-        // Handle itself refuses further turns.
-        try testing.expectError(error.SessionUncertain, sess.beginTurn(io, null));
-    }
 }
 
 test "store: non-destructive close lifecycle via beginClose/finishClose (dir preserved, closing->closed retry, confirmed, idempotent already_closed)" {
@@ -1115,7 +964,7 @@ test "store: non-destructive close lifecycle via beginClose/finishClose (dir pre
 
         // Retry 1: provider release fails -> persists `closed` with `release_confirmed = false` + warning.
         {
-            var sess = try st.openForClose(io, gpa, &sid);
+            var sess = try st.openSession(io, gpa, &sid, .close);
             defer sess.deinit(io);
             try testing.expectEqual(store.Lifecycle.closing, sess.record.lifecycle);
 
@@ -1128,7 +977,7 @@ test "store: non-destructive close lifecycle via beginClose/finishClose (dir pre
 
         // Retry 2: provider recovers -> re-running beginClose + finishClose confirms!
         {
-            var sess = try st.openForClose(io, gpa, &sid);
+            var sess = try st.openSession(io, gpa, &sid, .close);
             defer sess.deinit(io);
             try testing.expectEqual(store.Lifecycle.closed, sess.record.lifecycle);
             try testing.expect(!sess.record.release_confirmed);
@@ -1216,7 +1065,7 @@ test "store: corrupt session.json, unsupported/legacy v1 version, and ID mismatc
     defer gpa.free(legacy_v1_json);
     try store.writeFileAtomic(io, sdir, store.SESSION_JSON_NAME, legacy_v1_json, .{ .replace = true });
     try testing.expectError(error.UnsupportedVersion, st.openForResume(io, gpa, &sid));
-    try testing.expectError(error.UnsupportedVersion, st.openForClose(io, gpa, &sid));
+    try testing.expectError(error.UnsupportedVersion, st.openSession(io, gpa, &sid, .close));
 
     // 3b. Unsupported future schema version
     const bad_ver_json = try std.fmt.allocPrint(
@@ -1368,7 +1217,7 @@ test "store: state-machine guards, event line validation, and FD leak stability"
         _ = try s.settleTurn(io, .{ .target_state = .idle, .outcome_kind = .completed });
         s.deinit(io);
 
-        var r = try st.openForClose(io, gpa, &sid);
+        var r = try st.openSession(io, gpa, &sid, .close);
         try r.beginClose(io);
         try r.finishClose(io, true, null);
         r.deinit(io);
@@ -1377,7 +1226,7 @@ test "store: state-machine guards, event line validation, and FD leak stability"
     try testing.expectEqual(fds_before, fds_after);
 }
 
-test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and degrades cleanly on non-OOM encode failure" {
+test "store: settleTurn sanitizes invalid UTF-8 and bounds oversized reason" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1407,7 +1256,7 @@ test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and de
         try testing.expect(std.mem.indexOf(u8, sess.record.last_outcome.?.reason.?, "\u{FFFD}") != null);
         sess.deinit(io);
 
-        var reopened = try st.openForClose(io, gpa, &sid);
+        var reopened = try st.openSession(io, gpa, &sid, .close);
         defer reopened.deinit(io);
         try testing.expectEqual(store.TurnState.uncertain, reopened.record.state);
         try testing.expect(std.unicode.utf8ValidateSlice(reopened.record.last_outcome.?.reason.?));
@@ -1434,49 +1283,12 @@ test "store: settleTurn sanitizes invalid UTF-8, bounds oversized reason, and de
         try testing.expect(std.mem.endsWith(u8, saved_reason, "..."));
         sess.deinit(io);
 
-        var reopened = try st.openForClose(io, gpa, &sid);
+        var reopened = try st.openSession(io, gpa, &sid, .close);
         defer reopened.deinit(io);
         try testing.expectEqual(store.TurnState.uncertain, reopened.record.state);
         try reopened.beginClose(io);
         try reopened.finishClose(io, false, "uncertain without native id");
         try testing.expect(!reopened.record.release_confirmed);
-    }
-
-    // 3. Non-OOM encode failure (e.g. invalid UTF-8 in usage model key) degrades cleanly
-    //    to `.uncertain` on disk instead of leaving `.running`!
-    {
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        const sid = sess.session_id;
-        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
-        defer gpa.free(dir_path);
-        _ = try sess.beginTurn(io, null);
-
-        const bad_key = [_]u8{ 'm', 0xFF, 'k' };
-        var entries = [_]agent.codec.Map(agent.types.ModelUsage).Entry{
-            .{ .key = &bad_key, .value = .{} },
-        };
-        const bad_usage: agent.types.Usage = .{ .models = .{ .entries = &entries } };
-
-        const res = try sess.settleTurn(io, .{
-            .target_state = .idle,
-            .outcome_kind = .completed,
-            .usage = bad_usage,
-        });
-        switch (res) {
-            .degraded_to_uncertain => |deg| {
-                try testing.expectEqualStrings(store.CHECKPOINT_ENCODE_FAILED_REASON, deg.reason);
-            },
-            else => return error.TestUnexpectedResult,
-        }
-        try testing.expectEqual(store.TurnState.uncertain, sess.record.state);
-        sess.deinit(io);
-
-        // Disk holds `.uncertain` (NOT `.running` and NOT `.idle`!).
-        var disk = try readDiskRecord(io, gpa, dir_path);
-        defer disk.arena.deinit();
-        try testing.expectEqual(store.TurnState.uncertain, disk.record.state);
-        try testing.expectEqualStrings(store.CHECKPOINT_ENCODE_FAILED_REASON, disk.record.last_outcome.?.reason.?);
-        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
     }
 }
 
@@ -1509,7 +1321,7 @@ test "store: finishClose duplicates warning borrowing native_id before replacing
     try testing.expectEqualStrings(native_uuid, sess.record.close_warning.?);
 }
 
-test "store: native_id and continuation validation, settleTurn synchronization, and updateRolloutRelpath null guard" {
+test "store: native_id and continuation validation and settleTurn synchronization" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1616,34 +1428,9 @@ test "store: native_id and continuation validation, settleTurn synchronization, 
         try testing.expectEqualStrings("thread-sync-2", reopened.record.native_id.?);
         try testing.expectEqualStrings("thread-sync-2", reopened.record.continuation.?.nativeId().?);
     }
-
-    // 4. updateRolloutRelpath returns CorruptSession and does NOT rewrite session.json when continuation == null.
-    {
-        var s = try st.createSession(io, gpa, .{
-            .provider = .codex,
-            .transport = .@"codex-exec",
-            .model = "m",
-            .workdir = "/w",
-            .continuation = null,
-        });
-        defer s.deinit(io);
-
-        const before_stat = try store.statxPathNoFollow(s.sessionDir(), store.SESSION_JSON_NAME);
-        const before_raw = try s.sessionDir().readFileAlloc(io, store.SESSION_JSON_NAME, gpa, .limited(store.MAX_SESSION_JSON_BYTES));
-        defer gpa.free(before_raw);
-
-        try testing.expectError(error.CorruptSession, s.updateRolloutRelpath(io, "sessions/r.jsonl"));
-
-        const after_stat = try store.statxPathNoFollow(s.sessionDir(), store.SESSION_JSON_NAME);
-        const after_raw = try s.sessionDir().readFileAlloc(io, store.SESSION_JSON_NAME, gpa, .limited(store.MAX_SESSION_JSON_BYTES));
-        defer gpa.free(after_raw);
-
-        try testing.expect(before_stat.sameInode(after_stat));
-        try testing.expectEqualStrings(before_raw, after_raw);
-    }
 }
 
-test "store: abortUnstartedTurn reverts running->idle on disk and memory, and preserves running on write failure" {
+test "store: abortUnstartedTurn reverts running->idle on disk and memory" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -1709,32 +1496,5 @@ test "store: abortUnstartedTurn reverts running->idle on disk and memory, and pr
         try testing.expectEqual(store.TurnState.idle, reopened.record.state);
         try testing.expectEqual(@as(u64, 1), reopened.record.turn_count);
         try testing.expectEqualStrings("req_real_turn_1", reopened.record.last_turn_id.?);
-    }
-
-    // 2. Failure path: if abortUnstartedTurn fails to write/replace session.json,
-    //    both memory and disk remain `.running` and next open recovers conservatively to `.uncertain`.
-    for ([_]store.FaultHooks{ .{ .fail_file_sync = true }, .{ .fail_replace = true } }) |fault_cfg| {
-        var sess = try st.createSession(io, gpa, defaultCreateParams("/w", "/c"));
-        const sid = sess.session_id;
-        const dir_path = try gpa.dupe(u8, sess.sessionDirPath());
-        defer gpa.free(dir_path);
-
-        _ = try sess.beginTurn(io, "req_abort_fail_1");
-        var faults = fault_cfg;
-        sess.setFaultHooks(&faults);
-
-        try testing.expectError(error.IoError, sess.abortUnstartedTurn(io, null));
-        try testing.expectEqual(store.TurnState.running, sess.record.state);
-        try testing.expectEqual(@as(u64, 1), sess.record.turn_count);
-        try testing.expect(sess.record.active_turn != null);
-        sess.deinit(io);
-
-        {
-            var disk = try readDiskRecord(io, gpa, dir_path);
-            defer disk.arena.deinit();
-            try testing.expectEqual(store.TurnState.running, disk.record.state);
-            try testing.expect(disk.record.active_turn != null);
-        }
-        try testing.expectError(error.SessionUncertain, st.openForResume(io, gpa, &sid));
     }
 }

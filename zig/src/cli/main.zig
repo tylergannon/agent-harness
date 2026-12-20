@@ -1,6 +1,6 @@
 //! Single-process `agent` CLI entrypoint (`std.Io`, Zig 0.17.1).
 //!
-//! Coordinates `SessionStore` turns, private POSIX signal self-pipe (`cli/signals.zig`),
+//! Coordinates `SessionStore` turns, private POSIX signal self-pipe (`agent.os.SignalTrap`),
 //! and optional piped-stdin EOF watching (`File.stdin().readStreaming`) via a single
 //! `std.Io.Select` coordinator per command.
 //!
@@ -15,8 +15,10 @@
 const std = @import("std");
 const agent = @import("agent");
 const args_mod = @import("args.zig");
-const signals = @import("signals.zig");
 const rex = @import("rex.zig");
+
+const SignalWatcher = agent.os.SignalTrap;
+const SignalInstallError = agent.os.SignalTrapError;
 
 const SelectError = agent.SessionError || std.Io.ConcurrentError;
 
@@ -174,7 +176,7 @@ fn runClose(
     };
     defer state_root.deinit(gpa);
 
-    var sigs = signals.SignalWatcher.install() catch |err| {
+    var sigs = SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -291,7 +293,7 @@ fn runFresh(
     // 4. Probe OSC 7501 reporter before turn start and install CLI-only signal watcher.
     var rex_rep = rex.Reporter.init(io, env);
 
-    var sigs = signals.SignalWatcher.install() catch |err| {
+    var sigs = SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -395,7 +397,7 @@ fn runResume(
     // 4. Probe OSC 7501 reporter and install CLI-only signal watcher.
     var rex_rep = rex.Reporter.init(io, env);
 
-    var sigs = signals.SignalWatcher.install() catch |err| {
+    var sigs = SignalWatcher.install() catch |err| {
         writeErrFmt(io, "agent: failed to install signal handler: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -479,7 +481,7 @@ fn executeTurn(
     env: *const std.process.Environ.Map,
     session: *agent.Session,
     state_root: *const ResolvedStateRoot,
-    sigs: *const signals.SignalWatcher,
+    sigs: *const SignalWatcher,
     rex_rep: *rex.Reporter,
     prompt: []const u8,
     access: agent.Access,
@@ -630,7 +632,7 @@ fn runCloseTask(
     return store.closeSession(io, gpa, session_id, opts);
 }
 
-fn watchSignalTask(sigs: *const signals.SignalWatcher, io: std.Io) void {
+fn watchSignalTask(sigs: *const SignalWatcher, io: std.Io) void {
     sigs.wait(io);
 }
 
@@ -675,7 +677,7 @@ fn drainSelectWork(
 fn runMonitored(
     comptime T: type,
     io: std.Io,
-    sigs: *const signals.SignalWatcher,
+    sigs: *const SignalWatcher,
     cancel_on_stdin_eof: bool,
     canceled_by_stdin_eof: ?*bool,
     work_fn: anytype,
@@ -739,7 +741,7 @@ fn runTurnWithSelect(
     io: std.Io,
     session: *agent.Session,
     opts: agent.TurnOptions,
-    sigs: *const signals.SignalWatcher,
+    sigs: *const SignalWatcher,
     cancel_on_stdin_eof: bool,
     canceled_by_stdin_eof: *bool,
 ) SelectError!agent.TurnReport {
@@ -760,7 +762,7 @@ fn runCloseWithSignals(
     store: *const agent.SessionStore,
     session_id: []const u8,
     opts: agent.CloseOptions,
-    sigs: *const signals.SignalWatcher,
+    sigs: *const SignalWatcher,
 ) SelectError!agent.CloseReport {
     return runMonitored(
         agent.CloseReport,
