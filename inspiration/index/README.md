@@ -1,5 +1,7 @@
 # Archived Zig implementation
 
+For the original Go implementation, see the [Go behavior map](../go-behavior.md). It separates live observations and source findings from proposed Zig capabilities and explains which Go behaviors to leave behind.
+
 This index covers the 41 tracked files in [inspiration/zig](../zig/) from [4450374](https://github.com/tylergannon/agent-harness/tree/44503741c4cf533b7b6f68ffc83bc2e6e91e592b/zig). Use it to recover a specific example, protocol detail or test. The prototype ran Codex CLI. Its configuration could explain additional providers.
 
 ## Start with a working example
