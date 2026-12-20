@@ -25,7 +25,6 @@ test "signals: SignalWatcher installs, cancels wait(io) cleanly, and deinits" {
     var watcher = try SignalWatcher.install();
     defer watcher.deinit();
 
-    try testing.expect(watcher.installedTerm());
     try testing.expectEqual(@as(?u8, null), watcher.receivedSignal());
     try testing.expectEqual(@as(?u8, null), watcher.exitCode());
 

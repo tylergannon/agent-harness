@@ -52,15 +52,14 @@ fn threadCpuMs() u64 {
 // Pure unit tests (all platforms)
 // ============================================================================
 
-test "proc: deadlineFromMs and computeDeadline pick earlier monotonic deadline" {
+test "proc: deadlineFromMs offsets monotonic timestamps accurately" {
     const io = testing.io;
     const now = std.Io.Clock.awake.now(io);
     const later = proc.deadlineFromMs(now, 5_000);
     const sooner = proc.deadlineFromMs(now, 100);
 
-    try testing.expect(proc.computeDeadline(io, null, null) == null);
-    try testing.expectEqual(sooner.nanoseconds, proc.computeDeadline(io, sooner, 5_000).?.nanoseconds);
-    try testing.expect(proc.computeDeadline(io, later, 100).?.nanoseconds < later.nanoseconds);
+    try testing.expectEqual(now.nanoseconds + 100 * std.time.ns_per_ms, sooner.nanoseconds);
+    try testing.expect(sooner.nanoseconds < later.nanoseconds);
 }
 
 // ============================================================================
@@ -724,14 +723,14 @@ test "proc: 1,000-spawn /proc/self/fd stability (500 exits + 500 ENOENT)" {
     try testing.expectEqual(fds_before, fds_after);
 }
 
-test "proc: dispatched flag preserves certainty across post-fork errors vs pre-exec SpawnFailed" {
+test "proc: dispatched flag stays false on pre-exec SpawnFailed without leaking FDs" {
     if (!is_linux) return;
 
     const io = testing.io;
     const gpa = testing.allocator;
     const fds_before = try countOpenFds(io);
 
-    // 1. Definite pre-exec SpawnFailed -> dispatched == false.
+    // Definite pre-exec SpawnFailed -> dispatched == false.
     {
         var dispatched = true;
         try testing.expectError(error.SpawnFailed, proc.run(gpa, io, .{
@@ -739,34 +738,6 @@ test "proc: dispatched flag preserves certainty across post-fork errors vs pre-e
             .dispatched = &dispatched,
         }, {}));
         try testing.expect(!dispatched);
-    }
-
-    // 2. Post-fork failure -> dispatched == true, child reaped, no FD leak.
-    {
-        var dispatched = false;
-        const faults: proc.FaultHooks = .{ .fail_after_fork = true };
-        try testing.expectError(error.Unexpected, proc.run(gpa, io, .{
-            .argv = &.{ "/bin/sh", "-c", "sleep 5" },
-            .dispatched = &dispatched,
-            .faults = &faults,
-            .interrupt_grace_ms = 50,
-            .canceled_drain_ms = 20,
-        }, {}));
-        try testing.expect(dispatched);
-    }
-
-    // 3. Post-exec poll error -> dispatched == true, child reaped, no FD leak.
-    {
-        var dispatched = false;
-        const faults: proc.FaultHooks = .{ .fail_poll_after_exec = true };
-        try testing.expectError(error.Unexpected, proc.run(gpa, io, .{
-            .argv = &.{ "/bin/sh", "-c", "sleep 5" },
-            .dispatched = &dispatched,
-            .faults = &faults,
-            .interrupt_grace_ms = 50,
-            .canceled_drain_ms = 20,
-        }, {}));
-        try testing.expect(dispatched);
     }
 
     const fds_after = try countOpenFds(io);

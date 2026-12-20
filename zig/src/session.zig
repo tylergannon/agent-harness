@@ -68,9 +68,6 @@ pub const CodexOptions = struct {
     canceled_drain_ms: u64 = codex_cli.DEFAULT_CANCELED_DRAIN_MS,
     /// Maximum allowed bytes per stdout JSONL event line.
     max_event_bytes: usize = codex_cli.MAX_EVENT_BYTES,
-    /// Optional borrowed fault-injection hooks forwarded to `transport/proc.zig` for testing.
-    /// Caller guarantees its lifetime exceeds the `SessionStore` and any `Session` created from it.
-    proc_faults: ?*const proc.FaultHooks = null,
 };
 
 pub const StartOptions = struct {
@@ -786,7 +783,6 @@ pub const Session = struct {
             .post_exit_drain_ms = self.codex.post_exit_drain_ms,
             .canceled_drain_ms = self.codex.canceled_drain_ms,
             .max_event_bytes = self.codex.max_event_bytes,
-            .proc_faults = self.codex.proc_faults,
             .dispatch_attempted = self.handle.record.turn_count > 0 or current_native_id != null,
         });
         defer harness.deinit();
@@ -1452,7 +1448,6 @@ fn cloneCodexOptions(alloc: std.mem.Allocator, src: CodexOptions) std.mem.Alloca
         .post_exit_drain_ms = src.post_exit_drain_ms,
         .canceled_drain_ms = src.canceled_drain_ms,
         .max_event_bytes = src.max_event_bytes,
-        .proc_faults = src.proc_faults,
     };
 }
 

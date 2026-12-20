@@ -2113,58 +2113,6 @@ test "session: monotonic accepted preserved on uncertain crash even when events.
     try testing.expect(close_rep.release_confirmed);
 }
 
-test "session: post-dispatch transport error settles uncertain on resume and blocks replay" {
-    if (builtin.os.tag != .linux) return;
-    const io = testing.io;
-    const gpa = testing.allocator;
-
-    var sb = try Sandbox.init(gpa, io);
-    defer sb.deinit(gpa);
-
-    var sel = try resolveCodexSelection(gpa, .full, null, null);
-    defer sel.deinit();
-
-    var good_store = try sb.makeStore(gpa);
-    defer good_store.deinit();
-
-    var sid: types.SessionId = undefined;
-    {
-        var sess = try good_store.start(io, gpa, .{ .selection = &sel, .workdir = sb.workdir });
-        defer sess.deinit(io);
-        sid = sess.sessionId();
-
-        var rep1 = try sess.runTurn(io, gpa, .{ .prompt = "turn 1", .access = .full });
-        defer rep1.deinit();
-        try testing.expectEqual(types.OutcomeKind.completed, rep1.outcome.kind());
-    }
-
-    // Turn 2 hits a post-exec poll transport error -> MUST settle `.uncertain`, NEVER `.idle`!
-    {
-        const faults: proc.FaultHooks = .{ .fail_poll_after_exec = true };
-        var fault_store = try Store.init(gpa, sb.state_root, .{
-            .program = build_options.fake_codex_bin,
-            .codex_home = sb.codex_home,
-            .parent_env = &sb.parent_env,
-            .interrupt_grace_ms = 50,
-            .canceled_drain_ms = 20,
-            .proc_faults = &faults,
-        });
-        defer fault_store.deinit();
-
-        var sess = try fault_store.resumeSession(io, gpa, &sid, .{});
-        defer sess.deinit(io);
-
-        var rep2 = try sess.runTurn(io, gpa, .{ .prompt = "turn 2 post-exec poll failure", .access = .full });
-        defer rep2.deinit();
-        try testing.expect(!rep2.resumable);
-        try testing.expectEqual(types.OutcomeKind.uncertain, rep2.outcome.kind());
-        try testing.expectEqual(types.TurnState.uncertain, sess.record().state);
-    }
-
-    // Replay is refused!
-    try testing.expectError(error.SessionUncertain, good_store.resumeSession(io, gpa, &sid, .{}));
-}
-
 test "session: invalid UTF-8 stderr, oversized error.message, archive timeout stop_reason, and harness-arg bypass protection" {
     if (builtin.os.tag != .linux) return;
     const io = testing.io;

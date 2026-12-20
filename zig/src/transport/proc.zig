@@ -61,14 +61,6 @@ pub const RunError = error{
     Unexpected,
 };
 
-/// Optional fault-injection hooks for deterministic post-fork / pre-exec transport tests.
-/// Leave `null` in production.
-pub const FaultHooks = struct {
-    fail_after_fork: bool = false,
-    fail_before_exec_errno: ?u32 = null,
-    fail_poll_after_exec: bool = false,
-};
-
 pub const RunOptions = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
@@ -92,7 +84,6 @@ pub const RunOptions = struct {
     canceled_drain_ms: u64 = DEFAULT_CANCELED_DRAIN_MS,
     spawn_failure: ?*SpawnFailure = null,
     dispatched: ?*bool = null,
-    faults: ?*const FaultHooks = null,
 };
 
 pub const RunResult = struct {
@@ -122,20 +113,6 @@ fn earlierDeadline(a: ?std.Io.Timestamp, b: ?std.Io.Timestamp) ?std.Io.Timestamp
     if (a == null) return b;
     if (b == null) return a;
     return if (a.?.nanoseconds <= b.?.nanoseconds) a else b;
-}
-
-/// Combine an optional absolute `.awake` deadline and an optional relative millisecond
-/// timeout into a single effective absolute `.awake` deadline (the earlier of the two).
-pub fn computeDeadline(
-    io: std.Io,
-    deadline: ?std.Io.Timestamp,
-    timeout_ms: ?u64,
-) ?std.Io.Timestamp {
-    const rel_deadline: ?std.Io.Timestamp = if (timeout_ms) |ms|
-        deadlineFromMs(std.Io.Clock.awake.now(io), ms)
-    else
-        null;
-    return earlierDeadline(deadline, rel_deadline);
 }
 
 fn elapsedNs(start: std.Io.Timestamp, now: std.Io.Timestamp) i64 {
@@ -266,14 +243,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: RunOptions, line_sink: a
         .stderr_pipe = true,
         .spawn_failure = options.spawn_failure,
         .dispatched = options.dispatched,
-        .fail_before_exec_errno = if (options.faults) |f| f.fail_before_exec_errno else null,
-        .fail_after_fork = if (options.faults) |f| f.fail_after_fork else false,
     });
     defer child.deinit(io);
-
-    if (options.faults) |f| {
-        if (f.fail_poll_after_exec) return error.Unexpected;
-    }
 
     // Close stdin immediately when empty so child reads EOF.
     if (options.stdin_data.len == 0) {
@@ -633,9 +604,6 @@ fn processStdoutLines(
             ctx.io.recancel();
             return .canceled;
         };
-        if (ctx.overall_deadline) |dl| {
-            if (std.Io.Clock.awake.now(ctx.io).nanoseconds >= dl.nanoseconds) return .timeout;
-        }
         if (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
             const segment = rest[0..nl];
             rest = rest[nl + 1 ..];
