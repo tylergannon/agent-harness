@@ -31,6 +31,14 @@ Objects are closed. Tagged unions encode the discriminator first and remaining p
 
 For the codec implementation, full API reference, tests, fuzzing, and cross-platform benchmarks (Linux x86_64 and Apple Silicon), see [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) and its [benchmark report](https://github.com/tylergannon/json.zig/blob/main/docs/benchmarks.md).
 
+## Workflows
+
+Write a sequential workflow as a Zig function over `agent.Workflow(Driver)`. The [two-turn example](examples/workflow_demo.zig) calls `session.prompt` for prose and `session.generate` for a typed answer on the same conversation. Run it from `zig/` with `zig build workflow-demo -- --mode tape` for offline rehearsal or `--mode live` for a real Codex CLI session. `RecordDriver` can wrap either driver to capture requests and outcomes.
+
+Give each run a fresh evidence directory. The demo replaces only its default cache journal. An existing `run.jsonl` in a supplied `--evidence-dir` fails with `PathAlreadyExists`. Follow the journal with `tail -f` during a turn.
+
+Use `defer scope.end()` for child scopes and `defer run.deinit()` for the run. Answers and turn details default to the active scope’s arena. Pass `.result_alloc` for data that must survive scope exit. Only eligible wire rejections get a repair prompt, with three attempts total by default. See the [workflow contracts](docs/workflow-and-rex.md) for cleanup, uncertainty and planned PR 3 work (`fanOut`, `cmd` and `check`).
+
 ## Per-turn access
 
 Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` (`SESSION_RECORD_VERSION = 2`) carries no `access` field, `AgentHarness.runTurn` / `runTurnTyped` require an explicit `access` field on `HarnessTurnRequest` (with no `.full` default), and `SessionStore` forwards each turn's resolved access explicitly.
