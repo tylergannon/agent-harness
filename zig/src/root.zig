@@ -12,6 +12,7 @@ pub const proc = @import("transport/proc.zig");
 pub const codex_cli = @import("providers/codex_cli.zig");
 pub const agent_harness = @import("agent_harness.zig");
 pub const session = @import("session.zig");
+pub const workflow = @import("workflow/root.zig");
 
 // Core value types
 pub const Access = types.Access;
@@ -53,6 +54,9 @@ pub const HarnessTurnError = agent_harness.TurnError;
 pub const HarnessInterruption = agent_harness.Interruption;
 pub const HarnessCloseOptions = agent_harness.CloseOptions;
 pub const HarnessCloseResult = agent_harness.CloseResult;
+
+// Workflow orchestration surface
+pub const Workflow = workflow.Workflow;
 
 // Configuration & selection surface
 pub const UserConfig = config.UserConfig;
