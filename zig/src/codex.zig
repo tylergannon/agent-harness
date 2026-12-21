@@ -8,6 +8,8 @@ pub const Codex = struct {
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
+    /// Optional environment borrowed for the provider's subprocess.
+    environ_map: ?*const std.process.Environ.Map = null,
     thread_id: ?[36]u8 = null,
     session_total: ?agent.Tokens = null,
 
@@ -56,7 +58,10 @@ pub const Codex = struct {
         var stream: Stream = .{ .session = self, .resuming = self.thread_id != null };
         errdefer if (stream.answer) |a| gpa.free(a);
         errdefer self.session_total = null;
-        const term = try @import("process.zig").run(io, gpa, args.items, .inherit, turn, &stream, sink);
+        const term = try @import("process.zig").run(io, gpa, .{
+            .argv = args.items,
+            .environ_map = self.environ_map,
+        }, turn, &stream, sink);
         if (!term.success()) return error.CodexFailed;
         if (stream.phase != .completed) return error.IncompleteTurn;
         const answer = stream.answer orelse return error.MissingAnswer;
@@ -94,6 +99,7 @@ const Wire = struct {
         type: []const u8,
         id: []const u8 = "",
         text: ?[]const u8 = null,
+        message: ?[]const u8 = null,
         command: ?[]const u8 = null,
         tool: ?[]const u8 = null,
         aggregated_output: ?[]const u8 = null,
@@ -161,6 +167,10 @@ const Stream = struct {
         }
         if (msg.item) |item| {
             const done = eql(u8, msg.type, "item.completed");
+            // Codex can emit diagnostic items before starting the turn.
+            if (done and eql(u8, item.type, "error")) {
+                return .{ .diagnostic = .{ .message = item.message orelse line } };
+            }
             if (self.phase != .running) return error.UnexpectedTurn;
             if (done and eql(u8, item.type, "agent_message")) {
                 const text = item.text orelse return error.MissingAnswer;

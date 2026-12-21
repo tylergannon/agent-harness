@@ -8,6 +8,8 @@ pub const Claude = struct {
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
+    /// Optional environment borrowed for the provider's subprocess.
+    environ_map: ?*const std.process.Environ.Map = null,
     /// Once Claude binds a session, subsequent turns resume that ID.
     session: union(enum) { fresh, existing: [36]u8, fork: [36]u8 } = .fresh,
 
@@ -40,7 +42,11 @@ pub const Claude = struct {
         var stream: Stream = .{ .claude = self, .structured = schema != null };
         defer if (stream.step) |s| s.arena.deinit();
         errdefer if (stream.result) |result| result.deinit(gpa);
-        const term = try @import("process.zig").run(io, gpa, args.items, .{ .path = self.workdir }, turn, &stream, sink);
+        const term = try @import("process.zig").run(io, gpa, .{
+            .argv = args.items,
+            .cwd = .{ .path = self.workdir },
+            .environ_map = self.environ_map,
+        }, turn, &stream, sink);
         if (!term.success()) return error.ClaudeFailed;
         return stream.result orelse error.IncompleteTurn;
     }

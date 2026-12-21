@@ -15,7 +15,7 @@ conversations started with the previous native-ID interface.
 first applicable setting in this order.
 
 1. Explicit `--access`
-2. The selected role's access, once roles are supported
+2. The access of the role named by `--role` on this invocation
 3. Current `access` in `~/.agent/config.json`
 4. Built-in `full`
 
@@ -29,6 +29,58 @@ For example, with a configured default of `read-only`, a single explicit
 `read-only`. **With no configured restriction, plain resume requests `full`
 even after a read-only turn.** Pass the restriction again or configure it when
 it should apply to future turns.
+
+**Keep the saved selection on resume and Claude fork.** The saved provider,
+transport, native model and effort carry forward. A role must be supplied again
+to apply its settings. The CLI looks up the role even when flags override its
+fields, and rejects a selected role with a tool allow or deny list. An
+access-only role can set this turn's access without asserting model or effort.
+The [CLI guide](../zig/README.md#configuration-and-selection) describes role
+configuration and model shorthand.
+
+- An explicit `--provider` must match the saved provider. For model and effort,
+  each explicit flag takes precedence over the corresponding nonempty field of
+  the selected role. An omitted assertion leaves the saved value in use.
+  Provider, caller and global defaults do not fill in saved values.
+- A model assertion resolves against the saved provider using the current
+  catalog and any applicable family pin. The resulting native ID must match
+  the saved model exactly. A session without a saved model continues to
+  delegate model choice to the provider and rejects any model assertion.
+  Changing a family pin can make a previously matching shorthand fail while
+  a plain resume still works with the saved model.
+- An effort assertion must equal the saved effort. `--effort ""` overrides
+  the role and asserts provider-default effort, so it matches only an unset
+  saved effort. An empty role effort supplies no assertion. A mismatch fails
+  before a new run is started.
+
+## Resume from another directory
+
+Copy the `Resume with` command from stderr once it appears. With `--events`,
+`run_started` provides `resume_command` at admission. That command alone
+does not establish that a session became available to resume. `session_bound`
+confirms a native binding. A resume can retain an existing binding even if
+that run emits no `session_bound` event. Before reusing `resume_command`, wait
+for the run to exit and check the `session.json` at `session_path` to confirm
+the session is open, has a native binding, and has no pending run.
+
+The command contains the quoted Zig executable path (or `agent` if path lookup
+fails), the quoted absolute `--state-dir`, and `--resume` with the harness
+session ID. Append any turn options before the prompt, then supply a quoted
+prompt or `-` for stdin.
+
+For example, a team can pass that command to a reviewer working from a separate
+review-notes directory. From there, the reviewer can continue the original
+project's session with an explicit read-only request.
+
+```sh
+'/opt/team tools/agent' --state-dir '/srv/team state' --resume session_0123456789abcdef0123456789abcdef --access read-only 'Which findings still need a second look?'
+```
+
+Use the paths and session ID from the original run. With `-C` omitted, Zig
+uses the saved canonical working directory even when the caller has changed
+directories. An explicit `-C` must resolve to that same directory. The
+provider home must also match the saved path. Keep using the original
+provider account. See the [retained state guide](../zig/README.md#retained-state).
 
 ## Why an omitted provider flag is ambiguous
 

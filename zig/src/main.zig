@@ -4,64 +4,42 @@ const Io = std.Io;
 const eql = std.mem.eql;
 
 const help =
-    \\Usage: agent [options] PROMPT  |  agent [--state-dir DIR] --close ID
-    \\  --provider NAME       codex (default) or claude
+    \\Usage: agent [options] PROMPT
+    \\       agent --explain [selection options]
+    \\       agent --create-config
+    \\       agent [--state-dir DIR] --close ID
+    \\  --provider NAME       Use Codex exec (codex) or Claude Code (claude)
+    \\  --model NAME          Native model ID or catalog family, e.g. fable or astra-6.3
+    \\  --role NAME           Select a role from ~/.agent/config.json
+    \\  --effort LEVEL        Model reasoning effort ("" uses the provider default)
+    \\  --access LEVEL        full, read-only or workspace (Codex only)
+    \\  --explain             Print the fresh selection and its sources as JSON
+    \\  --create-config       Create the private starter at ~/.agent/config.json once
     \\  --resume ID           Continue a harness session
     \\  --fork ID             Branch a Claude conversation
     \\  --close ID            Retire a harness session and exit
     \\  --state-dir DIR       State root (AGENT_STATE_DIR or ~/.agent)
-    \\  --model NAME          Native model ID or catalog family
-    \\  --effort LEVEL        Model reasoning effort
-    \\  --access LEVEL        full, read-only or workspace (Codex only)
     \\  --idle-timeout TIME   Silence on both pipes (default 10m, units s/m/h)
     \\  --output-schema PATH  Forward a JSON schema to the provider
     \\  --events              Write JSONL events to stderr
     \\  -C DIR                Work in DIR
     \\Use - for a prompt from stdin. IDs are session_... values, not native UUIDs.
-    \\Access is resolved anew each turn (flag, config, then full).
+    \\Fresh model order: --model, role model, explicit provider default, caller, global default.
+    \\Access is resolved anew each turn in order: --access, role, home config, full.
+    \\Resume and fork keep the saved model and effort. Role tool filters are unsupported.
     \\
 ;
 
 const store = @import("store.zig");
 const Provider = store.Provider;
 
-const Config = struct {
-    providers: struct { codex: ?[]const u8 = null, claude: ?[]const u8 = null } = .{},
-    aliases: std.json.ArrayHashMap([]const u8) = .{},
-    access: agent.Access = .full,
+const Config = @import("config.zig");
+const Catalog = @import("catalog.zig");
+const selection_cli = @import("selection.zig");
 
-    fn load(init: std.process.Init) !Config {
-        const arena = init.arena.allocator();
-        const home = init.environ_map.get("HOME") orelse return .{};
-        const path = try std.fs.path.join(arena, &.{ home, ".agent/config.json" });
-        const data = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .unlimited) catch |err| switch (err) {
-            error.FileNotFound => return .{},
-            else => return err,
-        };
-        return std.json.parseFromSliceLeaky(Config, arena, data, .{ .ignore_unknown_fields = true });
-    }
-
-    fn model(self: Config, arena: std.mem.Allocator, provider: Provider, name: []const u8) ![]const u8 {
-        if (self.aliases.map.get(name)) |pin| return pin;
-        const Catalog = struct {
-            families: []const struct {
-                name: []const u8,
-                latest: []const u8,
-                members: []const struct { version: []const u8, provider: []const u8, id: []const u8 },
-            },
-        };
-        const catalog = try std.json.parseFromSliceLeaky(Catalog, arena, @embedFile("catalog"), .{ .ignore_unknown_fields = true });
-        for (catalog.families) |family| {
-            if (!eql(u8, name, family.name)) continue;
-            for (family.members) |member| {
-                if (!eql(u8, member.version, family.latest)) continue;
-                if (!eql(u8, member.provider, @tagName(provider))) return error.ModelProviderMismatch;
-                return member.id;
-            }
-        }
-        return name;
-    }
-};
+test {
+    _ = selection_cli;
+}
 
 const Notice = union(enum) {
     run_started: struct {
@@ -78,9 +56,17 @@ const Notice = union(enum) {
     session_closed: struct { session_id: []const u8, release: store.Release, warning: ?[]const u8 },
 };
 
-fn command(arena: std.mem.Allocator, state: []const u8, verb: []const u8, id: []const u8) ![]const u8 {
-    const escaped = try std.mem.replaceOwned(u8, arena, state, "'", "'\\''");
-    return std.fmt.allocPrint(arena, "agent --state-dir '{s}' --{s} {s}", .{ escaped, verb, id });
+fn command(arena: std.mem.Allocator, executable: []const u8, state: []const u8, verb: []const u8, id: []const u8) ![]const u8 {
+    const escaped_executable = try std.mem.replaceOwned(u8, arena, executable, "'", "'\\''");
+    const escaped_state = try std.mem.replaceOwned(u8, arena, state, "'", "'\\''");
+    return std.fmt.allocPrint(arena, "'{s}' --state-dir '{s}' --{s} {s}", .{ escaped_executable, escaped_state, verb, id });
+}
+
+test "session handoff quotes executable and state paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const actual = try command(arena.allocator(), "/opt/team's tools/agent", "/var/team's state", "resume", "session_0123456789abcdef");
+    try std.testing.expectEqualStrings("'/opt/team'\\''s tools/agent' --state-dir '/var/team'\\''s state' --resume session_0123456789abcdef", actual);
 }
 
 const Output = struct {
@@ -93,7 +79,7 @@ const Output = struct {
         try self.writer.flush();
     }
 
-    fn announce(self: Output, arena: std.mem.Allocator, state: []const u8, root: []const u8, r: store.Run) !void {
+    fn announce(self: Output, arena: std.mem.Allocator, executable: []const u8, state: []const u8, root: []const u8, r: store.Run) ![]const u8 {
         const base = try std.fs.path.join(arena, &.{ root, r.session_id });
         const dir = try std.fs.path.join(arena, &.{ base, "runs", r.id });
         const notice: Notice = .{ .run_started = .{
@@ -102,11 +88,24 @@ const Output = struct {
             .session_path = try std.fs.path.join(arena, &.{ base, "session.json" }),
             .run_path = try std.fs.path.join(arena, &.{ dir, "run.json" }),
             .events_path = try std.fs.path.join(arena, &.{ dir, "events.jsonl" }),
-            .resume_command = try command(arena, state, "resume", r.session_id),
+            .resume_command = try command(arena, executable, state, "resume", r.session_id),
         } };
-        if (self.events) return store.line(self.writer, notice);
         const n = notice.run_started;
-        try self.writer.print("Session {s}  {s}\nRun {s}  {s}\nEvents {s}\nResume with {s}\n", .{ n.session_id, n.session_path, n.run_id, n.run_path, n.events_path, n.resume_command });
+        if (self.events) {
+            try store.line(self.writer, notice);
+        } else {
+            try self.writer.print("Session {s}  {s}\nRun {s}  {s}\nEvents {s}\n", .{ n.session_id, n.session_path, n.run_id, n.run_path, n.events_path });
+            try self.writer.flush();
+        }
+        return n.resume_command;
+    }
+
+    fn resumeHandoff(self: Output, session: store.Session, resume_command: []const u8, access: agent.Access) !void {
+        if (self.events or session.state != .open or session.native_id == null or session.pending != null) return;
+        try self.writer.print("Resume with {s}\n", .{resume_command});
+        if (access != .full) {
+            try self.writer.print("Access is chosen again each turn. For {t} access, add --access {t} before the prompt or select it through your role or configuration.\n", .{ access, access });
+        }
         try self.writer.flush();
     }
 
@@ -190,8 +189,9 @@ pub fn main(init: std.process.Init) u8 {
     var buffer: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
     var output: Output = .{ .writer = &stderr.interface };
-    run(init, &output) catch |err| {
-        output.diagnostic(@errorName(err)) catch {};
+    var diagnostic: ?[]const u8 = null;
+    run(init, &output, &diagnostic) catch |err| {
+        output.diagnostic(diagnostic orelse @errorName(err)) catch {};
         return 1;
     };
     return 0;
@@ -203,73 +203,62 @@ fn canonicalDir(init: std.process.Init, path: []const u8) ![]const u8 {
     return dir.realPathFileAlloc(init.io, ".", init.arena.allocator());
 }
 
+fn providerHomeVariable(provider: Provider) []const u8 {
+    return switch (provider) {
+        .codex => "CODEX_HOME",
+        .claude => "CLAUDE_CONFIG_DIR",
+    };
+}
+
 fn providerHome(init: std.process.Init, provider: Provider) ![]const u8 {
     const arena = init.arena.allocator();
-    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
-    const path = switch (provider) {
-        .codex => init.environ_map.get("CODEX_HOME") orelse try std.fs.path.join(arena, &.{ home, ".codex" }),
-        .claude => init.environ_map.get("CLAUDE_CONFIG_DIR") orelse try std.fs.path.join(arena, &.{ home, ".claude" }),
+    const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
+    const default_dir = switch (provider) {
+        .codex => ".codex",
+        .claude => ".claude",
     };
+    const path = init.environ_map.get(providerHomeVariable(provider)) orelse try std.fs.path.join(arena, &.{ home, default_dir });
     return canonicalDir(init, path) catch |err| switch (err) {
         error.FileNotFound => std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init, "."), path }),
         else => err,
     };
 }
 
-const Options = struct {
-    provider: ?Provider = null,
-    workdir: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    effort: ?agent.Effort = null,
+fn checkProviderHome(init: std.process.Init, saved: store.Selection, diagnostic: *?[]const u8) !void {
+    if (eql(u8, try providerHome(init, saved.provider), saved.provider_home)) return;
+    diagnostic.* = try std.fmt.allocPrint(init.arena.allocator(), "ProviderHomeConflict. Restore the original provider home with {s}.", .{providerHomeVariable(saved.provider)});
+    return error.ProviderHomeConflict;
+}
 
-    fn resolve(self: Options, init: std.process.Init, config: Config, saved: ?store.Selection) !store.Selection {
-        const arena = init.arena.allocator();
-        if (saved) |s| {
-            if (self.provider) |p| if (p != s.provider) return error.ProviderConflict;
-            if (self.model) |m| {
-                const requested = try config.model(arena, s.provider, m);
-                if (!eql(u8, requested, s.model orelse return error.ModelConflict)) return error.ModelConflict;
-            }
-            if (self.effort != null and self.effort != s.effort) return error.EffortConflict;
-            if (!eql(u8, try canonicalDir(init, self.workdir orelse s.workdir), s.workdir)) return error.WorkdirConflict;
-            if (!eql(u8, try providerHome(init, s.provider), s.provider_home)) return error.ProviderHomeConflict;
-            return s;
-        }
-        const provider = self.provider orelse .codex;
-        const name = self.model orelse switch (provider) {
-            .codex => config.providers.codex,
-            .claude => config.providers.claude,
-        };
-        return .{
-            .provider = provider,
-            .transport = if (provider == .codex) .codex_exec else .claude,
-            .model = if (name) |m| try config.model(arena, provider, m) else null,
-            .effort = self.effort,
-            .workdir = try canonicalDir(init, self.workdir orelse "."),
-            .provider_home = try providerHome(init, provider),
-        };
-    }
-};
-
-fn run(init: std.process.Init, output: *Output) !void {
+fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     var args = try init.minimal.args.iterateAllocator(arena);
     defer args.deinit();
     _ = args.next();
-    var opts: Options = .{};
+    var opts: selection_cli.Request = .{};
+    var workdir: ?[]const u8 = null;
     var state_dir: ?[]const u8 = null;
     var id: ?[]const u8 = null;
     var fork = false;
     var close = false;
+    var explain = false;
+    var create_config = false;
     var has_prompt = false;
     var has_timeout = false;
     var turn: agent.Turn = .{ .access = .full, .idle_timeout = .fromSeconds(600), .prompt = "" };
-    var access: ?agent.Access = null;
     while (args.next()) |arg| {
         if (eql(u8, arg, "--help")) return Io.File.stdout().writeStreamingAll(io, help);
         if (eql(u8, arg, "--events")) {
             output.events = true;
+            continue;
+        }
+        if (eql(u8, arg, "--explain")) {
+            explain = true;
+            continue;
+        }
+        if (eql(u8, arg, "--create-config")) {
+            create_config = true;
             continue;
         }
         if (eql(u8, arg, "--") or eql(u8, arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
@@ -280,7 +269,7 @@ fn run(init: std.process.Init, output: *Output) !void {
         }
         const value = args.next() orelse return error.MissingOptionValue;
         if (eql(u8, arg, "--provider")) {
-            opts.provider = std.meta.stringToEnum(Provider, value) orelse return error.UnknownProvider;
+            opts.provider = std.meta.stringToEnum(Catalog.Route, value) orelse return error.UnknownProvider;
         } else if (eql(u8, arg, "--resume") or eql(u8, arg, "--fork") or eql(u8, arg, "--close")) {
             if (id != null) return error.UnexpectedArgument;
             id = value;
@@ -290,33 +279,56 @@ fn run(init: std.process.Init, output: *Output) !void {
             state_dir = value;
         } else if (eql(u8, arg, "--model")) {
             opts.model = value;
+        } else if (eql(u8, arg, "--role")) {
+            opts.role = value;
         } else if (eql(u8, arg, "--effort")) {
-            opts.effort = std.meta.stringToEnum(agent.Effort, value) orelse return error.InvalidEffort;
+            opts.effort = value;
         } else if (eql(u8, arg, "--access")) {
-            access = std.meta.stringToEnum(agent.Access, value) orelse return error.InvalidAccess;
+            opts.access = std.meta.stringToEnum(agent.Access, value) orelse return error.InvalidAccess;
         } else if (eql(u8, arg, "--idle-timeout")) {
             has_timeout = true;
             turn.idle_timeout = try duration(value);
         } else if (eql(u8, arg, "--output-schema")) {
             turn.schema_path = value;
         } else if (eql(u8, arg, "-C")) {
-            opts.workdir = value;
+            workdir = value;
         } else return error.UnknownOption;
     }
-    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
-    if (close and (has_prompt or has_timeout or access != null or opts.model != null or opts.workdir != null or opts.effort != null or turn.schema_path != null)) return error.UnexpectedArgument;
+    const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
+    const turn_options = has_prompt or has_timeout or opts.access != null or opts.role != null or
+        opts.model != null or workdir != null or opts.effort != null or turn.schema_path != null;
+    if (create_config) {
+        if (explain or id != null or turn_options or opts.provider != null or state_dir != null or output.events) return error.UnexpectedArgument;
+        const config_file = try Config.File.init(home, arena, diagnostic);
+        const created = try config_file.create(io);
+        var buf: [4096]u8 = undefined;
+        var stdout = Io.File.stdout().writerStreaming(io, &buf);
+        try stdout.interface.print("{s} {s}\n", .{ if (created) "Created" else "Config already exists at", config_file.path });
+        return stdout.interface.flush();
+    }
+    if ((explain and (id != null or has_prompt)) or (close and turn_options)) return error.UnexpectedArgument;
+    if (!explain and !close and !has_prompt) return error.MissingPrompt;
+    const resolver: ?selection_cli.Resolver = if (close) null else try .load(try Config.File.init(home, arena, diagnostic), io, init.gpa);
+    const decision = if (id == null) try resolver.?.fresh(opts, .detect(init.environ_map)) else null;
+    if (explain) {
+        var buf: [4096]u8 = undefined;
+        var stdout = Io.File.stdout().writerStreaming(io, &buf);
+        return store.line(&stdout.interface, decision.?);
+    }
     const requested = state_dir orelse init.environ_map.get("AGENT_STATE_DIR") orelse try std.fs.path.join(arena, &.{ home, ".agent" });
     if (requested.len == 0) return error.InvalidStateDir;
     const state = try std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init, "."), requested });
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+    const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
     var source: ?store.Owner = if (id) |key| try store.Owner.open(io, arena, root, key) else null;
     defer if (source) |owner| owner.deinit();
     if (source) |*owner| {
         const s = &owner.session;
         if (close) {
-            if (opts.provider) |p| if (p != s.selection.provider) return error.ProviderConflict;
-            if (s.state != .closed and s.selection.provider == .codex and s.native_id != null and
-                !eql(u8, try providerHome(init, .codex), s.selection.provider_home)) return error.ProviderHomeConflict;
+            if (opts.provider) |p| if (!eql(u8, @tagName(p), @tagName(s.selection.provider))) return error.ProviderConflict;
+            if (s.state != .closed and s.selection.provider == .codex and s.native_id != null) {
+                try checkProviderHome(init, s.selection, diagnostic);
+            }
             owner.retire() catch |err| {
                 try output.diagnostic("Native release unconfirmed. Retry --close explicitly.");
                 return err;
@@ -327,33 +339,51 @@ fn run(init: std.process.Init, output: *Output) !void {
         if (s.state == .closing) return error.SessionClosing;
         if (s.pending) |pending| {
             const path = try std.fs.path.join(arena, &.{ root, s.id, "runs", pending });
-            const retire = try command(arena, state, "close", s.id);
+            const retire = try command(arena, executable, state, "close", s.id);
             try output.diagnostic(try std.fmt.allocPrint(arena, "Unresolved run at {s}. To retire this session use {s}", .{ path, retire }));
             return error.SessionPending;
         }
     }
+    const selection: store.Selection = if (source) |owner| blk: {
+        const saved = owner.session.selection;
+        turn.access = try resolver.?.continued(opts, saved);
+        if (!eql(u8, try canonicalDir(init, workdir orelse saved.workdir), saved.workdir)) return error.WorkdirConflict;
+        try checkProviderHome(init, saved, diagnostic);
+        break :blk saved;
+    } else blk: {
+        const chosen = decision.?;
+        turn.access = chosen.access;
+        break :blk .{
+            .provider = chosen.provider,
+            .transport = chosen.transport,
+            .model = chosen.model,
+            .effort = chosen.effort,
+            .workdir = try canonicalDir(init, workdir orelse "."),
+            .provider_home = try providerHome(init, chosen.provider),
+        };
+    };
+    if (selection.provider == .codex and fork) return error.CodexForkUnsupported;
     if (eql(u8, turn.prompt, "-")) {
         var buf: [4096]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
         turn.prompt = try input.interface.allocRemaining(arena, .unlimited);
     }
     if (turn.prompt.len == 0) return error.MissingPrompt;
-    const config = try Config.load(init);
-    turn.access = access orelse config.access;
-    const selection = try opts.resolve(init, config, if (source) |o| o.session.selection else null);
-    if (selection.provider == .codex and fork) return error.CodexForkUnsupported;
-    if (selection.provider == .claude) try agent.Claude.validate(turn.access, selection.effort);
     if (turn.schema_path) |path| {
         const schema = try Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
         schema.close(io);
         turn.schema_path = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
     }
     const native = if (source) |o| try agent.nativeId(o.session.native_id orelse return error.MissingBinding) else null;
+    var child_env = try init.environ_map.clone(init.gpa);
+    defer child_env.deinit();
+    try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     var harness: agent.AgentHarness = switch (selection.transport) {
         .codex_exec => .{ .codex_exec = .{
             .workdir = selection.workdir,
             .model = selection.model,
             .effort = selection.effort,
+            .environ_map = &child_env,
             .thread_id = native,
             .session_total = if (source) |o| o.session.session_total else null,
         } },
@@ -361,6 +391,7 @@ fn run(init: std.process.Init, output: *Output) !void {
             .workdir = selection.workdir,
             .model = selection.model,
             .effort = selection.effort,
+            .environ_map = &child_env,
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
         } },
     };
@@ -381,7 +412,7 @@ fn run(init: std.process.Init, output: *Output) !void {
         source = null;
     }
     defer sink.releaseParent();
-    output.announce(arena, state, root, attempt.run) catch |err| {
+    const resume_command = output.announce(arena, executable, state, root, attempt.run) catch |err| {
         try attempt.fail(err, .not_started);
         return err;
     };
@@ -394,10 +425,12 @@ fn run(init: std.process.Init, output: *Output) !void {
             error.CodexFailed, error.ClaudeFailed => .refused,
             else => .unknown,
         });
+        output.resumeHandoff(owner.session, resume_command, turn.access) catch {};
         return err;
     };
     defer result.deinit(init.gpa);
     try attempt.finish(result);
+    output.resumeHandoff(owner.session, resume_command, turn.access) catch {};
     try Io.File.stdout().writeStreamingAll(io, result.output);
     try Io.File.stdout().writeStreamingAll(io, "\n");
 }

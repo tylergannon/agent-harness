@@ -7,19 +7,16 @@ const Io = std.Io;
 pub fn run(
     io: Io,
     gpa: std.mem.Allocator,
-    argv: []const []const u8,
-    cwd: std.process.Child.Cwd,
+    options: std.process.SpawnOptions,
     turn: agent.Turn,
     stream: anytype,
     sink: anytype,
 ) !std.process.Child.Term {
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = cwd,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    }) catch |err| {
+    var spawn = options;
+    spawn.stdin = .pipe;
+    spawn.stdout = .pipe;
+    spawn.stderr = .pipe;
+    var child = std.process.spawn(io, spawn) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         // No child received stdin. Preserve the OS diagnostic and distinguish
         // this from the same I/O errors after delivery has begun.

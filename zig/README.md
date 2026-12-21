@@ -4,11 +4,12 @@ Start a task and continue it later from another process with its harness ID. Req
 
 ## CLI
 
-From the repository root, build and run the local binary. These commands use live model tokens.
+From the repository root, build the local binary and preview a choice before running a task.
 
 ```sh
 (cd zig && zig build)
-zig/zig-out/bin/agent --events --access read-only 'Find the entry point for this project.'
+zig/zig-out/bin/agent --explain --model astra-6.3 --access read-only
+zig/zig-out/bin/agent --model astra-6.3 --events --access read-only 'Find the entry point for this project.'
 zig/zig-out/bin/agent --resume SESSION_ID --access read-only 'Which module does it call first?'
 zig/zig-out/bin/agent --close SESSION_ID
 ```
@@ -17,17 +18,57 @@ Replace `SESSION_ID` with the `session_…` ID from stderr. This replaces the ol
 
 **Access is chosen again on every turn.** With no restriction configured, plain resume or fork requests **full**, even after a read-only turn. Repeat the flag or set the default in your home configuration. See the [decision and native evidence](../docs/zig-resume.md).
 
-Codex exec is the default. For Claude, start with `--provider claude`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
+For Claude, start with a catalog family such as `fable`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
 
 ```sh
-zig/zig-out/bin/agent --provider claude --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --model fable --access read-only 'Read the main module.'
 zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
 zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
 
+## Configuration and selection
+
+`--create-config` publishes an editable starter at `~/.agent/config.json` with mode 0600. A newly created `~/.agent` directory has mode 0700. Running setup again reports the existing destination and preserves your edits. The starter is shared with Go and Rust and includes provider and caller defaults, two sprint planner roles, and Pi router entries.
+
+```sh
+zig/zig-out/bin/agent --create-config
+zig/zig-out/bin/agent --explain --role df-sprint-plan/claude
+zig/zig-out/bin/agent --explain --role df-sprint-plan/codex --model astra-6.3 --access workspace
+```
+
+For a fresh turn, the first available model wins.
+
+1. `--model`
+2. The selected role's `model`
+3. `providers[NAME]` when you pass `--provider NAME`
+4. `callers[NAME]` for a detected Claude or Codex caller
+5. The global `default`
+
+An explicit provider without a model or configured provider default reports the missing entry. An empty home config works with explicit models such as `--model fable`. Without a selected model, pass `--model` or create the starter. A role must exist even when a flag overrides its model. Roles can supply just effort or access.
+
+A recognized `AGENT_CALLER` value (`claude`, `codex`, `agy`, `pi`, or `shell`) takes precedence over provider markers. Otherwise, `CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` indicates Claude and `CODEX_THREAD_ID` indicates Codex. Both or neither use the global default when no earlier setting applies. The CLI sets `AGENT_CALLER` in the child environment. The inherited value identifies the last provider launched by Zig until overridden, even when a process outside the harness intervenes.
+
+The [shared catalog](../catalog/README.md) resolves built-in families such as `fable`, short Claude names such as `claude-fable`, and versions such as `fable-5.2`. A family pin such as `"aliases": {"fable": "claude-fable-5-1"}` applies to `fable` and `claude-fable`. Explicit versions bypass the pin. Pins require a same-provider native ID. To migrate a custom name such as `"solar": "gpt-6.3-astra"`, remove it from `aliases`, add `"solar": {"model": "gpt-6.3-astra"}` under `roles`, and run with `--role solar`.
+
+Known native model IDs such as `gpt-6.3-astra` also select a route. For a literal ID you may override the route with `--provider`, which is required for ambiguous names. A recognized shorthand must agree with the explicit provider. The provider decides whether it accepts the native ID and effort.
+
+`--effort` overrides the role and `--effort ""` requests the provider default. Access follows `--access`, the selected role's `access`, the home `access`, then built-in `full`. `--explain` emits one JSON object with the effective provider, transport, model, effort, access, caller, optional role, and the sources of those choices. `effort: null` delegates effort to the provider. A `pin_source` identifies the applied family pin. The preview is limited to selection and skips checks for the working directory, output schema, and provider availability. It creates no session or event log.
+
+Zig launches Claude Code and Codex exec. The shared file can contain app-server, Antigravity, and Pi settings for other implementations. Selecting one of those routes or a role with an allow or deny list, including an empty list, fails before launch.
+
+Codex supports `full`, `workspace` and `read-only`. Claude maps `read-only` to native plan mode, which still permits writing a plan under `$CLAUDE_CONFIG_DIR/plans/` (by default `~/.claude/plans/`). On Claude, `full` bypasses permission prompts.
+
 ## Retained state
 
-Keep the same state root and provider account. Choose the root with `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`. You can resume from a different directory. The CLI restores the original canonical workspace, route, resolved model and effort. A provider-selected default can drift. Explicit selection flags must agree with the saved values. The CLI checks the provider home, but cannot detect account changes inside it or within external launchers.
+To resume from another directory, copy the `Resume with` command from stderr once a bound session is ready for another turn. With `--events`, `run_started` includes `resume_command` at admission, and `session_bound` confirms a binding. The command includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, and `--resume` with the harness session ID. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
+
+Repeat `--access read-only` or `--access workspace` (Codex only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and Claude fork resolve access from current settings and fall back to `full`.
+
+Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`) or `CLAUDE_CONFIG_DIR` (default `~/.claude`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
+
+Resume and Claude fork keep the saved route, model, and effort. Sessions that delegated model choice still do so. Any provider, model, or effort supplied for continuation, including model or effort from a role after flag overrides, must agree with the saved values. Changing fresh defaults or pins leaves plain continuation on its saved identity. `--close` works independently of configuration validity.
+
+`ProviderLaunchFailed` means the provider could not start. Check stderr for the launch error and `run.json` for the recorded outcome. A session that has never bound closes locally. An already bound session stays resumable. A Codex warning about fallback model metadata can precede `turn.started` and a final refusal. If Codex rejects the request and exits unsuccessfully, the CLI reports `CodexFailed`.
 
 Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Keep it private even after close. Prompts, answers, diagnostic messages and tool output can contain sensitive data.
 
@@ -39,11 +80,10 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 
 ### Turn options
 
-- The final answer goes to stdout. Stderr includes IDs, absolute paths and a continuation command. With `--events`, stderr is JSONL starting with `run_started` on admission. Public `session_bound` identifies the harness session. A `text` event may be an interim update. Native frames stay in the private log.
+- The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is JSONL starting with `run_started` on admission. Public `session_bound` identifies the harness session. A `text` event may be an interim update. Native frames stay in the private log.
 - Pass a quoted prompt or `-` for stdin. Use `-C DIR` to choose the working directory.
 - `--output-schema PATH` forwards a file to Codex. For Claude the harness reads the file relative to the caller, passes its contents to `--json-schema` and returns the native `structured_output` as JSON. Missing structured output fails the turn.
-- `--access` overrides `access` in `~/.agent/config.json` on every turn, including resumes and forks. The fallback is **full**, which bypasses Claude permission prompts. Claude uses native plan mode for `read-only`. Only Codex supports `workspace`. See [why Zig explicitly passes access on every invocation](../docs/zig-resume.md).
-- `--model` overrides `providers.codex` or `providers.claude`. The CLI resolves alias pins and unversioned catalog families such as `sol` and `sonnet`. Otherwise it passes the native ID through. With neither setting, the provider chooses. Claude accepts `--effort` levels `low`, `medium`, `high`, `xhigh` and `max` subject to model support. The CLI does not resolve roles.
+- Claude accepts `--effort` levels `low`, `medium`, `high`, `xhigh` and `max` subject to model support.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
 
 ## Library
@@ -60,7 +100,7 @@ const result = try harness.runTurn(io, gpa, .{
 defer result.deinit(gpa);
 ```
 
-[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. Reuse the harness for automatic resume. To continue a known Claude session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Claude binds the new ID at initialization.
+[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment. Keep it alive for the turn. Reuse the harness for automatic resume. To continue a known Claude session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Claude binds the new ID at initialization.
 
 Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
 
