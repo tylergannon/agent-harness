@@ -32,10 +32,10 @@ Keep the same state root and provider account. Choose the root with `--state-dir
 Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Keep it private even after close. Prompts, answers, diagnostic messages and tool output can contain sensitive data.
 
 - `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
-- `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically.
+- `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
 - `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and available token counts. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
 - `runs/RUN_ID/events.jsonl` streams progress in both output modes, including private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
-- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. Retry a failed archive with explicit close. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
+- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. If Codex cannot be started, retry with explicit close. If Codex runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
 
 ### Turn options
 

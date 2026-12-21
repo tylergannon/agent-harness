@@ -130,14 +130,19 @@ pub const Owner = struct {
     pub fn retire(self: *Owner) !void {
         const s = &self.session;
         if (s.state == .closed) return;
-        const uncertain = s.pending != null or s.native_id == null;
+        var uncertain = s.pending != null or s.native_id == null;
         if (s.selection.provider == .codex) {
             if (s.native_id) |id| {
                 s.state = .closing;
                 s.release = .unconfirmed;
                 try self.checkpoint();
                 var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id) };
-                try codex.archive(self.io);
+                codex.archive(self.io) catch |err| switch (err) {
+                    // Codex ran and refused, as it does for a thread that is
+                    // already archived. Retrying cannot change its answer.
+                    error.ArchiveFailed => uncertain = true,
+                    else => return err,
+                };
             }
             s.release = .archived;
         } else s.release = .local;
@@ -196,12 +201,15 @@ pub const Attempt = struct {
         try self.owner.checkpoint();
     }
 
-    pub fn fail(self: *Attempt, err: anyerror, delivery: enum { not_started, unknown }) !void {
+    /// `refused` means the provider ended the turn itself and nothing is still running.
+    pub fn fail(self: *Attempt, err: anyerror, delivery: enum { not_started, refused, unknown }) !void {
         self.run.diagnostic = @errorName(err);
         try self.publish();
         if (delivery == .unknown) return;
-        // Keep the previous binding and token baseline after a failed launch.
+        // Either way the binding stays usable. Only a launch that never
+        // started leaves the token baseline consecutive.
         self.owner.session.pending = null;
+        if (delivery == .refused) self.owner.session.session_total = null;
         if (self.owner.session.native_id == null) {
             self.owner.session.state = .closed;
             self.owner.session.release = .unconfirmed;
