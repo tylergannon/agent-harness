@@ -367,7 +367,13 @@ fn run(init: std.process.Init, output: *Output) !void {
     };
     if (log == null) sink.warn();
     const result = harness.runTurn(io, init.gpa, turn, &sink) catch |err| {
-        try attempt.fail(err, if (err == error.ProviderLaunchFailed) .not_started else .unknown);
+        try attempt.fail(err, switch (err) {
+            error.ProviderLaunchFailed => .not_started,
+            // The provider exited or sent its terminal error. Anything the
+            // harness stopped itself can still be running remotely.
+            error.CodexFailed, error.ClaudeFailed => .refused,
+            else => .unknown,
+        });
         return err;
     };
     defer result.deinit(init.gpa);
