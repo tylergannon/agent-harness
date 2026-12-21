@@ -341,7 +341,10 @@ const Stream = struct {
             else
                 try gpa.dupe(u8, end.result orelse return error.MissingAnswer);
             errdefer gpa.free(output);
-            self.result = .{ .output = output, .usage = try end.report(gpa) };
+            // Build the rows first. Assigning in place would publish the answer
+            // before a failed allocation frees it.
+            const usage = try end.report(gpa);
+            self.result = .{ .output = output, .usage = usage };
             return;
         }
         if (!is_message and msg.event == null) return sink.onEvent(raw);
@@ -474,4 +477,43 @@ test "a delegated result ends its streamed step even after the line buffer is re
         _ = scratch.reset(.free_all);
     }
     try std.testing.expect(sink.ended);
+}
+
+test "a failed allocation at any point frees the step and the answer once" {
+    const run = struct {
+        fn run(gpa: Allocator) !void {
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            var claude: Claude = .{};
+            var stream: Stream = .{ .claude = &claude, .structured = false };
+            // The same cleanup as runTurn, whose caller frees a returned result.
+            defer if (stream.step) |s| s.arena.deinit();
+            defer if (stream.result) |r| r.deinit(gpa);
+            const sink = struct {
+                pub fn onEvent(_: @This(), _: agent.Event) !void {}
+            }{};
+            const lines = [_][]const u8{
+                \\{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222222"}
+                ,
+                \\{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg","model":"test","usage":{"input_tokens":9}}}}
+                ,
+                \\{"type":"assistant","message":{"id":"msg","content":[{"type":"tool_use","id":"write","name":"Write","input":{"file_path":"a","content":"x\ny"}}]}}
+                ,
+                \\{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7},"delta":{"stop_reason":"tool_use"}}}
+                ,
+                \\{"type":"stream_event","event":{"type":"message_stop"}}
+                ,
+                \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"write","content":[{"type":"text","text":"ok"}]}]},"tool_use_result":{"type":"create","filePath":"a"}}
+                ,
+                \\{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"done","usage":{"input_tokens":2},"modelUsage":{"first":{"inputTokens":2,"outputTokens":271},"second":{"inputTokens":5,"outputTokens":4}}}
+                ,
+            };
+            for (lines) |line| {
+                const bytes = try scratch.allocator().dupe(u8, line);
+                try stream.onLine(gpa, scratch.allocator(), bytes, sink);
+                _ = scratch.reset(.free_all);
+            }
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
 }
