@@ -1,0 +1,11 @@
+# Sprint 0021 · Codex review of the Claude draft
+
+**Verdict.** The architecture is sound, but the draft cannot yet demonstrate full Go and Rust parity. Its strongest choices are private frame retention, route-specific normalization, borrowed callbacks with owned results, delayed tool correlation, and separate accounting sources.
+
+**Start with evidence.** Move fixtures ahead of implementation. Map each upstream variant and field to a public payload, private record, or documented CLI limitation. Verify partial messages are already enabled under the unchanged runner. Version the JSONL contract and test one event through every sink first.
+
+**Claude.** Define step boundaries, stable block and tool identifiers, and parent linkage across interleaved subagents. Assemble fragmented JSON into parsed inputs before dispatching a ready event. Specify how completed blocks replace divergent text or reasoning without appending duplicates. Cover completed-only blocks, unmatched results, progress, retry delays, and permission decisions. Preserve `modelUsage`, aggregate counters, and reported USD independently, including discrepancies and missing values.
+
+**Codex.** The union lacks the promised item lifecycle. Add explicit variants carrying complete native items alongside normalized fields. Remove the stderr cap proposal because truncation defeats fidelity. Keep unknown frames private and emit opaque references. Persist the starting baseline with thread identity for deterministic replay. Subtract compatible counters once. Return unavailable deltas for missing baselines, mismatched threads, or counter resets. Leave unreported costs and model breakdowns null.
+
+**Definition of done.** Make deterministic fixtures the release gate. A live run cannot reliably trigger every diagnostic. Require Zig 0.17.1 tests for exact event ordering, callback and stderr equivalence, answer-only stdout, replay, failure paths, and accounting across multiple resumes. Test large payloads and malformed input. Verify pending tool state survives event arena resets, owned results survive parser teardown, and cleanup is leak-free. Keep both live proofs as integration checks. Scope is feasible if parity means every field exposed by these CLIs and the coverage matrix records upstream gaps.

@@ -73,6 +73,8 @@ const Notice = union(enum) {
         resume_command: []const u8,
     },
     session_bound: struct { session_id: []const u8 },
+    tool_started: struct { id: []const u8, name: []const u8, path: ?[]const u8, description: ?[]const u8 },
+    tool_finished: struct { id: []const u8, ok: bool },
     session_closed: struct { session_id: []const u8, release: store.Release, warning: ?[]const u8 },
 };
 
@@ -140,16 +142,34 @@ const Sink = struct {
                 try self.attempt.bind(bound.native_id);
                 self.releaseParent();
             },
-            .step_ended => |usage| self.attempt.run.usage = usage,
+            .step_ended => |step| if (step.session_total != null) {
+                self.attempt.run.usage = .{ .turn = step.turn, .session_total = step.session_total };
+            },
             else => {},
         }
         if (self.log) |writer| store.line(writer, event) catch self.warn();
-        // Native frames can contain the private provider UUID.
+        if (event == .diagnostic) return self.output.diagnostic(event.diagnostic.message);
+        if (!self.output.events) return;
+
+        // Print complete actions. Native frames, fragments and the delegated
+        // conversation belong in the private log.
+        const writer = self.output.writer;
         switch (event) {
-            .session_bound => if (self.output.events) try store.line(self.output.writer, Notice{ .session_bound = .{ .session_id = self.attempt.run.session_id } }),
-            .raw_native => {},
-            .diagnostic => |d| try self.output.diagnostic(d.message),
-            else => if (self.output.events) try store.line(self.output.writer, event),
+            .session_bound => try store.line(writer, Notice{ .session_bound = .{ .session_id = self.attempt.run.session_id } }),
+            .raw_native, .part_started, .part_delta, .step_streamed, .tool_progress => {},
+            .tool_started => |call| try store.line(writer, Notice{ .tool_started = .{
+                .id = call.id,
+                .name = call.name,
+                .path = call.path,
+                .description = call.description,
+            } }),
+            .tool_finished => |result| {
+                if (self.attempt.run.selection.provider == .claude) {
+                    try store.line(writer, Notice{ .tool_finished = .{ .id = result.id, .ok = result.ok } });
+                } else try store.line(writer, event);
+            },
+            .reasoning => |r| if (r.text.len != 0) try store.line(writer, event),
+            else => try store.line(writer, event),
         }
     }
 };

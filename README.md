@@ -18,7 +18,8 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Codex CLI (exec) and Claude Code |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
 | Embedded Pi with configurable model routing | Yes | Yes | — |
-| Stream turn events and cancel a turn | Yes | Yes | Inline events. Sink errors stop the local provider child |
+| Stream turn events and cancel a turn | Yes | Yes | [Claude message steps, tool inputs and delegated work, native Codex exec records](zig/README.md#following-a-turn). Sink errors stop the local provider child |
+| Token counts by model | Yes | Yes | [Claude model counts and reported USD costs](zig/README.md#usage). Codex needs a known model and turn counts, with no reported price |
 | Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to either provider. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
 | Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state) for both. Close archives Codex and retires Claude locally |
