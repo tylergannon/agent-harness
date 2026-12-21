@@ -33,7 +33,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 
 - `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
 - `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
-- `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and available token counts. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
+- `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and [usage by model](#usage). A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
 - `runs/RUN_ID/events.jsonl` streams progress in both output modes, including private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
 - `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. If Codex cannot be started, retry with explicit close. If Codex runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
 
@@ -64,7 +64,23 @@ defer result.deinit(gpa);
 
 Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
 
-Each successful result owns its answer. Call `result.deinit(gpa)` when finished. For typed answers, use `agent.codec.Codec(T).decode(arena, result.output, null)`. The same codec provides `encode` and `writeSchema`. The caller owns typed decoding and the lifetime of the decoded data.
+Each successful result owns its answer and model rows. Call `result.deinit(gpa)` when finished. For typed answers, use `agent.codec.Codec(T).decode(arena, result.output, null)`. The same codec provides `encode` and `writeSchema`. The caller owns typed decoding and the lifetime of the decoded data.
+
+### Following a turn
+
+`--events` shows complete actions on stderr. For Claude, watch for `tool_started` with the tool name, file path or description when supplied, then `tool_finished` with the matching ID and success flag. Full arguments, Claude tool output, fragments and child transcripts are available through the callback and private `events.jsonl`. Treat both as sensitive, including file contents and delegated prompts.
+
+For Claude, each `step_started` identifies one assistant message and model.
+
+- Group `part_started` and `part_delta` by `message_id` and `index`. Append deltas for a live preview. The completed `text`, `reasoning` or `tool_started.input_json` replaces that preview. Thinking text can be empty.
+- Read `tool_started.input_json` as a JSON string containing the complete arguments before the result. Match the call and result by `id`. For delegated work, `tool_progress.id` is the parent call, `role` is the sender and `child` contains a text block, reasoning, tool call or result. Pair child calls and results by `child.id`.
+- `step_streamed` marks the end of the message stream. Tool results can arrive on either side of it. `step_ended` follows both and includes the native `finish_reason` and message `tokens`. Use the returned result or finished `run.json` for the turn totals.
+
+Codex exec emits one step per turn. The callback and log include each original JSON line once in `raw_native.json` alongside Zig progress. Decode that string to match command items by `item.id` and inspect `command`, `status`, `aggregated_output` and numeric `exit_code`. For messages, inspect `item.phase` for `commentary` or `final_answer` when supplied.
+
+### Usage
+
+`result.usage.models` and `run.json`’s `usage.models` contain rows with `model`, `tokens` and optional `cost_usd`. Claude supplies these through `modelUsage`. This breakdown can include delegated work beyond the parent turn. Do not add step, turn and model counts together. Codex exec gives no price and does not identify its own default model. A Codex row requires a model selected by the caller or CLI and a known turn count.
 
 Claude reports `usage.turn` from its final result, including on resume. Cache reads and writes are separate from uncached input. Reported thinking tokens are separated from output. `usage.session_total` is null.
 

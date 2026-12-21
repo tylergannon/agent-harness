@@ -59,7 +59,17 @@ pub const Codex = struct {
         const term = try @import("process.zig").run(io, gpa, args.items, .inherit, turn, &stream, sink);
         if (!term.success()) return error.CodexFailed;
         if (stream.phase != .completed) return error.IncompleteTurn;
-        return .{ .output = stream.answer orelse return error.MissingAnswer, .usage = stream.usage };
+        const answer = stream.answer orelse return error.MissingAnswer;
+        // Exec gives us counters but no price or provider-selected model.
+        if (stream.usage.turn) |tokens| {
+            if (self.model) |model| {
+                const rows = try gpa.alloc(agent.ModelUsage, 1);
+                errdefer gpa.free(rows);
+                rows[0] = .{ .model = try gpa.dupe(u8, model), .tokens = tokens };
+                stream.usage.models = rows;
+            }
+        }
+        return .{ .output = answer, .usage = stream.usage };
     }
 };
 
@@ -108,7 +118,9 @@ const Stream = struct {
     usage: agent.Usage = .{},
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
-        try sink.onEvent(try self.parse(gpa, scratch, line));
+        const event = try self.parse(gpa, scratch, line);
+        try sink.onEvent(event);
+        if (event != .raw_native) try sink.onEvent(agent.Event{ .raw_native = .{ .json = line } });
     }
 
     fn parse(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8) !agent.Event {
@@ -142,7 +154,7 @@ const Stream = struct {
                 self.usage.turn = if (!self.resuming) total else if (self.session.session_total) |prev| delta(prev, total) else null;
             }
             self.session.session_total = self.usage.session_total;
-            return .{ .step_ended = self.usage };
+            return .{ .step_ended = .{ .turn = self.usage.turn, .session_total = self.usage.session_total } };
         }
         if (eql(u8, msg.type, "error") or eql(u8, msg.type, "turn.failed")) {
             return .{ .diagnostic = .{ .message = if (msg.@"error") |e| e.message else msg.message orelse line } };

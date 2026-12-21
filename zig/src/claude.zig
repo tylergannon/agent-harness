@@ -20,7 +20,7 @@ pub const Claude = struct {
         try validate(turn.access, self.effort);
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
-        try args.appendSlice(gpa, &.{ "claude", "-p", "--verbose", "--output-format", "stream-json" });
+        try args.appendSlice(gpa, &.{ "claude", "-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages" });
         switch (turn.access) {
             .full => try args.append(gpa, "--dangerously-skip-permissions"),
             .@"read-only" => try args.appendSlice(gpa, &.{ "--permission-mode", "plan" }),
@@ -38,10 +38,98 @@ pub const Claude = struct {
         if (schema) |bytes| try args.appendSlice(gpa, &.{ "--json-schema", bytes });
 
         var stream: Stream = .{ .claude = self, .structured = schema != null };
+        defer if (stream.step) |s| s.arena.deinit();
         errdefer if (stream.result) |result| result.deinit(gpa);
         const term = try @import("process.zig").run(io, gpa, args.items, .{ .path = self.workdir }, turn, &stream, sink);
         if (!term.success()) return error.ClaudeFailed;
         return stream.result orelse error.IncompleteTurn;
+    }
+};
+
+const Counters = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    cache_read_input_tokens: ?u64 = null,
+    cache_creation_input_tokens: ?u64 = null,
+    output_tokens_details: ?struct { thinking_tokens: u64 = 0 } = null,
+
+    // message_start supplies the prompt counts. A delta replaces only
+    // the counters it contains, with output still inclusive of thinking.
+    fn update(self: *Counters, newer: Counters) void {
+        inline for (@typeInfo(Counters).@"struct".field_names) |f| {
+            if (@field(newer, f)) |value| @field(self, f) = value;
+        }
+    }
+
+    fn tokens(self: Counters) agent.Tokens {
+        const thinking = if (self.output_tokens_details) |d| d.thinking_tokens else 0;
+        return .{
+            .input = self.input_tokens orelse 0,
+            .output = (self.output_tokens orelse 0) -| thinking,
+            .reasoning = thinking,
+            .cache = .{ .read = self.cache_read_input_tokens orelse 0, .write = self.cache_creation_input_tokens orelse 0 },
+        };
+    }
+};
+
+const Partial = struct {
+    type: []const u8,
+    message: ?struct { id: []const u8, model: []const u8, usage: Counters = .{} } = null,
+    index: usize = 0,
+    content_block: ?struct { type: []const u8, id: ?[]const u8 = null, name: ?[]const u8 = null } = null,
+    delta: struct {
+        text: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
+        partial_json: ?[]const u8 = null,
+        stop_reason: ?[]const u8 = null,
+    } = .{},
+    usage: Counters = .{},
+};
+
+// Only IDs and the stop reason have to outlive the line buffer. The
+// assistant frames already carry complete blocks, including tool input.
+const Step = struct {
+    arena: std.heap.ArenaAllocator,
+    id: []const u8,
+    index: ?usize = null,
+    pending: std.StringHashMapUnmanaged(void) = .empty,
+    usage: Counters,
+    reason: ?[]const u8 = null,
+    streamed: bool = false,
+
+    fn accept(self: *Step, part: Partial, sink: anytype) !void {
+        if (part.content_block) |block| {
+            self.index = part.index;
+            const kind: agent.PartKind = if (eql(u8, block.type, "text"))
+                .text
+            else if (eql(u8, block.type, "thinking"))
+                .reasoning
+            else if (eql(u8, block.type, "tool_use"))
+                .tool_input
+            else
+                return;
+            try sink.onEvent(agent.Event{ .part_started = .{
+                .message_id = self.id,
+                .index = part.index,
+                .kind = kind,
+                .id = block.id,
+                .name = block.name,
+            } });
+        } else if (eql(u8, part.type, "content_block_delta")) {
+            const d = part.delta;
+            try sink.onEvent(agent.Event{ .part_delta = .{
+                .message_id = self.id,
+                .index = part.index,
+                .kind = if (d.text != null) .text else if (d.thinking != null) .reasoning else .tool_input,
+                .delta = d.text orelse d.thinking orelse d.partial_json orelse return,
+            } });
+        } else if (eql(u8, part.type, "message_delta")) {
+            if (part.delta.stop_reason) |reason| self.reason = try self.arena.allocator().dupe(u8, reason);
+            self.usage.update(part.usage);
+        } else if (eql(u8, part.type, "message_stop")) {
+            self.streamed = true;
+            try sink.onEvent(agent.Event{ .step_streamed = .{ .message_id = self.id } });
+        }
     }
 };
 
@@ -51,25 +139,41 @@ const Block = struct {
     thinking: []const u8 = "",
     id: []const u8 = "",
     name: []const u8 = "",
+    input: std.json.Value = .null,
     tool_use_id: []const u8 = "",
     is_error: bool = false,
     content: std.json.Value = .null,
+
+    fn inputString(self: Block, key: []const u8) ?[]const u8 {
+        if (self.input != .object) return null;
+        const value = self.input.object.get(key) orelse return null;
+        return if (value == .string) value.string else null;
+    }
 };
 
 const Message = struct {
-    message: struct { content: []const Block },
+    message: struct { id: ?[]const u8 = null, role: ?[]const u8 = null, content: []const Block },
     tool_use_result: FileResult = .{},
 
-    fn emit(self: Message, scratch: Allocator, raw: agent.Event, sink: anytype) !void {
+    fn emit(self: Message, scratch: Allocator, step: ?*Step, parent: ?[]const u8, raw: agent.Event, sink: anytype) !void {
+        const index = if (step) |s| s.index else null;
         for (self.message.content) |block| {
-            if (eql(u8, block.type, "text")) {
-                try sink.onEvent(agent.Event{ .text = .{ .text = block.text } });
-            } else if (eql(u8, block.type, "thinking")) {
-                if (block.thinking.len > 0) try sink.onEvent(agent.Event{ .reasoning = .{ .text = block.thinking } });
-            } else if (eql(u8, block.type, "tool_use")) {
-                try sink.onEvent(agent.Event{ .tool_started = .{ .id = block.id, .name = block.name } });
-            } else if (eql(u8, block.type, "tool_result")) {
-                try sink.onEvent(agent.Event{ .tool_finished = .{
+            const event: agent.Event = if (eql(u8, block.type, "text"))
+                .{ .text = .{ .text = block.text, .message_id = self.message.id, .index = index } }
+            else if (eql(u8, block.type, "thinking"))
+                .{ .reasoning = .{ .text = block.thinking, .message_id = self.message.id, .index = index } }
+            else if (eql(u8, block.type, "tool_use"))
+                .{ .tool_started = .{
+                    .id = block.id,
+                    .name = block.name,
+                    .message_id = self.message.id,
+                    .index = index,
+                    .input_json = try std.json.Stringify.valueAlloc(scratch, block.input, .{}),
+                    .path = block.inputString("file_path"),
+                    .description = block.inputString("description"),
+                } }
+            else if (eql(u8, block.type, "tool_result"))
+                .{ .tool_finished = .{
                     .id = block.tool_use_id,
                     .ok = !block.is_error,
                     .output = switch (block.content) {
@@ -77,15 +181,39 @@ const Message = struct {
                         .null => "",
                         else => try std.json.Stringify.valueAlloc(scratch, block.content, .{}),
                     },
-                } });
+                } }
+            else
+                raw;
+            if (parent) |id| {
+                switch (event) {
+                    inline .text, .reasoning, .tool_started, .tool_finished => |payload, tag| {
+                        try sink.onEvent(agent.Event{ .tool_progress = .{
+                            .id = id,
+                            .role = self.message.role,
+                            .child = @unionInit(agent.ChildEvent, @tagName(tag), payload),
+                        } });
+                    },
+                    else => try sink.onEvent(raw),
+                }
+                continue;
+            }
+            try sink.onEvent(event);
+            if (step) |s| switch (event) {
+                .tool_started => |call| {
+                    const arena = s.arena.allocator();
+                    try s.pending.put(arena, try arena.dupe(u8, call.id), {});
+                },
+                .tool_finished => |result| _ = s.pending.remove(result.id),
+                else => {},
+            };
+            if (event == .tool_finished and event.tool_finished.ok and self.message.content.len == 1) {
                 const change = self.tool_use_result.change orelse continue;
-                if (block.is_error or self.message.content.len != 1) continue;
                 try sink.onEvent(agent.Event{ .file_change = .{
                     .id = block.tool_use_id,
                     .status = "completed",
                     .changes = &.{change},
                 } });
-            } else try sink.onEvent(raw);
+            }
         }
     }
 };
@@ -122,25 +250,38 @@ const Completion = struct {
     structured_output: ?std.json.Value = null,
     errors: []const []const u8 = &.{},
     startup_failure_reason: ?[]const u8 = null,
-    usage: ?struct {
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read_input_tokens: ?u64 = null,
-        cache_creation_input_tokens: ?u64 = null,
-        output_tokens_details: ?struct { thinking_tokens: u64 = 0 } = null,
-    } = null,
+    usage: ?Counters = null,
+    modelUsage: std.json.ArrayHashMap(struct {
+        inputTokens: u64,
+        outputTokens: u64,
+        thinkingTokens: u64 = 0,
+        cacheReadInputTokens: u64 = 0,
+        cacheCreationInputTokens: u64 = 0,
+        costUSD: ?f64 = null,
+    }) = .{},
 
-    fn usageCounts(self: Completion) agent.Usage {
-        const u = self.usage orelse return .{};
-        const thinking = if (u.output_tokens_details) |d| d.thinking_tokens else 0;
-        // Only the terminal result counts the entire invocation. Multiple
-        // assistant blocks can carry the same partial usage snapshot.
-        return .{ .turn = .{
-            .input = u.input_tokens,
-            .output = u.output_tokens -| thinking,
-            .reasoning = thinking,
-            .cache = .{ .read = u.cache_read_input_tokens orelse 0, .write = u.cache_creation_input_tokens orelse 0 },
-        } };
+    fn report(self: Completion, gpa: Allocator) !agent.Usage {
+        const map = self.modelUsage.map;
+        const rows = try gpa.alloc(agent.ModelUsage, map.count());
+        var filled: usize = 0;
+        errdefer {
+            for (rows[0..filled]) |row| gpa.free(row.model);
+            gpa.free(rows);
+        }
+        for (rows, map.keys(), map.values()) |*row, name, u| {
+            row.* = .{
+                .model = try gpa.dupe(u8, name),
+                .tokens = .{
+                    .input = u.inputTokens,
+                    .output = u.outputTokens -| u.thinkingTokens,
+                    .reasoning = u.thinkingTokens,
+                    .cache = .{ .read = u.cacheReadInputTokens, .write = u.cacheCreationInputTokens },
+                },
+                .cost_usd = u.costUSD,
+            };
+            filled += 1;
+        }
+        return .{ .turn = if (self.usage) |u| u.tokens() else null, .models = rows };
     }
 };
 
@@ -148,6 +289,7 @@ const Stream = struct {
     claude: *Claude,
     structured: bool,
     bound: bool = false,
+    step: ?Step = null,
     result: ?agent.Result = null,
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
@@ -156,11 +298,17 @@ const Stream = struct {
             subtype: []const u8 = "",
             session_id: ?[]const u8 = null,
             parent_tool_use_id: ?[]const u8 = null,
+            event: ?Partial = null,
         };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .parse_numbers = false };
         const msg = try std.json.parseFromSliceLeaky(Header, scratch, line, opts);
         const raw: agent.Event = .{ .raw_native = .{ .json = line } };
-        if (msg.parent_tool_use_id != null) return sink.onEvent(raw);
+        const is_message = eql(u8, msg.type, "assistant") or eql(u8, msg.type, "user");
+        if (msg.parent_tool_use_id) |parent| {
+            if (!is_message) return sink.onEvent(raw);
+            const frame = try std.json.parseFromSliceLeaky(Message, scratch, line, opts);
+            return frame.emit(scratch, null, parent, raw, sink);
+        }
         if (eql(u8, msg.type, "system") and eql(u8, msg.subtype, "init")) {
             if (self.bound) return error.UnexpectedThread;
             const id = try agent.nativeId(msg.session_id orelse return error.MissingThread);
@@ -171,8 +319,7 @@ const Stream = struct {
             }
             self.claude.session = .{ .existing = id };
             self.bound = true;
-            try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = &self.claude.session.existing } });
-            return sink.onEvent(agent.Event{ .step_started = .{} });
+            return sink.onEvent(agent.Event{ .session_bound = .{ .native_id = &self.claude.session.existing } });
         }
         if (self.bound) {
             if (msg.session_id) |id| if (!eql(u8, id, &self.claude.session.existing)) return error.UnexpectedThread;
@@ -193,13 +340,36 @@ const Stream = struct {
                 try std.json.Stringify.valueAlloc(gpa, end.structured_output orelse return error.MissingStructuredOutput, .{})
             else
                 try gpa.dupe(u8, end.result orelse return error.MissingAnswer);
-            self.result = .{ .output = output, .usage = end.usageCounts() };
-            return sink.onEvent(agent.Event{ .step_ended = self.result.?.usage });
+            errdefer gpa.free(output);
+            self.result = .{ .output = output, .usage = try end.report(gpa) };
+            return;
         }
-        if (!eql(u8, msg.type, "assistant") and !eql(u8, msg.type, "user")) return sink.onEvent(raw);
+        if (!is_message and msg.event == null) return sink.onEvent(raw);
         if (!self.bound or self.result != null) return error.UnexpectedTurn;
-        const frame = try std.json.parseFromSliceLeaky(Message, scratch, line, opts);
-        try frame.emit(scratch, raw, sink);
+        if (msg.event) |part| {
+            if (part.message) |message| {
+                if (self.step != null) return error.UnexpectedTurn;
+                var arena = std.heap.ArenaAllocator.init(gpa);
+                const id = try arena.allocator().dupe(u8, message.id);
+                self.step = .{ .arena = arena, .id = id, .usage = message.usage };
+                return sink.onEvent(agent.Event{ .step_started = .{ .message_id = id, .model = message.model } });
+            }
+            if (self.step) |*step| try step.accept(part, sink);
+        } else {
+            const frame = try std.json.parseFromSliceLeaky(Message, scratch, line, opts);
+            try frame.emit(scratch, if (self.step) |*s| s else null, null, raw, sink);
+        }
+        // The last tool result can precede or follow message_stop.
+        if (self.step) |*step| {
+            if (!step.streamed or step.pending.count() != 0) return;
+            try sink.onEvent(agent.Event{ .step_ended = .{
+                .message_id = step.id,
+                .finish_reason = step.reason,
+                .tokens = step.usage.tokens(),
+            } });
+            step.arena.deinit();
+            self.step = null;
+        }
     }
 };
 
@@ -218,7 +388,7 @@ test "a fork retains its new ID and only the terminal structured answer and turn
         ,
         \\{"type":"assistant","message":{"content":[{"type":"text","text":"Working"}],"usage":{"output_tokens":30}}}
         ,
-        \\{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"done","structured_output":{"rate":0.0500},"usage":{"input_tokens":2,"cache_creation_input_tokens":30633,"output_tokens":271,"output_tokens_details":{"thinking_tokens":166}}}
+        \\{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"done","structured_output":{"rate":0.0500},"usage":{"input_tokens":2,"cache_creation_input_tokens":30633,"output_tokens":271,"output_tokens_details":{"thinking_tokens":166}},"modelUsage":{"first":{"inputTokens":2,"outputTokens":271,"thinkingTokens":166,"costUSD":0.25},"second":{"inputTokens":5,"outputTokens":4}}}
         ,
     };
     for (lines) |line| {
@@ -233,6 +403,12 @@ test "a fork retains its new ID and only the terminal structured answer and turn
     try std.testing.expectEqual(105, result.usage.turn.?.output);
     try std.testing.expectEqual(166, result.usage.turn.?.reasoning);
     try std.testing.expectEqual(30633, result.usage.turn.?.cache.write);
+    try std.testing.expectEqual(2, result.usage.models.len);
+    try std.testing.expectEqualStrings("first", result.usage.models[0].model);
+    try std.testing.expectEqual(105, result.usage.models[0].tokens.output);
+    try std.testing.expectEqual(0.25, result.usage.models[0].cost_usd.?);
+    try std.testing.expectEqualStrings("second", result.usage.models[1].model);
+    try std.testing.expect(result.usage.models[1].cost_usd == null);
 }
 
 test "a failed tool result does not report a file change" {
@@ -255,4 +431,47 @@ test "a failed tool result does not report a file change" {
         \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","is_error":true,"content":"denied"}]},"tool_use_result":{"type":"create","filePath":"summary.md"}}
     , &sink);
     try std.testing.expect(sink.seen);
+}
+
+test "a delegated result ends its streamed step even after the line buffer is reused" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var claude: Claude = .{};
+    var stream: Stream = .{ .claude = &claude, .structured = false, .bound = true };
+    defer if (stream.step) |step| step.arena.deinit();
+    var sink = struct {
+        ended: bool = false,
+
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            if (event == .step_ended) {
+                try std.testing.expectEqualStrings("msg", event.step_ended.message_id.?);
+                try std.testing.expectEqualStrings("tool_use", event.step_ended.finish_reason.?);
+                try std.testing.expectEqual(9, event.step_ended.tokens.?.input);
+                try std.testing.expectEqual(7, event.step_ended.tokens.?.output);
+                self.ended = true;
+            }
+        }
+    }{};
+    const lines = [_][]const u8{
+        \\{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg","model":"test","usage":{"input_tokens":9}}}}
+        ,
+        \\{"type":"assistant","message":{"id":"msg","content":[{"type":"tool_use","id":"parent","name":"Agent","input":{}}]}}
+        ,
+        \\{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7},"delta":{"stop_reason":"tool_use"}}}
+        ,
+        \\{"type":"stream_event","event":{"type":"message_stop"}}
+        ,
+        \\{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"child","content":"ok"}]}}
+        ,
+        \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"parent","content":"verified"}]}}
+        ,
+    };
+    for (lines) |line| {
+        try std.testing.expect(!sink.ended);
+        const bytes = try scratch.allocator().dupe(u8, line);
+        try stream.onLine(gpa, scratch.allocator(), bytes, &sink);
+        _ = scratch.reset(.free_all);
+    }
+    try std.testing.expect(sink.ended);
 }
