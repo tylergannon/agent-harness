@@ -38,4 +38,6 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&chat.step);
     const tests = b.addTest(.{ .root_module = agent });
     check.dependOn(&b.addRunArtifact(tests).step);
+    const cli_tests = b.addTest(.{ .root_module = cli });
+    check.dependOn(&b.addRunArtifact(cli_tests).step);
 }

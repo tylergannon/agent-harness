@@ -121,3 +121,9 @@ sprints:
     chapter: CHAPTER-0002
     created: "2026-12-21T00:57:47+00:00"
     updated: "2026-12-21T02:41:24+00:00"
+  - id: SPRINT-0022
+    title: Choose Claude or Codex by model, role or caller in Zig
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-21T03:08:46+00:00"
+    updated: "2026-12-21T16:05:44+00:00"

@@ -39,6 +39,8 @@ Do Zig development on Bob with the [pinned compiler](inspiration/zig/.zigversion
 
 ## Agent access
 
+Use the locally built Zig `zig/zig-out/bin/agent` for **all communication with other agents**, including preflight, planning, critiques, implementation, reviews and follow-ups. This applies even when a skill gives direct provider commands. Build it with `(cd zig && zig build)` if needed. Use the explicit binary path because the installed `agent` can be a different implementation. Pass the requested provider and model through the Zig CLI. If the Zig build cannot make a call, report the problem instead of switching to a native CLI or a built-in subagent.
+
 Assume read-write access on agent tasks unless specified read-only.  For example "planning tasks" that need to write a plan file MUST NOT be run using the harness's read-only 
 "plan" mode.
 

@@ -212,7 +212,7 @@ pub const Attempt = struct {
         if (delivery == .refused) self.owner.session.session_total = null;
         if (self.owner.session.native_id == null) {
             self.owner.session.state = .closed;
-            self.owner.session.release = .unconfirmed;
+            self.owner.session.release = if (delivery == .not_started) .local else .unconfirmed;
         }
         try self.owner.checkpoint();
     }
