@@ -47,6 +47,24 @@ pub const Run = struct {
     diagnostic_details: []const []const u8 = &.{},
     usage: agent.Usage = .{},
     storage_warning: bool = false,
+    preamble: ?[]const u8 = null,
+    board: ?[]const u8 = null,
+    peer: ?[]const u8 = null,
+
+    pub const json_schema = .{
+        .fields = .{
+            .preamble = .{ .required = false },
+            .board = .{ .required = false },
+            .peer = .{ .required = false },
+        },
+    };
+};
+
+/// Board metadata recorded on a run. The strings are borrowed.
+pub const RunMeta = struct {
+    preamble: ?[]const u8 = null,
+    board: ?[]const u8 = null,
+    peer: ?[]const u8 = null,
 };
 
 pub fn now(io: Io) i64 {
@@ -63,6 +81,32 @@ fn validId(id: []const u8, comptime prefix: []const u8) bool {
     if (id.len != prefix.len + 32 or !std.mem.startsWith(u8, id, prefix)) return false;
     for (id[prefix.len..]) |c| if (!std.ascii.isHex(c)) return false;
     return true;
+}
+
+/// Reads and validates `session.json` in a session directory. The result
+/// belongs to `arena`; `gpa` only holds the file while it is decoded.
+fn readSession(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir, id: []const u8) !Session {
+    const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
+    defer gpa.free(bytes);
+    const session = try Codec(Session).decode(arena, bytes, null);
+    if (session.version != 1 or !std.mem.eql(u8, id, session.id)) return error.InvalidSession;
+    if ((session.selection.provider == .codex) != (session.selection.transport == .codex_exec)) return error.InvalidSession;
+    if (session.pending) |run_id| if (!validId(run_id, "run_")) return error.InvalidRunId;
+    if (session.native_id) |native| _ = try agent.nativeId(native);
+    return session;
+}
+
+/// The last checkpoint of a session, read without its lock so that a running
+/// turn does not block the reader. It confers no right to write the session.
+pub fn readSessionSnapshot(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, id: []const u8) !Session {
+    if (!validId(id, "session_")) return error.InvalidSessionId;
+    const path = try std.fs.path.join(gpa, &.{ state_root, "zig/sessions" });
+    defer gpa.free(path);
+    const sessions = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer sessions.close(io);
+    const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    return readSession(io, gpa, arena, dir, id);
 }
 
 pub fn line(writer: *Io.Writer, value: anytype) !void {
@@ -112,13 +156,7 @@ pub const Owner = struct {
         const lock = try dir.openFile(io, "owner.lock", .{ .mode = .read_write, .follow_symlinks = false });
         errdefer lock.close(io);
         if (!try lock.tryLock(io, .exclusive)) return error.SessionBusy;
-        const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
-        defer gpa.free(bytes);
-        const session = try Codec(Session).decode(arena, bytes, null);
-        if (session.version != 1 or !std.mem.eql(u8, id, session.id)) return error.InvalidSession;
-        if ((session.selection.provider == .codex) != (session.selection.transport == .codex_exec)) return error.InvalidSession;
-        if (session.pending) |run_id| if (!validId(run_id, "run_")) return error.InvalidRunId;
-        if (session.native_id) |native| _ = try agent.nativeId(native);
+        const session = try readSession(io, gpa, arena, dir, id);
         return .{ .io = io, .dir = dir, .lock = lock, .session = session };
     }
 
@@ -160,6 +198,10 @@ pub const Owner = struct {
     }
 
     pub fn begin(self: *Owner, arena: Allocator, turn: agent.Turn, parent: ?[]const u8) !Attempt {
+        return self.beginWithMeta(arena, turn, parent, .{});
+    }
+
+    pub fn beginWithMeta(self: *Owner, arena: Allocator, turn: agent.Turn, parent: ?[]const u8, meta: RunMeta) !Attempt {
         const id = try newId(arena, self.io, "run_");
         const runs = try self.dir.openDir(self.io, "runs", .{ .follow_symlinks = false });
         defer runs.close(self.io);
@@ -176,6 +218,9 @@ pub const Owner = struct {
             .idle_timeout_ms = if (turn.idle_timeout) |d| d.toMilliseconds() else null,
             .schema_path = turn.schema_path,
             .started_ms = now(self.io),
+            .preamble = meta.preamble,
+            .board = meta.board,
+            .peer = meta.peer,
         };
         try save(self.io, dir, "run.json", run);
         self.session.pending = id;
