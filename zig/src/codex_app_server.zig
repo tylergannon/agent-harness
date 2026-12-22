@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Deadline = Io.Clock.Timestamp;
 const Cancel = agent.Cancel;
+const Steering = agent.Steering;
+const process = @import("process.zig");
 const Codec = agent.codec.Codec;
 const Value = std.json.Value;
 const StringSet = std.StringHashMapUnmanaged(void);
@@ -22,6 +24,7 @@ const request_timeout: Io.Duration = .fromSeconds(30);
 /// cancellation and has its own limit.
 const write_timeout: Io.Duration = .fromSeconds(5);
 const attempt_timeout: Io.Duration = .fromSeconds(10);
+const steer_timeout: Io.Duration = .fromSeconds(5);
 const stop_timeout: Io.Duration = .fromSeconds(3);
 const release_timeout: Io.Duration = .fromSeconds(2);
 const poll_interval: Io.Duration = .fromMilliseconds(100);
@@ -139,20 +142,21 @@ fn within(io: Io, duration: Io.Duration) Deadline {
 }
 
 fn pause(io: Io, duration: Io.Duration, cancel: ?*const Cancel) !void {
-    Posix.waitReadable(null, io, within(io, duration), cancel) catch |err| switch (err) {
+    Posix.waitReadable(null, io, within(io, duration), cancel, null) catch |err| switch (err) {
         error.Timeout => {},
         else => return err,
     };
 }
 
-/// std.Io has no wait covering both a socket and the cancellation pipe.
+/// std.Io has no wait covering a socket and the cancellation and steering pipes.
 const Posix = struct {
-    /// Returns with the stream unread, so Cancelled and Timeout from here leave
-    /// the connection usable.
-    fn waitReadable(stream: ?Io.net.Stream, io: Io, deadline: ?Deadline, cancel: ?*const Cancel) !void {
-        var fds: [2]posix.pollfd = .{
+    /// Returns with the stream unread, so Cancelled, Steered and Timeout from
+    /// here leave the connection usable.
+    fn waitReadable(stream: ?Io.net.Stream, io: Io, deadline: ?Deadline, cancel: ?*const Cancel, steering: ?*const Steering) !void {
+        var fds: [3]posix.pollfd = .{
             .{ .fd = if (stream) |s| s.socket.handle else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (cancel) |handle| handle.state.fds[0] else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (cancel) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (steering) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         while (true) {
             const ms: i32 = if (deadline) |end| ms: {
@@ -162,6 +166,7 @@ const Posix = struct {
             } else -1;
             const ready = try posix.poll(&fds, ms);
             if (fds[1].revents != 0) return error.Cancelled;
+            if (fds[2].revents != 0) return error.Steered;
             if (fds[0].revents != 0) return;
             if (ready == 0 and ms == 0) return error.Timeout;
         }
@@ -254,11 +259,20 @@ const ThreadParams = struct {
     excludeTurns: ?bool = null,
 };
 
+const Input = union(enum) { text: struct { text: []const u8 } };
+
+const SteerParams = struct {
+    threadId: []const u8,
+    /// Codex refuses the steer once another turn runs.
+    expectedTurnId: []const u8,
+    input: []const Input,
+};
+
 const TurnParams = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
     threadId: []const u8,
-    input: []const union(enum) { text: struct { text: []const u8 } },
+    input: []const Input,
     model: ?[]const u8,
     cwd: []const u8,
     approvalPolicy: enum { never } = .never,
@@ -567,7 +581,7 @@ const Conn = struct {
     /// Waits for the reply to `id`, holding notifications for `next`.
     fn wait(self: *Conn, comptime T: type, arena: Allocator, id: u64, end: Deadline, cancel: ?*const Cancel) !Reply(T) {
         while (true) {
-            const message = try self.read(end, cancel);
+            const message = try self.read(end, cancel, null);
             if (message.method != null) {
                 const copy = try self.gpa.dupe(u8, message.json);
                 errdefer self.gpa.free(copy);
@@ -579,22 +593,23 @@ const Conn = struct {
     }
 
     /// The next notification or refused request, valid until the next call.
-    fn next(self: *Conn, end: ?Deadline, cancel: ?*const Cancel) !Message {
+    /// Fails with Steered when a command arrives first.
+    fn next(self: *Conn, end: ?Deadline, cancel: ?*const Cancel, steering: ?*const Steering) !Message {
         if (self.current) |json| self.gpa.free(json);
         self.current = self.queue.popFront();
         if (self.current) |json| return self.parse(json);
         while (true) {
-            const message = try self.read(end, cancel);
+            const message = try self.read(end, cancel, steering);
             // A late reply has nobody waiting for it.
             if (message.method != null) return message;
         }
     }
 
-    fn read(self: *Conn, end: ?Deadline, cancel: ?*const Cancel) !Message {
+    fn read(self: *Conn, end: ?Deadline, cancel: ?*const Cancel, steering: ?*const Steering) !Message {
         if (self.broken) return error.Closed;
         // Give up between frames where possible, which keeps the connection usable.
         if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
-        if (self.socket.bufferedLen() == 0) try Posix.waitReadable(self.socket.stream, self.io, end, cancel);
+        if (self.socket.bufferedLen() == 0) try Posix.waitReadable(self.socket.stream, self.io, end, cancel, steering);
         errdefer self.broken = true;
         const timeout = if (end) |d| d.durationFromNow(self.io).raw else null;
         try self.socket.readText(self.io, self.gpa, &self.frame, timeout, cancel);
@@ -828,7 +843,23 @@ const Run = struct {
                     .ended => |ending| return self.conclude(ending, sink),
                 }
             }
-            const message = self.conn.next(idle, self.turn.cancel) catch |err| switch (err) {
+            if (self.turn.steering) |steering| if (steering.take(self.io)) |action| {
+                switch (action) {
+                    .interrupt => return self.softInterrupt(steering, sink),
+                    .steer => |steer| self.sendSteer(steering, steer.text, sink) catch |err| switch (err) {
+                        error.Cancelled => return self.abandon(error.Cancelled, sink),
+                        error.ConnectionLost => lost = err,
+                        else => |e| {
+                            _ = self.stop(quiet);
+                            return e;
+                        },
+                    },
+                }
+                idle = self.idleDeadline();
+                continue;
+            };
+            const message = self.conn.next(idle, self.turn.cancel, self.turn.steering) catch |err| switch (err) {
+                error.Steered => continue,
                 error.Cancelled => return self.abandon(error.Cancelled, sink),
                 error.Timeout => return self.abandon(error.IdleTimeout, sink),
                 error.OutOfMemory => |e| {
@@ -878,6 +909,63 @@ const Run = struct {
         }
     }
 
+    /// Adds to the running turn and answers the claimed command either way. The
+    /// turn goes on unless this fails.
+    fn sendSteer(self: *Run, steering: *Steering, text: []const u8, sink: anytype) !void {
+        const receipt = self.requestSteer(text) catch |err| {
+            steering.respond(self.io, .{ .status = .uncertain, .detail = "Codex did not confirm the steer, so its outcome is unknown." });
+            switch (err) {
+                error.OutOfMemory, error.Cancelled => |e| return e,
+                // A late reply is ignored, and the turn goes on.
+                error.Timeout => if (!self.conn.broken) return,
+                else => {},
+            }
+            return error.ConnectionLost;
+        };
+        steering.respond(self.io, receipt);
+        if (receipt.status == .steered)
+            try sink.onEvent(agent.Event{ .diagnostic = .{ .message = "Steer sent to active turn." } });
+    }
+
+    fn requestSteer(self: *Run, text: []const u8) !agent.control.ControlReceipt {
+        const turn_id = self.turn_id orelse return .{ .status = .uncertain, .detail = "Turn has not started yet." };
+        var arena: ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        // Notifications that arrive before the reply stay queued for the turn.
+        _ = self.conn.expect(struct {}, arena.allocator(), "turn/steer", SteerParams{
+            .threadId = &self.thread_id,
+            .expectedTurnId = turn_id,
+            .input = &.{.{ .text = .{ .text = try process.sanitizeUtf8(arena.allocator(), text) } }},
+        }, within(self.io, steer_timeout), self.turn.cancel) catch |err| switch (err) {
+            error.RequestRefused => {
+                const reason = self.conn.refusal.items;
+                // Nothing runs any more, or another client's turn does.
+                if (std.mem.find(u8, reason, "no active turn") != null or std.mem.find(u8, reason, "expected active turn id") != null)
+                    return .{ .status = .idle, .detail = "Turn already finished." };
+                return .{ .status = .uncertain, .detail = reason };
+            },
+            else => |e| return e,
+        };
+        return .{ .status = .steered, .detail = "Sent to active codex app-server turn." };
+    }
+
+    /// Interrupts the turn for a claimed command. Once Codex confirms how the
+    /// turn ended, the thread can be resumed.
+    fn softInterrupt(self: *Run, steering: *Steering, sink: anytype) !agent.Result {
+        const ending = self.stop(sink) orelse {
+            steering.respond(self.io, .{ .status = .uncertain, .detail = "Interrupt sent; turn did not settle within 3s grace." });
+            return error.ProviderTerminated;
+        };
+        steering.respond(self.io, switch (ending) {
+            .interrupted => .{ .status = .interrupted, .detail = "Turn interrupted gracefully." },
+            .completed => .{ .status = .idle, .detail = "Turn completed before interrupt took effect." },
+            .failed => .{ .status = .idle, .detail = "Turn failed before interrupt took effect." },
+        });
+        if (ending != .interrupted) return self.conclude(ending, sink);
+        self.stream.close("interrupted", sink) catch {};
+        return error.TurnInterrupted;
+    }
+
     /// Stops the turn for the caller. An answer that Codex finished in the
     /// meantime wins over `cause`.
     fn abandon(self: *Run, cause: error{ Cancelled, IdleTimeout }, sink: anytype) !agent.Result {
@@ -913,7 +1001,7 @@ const Run = struct {
 
         var showing = true;
         while (true) {
-            const message = try self.conn.next(end, null);
+            const message = try self.conn.next(end, null, null);
             const progress = if (showing) self.advance(message, sink) catch {
                 showing = false;
                 continue;
@@ -1897,4 +1985,192 @@ fn testRecoveredTurn(gpa: Allocator) !void {
 
 test "projection and recovery release everything when memory runs out" {
     try testing.checkAllAllocationFailures(testing.allocator, testRecoveredTurn, .{});
+}
+
+/// The daemon's end of a turn that is steered or interrupted.
+const TestDaemon = struct {
+    stream: Io.net.Stream,
+    script: Script,
+    failure: ?anyerror = null,
+
+    const Script = enum { steered, steer_refused, steer_too_late, interrupted, completed_first, unsettled };
+    const answer = "\"item\":{\"type\":\"agentMessage\",\"id\":\"a\",\"text\":\"done\"}";
+
+    fn run(self: *TestDaemon) void {
+        defer self.stream.close(testing.io);
+        while (self.serve()) |_| {} else |err| if (err != error.Closed) {
+            self.failure = err;
+        }
+    }
+
+    fn serve(self: *TestDaemon) !void {
+        var arena_state: ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Call = struct { id: u64, method: []const u8, params: Value };
+        const call = try std.json.parseFromSliceLeaky(Call, arena, try self.receive(arena), .{});
+        const params = call.params.object;
+        if (eql(u8, call.method, "turn/start")) {
+            try self.reply(arena, call.id, "\"result\":{\"turn\":{\"id\":\"turn\"}}");
+            return self.notify(arena, "turn/started", "\"turn\":{\"id\":\"turn\"}");
+        }
+        if (eql(u8, call.method, "thread/turns/list"))
+            return self.reply(arena, call.id, "\"result\":{\"data\":[{\"id\":\"turn\",\"status\":\"inProgress\"}]}");
+        try testing.expectEqualStrings(test_thread, params.get("threadId").?.string);
+        // Traffic from the running turn precedes the answer.
+        try self.notify(arena, "item/completed", answer);
+        if (eql(u8, call.method, "turn/steer")) {
+            try testing.expectEqualStrings("turn", params.get("expectedTurnId").?.string);
+            try testing.expectEqualStrings("turn left", params.get("input").?.array.items[0].object.get("text").?.string);
+            try self.reply(arena, call.id, switch (self.script) {
+                .steered => "\"result\":{\"turnId\":\"turn\"}",
+                .steer_refused => "\"error\":{\"code\":-32600,\"message\":\"cannot steer a review turn\"}",
+                else => "\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}",
+            });
+            return self.finish(arena, "completed");
+        }
+        try testing.expectEqualStrings("turn/interrupt", call.method);
+        try testing.expectEqualStrings("turn", params.get("turnId").?.string);
+        try self.reply(arena, call.id, "\"result\":{}");
+        switch (self.script) {
+            .unsettled => {},
+            .completed_first => try self.finish(arena, "completed"),
+            else => try self.finish(arena, "interrupted"),
+        }
+    }
+
+    fn finish(self: *TestDaemon, arena: Allocator, status: []const u8) !void {
+        try self.notify(arena, "turn/completed", try std.fmt.allocPrint(arena, "\"turn\":{{\"id\":\"turn\",\"status\":\"{s}\"}}", .{status}));
+    }
+
+    fn notify(self: *TestDaemon, arena: Allocator, method: []const u8, fields: []const u8) !void {
+        try self.write((try testMessage(arena, method, fields)).json);
+    }
+
+    fn reply(self: *TestDaemon, arena: Allocator, id: u64, outcome: []const u8) !void {
+        try self.write(try std.fmt.allocPrint(arena, "{{\"id\":{d},{s}}}", .{ id, outcome }));
+    }
+
+    fn write(self: *TestDaemon, json: []const u8) !void {
+        var header: [4]u8 = .{ 0x81, 126, 0, 0 };
+        std.mem.writeInt(u16, header[2..4], @intCast(json.len), .big);
+        const short = [2]u8{ 0x81, @truncate(json.len) };
+        const fd = self.stream.socket.handle;
+        try ws.Posix.writeAll(fd, testing.io, if (json.len < 126) &short else &header, null, null);
+        try ws.Posix.writeAll(fd, testing.io, json, null, null);
+    }
+
+    fn receive(self: *TestDaemon, arena: Allocator) ![]const u8 {
+        var small: [2]u8 = undefined;
+        try self.readExact(&small);
+        const len: usize = switch (small[1] & 0x7f) {
+            126 => len: {
+                var bytes: [2]u8 = undefined;
+                try self.readExact(&bytes);
+                break :len std.mem.readInt(u16, &bytes, .big);
+            },
+            127 => return error.MessageTooLarge,
+            else => |len| len,
+        };
+        var mask: [4]u8 = undefined;
+        try self.readExact(&mask);
+        const text = try arena.alloc(u8, len);
+        try self.readExact(text);
+        for (text, 0..) |*byte, i| byte.* ^= mask[i % mask.len];
+        return text;
+    }
+
+    fn readExact(self: *TestDaemon, out: []u8) !void {
+        var rest = out;
+        while (rest.len > 0) {
+            const n = try ws.Posix.read(self.stream.socket.handle, testing.io, rest, within(testing.io, .fromSeconds(20)), null);
+            if (n == 0) return error.Closed;
+            rest = rest[n..];
+        }
+    }
+};
+
+const TestCaller = struct {
+    steering: *Steering,
+    action: agent.control.ControlAction,
+    buffer: [Steering.max_detail]u8 = undefined,
+    receipt: agent.control.ControlReceipt = undefined,
+
+    fn run(self: *TestCaller) void {
+        self.receipt = self.steering.request(testing.io, self.action, &self.buffer) catch unreachable;
+    }
+};
+
+test "a running turn answers steers and interrupts" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const Case = struct { TestDaemon.Script, agent.control.ReceiptStatus, []const u8, ?anyerror };
+    for ([_]Case{
+        .{ .steered, .steered, "Sent to active codex app-server turn.", null },
+        .{ .steer_refused, .uncertain, "cannot steer a review turn", null },
+        .{ .steer_too_late, .idle, "Turn already finished.", null },
+        .{ .interrupted, .interrupted, "Turn interrupted gracefully.", error.TurnInterrupted },
+        .{ .completed_first, .idle, "Turn completed before interrupt took effect.", null },
+        .{ .unsettled, .uncertain, "Interrupt sent; turn did not settle within 3s grace.", error.ProviderTerminated },
+    }) |case| {
+        const script, const status, const detail, const failure = case;
+        var arena_state: ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var fds: [2]posix.fd_t = undefined;
+        try testing.expectEqual(.SUCCESS, posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)));
+        var streams: [2]Io.net.Stream = undefined;
+        for (&streams, fds) |*stream, fd| {
+            stream.* = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
+            try ws.Posix.setNonblocking(fd);
+        }
+        var steering: Steering = try .init();
+        defer steering.deinit();
+        var daemon: TestDaemon = .{ .stream = streams[1], .script = script };
+        const daemon_thread = try std.Thread.spawn(.{}, TestDaemon.run, .{&daemon});
+        var caller: TestCaller = .{ .steering = &steering, .action = switch (script) {
+            .steered, .steer_refused, .steer_too_late => .{ .steer = .{ .text = "turn left" } },
+            else => .{ .interrupt = .{} },
+        } };
+        const caller_thread = try std.Thread.spawn(.{}, TestCaller.run, .{&caller});
+
+        var sink: TestSink = .{ .arena = arena };
+        const outcome = outcome: {
+            var run: Run = .{
+                .io = io,
+                .gpa = gpa,
+                .arena = arena,
+                .workdir = "/w",
+                .effort = null,
+                .environ_map = null,
+                .turn = .{ .prompt = "go", .access = .@"read-only", .idle_timeout = .fromSeconds(10), .steering = &steering },
+                .socket_path = "/nonexistent",
+                .conn = .{ .io = io, .gpa = gpa, .socket = .{ .stream = streams[0], .gpa = gpa }, .scratch = .init(gpa) },
+                .subscribed = true,
+                .thread_id = test_thread.*,
+                .stream = testStream(gpa, arena, true),
+            };
+            defer run.deinit();
+            break :outcome run.execute(null, &sink);
+        };
+        steering.close(io);
+        caller_thread.join();
+        daemon_thread.join();
+        if (daemon.failure) |err| return err;
+
+        try testing.expectEqual(status, caller.receipt.status);
+        try testing.expectEqualStrings(detail, caller.receipt.detail.?);
+        if (failure) |err| {
+            try testing.expectError(err, outcome);
+        } else {
+            const result = try outcome;
+            defer result.deinit(gpa);
+            try testing.expectEqualStrings("done", result.output);
+        }
+        const noted = for (sink.events.items) |event| {
+            if (std.mem.find(u8, event, "Steer sent to active turn.") != null) break true;
+        } else false;
+        try testing.expectEqual(script == .steered, noted);
+    }
 }

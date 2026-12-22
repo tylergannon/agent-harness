@@ -11,7 +11,7 @@ const poll_interval: Io.Duration = .fromMilliseconds(20);
 /// A one-way cancellation signal. Keep this alive until the turn and any
 /// callers of trigger have finished.
 pub const Cancel = struct {
-    state: Posix.CancelState,
+    state: Wake,
 
     pub fn init() !Cancel {
         return .{ .state = try .init() };
@@ -29,40 +29,61 @@ pub const Cancel = struct {
     pub fn isTriggered(self: *const Cancel) !bool {
         return self.state.triggered();
     }
+
+    /// Becomes readable once triggered, and stays so. Only for this package's
+    /// own poll loops in ws.zig, codex_app_server.zig, claude.zig and
+    /// control.zig. Do not read from it.
+    pub fn pollFd(self: *const Cancel) posix.fd_t {
+        return self.state.pollFd();
+    }
 };
 
-// Keep the kernel operations for signal handlers, process groups and
-// nonblocking reaping together. The stdlib selects the POSIX ABI at comptime.
-const Posix = struct {
-    const CancelState = struct {
-        fds: [2]posix.fd_t,
+/// A pipe that makes a poll loop return. Package-internal: `Cancel` and
+/// `Steering` are the public handles built on it.
+pub const Wake = struct {
+    fds: [2]posix.fd_t,
 
-        fn init() !CancelState {
-            return .{ .fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) };
-        }
+    pub fn init() !Wake {
+        return .{ .fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) };
+    }
 
-        fn deinit(self: *CancelState) void {
-            for (self.fds) |fd| Io.Threaded.closeFd(fd);
-            self.* = undefined;
-        }
+    pub fn deinit(self: *Wake) void {
+        for (self.fds) |fd| Io.Threaded.closeFd(fd);
+        self.* = undefined;
+    }
 
-        fn trigger(self: *const CancelState) void {
-            const errno: ?*c_int = if (builtin.link_libc) std.c._errno() else null;
-            const saved = if (errno) |value| value.* else 0;
-            defer if (errno) |value| {
-                value.* = saved;
-            };
-            while (posix.errno(posix.system.write(self.fds[1], "\x01", 1)) == .INTR) {}
-        }
+    pub fn trigger(self: *const Wake) void {
+        const errno: ?*c_int = if (builtin.link_libc) std.c._errno() else null;
+        const saved = if (errno) |value| value.* else 0;
+        defer if (errno) |value| {
+            value.* = saved;
+        };
+        while (posix.errno(posix.system.write(self.fds[1], "\x01", 1)) == .INTR) {}
+    }
 
-        fn triggered(self: *const CancelState) !bool {
-            var ready = [1]posix.pollfd{.{ .fd = self.fds[0], .events = posix.POLL.IN, .revents = 0 }};
-            _ = try posix.poll(&ready, 0);
-            return ready[0].revents & posix.POLL.IN != 0;
-        }
-    };
+    pub fn triggered(self: *const Wake) !bool {
+        var ready = [1]posix.pollfd{.{ .fd = self.fds[0], .events = posix.POLL.IN, .revents = 0 }};
+        _ = try posix.poll(&ready, 0);
+        return ready[0].revents & posix.POLL.IN != 0;
+    }
 
-    fn reap(child: *Child, flags: u32) !?Child.Term {
+    pub fn pollFd(self: *const Wake) posix.fd_t {
+        return self.fds[0];
+    }
+
+    /// Forgets earlier triggers. Look for work after this, not before.
+    pub fn drain(self: *const Wake) void {
+        var bytes: [64]u8 = undefined;
+        while (posix.read(self.fds[0], &bytes)) |n| {
+            if (n < bytes.len) return;
+        } else |_| {}
+    }
+};
+
+// Keep the kernel operations for process groups and nonblocking reaping
+// together. The stdlib selects the POSIX ABI at comptime.
+pub const Posix = struct {
+    pub fn reap(child: *Child, flags: u32) !?Child.Term {
         var status: c_int = undefined;
         while (true) {
             const rc = posix.system.waitpid(child.id.?, &status, @intCast(flags));
@@ -86,7 +107,7 @@ const Posix = struct {
         };
     }
 
-    fn terminate(io: Io, child: *Child, pgid: posix.pid_t) void {
+    pub fn terminate(io: Io, child: *Child, pgid: posix.pid_t) void {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
 
@@ -134,15 +155,7 @@ pub fn runWithOptions(
     spawn.stdout = .pipe;
     spawn.stderr = .pipe;
     spawn.pgid = 0;
-    var child = std.process.spawn(io, spawn) catch |err| {
-        if (err == error.Canceled) return error.Canceled;
-        // No child received stdin. Preserve the OS diagnostic and distinguish
-        // this from the same I/O errors after delivery has begun.
-        const message = try std.fmt.allocPrint(gpa, "Could not start {s} ({s}). Check that the provider CLI is installed and available on PATH.", .{ spawn.argv[0], @errorName(err) });
-        defer gpa.free(message);
-        try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
-        return error.ProviderLaunchFailed;
-    };
+    var child = try spawnProvider(io, gpa, spawn, sink);
     const pgid = child.id.?;
     var finished = false;
     defer cleanup(io, &child, if (finished) null else pgid);
@@ -211,6 +224,19 @@ pub fn runWithOptions(
     return term;
 }
 
+/// Starts a provider, or reports why it could not start.
+pub fn spawnProvider(io: Io, gpa: std.mem.Allocator, options: std.process.SpawnOptions, sink: anytype) !Child {
+    return std.process.spawn(io, options) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        // No child received stdin. Preserve the OS diagnostic and distinguish
+        // this from the same I/O errors after delivery has begun.
+        const message = try std.fmt.allocPrint(gpa, "Could not start {s} ({s}). Check that the provider CLI is installed and available on PATH.", .{ options.argv[0], @errorName(err) });
+        defer gpa.free(message);
+        try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
+        return error.ProviderLaunchFailed;
+    };
+}
+
 fn writePrompt(io: Io, stdin: Io.File, prompt: []const u8, result: *Io.File.Writer.Error!void) void {
     defer stdin.close(io);
     result.* = stdin.writeStreamingAll(io, prompt) catch |err| switch (err) {
@@ -219,7 +245,7 @@ fn writePrompt(io: Io, stdin: Io.File, prompt: []const u8, result: *Io.File.Writ
     };
 }
 
-fn cleanup(io: Io, child: *Child, failed_group: ?posix.pid_t) void {
+pub fn cleanup(io: Io, child: *Child, failed_group: ?posix.pid_t) void {
     if (failed_group) |pgid| Posix.terminate(io, child, pgid);
     for ([_]*?Io.File{ &child.stdin, &child.stdout, &child.stderr }) |pipe| {
         if (pipe.*) |file| file.close(io);
@@ -227,11 +253,11 @@ fn cleanup(io: Io, child: *Child, failed_group: ?posix.pid_t) void {
     }
 }
 
-fn checkCancelled(cancel: ?*const Cancel) !void {
+pub fn checkCancelled(cancel: ?*const Cancel) !void {
     if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
 }
 
-fn idleDeadline(io: Io, timeout: ?Io.Duration) ?Io.Clock.Timestamp {
+pub fn idleDeadline(io: Io, timeout: ?Io.Duration) ?Io.Clock.Timestamp {
     return if (timeout) |d| .fromNow(io, .{ .raw = d, .clock = .awake }) else null;
 }
 
@@ -241,7 +267,7 @@ fn pollingDeadline(io: Io, idle: ?Io.Clock.Timestamp) Io.Clock.Timestamp {
     return next;
 }
 
-fn waitForExit(io: Io, child: *Child, idle: ?Io.Clock.Timestamp, cancel: ?*const Cancel) !Child.Term {
+pub fn waitForExit(io: Io, child: *Child, idle: ?Io.Clock.Timestamp, cancel: ?*const Cancel) !Child.Term {
     while (true) {
         try checkCancelled(cancel);
         try io.checkCancel();
@@ -251,7 +277,7 @@ fn waitForExit(io: Io, child: *Child, idle: ?Io.Clock.Timestamp, cancel: ?*const
     }
 }
 
-fn emitDiagnostic(scratch: *std.heap.ArenaAllocator, raw: []const u8, sink: anytype) !void {
+pub fn emitDiagnostic(scratch: *std.heap.ArenaAllocator, raw: []const u8, sink: anytype) !void {
     const message = try sanitizeUtf8(scratch.allocator(), raw);
     try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message } });
     _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -259,7 +285,7 @@ fn emitDiagnostic(scratch: *std.heap.ArenaAllocator, raw: []const u8, sink: anyt
 
 /// Borrows valid input. Otherwise allocates a replacement string in scratch,
 /// substituting U+FFFD for each maximal invalid UTF-8 subpart.
-fn sanitizeUtf8(scratch: std.mem.Allocator, raw: []const u8) ![]const u8 {
+pub fn sanitizeUtf8(scratch: std.mem.Allocator, raw: []const u8) ![]const u8 {
     if (std.unicode.utf8ValidateSlice(raw)) return raw;
     var result: std.ArrayList(u8) = .empty;
     var rest = raw;
@@ -318,6 +344,17 @@ test "Cancel.isTriggered stays set after trigger" {
     cancel.trigger();
     try std.testing.expect(try cancel.isTriggered());
     try std.testing.expect(try cancel.isTriggered());
+}
+
+test "a drained Wake can be triggered again" {
+    var wake = try Wake.init();
+    defer wake.deinit();
+    for (0..100) |_| wake.trigger();
+    try std.testing.expect(try wake.triggered());
+    wake.drain();
+    try std.testing.expect(!try wake.triggered());
+    wake.trigger();
+    try std.testing.expect(try wake.triggered());
 }
 
 test "runWithOptions stops a lingering child after its terminal line with stdin ignored" {

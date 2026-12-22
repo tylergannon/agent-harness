@@ -531,8 +531,10 @@ fn checkCancelled(cancel: ?*const Cancel) !void {
     if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
 }
 
-const Posix = struct {
-    fn setNonblocking(fd: posix.fd_t) !void {
+/// Polled descriptor I/O with a deadline and cancellation. Package-internal,
+/// also used by control.zig and claude.zig.
+pub const Posix = struct {
+    pub fn setNonblocking(fd: posix.fd_t) !void {
         const bits = try fcntl(fd, posix.F.GETFL, 0);
         var flags: posix.O = @bitCast(@as(u32, @intCast(bits)));
         flags.NONBLOCK = true;
@@ -574,10 +576,10 @@ const Posix = struct {
         }
     }
 
-    fn waitReady(fd: posix.fd_t, io: Io, events: i16, deadline: ?Deadline, cancel: ?*const Cancel) !void {
+    pub fn waitReady(fd: posix.fd_t, io: Io, events: i16, deadline: ?Deadline, cancel: ?*const Cancel) !void {
         var fds: [2]posix.pollfd = .{
             .{ .fd = fd, .events = events, .revents = 0 },
-            .{ .fd = if (cancel) |handle| handle.state.fds[0] else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (cancel) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         const monitored = fds[0..@as(usize, if (cancel == null) 1 else 2)];
         while (true) {
@@ -599,7 +601,7 @@ const Posix = struct {
         }
     }
 
-    fn read(fd: posix.fd_t, io: Io, bytes: []u8, deadline: ?Deadline, cancel: ?*const Cancel) !usize {
+    pub fn read(fd: posix.fd_t, io: Io, bytes: []u8, deadline: ?Deadline, cancel: ?*const Cancel) !usize {
         while (true) {
             try waitReady(fd, io, posix.POLL.IN, deadline, cancel);
             return posix.read(fd, bytes) catch |err| switch (err) {
@@ -609,7 +611,7 @@ const Posix = struct {
         }
     }
 
-    fn writeAll(fd: posix.fd_t, io: Io, bytes: []const u8, deadline: ?Deadline, cancel: ?*const Cancel) !void {
+    pub fn writeAll(fd: posix.fd_t, io: Io, bytes: []const u8, deadline: ?Deadline, cancel: ?*const Cancel) !void {
         var remaining = bytes;
         while (remaining.len > 0) {
             try waitReady(fd, io, posix.POLL.OUT, deadline, cancel);

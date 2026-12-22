@@ -8,6 +8,8 @@ pub const Agy = @import("agy.zig").Agy;
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 pub const ws = @import("ws.zig");
+pub const control = @import("control.zig");
+pub const Steering = control.Steering;
 
 pub fn nativeId(value: []const u8) ![36]u8 {
     if (value.len != 36) return error.InvalidThreadId;
@@ -24,12 +26,19 @@ pub fn nativeId(value: []const u8) ![36]u8 {
 pub const Access = enum { full, workspace, @"read-only" };
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
 
+/// Restricts a provider's built-in tools. An empty `allow` leaves none, and an
+/// empty `deny` changes nothing.
+pub const ToolFilter = union(enum) { allow: []const []const u8, deny: []const []const u8 };
+
 pub const Turn = struct {
     prompt: []const u8,
     access: Access,
     idle_timeout: ?std.Io.Duration = null,
     schema_path: ?[]const u8 = null,
     cancel: ?*const Cancel = null,
+    /// Takes steers and interrupts for this turn, on providers that support
+    /// them. Close it once the turn returns.
+    steering: ?*Steering = null,
 };
 
 pub const Tokens = struct {
@@ -158,6 +167,7 @@ test {
     _ = @import("process.zig");
     _ = @import("board.zig");
     _ = @import("ws.zig");
+    _ = @import("control.zig");
 }
 
 pub const AgentHarness = union(enum) {
