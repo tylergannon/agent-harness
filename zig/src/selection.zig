@@ -47,7 +47,7 @@ pub const Caller = enum {
 
 pub const Decision = struct {
     provider: store.Provider,
-    transport: std.meta.Tag(agent.AgentHarness),
+    transport: store.Transport,
     model: []const u8,
     effort: ?agent.Effort,
     access: agent.Access,
@@ -79,6 +79,17 @@ const Model = struct {
     provider_source: []const u8,
     pin_source: ?[]const u8,
 };
+
+/// The effort spelled at the end of a native model ID such as `gemini-4-neon-low`.
+pub fn modelEffortSuffix(model_id: []const u8) ?agent.Effort {
+    const dash = std.mem.findScalarLast(u8, model_id, '-') orelse return null;
+    if (dash == 0) return null;
+    const effort = std.meta.stringToEnum(agent.Effort, model_id[dash + 1 ..]) orelse return null;
+    return switch (effort) {
+        .none, .minimal => null,
+        .low, .medium, .high, .xhigh, .max => effort,
+    };
+}
 
 pub const Resolver = struct {
     file: Config.File,
@@ -158,7 +169,8 @@ pub const Resolver = struct {
         const provider: store.Provider = switch (chosen) {
             .codex => .codex,
             .claude => .claude,
-            else => return self.file.fail(error.UnsupportedRoute, if (explicit != null) "--provider" else setting.source, "route {t} is unavailable in Zig; choose codex or claude", .{chosen}),
+            .agy => .agy,
+            else => return self.file.fail(error.UnsupportedRoute, if (explicit != null) "--provider" else setting.source, "route {t} is unavailable in Zig; choose codex, claude, or agy", .{chosen}),
         };
         return .{ .provider = provider, .id = id, .provider_source = provider_source, .pin_source = pin_source };
     }
@@ -189,12 +201,33 @@ pub const Resolver = struct {
         return .{ .value = value, .source = setting.source };
     }
 
-    fn validateTurn(self: Resolver, provider: store.Provider, access: Access, effort: Effort) !void {
-        if (provider != .claude) return;
-        agent.Claude.validate(access.value, effort.value) catch |err| switch (err) {
-            error.ClaudeWorkspaceUnsupported => return self.file.fail(err, access.source, "workspace access is available only on Codex", .{}),
-            error.InvalidEffort => return self.file.fail(err, effort.source, "Claude does not support {t} effort", .{effort.value.?}),
-        };
+    fn validateTurn(self: Resolver, provider: store.Provider, model_id: ?[]const u8, access: Access, effort: Effort) !void {
+        switch (provider) {
+            .codex => {},
+            .claude => agent.Claude.validate(access.value, effort.value) catch |err| switch (err) {
+                error.ClaudeWorkspaceUnsupported => return self.file.fail(err, access.source, "workspace access is available only on Codex", .{}),
+                error.InvalidEffort => return self.file.fail(err, effort.source, "Claude does not support {t} effort", .{effort.value.?}),
+            },
+            .agy => {
+                if (access.value == .workspace) {
+                    return self.file.fail(error.AgyWorkspaceUnsupported, access.source, "workspace access is available only on Codex", .{});
+                }
+                try self.validateAgyEffort(model_id, effort);
+            },
+        }
+    }
+
+    fn validateAgyEffort(self: Resolver, model_id: ?[]const u8, effort: Effort) !void {
+        const value = effort.value orelse return;
+        if (value == .minimal) return self.file.fail(error.InvalidEffort, effort.source, "agy does not support minimal effort", .{});
+        const id = model_id orelse return;
+        const suffix = modelEffortSuffix(id) orelse return;
+        if (value == suffix) return;
+        if (value == .none) {
+            return self.file.fail(error.EffortConflict, effort.source, "Model '{s}' already includes effort '{t}' (conflicts with --effort none). Omit --effort or choose a matching native ID.", .{ id, suffix });
+        }
+        const base = id[0 .. id.len - @tagName(suffix).len - 1];
+        return self.file.fail(error.EffortConflict, effort.source, "Model '{s}' already includes effort '{t}' (conflicts with --effort {t}). Use the matching native ID (e.g. '{s}-{t}') or omit --effort.", .{ id, suffix, value, base, value });
     }
 
     pub fn fresh(self: Resolver, req: Request, caller: Caller) !Decision {
@@ -203,13 +236,10 @@ pub const Resolver = struct {
         const chosen = try self.model(setting, req.provider);
         const access = try self.accessSetting(req, selected);
         const effort = try self.requestedEffort(req, selected) orelse Effort{ .value = null, .source = "provider" };
-        try self.validateTurn(chosen.provider, access, effort);
+        try self.validateTurn(chosen.provider, chosen.id, access, effort);
         return .{
             .provider = chosen.provider,
-            .transport = switch (chosen.provider) {
-                .codex => .codex_exec,
-                .claude => .claude,
-            },
+            .transport = store.providerTransport(chosen.provider),
             .model = chosen.id,
             .effort = effort.value,
             .access = access.value,
@@ -230,6 +260,7 @@ pub const Resolver = struct {
         const saved_route: Catalog.Route = switch (saved.provider) {
             .codex => .codex,
             .claude => .claude,
+            .agy => .agy,
         };
         if (req.provider) |requested| {
             if (requested != saved_route) {
@@ -246,6 +277,8 @@ pub const Resolver = struct {
             }
         }
         if (try self.requestedEffort(req, selected)) |effort| {
+            // Naming the model's own effort helps more than naming the saved one.
+            if (saved.provider == .agy) try self.validateAgyEffort(saved.model, effort);
             if (effort.value != saved.effort) {
                 const requested = if (effort.value) |value| @tagName(value) else "(provider default)";
                 const previous = if (saved.effort) |value| @tagName(value) else "(provider default)";
@@ -253,7 +286,7 @@ pub const Resolver = struct {
             }
         }
         const access = try self.accessSetting(req, selected);
-        try self.validateTurn(saved.provider, access, .{ .value = saved.effort, .source = "saved effort" });
+        try self.validateTurn(saved.provider, saved.model, access, .{ .value = saved.effort, .source = "saved effort" });
         return access.value;
     }
 };
@@ -376,4 +409,152 @@ test "an agy caller default decodes, validates and selects the model" {
     try testing.expectEqual(store.Provider.codex, decision.provider);
     try testing.expectEqual(Caller.agy, decision.caller);
     try testing.expectEqualStrings("callers[\"agy\"]", decision.source);
+}
+
+fn testResolver(arena: std.mem.Allocator, diagnostic: *?[]const u8) !Resolver {
+    return .{
+        .file = .{ .path = "config.json", .arena = arena, .diagnostic = diagnostic },
+        .catalog = try Catalog.load(arena, std.testing.allocator),
+        .config = .{},
+    };
+}
+
+fn expectDiagnostic(diagnostic: ?[]const u8, parts: []const []const u8) !void {
+    const text = diagnostic orelse return error.MissingDiagnostic;
+    for (parts) |part| {
+        if (std.mem.find(u8, text, part) != null) continue;
+        std.debug.print("missing \"{s}\" in: {s}\n", .{ part, text });
+        return error.TestExpectedContains;
+    }
+}
+
+test "a model's effort suffix needs a known effort and a name before it" {
+    const cases = [_]struct { []const u8, ?agent.Effort }{
+        .{ "gemini-helium-low", .low },
+        .{ "gemini-3.8-flash-medium", .medium },
+        .{ "m-high", .high },
+        .{ "m-xhigh", .xhigh },
+        .{ "m-max", .max },
+        .{ "m-minimal", null },
+        .{ "m-none", null },
+        .{ "-low", null },
+        .{ "low", null },
+        .{ "gemini-yellow", null },
+        .{ "gemini-low-preview", null },
+        .{ "", null },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], modelEffortSuffix(case[0]));
+}
+
+test "agy routes resolve and reject settings agy cannot honour" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    const resolver = try testResolver(scratch.allocator(), &diagnostic);
+
+    const Resolved = struct { req: Request, id: []const u8, effort: ?agent.Effort = null };
+    for ([_]Resolved{
+        .{ .req = .{ .model = "gemini-helium-low" }, .id = "gemini-helium-low" },
+        .{ .req = .{ .model = "gemini-helium-low", .provider = .agy }, .id = "gemini-helium-low" },
+        .{ .req = .{ .model = "gemini-helium-low", .effort = "low" }, .id = "gemini-helium-low", .effort = .low },
+        .{ .req = .{ .model = "gemini-helium", .effort = "high" }, .id = "gemini-helium", .effort = .high },
+        .{ .req = .{ .model = "flash-3.8" }, .id = "gemini-3.8-flash-medium" },
+    }) |case| {
+        const decision = try resolver.fresh(case.req, .shell);
+        try testing.expectEqual(store.Provider.agy, decision.provider);
+        try testing.expectEqual(store.Transport.agy, decision.transport);
+        try testing.expectEqualStrings(case.id, decision.model);
+        try testing.expectEqual(case.effort, decision.effort);
+    }
+
+    const Rejected = struct { req: Request, err: anyerror, message: []const []const u8 };
+    for ([_]Rejected{
+        .{
+            .req = .{ .model = "gemini-helium-low", .access = .workspace },
+            .err = error.AgyWorkspaceUnsupported,
+            .message = &.{"--access: workspace access is available only on Codex"},
+        },
+        .{
+            .req = .{ .model = "gemini-helium-low", .effort = "minimal" },
+            .err = error.InvalidEffort,
+            .message = &.{"--effort: agy does not support minimal effort"},
+        },
+        .{
+            .req = .{ .model = "gemini-helium-low", .effort = "high" },
+            .err = error.EffortConflict,
+            .message = &.{ "'gemini-helium-low'", "'low'", "--effort high", "'gemini-helium-high'" },
+        },
+        .{
+            .req = .{ .model = "gemini-helium-low", .effort = "none" },
+            .err = error.EffortConflict,
+            .message = &.{ "'gemini-helium-low'", "'low'", "--effort none", "Omit --effort" },
+        },
+        .{
+            .req = .{ .model = "flash-3.8", .effort = "high" },
+            .err = error.EffortConflict,
+            .message = &.{ "'gemini-3.8-flash-medium'", "'gemini-3.8-flash-high'" },
+        },
+        .{
+            .req = .{ .model = "gemini-helium-low", .provider = .pi },
+            .err = error.UnsupportedRoute,
+            .message = &.{"choose codex, claude, or agy"},
+        },
+    }) |case| {
+        diagnostic = null;
+        try testing.expectError(case.err, resolver.fresh(case.req, .shell));
+        try expectDiagnostic(diagnostic, case.message);
+    }
+}
+
+test "the agy effort check sees the model an alias pins" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    var resolver = try testResolver(scratch.allocator(), &diagnostic);
+    const family = for (resolver.catalog.families) |family| {
+        const short = resolver.catalog.shorthand(family.name) orelse continue;
+        if (short.member.provider == .agy) break family.name;
+    } else return error.NoActiveAgyFamily;
+    resolver.config.aliases = .{ .entries = &.{.{ .key = family, .value = "gemini-helium-high" }} };
+
+    const decision = try resolver.fresh(.{ .model = family, .effort = "high" }, .shell);
+    try std.testing.expectEqualStrings("gemini-helium-high", decision.model);
+    try std.testing.expectError(error.EffortConflict, resolver.fresh(.{ .model = family, .effort = "low" }, .shell));
+    try expectDiagnostic(diagnostic, &.{"'gemini-helium-low'"});
+}
+
+test "an agy continuation may change access but not effort" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    const resolver = try testResolver(scratch.allocator(), &diagnostic);
+    var saved: store.Selection = .{
+        .provider = .agy,
+        .transport = .agy,
+        .model = "gemini-helium-low",
+        .effort = null,
+        .workdir = "/project",
+        .provider_home = "/account",
+    };
+
+    for ([_]agent.Access{ .@"read-only", .full }) |access| {
+        try testing.expectEqual(access, try resolver.continued(.{ .access = access }, saved));
+    }
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .provider = .agy, .model = "gemini-helium-low" }, saved));
+    try testing.expectError(error.AgyWorkspaceUnsupported, resolver.continued(.{ .access = .workspace }, saved));
+    try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .claude }, saved));
+
+    for ([_]?agent.Effort{ null, .low }) |effort| {
+        saved.effort = effort;
+        try testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "high" }, saved));
+        try expectDiagnostic(diagnostic, &.{ "'gemini-helium-low'", "'low'", "--effort high", "'gemini-helium-high'" });
+    }
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .effort = "low" }, saved));
+
+    // Without a suffix the saved effort is the only thing to conflict with.
+    saved.model = "gemini-helium";
+    try testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "high" }, saved));
+    try expectDiagnostic(diagnostic, &.{"high conflicts with the saved effort low"});
 }

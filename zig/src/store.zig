@@ -7,10 +7,22 @@ const Codec = agent.codec.Codec;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 
-pub const Provider = enum { codex, claude };
+pub const Provider = enum { codex, claude, agy };
+
+/// Saved in session.json and run.json, so these names stay stable.
+pub const Transport = enum { codex_exec, claude, agy };
+
+pub fn providerTransport(provider: Provider) Transport {
+    return switch (provider) {
+        .codex => .codex_exec,
+        .claude => .claude,
+        .agy => .agy,
+    };
+}
+
 pub const Selection = struct {
     provider: Provider,
-    transport: std.meta.Tag(agent.AgentHarness),
+    transport: Transport,
     provider_home: []const u8,
     workdir: []const u8,
     model: ?[]const u8,
@@ -19,14 +31,91 @@ pub const Selection = struct {
 
 pub const Release = enum { none, archived, local, unconfirmed };
 
+/// What a transport needs to resume its conversation. The ID is null until a
+/// turn binds.
+pub const Continuation = union(enum) {
+    codex_exec: struct {
+        thread_id: ?[]const u8 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    claude: struct {
+        session_id: ?[]const u8 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    agy: struct {
+        conversation_id: ?[]const u8 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+
+    pub fn init(t: Transport, id: ?[]const u8) Continuation {
+        return switch (t) {
+            .codex_exec => .{ .codex_exec = .{ .thread_id = id } },
+            .claude => .{ .claude = .{ .session_id = id } },
+            .agy => .{ .agy = .{ .conversation_id = id } },
+        };
+    }
+
+    pub fn transport(self: Continuation) Transport {
+        return switch (self) {
+            .codex_exec => .codex_exec,
+            .claude => .claude,
+            .agy => .agy,
+        };
+    }
+
+    pub fn nativeId(self: Continuation) ?[]const u8 {
+        return switch (self) {
+            .codex_exec => |c| c.thread_id,
+            .claude => |c| c.session_id,
+            .agy => |c| c.conversation_id,
+        };
+    }
+};
+
+const max_binding = 128;
+
+/// Codex and Claude IDs are UUIDs. An agy conversation ID is opaque.
+pub fn validateBinding(transport: Transport, native: []const u8) !void {
+    switch (transport) {
+        .codex_exec, .claude => _ = try agent.nativeId(native),
+        .agy => {
+            if (native.len == 0 or native.len > max_binding) return error.InvalidThreadId;
+            for (native) |c| if (std.ascii.isWhitespace(c)) return error.InvalidThreadId;
+        },
+    }
+}
+
 pub const Session = struct {
-    version: u8 = 1,
+    version: u8 = 2,
+    id: []const u8,
+    selection: Selection,
+    continuation: Continuation,
+    session_total: ?agent.Tokens = null,
+    pending: ?[]const u8 = null,
+    state: enum { open, closing, closed } = .open,
+    release: Release = .none,
+
+    pub fn nativeId(self: Session) ?[]const u8 {
+        return self.continuation.nativeId();
+    }
+
+    pub fn transport(self: Session) Transport {
+        return self.continuation.transport();
+    }
+};
+
+/// `session.json` as written before continuations were typed.
+const SessionV1 = struct {
+    version: u8,
     id: []const u8,
     selection: Selection,
     native_id: ?[]const u8 = null,
     session_total: ?agent.Tokens = null,
     pending: ?[]const u8 = null,
-    state: enum { open, closing, closed } = .open,
+    state: @FieldType(Session, "state") = .open,
     release: Release = .none,
 };
 
@@ -83,16 +172,40 @@ fn validId(id: []const u8, comptime prefix: []const u8) bool {
     return true;
 }
 
+/// Decodes either version of `session.json`. A v1 record comes back as v2, and
+/// is only rewritten by the next checkpoint. The result belongs to `arena`.
+pub fn decodeSession(arena: Allocator, bytes: []const u8) !Session {
+    const session: Session = if (Codec(Session).decode(arena, bytes, null)) |v2| v2: {
+        if (v2.version != 2) return error.InvalidSession;
+        break :v2 v2;
+    } else |err| v1: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const old = try Codec(SessionV1).decode(arena, bytes, null);
+        if (old.version != 1) return error.InvalidSession;
+        break :v1 .{
+            .id = old.id,
+            .selection = old.selection,
+            .continuation = .init(old.selection.transport, old.native_id),
+            .session_total = old.session_total,
+            .pending = old.pending,
+            .state = old.state,
+            .release = old.release,
+        };
+    };
+    if (session.selection.transport != providerTransport(session.selection.provider)) return error.InvalidSession;
+    if (session.transport() != session.selection.transport) return error.InvalidSession;
+    if (session.nativeId()) |native| try validateBinding(session.transport(), native);
+    return session;
+}
+
 /// Reads and validates `session.json` in a session directory. The result
 /// belongs to `arena`; `gpa` only holds the file while it is decoded.
 fn readSession(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir, id: []const u8) !Session {
     const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
     defer gpa.free(bytes);
-    const session = try Codec(Session).decode(arena, bytes, null);
-    if (session.version != 1 or !std.mem.eql(u8, id, session.id)) return error.InvalidSession;
-    if ((session.selection.provider == .codex) != (session.selection.transport == .codex_exec)) return error.InvalidSession;
+    const session = try decodeSession(arena, bytes);
+    if (!std.mem.eql(u8, id, session.id)) return error.InvalidSession;
     if (session.pending) |run_id| if (!validId(run_id, "run_")) return error.InvalidRunId;
-    if (session.native_id) |native| _ = try agent.nativeId(native);
     return session;
 }
 
@@ -130,8 +243,9 @@ pub const Owner = struct {
     dir: Io.Dir,
     lock: Io.File,
     session: Session,
-    /// Backs `session.native_id` once a turn binds. Keep the owner in place after that.
-    binding: [36]u8 = undefined,
+    /// Backs `session.continuation` once a turn binds. Keep the owner in place after that.
+    binding: [max_binding]u8 = undefined,
+    binding_len: u8 = 0,
 
     pub fn create(io: Io, arena: Allocator, root: []const u8, selection: Selection) !Owner {
         const id = try newId(arena, io, "session_");
@@ -144,7 +258,11 @@ pub const Owner = struct {
         errdefer lock.close(io);
         if (!try lock.tryLock(io, .exclusive)) return error.SessionBusy;
         try dir.createDir(io, "runs", private_dir);
-        return .{ .io = io, .dir = dir, .lock = lock, .session = .{ .id = id, .selection = selection } };
+        return .{ .io = io, .dir = dir, .lock = lock, .session = .{
+            .id = id,
+            .selection = selection,
+            .continuation = .init(selection.transport, null),
+        } };
     }
 
     pub fn open(io: Io, arena: Allocator, gpa: Allocator, root: []const u8, id: []const u8) !Owner {
@@ -172,9 +290,9 @@ pub const Owner = struct {
     pub fn retire(self: *Owner, environ_map: ?*const std.process.Environ.Map) !void {
         const s = &self.session;
         if (s.state == .closed) return;
-        var uncertain = s.pending != null or s.native_id == null;
+        var uncertain = s.pending != null or s.nativeId() == null;
         if (s.selection.provider == .codex) {
-            if (s.native_id) |id| {
+            if (s.nativeId()) |id| {
                 s.state = .closing;
                 s.release = .unconfirmed;
                 try self.checkpoint();
@@ -246,9 +364,14 @@ pub const Attempt = struct {
     }
 
     pub fn bind(self: *Attempt, native: []const u8) !void {
-        self.owner.binding = try agent.nativeId(native);
-        self.owner.session.native_id = &self.owner.binding;
-        try self.owner.checkpoint();
+        const owner = self.owner;
+        const transport = owner.session.transport();
+        try validateBinding(transport, native);
+        // A resumed provider can report the ID it was given from this buffer.
+        @memmove(owner.binding[0..native.len], native);
+        owner.binding_len = @intCast(native.len);
+        owner.session.continuation = .init(transport, owner.binding[0..owner.binding_len]);
+        try owner.checkpoint();
     }
 
     pub fn finish(self: *Attempt, result: agent.Result) !void {
@@ -267,7 +390,7 @@ pub const Attempt = struct {
         // A provider that refused the turn leaves an existing binding usable.
         self.owner.session.pending = null;
         if (delivery == .refused) self.owner.session.session_total = delivery.refused;
-        if (self.owner.session.native_id == null) {
+        if (self.owner.session.nativeId() == null) {
             self.owner.session.state = .closed;
             self.owner.session.release = if (delivery == .not_started) .local else .unconfirmed;
         }
@@ -279,3 +402,150 @@ pub const Attempt = struct {
         try save(self.owner.io, self.dir, "run.json", self.run);
     }
 };
+
+const testing = std.testing;
+const test_uuid = "01234567-89ab-cdef-0123-456789abcdef";
+const test_session_id = "session_" ++ @as([32]u8, @splat('0'));
+
+fn testSelection(provider: Provider) Selection {
+    return .{
+        .provider = provider,
+        .transport = providerTransport(provider),
+        .provider_home = "/account",
+        .workdir = "/project",
+        .model = "model",
+        .effort = .high,
+    };
+}
+
+fn encoded(arena: Allocator, value: anytype) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    try Codec(@TypeOf(value)).encode(&out.writer, value);
+    return out.written();
+}
+
+test "a session round-trips for every transport, bound and unbound" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    const Case = struct { provider: Provider, id: ?[]const u8, json: []const u8 };
+    for ([_]Case{
+        .{ .provider = .codex, .id = null, .json = "\"continuation\":{\"type\":\"codex_exec\"}" },
+        .{ .provider = .codex, .id = test_uuid, .json = "\"continuation\":{\"type\":\"codex_exec\",\"thread_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .claude, .id = null, .json = "\"continuation\":{\"type\":\"claude\"}" },
+        .{ .provider = .claude, .id = test_uuid, .json = "\"continuation\":{\"type\":\"claude\",\"session_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .agy, .id = null, .json = "\"continuation\":{\"type\":\"agy\"}" },
+        .{ .provider = .agy, .id = "conv/opaque:7", .json = "\"continuation\":{\"type\":\"agy\",\"conversation_id\":\"conv/opaque:7\"}" },
+    }) |case| {
+        const transport = providerTransport(case.provider);
+        const json = try encoded(arena, Session{
+            .id = test_session_id,
+            .selection = testSelection(case.provider),
+            .continuation = .init(transport, case.id),
+            .session_total = .{ .input = 1, .output = 2, .reasoning = 3, .cache = .{ .read = 4, .write = 5 } },
+        });
+        try testing.expectStringStartsWith(json, "{\"version\":2,");
+        try testing.expect(std.mem.find(u8, json, case.json) != null);
+        const decoded = try decodeSession(arena, json);
+        try testing.expectEqual(transport, decoded.transport());
+        try testing.expectEqualDeep(case.id, decoded.nativeId());
+        try testing.expectEqualStrings(json, try encoded(arena, decoded));
+    }
+}
+
+fn v1Json(arena: Allocator, version: u8, provider: []const u8, transport: []const u8, native: ?[]const u8) ![]const u8 {
+    const id = if (native) |value| try std.fmt.allocPrint(arena, "\"{s}\"", .{value}) else "null";
+    return std.fmt.allocPrint(arena,
+        \\{{"version":{d},"id":"{s}","selection":{{"provider":"{s}","transport":"{s}","provider_home":"/account","workdir":"/project","model":null,"effort":"low"}},"native_id":{s},"session_total":{{"input":1,"output":2,"reasoning":3,"cache":{{"read":4,"write":5}}}},"pending":null,"state":"closed","release":"unconfirmed"}}
+    , .{ version, test_session_id, provider, transport, id });
+}
+
+test "a v1 session decodes as v2, and damaged records are refused" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    for ([_]struct { []const u8, []const u8, Transport }{
+        .{ "codex", "codex_exec", .codex_exec },
+        .{ "claude", "claude", .claude },
+    }) |case| {
+        const provider, const name, const transport = case;
+        for ([_]?[]const u8{ null, test_uuid }) |native| {
+            const session = try decodeSession(arena, try v1Json(arena, 1, provider, name, native));
+            try testing.expectEqual(2, session.version);
+            try testing.expectEqualStrings(test_session_id, session.id);
+            try testing.expectEqual(transport, session.transport());
+            try testing.expectEqual(transport, session.selection.transport);
+            try testing.expectEqualDeep(native, session.nativeId());
+            try testing.expectEqual(5, session.session_total.?.cache.write);
+            try testing.expect(session.state == .closed);
+            try testing.expectEqual(Release.unconfirmed, session.release);
+        }
+        try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 2, provider, name, null)));
+        try testing.expectError(error.InvalidThreadId, decodeSession(arena, try v1Json(arena, 1, provider, name, "not-a-uuid")));
+    }
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "codex", "claude", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "claude", "codex_exec", null)));
+
+    const good: Session = .{ .id = test_session_id, .selection = testSelection(.claude), .continuation = .init(.claude, test_uuid) };
+    var bad = good;
+    bad.version = 1;
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    bad = good;
+    bad.selection.transport = .agy;
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    bad = good;
+    bad.continuation = .init(.agy, "conversation");
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    bad = good;
+    bad.continuation = .init(.claude, "not-a-uuid");
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, try encoded(arena, bad)));
+}
+
+test "decoding a session reports exhausted memory instead of trying the older layout" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const json = try encoded(scratch.allocator(), Session{ .id = test_session_id, .selection = testSelection(.agy), .continuation = .init(.agy, "c") });
+    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, json));
+}
+
+test "an opaque agy conversation ID survives reopening, and retiring it is local" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    const longest: [max_binding]u8 = @splat('x');
+    for ([_][]const u8{ "conv/opaque:7", &longest }) |native| {
+        const id = id: {
+            var owner = try Owner.create(io, arena, root, testSelection(.agy));
+            defer owner.deinit();
+            try testing.expect(owner.session.nativeId() == null);
+            var attempt = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+            defer attempt.dir.close(io);
+            for ([_][]const u8{ "", &longest ++ "x", "two words", "line\n" }) |invalid| {
+                try testing.expectError(error.InvalidThreadId, attempt.bind(invalid));
+            }
+            try testing.expect(owner.session.nativeId() == null);
+            try attempt.bind(native);
+            // A later turn reports the ID it was resumed with.
+            try attempt.bind(owner.session.nativeId().?);
+            try attempt.finish(.{ .output = "done", .usage = .{} });
+            break :id owner.session.id;
+        };
+        var owner = try Owner.open(io, arena, gpa, root, id);
+        defer owner.deinit();
+        try testing.expectEqual(Transport.agy, owner.session.transport());
+        try testing.expectEqualStrings(native, owner.session.nativeId().?);
+        try owner.retire(null);
+        const closed = try readSession(io, gpa, arena, owner.dir, id);
+        try testing.expect(closed.state == .closed);
+        try testing.expectEqual(Release.local, closed.release);
+        try testing.expectEqualStrings(native, closed.nativeId().?);
+    }
+}

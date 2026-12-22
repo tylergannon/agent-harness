@@ -19,7 +19,7 @@ pub const SessionSummary = struct {
     state: SessionState,
     release: store.Release,
     provider: store.Provider,
-    transport: std.meta.Tag(agent.AgentHarness),
+    transport: store.Transport,
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
     workdir: []const u8,
@@ -157,7 +157,7 @@ pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []co
     var info: SessionInspection = .{
         .session = try summarize(arena, session),
         .provider_home = try arena.dupe(u8, session.selection.provider_home),
-        .native_id = try dupeOptional(arena, session.native_id),
+        .native_id = try dupeOptional(arena, session.nativeId()),
         .session_total = session.session_total,
         .run_count = 0,
     };
@@ -188,12 +188,12 @@ pub fn listModels(gpa: Allocator, arena: Allocator, cfg: *const Config) !ModelLi
                 .version = entry.version,
                 .provider = entry.provider,
                 .transport = switch (entry.provider) {
-                    .codex => @tagName(std.meta.Tag(agent.AgentHarness).codex_exec),
+                    .codex => @tagName(store.Transport.codex_exec),
                     else => @tagName(entry.provider),
                 },
                 .id = entry.id,
                 .historical = entry.historical orelse false,
-                .available = entry.provider == .codex or entry.provider == .claude,
+                .available = entry.provider == .codex or entry.provider == .claude or entry.provider == .agy,
             };
         }
         family.* = .{
@@ -378,7 +378,7 @@ fn summarize(arena: Allocator, session: store.Session) !SessionSummary {
         .effort = selection.effort,
         .workdir = try arena.dupe(u8, selection.workdir),
         .pending = try dupeOptional(arena, session.pending),
-        .native_bound = session.native_id != null,
+        .native_bound = session.nativeId() != null,
     };
 }
 
@@ -460,7 +460,6 @@ const Reader = struct {
     io: Io,
     gpa: Allocator,
     scratch: std.heap.ArenaAllocator,
-    session_workspace: Codec(store.Session).Workspace,
     run_workspace: Codec(SavedRun).Workspace,
 
     fn init(io: Io, gpa: Allocator) Reader {
@@ -468,27 +467,25 @@ const Reader = struct {
             .io = io,
             .gpa = gpa,
             .scratch = .init(gpa),
-            // Neither type needs growable scratch, so both workspaces are inline.
-            .session_workspace = .{},
+            // SavedRun needs no growable scratch, so its workspace is inline.
             .run_workspace = .{},
         };
     }
 
     fn deinit(self: *Reader) void {
         self.run_workspace.deinit();
-        self.session_workspace.deinit();
         self.scratch.deinit();
     }
 
-    /// Null when `name` does not exist in `dir`.
-    fn read(self: *Reader, comptime T: type, workspace: *Codec(T).Workspace, dir: Io.Dir, name: []const u8) !?T {
+    /// The whole file, which the caller frees, with `scratch` cleared to decode
+    /// it into. Null when `name` does not exist in `dir`.
+    fn readFile(self: *Reader, dir: Io.Dir, name: []const u8) !?[]u8 {
         const bytes = dir.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
-        defer self.gpa.free(bytes);
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        return try Codec(T).decodeWithWorkspace(self.scratch.allocator(), workspace, bytes, null);
+        return bytes;
     }
 
     /// A session directory, which the caller closes, and its checkpoint. Null
@@ -505,9 +502,24 @@ const Reader = struct {
 
     /// Null for a directory whose first checkpoint has not been written.
     fn session(self: *Reader, dir: Io.Dir, id: []const u8) !?store.Session {
-        const saved = try self.read(store.Session, &self.session_workspace, dir, "session.json") orelse return null;
-        if (saved.version != 1 or !std.mem.eql(u8, id, saved.id)) return error.InvalidSession;
+        const bytes = try self.readFile(dir, "session.json") orelse return null;
+        defer self.gpa.free(bytes);
+        const saved = try store.decodeSession(self.scratch.allocator(), bytes);
+        if (!std.mem.eql(u8, id, saved.id)) return error.InvalidSession;
         return saved;
+    }
+
+    /// Null for a run directory without a record yet.
+    fn run(self: *Reader, dir: Io.Dir) !?SavedRun {
+        const bytes = try self.readFile(dir, "run.json") orelse return null;
+        defer self.gpa.free(bytes);
+        return try Codec(SavedRun).decodeWithWorkspace(self.scratch.allocator(), &self.run_workspace, bytes, null);
+    }
+
+    fn openRun(self: *Reader, runs_dir: Io.Dir, name: []const u8) !?SavedRun {
+        const dir = try runs_dir.openDir(self.io, name, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        return self.run(dir);
     }
 
     fn runs(self: *Reader, session_dir: Io.Dir, latest: ?*Latest) !Activity {
@@ -520,14 +532,16 @@ const Reader = struct {
         var iterator = dir.iterate();
         while (try iterator.next(self.io)) |item| {
             if (item.kind != .directory) continue;
-            const run_dir = try dir.openDir(self.io, item.name, .{ .follow_symlinks = false });
-            defer run_dir.close(self.io);
-            const run = try self.read(SavedRun, &self.run_workspace, run_dir, "run.json") orelse continue;
-            const active_ms = run.finished_ms orelse run.started_ms;
+            // One damaged run must not hide the rest of the session.
+            const saved = self.openRun(dir, item.name) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => continue,
+            } orelse continue;
+            const active_ms = saved.finished_ms orelse saved.started_ms;
             activity.count += 1;
-            activity.first_started_ms = @min(run.started_ms, activity.first_started_ms orelse run.started_ms);
+            activity.first_started_ms = @min(saved.started_ms, activity.first_started_ms orelse saved.started_ms);
             activity.last_active_ms = @max(active_ms, activity.last_active_ms orelse active_ms);
-            if (latest) |best| try best.offer(run);
+            if (latest) |best| try best.offer(saved);
         }
         return activity;
     }
@@ -640,7 +654,7 @@ test "run history sets the order, the times and the latest run" {
         .{ .id = newer_a, .state = .closed },
     }) |fixture| {
         const path = try std.fmt.allocPrint(arena, "zig/sessions/{s}/session.json", .{fixture.id});
-        try writeJson(arena, tmp.dir, path, store.Session{ .id = fixture.id, .selection = test_selection, .state = fixture.state });
+        try writeJson(arena, tmp.dir, path, store.Session{ .id = fixture.id, .selection = test_selection, .continuation = .init(.claude, null), .state = fixture.state });
     }
     const Saved = struct { session: []const u8, run: []const u8, started: i64, finished: ?i64 };
     for ([_]Saved{
@@ -696,7 +710,7 @@ test "a run saved before diagnostic details and model usage still reads" {
     const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const id = "session_" ++ @as([32]u8, @splat('0'));
 
-    try writeJson(arena, tmp.dir, "zig/sessions/" ++ id ++ "/session.json", store.Session{ .id = id, .selection = test_selection });
+    try writeJson(arena, tmp.dir, "zig/sessions/" ++ id ++ "/session.json", store.Session{ .id = id, .selection = test_selection, .continuation = .init(.claude, null) });
     try tmp.dir.createDirPath(io, "zig/sessions/" ++ id ++ "/runs/run_1");
     try tmp.dir.writeFile(io, .{ .sub_path = "zig/sessions/" ++ id ++ "/runs/run_1/run.json", .data =
         \\{"version":1,"id":"run_1","session_id":"s","forked_from":null,
@@ -723,7 +737,7 @@ test "a damaged session is left out of the listing but still reported by inspect
     const mismatched = "session_" ++ @as([32]u8, @splat('2'));
     const unreadable = "session_" ++ @as([32]u8, @splat('3'));
 
-    const saved: store.Session = .{ .id = healthy, .selection = test_selection };
+    const saved: store.Session = .{ .id = healthy, .selection = test_selection, .continuation = .init(.claude, null) };
     try writeJson(arena, tmp.dir, "zig/sessions/" ++ healthy ++ "/session.json", saved);
     try writeJson(arena, tmp.dir, "zig/sessions/" ++ mismatched ++ "/session.json", saved);
     try tmp.dir.createDirPath(io, "zig/sessions/" ++ corrupt);
@@ -736,6 +750,85 @@ test "a damaged session is left out of the listing but still reported by inspect
     try testing.expectEqualStrings(healthy, list.sessions[0].id);
     try testing.expectError(error.InvalidSession, inspectSession(io, gpa, arena, state, mismatched));
     if (inspectSession(io, gpa, arena, state, corrupt)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "sessions saved by either version read, whatever their transport" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const uuid = "01234567-89ab-cdef-0123-456789abcdef";
+
+    const Case = struct { digit: u8, transport: store.Transport, native: ?[]const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .digit = '0', .transport = .codex_exec, .native = uuid, .json =
+        \\{"version":1,"id":"ID","selection":{"provider":"codex","transport":"codex_exec","provider_home":"/account","workdir":"/project","model":"m","effort":null},"native_id":"01234567-89ab-cdef-0123-456789abcdef","session_total":null,"pending":null,"state":"open","release":"none"}
+        },
+        .{ .digit = '1', .transport = .claude, .native = null, .json =
+        \\{"version":1,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"native_id":null,"session_total":null,"pending":null,"state":"closed","release":"local"}
+        },
+        .{ .digit = '2', .transport = .claude, .native = uuid, .json =
+        \\{"version":2,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"continuation":{"type":"claude","session_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
+        },
+        .{ .digit = '3', .transport = .agy, .native = "conv/opaque:7", .json =
+        \\{"version":2,"id":"ID","selection":{"provider":"agy","transport":"agy","provider_home":"/account","workdir":"/project","model":"gemini-helium-low","effort":null},"continuation":{"type":"agy","conversation_id":"conv/opaque:7"},"session_total":null,"pending":null,"state":"open","release":"none"}
+        },
+    };
+    for (cases) |case| {
+        const digits: [32]u8 = @splat(case.digit);
+        const id = try std.fmt.allocPrint(arena, "session_{s}", .{&digits});
+        const dir = try std.fs.path.join(arena, &.{ "zig/sessions", id });
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ dir, "session.json" }),
+            .data = try std.mem.replaceOwned(u8, arena, case.json, "ID", id),
+        });
+    }
+
+    const list = try listSessions(io, gpa, arena, state);
+    try testing.expectEqual(cases.len, list.sessions.len);
+    // None has run, so the listing is in ID order.
+    for (cases, list.sessions) |case, summary| {
+        try testing.expectEqual(case.digit, summary.id[summary.id.len - 1]);
+        try testing.expectEqual(case.transport, summary.transport);
+        try testing.expectEqual(case.native != null, summary.native_bound);
+        const info = try inspectSession(io, gpa, arena, state, summary.id);
+        try testing.expectEqual(case.transport, info.session.transport);
+        try testing.expectEqualDeep(case.native, info.native_id);
+    }
+}
+
+test "a damaged run is skipped and the healthy run still counts" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+
+    var owner = try store.Owner.create(io, arena, root, test_selection);
+    defer owner.deinit();
+    var healthy = try owner.begin(arena, .{ .prompt = "first", .access = .full }, null);
+    defer healthy.dir.close(io);
+    try healthy.finish(.{ .output = "done", .usage = .{} });
+    try owner.dir.createDirPath(io, "runs/run_broken");
+    try owner.dir.writeFile(io, .{ .sub_path = "runs/run_broken/run.json", .data = "{BROKEN RUN" });
+    // A directory where the file belongs cannot be read, whoever runs the test.
+    try owner.dir.createDirPath(io, "runs/run_unreadable/run.json");
+
+    const list = try listSessions(io, gpa, arena, state);
+    try testing.expectEqual(1, list.sessions.len);
+    try testing.expectEqual(healthy.run.started_ms, list.sessions[0].created_ms.?);
+    const info = try inspectSession(io, gpa, arena, state, owner.session.id);
+    try testing.expectEqual(1, info.run_count);
+    try testing.expectEqualStrings(healthy.run.id, info.latest_run.?.id);
 }
 
 test "board metadata is optional on a run, and other nulls stay explicit" {
@@ -821,14 +914,14 @@ test "a run records the board metadata it began with" {
         .peer = "critic",
     });
     defer joined.dir.close(io);
-    const with = (try reader.read(SavedRun, &reader.run_workspace, joined.dir, "run.json")).?;
+    const with = (try reader.run(joined.dir)).?;
     try testing.expectEqualStrings("You are a peer.", with.preamble.?);
     try testing.expectEqualStrings("/boards/one", with.board.?);
     try testing.expectEqualStrings("critic", with.peer.?);
 
     var plain = try owner.begin(arena, .{ .prompt = "second", .access = .full }, null);
     defer plain.dir.close(io);
-    const without = (try reader.read(SavedRun, &reader.run_workspace, plain.dir, "run.json")).?;
+    const without = (try reader.run(plain.dir)).?;
     try testing.expect(without.preamble == null and without.board == null and without.peer == null);
 }
 
@@ -854,7 +947,7 @@ test "a session snapshot reads while the session lock is held" {
     const snapshot = try store.readSessionSnapshot(io, gpa, arena, state, id);
     try testing.expectEqualStrings(id, snapshot.id);
     try testing.expectEqualStrings(attempt.run.id, snapshot.pending.?);
-    try testing.expectEqualStrings("01234567-89ab-cdef-0123-456789abcdef", snapshot.native_id.?);
+    try testing.expectEqualStrings("01234567-89ab-cdef-0123-456789abcdef", snapshot.nativeId().?);
     try testing.expectError(error.InvalidSessionId, store.readSessionSnapshot(io, gpa, arena, state, "../evil"));
 }
 
@@ -901,7 +994,7 @@ test "models report the alias pin and availability, and roles sort by name" {
             pinned += 1;
         }
         for (family.members) |member| {
-            try testing.expectEqual(member.provider == .codex or member.provider == .claude, member.available);
+            try testing.expectEqual(member.provider == .codex or member.provider == .claude or member.provider == .agy, member.available);
             if (member.provider == .codex) try testing.expectEqualStrings("codex_exec", member.transport);
             if (member.available) available += 1 else unavailable += 1;
         }
