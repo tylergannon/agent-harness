@@ -1,6 +1,6 @@
 # Zig Agent Harness
 
-Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and an authenticated `codex` or `claude` on PATH. Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
+Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and an authenticated `codex`, `claude` or Antigravity `agy` on PATH. Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
 
 ## CLI
 
@@ -70,6 +70,12 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 
 Board turns set `AGENT_BOARD`, `AGENT_BOARD_DIR`, `AGENT_PEER`, `AGENT_SESSION_ID`, `AGENT_STATE_DIR` and `AGENT_BIN` in the provider's environment, so an agent can run `$AGENT_BIN board post TEXT` as itself. Every turn sets `AGENT_CALLER`. Other turns and `--close` remove the first four, so a nested agent does not inherit its parent's seat.
 
+For Antigravity, use a catalog family such as `helium`, `hydrogen`, `carbon` or `neon`, or pass `--provider agy`. Resume works as above. `--fork` is Claude only.
+
+```sh
+zig/zig-out/bin/agent --model helium --access read-only 'Read the main module.'
+```
+
 ## Configuration and selection
 
 `--create-config` publishes an editable starter at `~/.agent/config.json` with mode 0600. A newly created `~/.agent` directory has mode 0700. Running setup again reports the existing destination and preserves your edits. The starter is shared with Go and Rust and includes provider and caller defaults, two sprint planner roles, and Pi router entries.
@@ -92,15 +98,17 @@ An explicit provider without a model or configured provider default reports the 
 
 A recognized `AGENT_CALLER` value (`claude`, `codex`, `agy`, `pi`, or `shell`) takes precedence over provider markers. Otherwise, a nonempty `CLAUDECODE` other than `0`, or a nonempty `CLAUDE_CODE_SESSION_ID`, indicates Claude. A nonempty `CODEX_THREAD_ID` indicates Codex. A nonempty `ANTIGRAVITY_AGENT` other than `0` indicates Antigravity. Conflicting markers or none use the global default when no earlier setting applies. The CLI sets `AGENT_CALLER` in the child environment. The inherited value identifies the last provider launched by Zig until overridden, even when a process outside the harness intervenes.
 
-The [shared catalog](../catalog/README.md) resolves built-in families such as `fable`, short Claude names such as `claude-fable`, and versions such as `fable-5.2`. A family pin such as `"aliases": {"fable": "claude-fable-5-1"}` applies to `fable` and `claude-fable`. Explicit versions bypass the pin. Pins require a same-provider native ID. To migrate a custom name such as `"solar": "gpt-6.3-astra"`, remove it from `aliases`, add `"solar": {"model": "gpt-6.3-astra"}` under `roles`, and run with `--role solar`.
+The [shared catalog](../catalog/README.md) resolves built-in families such as `fable`, `opus` and `sonnet` (5.6 is the newest of both), `sol`, and agy's `helium`, `hydrogen`, `carbon` and `neon`, short Claude names such as `claude-fable`, and versions such as `fable-5.2`. A family pin such as `"aliases": {"fable": "claude-fable-5-1"}` applies to `fable` and `claude-fable`. Explicit versions bypass the pin. Pins require a same-provider native ID. To migrate a custom name such as `"solar": "gpt-6.3-astra"`, remove it from `aliases`, add `"solar": {"model": "gpt-6.3-astra"}` under `roles`, and run with `--role solar`.
 
 Known native model IDs such as `gpt-6.3-astra` also select a route. Supply `--provider` for a native ID whose route Zig cannot infer. A recognized shorthand must agree with the explicit provider. The provider decides whether it accepts the native ID and effort.
 
 `--effort` overrides the role and `--effort ""` requests the provider default. Access follows `--access`, the selected role's `access`, the home `access`, then built-in `full`. `--explain` emits one JSON object with the effective provider, transport, model, effort, access, caller, optional role, and the sources of those choices. `effort: null` delegates effort to the provider. A `pin_source` identifies the applied family pin. The preview is limited to selection and skips checks for the working directory, output schema, and provider availability. It creates no session or event log.
 
-Zig launches Claude Code and Codex exec. The shared file can contain app-server, Antigravity, and Pi settings for other implementations. Selecting one of those routes or a role with an allow or deny list, including an empty list, fails before launch.
+Zig launches Claude Code, Codex exec and Antigravity (`agy`). The shared file can contain app-server and Pi settings for other implementations. Selecting one of those routes or a role with an allow or deny list, including an empty list, fails before launch.
 
 Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
+
+Antigravity supports `full` and `read-only`. `full` skips permission prompts. `read-only` allows file reads and denies writes, commands, MCP and URL access through agy's permission settings. `agy` takes the prompt as a command argument, so a prompt over 120 KiB, including a board preamble, fails with `PromptTooLarge`. Name a file path in the prompt instead.
 
 ## Retained state
 
@@ -108,7 +116,7 @@ To resume from another directory, copy the `Resume with` command from stderr onc
 
 When writing the command yourself, repeat `--access read-only` or `--access workspace` (Codex only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and Claude fork resolve access from current settings and fall back to `full`.
 
-Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`) or `CLAUDE_CONFIG_DIR` (default `~/.claude`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
+Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`), `CLAUDE_CONFIG_DIR` (default `~/.claude`) or `ANTIGRAVITY_HOME` (default `~/.gemini/antigravity`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
 
 Resume and Claude fork keep the saved route, model, and effort. Sessions that delegated model choice still do so. Any provider, model, or effort supplied for continuation, including model or effort from a role after flag overrides, must agree with the saved values. Changing fresh defaults or pins leaves plain continuation on its saved identity. `--close` works independently of configuration validity.
 
@@ -121,7 +129,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and [usage by model](#usage). On failure, `diagnostic` holds the harness error name and `diagnostic_details` holds any structured provider errors or launch explanation. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
 - `runs/RUN_ID/events.jsonl` streams the turn in every output mode, with full tool output, previews and private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
 - `runs/RUN_ID/schema.json` holds an inline `--output-schema` with mode 0600.
-- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. If Codex cannot be started, retry with explicit close. If Codex runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
+- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude and agy locally. If Codex cannot be started, retry with explicit close. If Codex runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
 
 ### Turn options
 
@@ -131,12 +139,12 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
 - `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Missing structured output fails the turn.
 - Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
-- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Model support varies.
+- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `none` and `low` through `max`; a model ID ending in `-low` through `-max` fixes its effort, and a different `--effort` fails with `EffortConflict`. Model support varies.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
 
 ## Library
 
-[The interactive example](examples/chat.zig) runs a read-only conversation with one `AgentHarness`. Build it with `(cd zig && zig build chat)`, then run `zig/zig-out/bin/chat claude` or `zig/zig-out/bin/chat` for Codex. Enter a prompt per line and a blank line to exit. The example uses the provider's own model default.
+[The interactive example](examples/chat.zig) runs a read-only conversation with one `AgentHarness`. Build it with `(cd zig && zig build chat)`, then run `zig/zig-out/bin/chat claude`, `zig/zig-out/bin/chat agy` or `zig/zig-out/bin/chat` for Codex. Enter a prompt per line and a blank line to exit. The example uses the provider's own model default.
 
 ```zig
 var harness: agent.AgentHarness = .{ .claude = .{} };

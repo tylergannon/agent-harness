@@ -19,8 +19,12 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     var harness: agent.AgentHarness = .{ .codex_exec = .{} };
     if (args.next()) |provider| {
-        if (!std.mem.eql(u8, provider, "claude") or args.next() != null) return error.ExpectedOptionalClaudeArgument;
-        harness = .{ .claude = .{} };
+        if (std.mem.eql(u8, provider, "claude")) {
+            harness = .{ .claude = .{} };
+        } else if (std.mem.eql(u8, provider, "agy")) {
+            harness = .{ .agy = .{} };
+        } else return error.UnknownProvider;
+        if (args.next() != null) return error.UnexpectedArgument;
     }
     var buf: [8192]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buf);

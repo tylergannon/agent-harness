@@ -504,12 +504,8 @@ fn scanRead(arena: Allocator, gpa: Allocator, bytes: []const u8, filter: ReadFil
     return .{ .records = try arena.dupe(BoardRecord, records.items), .head_seq = head };
 }
 
-// The harness Cancel is a POSIX pipe. Polling observes it without consuming the signal.
 fn checkCancel(handle: *const Cancel) !void {
-    const posix = std.posix;
-    var ready = [1]posix.pollfd{.{ .fd = handle.state.fds[0], .events = posix.POLL.IN, .revents = 0 }};
-    _ = try posix.poll(&ready, 0);
-    if (ready[0].revents & posix.POLL.IN != 0) return error.Cancelled;
+    if (try handle.isTriggered()) return error.Cancelled;
 }
 
 fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {

@@ -8,7 +8,8 @@ const escaped = std.ascii.hexEscape;
 
 const version = "agent 0.1.0-dev (zig)\n";
 const help =
-    \\Run one Codex or Claude Code turn and keep the session for later.
+    \\Run one Codex, Claude Code or Antigravity (agy) turn and keep the session
+    \\for later.
     \\
     \\Usage: agent [options] PROMPT        PROMPT, or - to read stdin
     \\       agent [options] -- PROMPT     A prompt that starts with - or names a command
@@ -27,11 +28,14 @@ const help =
     \\  roles                 List roles from ~/.agent/config.json
     \\
     \\Selection:
-    \\  --model NAME          Family (fable, sol), version (fable-5.2) or native ID
-    \\  --provider NAME       codex or claude
+    \\  --model NAME          Family (fable, opus, sonnet, sol, helium, hydrogen,
+    \\                        carbon, neon), version (fable-5.2) or native ID
+    \\  --provider NAME       codex, claude, or agy
     \\  --role NAME           Role from ~/.agent/config.json
     \\  --effort LEVEL        codex:  none minimal low medium high xhigh max
     \\                        claude: low medium high xhigh max
+    \\                        agy:    none low medium high xhigh max
+    \\                        An agy model with an effort suffix fixes the effort
     \\                        "" uses the provider default
     \\  --access LEVEL        full (default), read-only, or workspace (Codex only)
     \\                        Chosen again on every turn, including --resume
@@ -47,7 +51,7 @@ const help =
     \\
     \\Sessions:
     \\  --resume ID           Continue a session, keeping its model and effort
-    \\  --fork ID             Branch a Claude session
+    \\  --fork ID             Branch a session (Claude only)
     \\  --close ID            Retire a session and exit
     \\  --state-dir DIR       State root (default AGENT_STATE_DIR, then ~/.agent)
     \\
@@ -238,7 +242,7 @@ const RunResult = struct {
     session_id: []const u8,
     run_id: []const u8,
     provider: store.Provider,
-    transport: std.meta.Tag(agent.AgentHarness),
+    transport: store.Transport,
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
     access: agent.Access,
@@ -930,7 +934,7 @@ fn fail(arena: Allocator, diagnostic: *?[]const u8, err: anytype, comptime fmt: 
 /// the available choices added where it lacks them.
 fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []const u8 {
     const hint: ?[]const u8 = switch (err) {
-        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max.",
+        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max. agy: none, low, medium, high, xhigh or max; a model with an effort suffix fixes the effort.",
         error.UnknownModel => "Run agent models to list families and versions.",
         error.MissingRole => "Run agent roles to list configured roles.",
         else => null,
@@ -945,8 +949,12 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.InvalidStateDir => "Supply a nonempty --state-dir or AGENT_STATE_DIR.",
         error.InvalidDuration => "Use a positive whole number of seconds, minutes or hours, such as 10m.",
         error.InvalidAccess => "Choose --access full, workspace (Codex only) or read-only.",
-        error.UnknownProvider => "Choose --provider codex or claude.",
+        error.UnknownProvider => "Choose --provider codex, claude or agy.",
         error.CodexForkUnsupported => "--fork is available for Claude sessions. Start a new Codex session or use --resume.",
+        error.AgyForkUnsupported => "--fork is only available for Claude sessions (not Antigravity/agy).",
+        error.AgyWorkspaceUnsupported => "agy supports --access full and read-only. workspace is available on Codex only.",
+        error.EffortConflict => "The model already includes a conflicting effort suffix (e.g. gemini-helium-low). Use the matching native ID (e.g. gemini-helium-high) or omit --effort.",
+        error.PromptTooLarge => "agy takes the prompt as a command argument, limited to 120 KiB. Save long content to a file and name its path in the prompt.",
         error.SessionClosed => "This session is closed. Start a new one.",
         error.SessionClosing => "This session is being closed. Run --close again to finish retiring it.",
         error.SessionBusy => "Another process is using this session. Wait for its turn to finish, then retry.",
@@ -956,11 +964,12 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.InvalidSession, error.InvalidRunId, error.InvalidThreadId => "The saved session record is damaged or from another version. Start a new session.",
         error.MissingBinding => "The provider never confirmed this session, so there is nothing to continue. Start a new one.",
         error.ProviderConflict => "--provider differs from the session's provider. Omit it to use the saved one.",
-        error.ProviderHomeConflict => "The provider home differs from the one that created this session. Restore CODEX_HOME or CLAUDE_CONFIG_DIR.",
-        error.ProviderLaunchFailed => "The provider did not start. Install codex or claude, sign in and check PATH.",
+        error.ProviderHomeConflict => "The provider home differs from the one that created this session. Restore CODEX_HOME, CLAUDE_CONFIG_DIR or ANTIGRAVITY_HOME.",
+        error.ProviderLaunchFailed => "The provider did not start. Install codex, claude or agy, sign in and check PATH.",
         error.CodexFailed => "Codex ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.ClaudeFailed => "Claude ended the turn with an error. Its messages precede this one and are saved in run.json.",
-        error.MissingStructuredOutput => "Claude finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
+        error.AgyFailed => "Antigravity (agy) ended the turn with an error. Its messages precede this one and are saved in run.json.",
+        error.MissingStructuredOutput => "The provider finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
         error.ProviderTerminated => "The provider stopped before finishing the turn. Its outcome is unknown, so retire this session with --close and start another.",
         error.IncompleteTurn, error.MissingAnswer => "The provider exited without a complete answer. Read events.jsonl, then retire this session with --close and start another.",
         error.MissingThread, error.UnexpectedThread, error.UnexpectedTurn => "The provider sent an unexpected event sequence. Check that its CLI version is supported and read events.jsonl.",
@@ -1057,6 +1066,7 @@ fn providerHomeVariable(provider: Provider) []const u8 {
     return switch (provider) {
         .codex => "CODEX_HOME",
         .claude => "CLAUDE_CONFIG_DIR",
+        .agy => "ANTIGRAVITY_HOME",
     };
 }
 
@@ -1067,6 +1077,7 @@ fn providerHome(init: std.process.Init, provider: Provider) ![]const u8 {
         const default_dir = switch (provider) {
             .codex => ".codex",
             .claude => ".claude",
+            .agy => ".gemini/antigravity",
         };
         break :blk try std.fs.path.join(arena, &.{ home, default_dir });
     };
@@ -1487,7 +1498,7 @@ const Seat = struct {
 fn turnOutcome(err: anyerror, attempt: store.Attempt) agent.Board.TurnOutcome {
     if (attempt.owner.session.pending != null or attempt.run.output != null) return .unknown;
     return switch (err) {
-        error.CodexFailed, error.ClaudeFailed, error.MissingStructuredOutput => .refused,
+        error.CodexFailed, error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .refused,
         else => .not_started,
     };
 }
@@ -1606,7 +1617,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         const s = &owner.session;
         if (close) {
             if (opts.request.provider) |p| if (!eql(u8, @tagName(p), @tagName(s.selection.provider))) return error.ProviderConflict;
-            if (s.state != .closed and s.selection.provider == .codex and s.native_id != null) {
+            if (s.state != .closed and s.selection.provider == .codex and s.nativeId() != null) {
                 try checkProviderHome(init, s.selection, diagnostic);
             }
             var retire_env = try childEnv(init.gpa, init.environ_map, null);
@@ -1649,13 +1660,25 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         };
     };
     if (selection.provider == .codex and fork) return error.CodexForkUnsupported;
+    if (selection.provider == .agy and fork) return error.AgyForkUnsupported;
     const result_file = if (opts.result_file) |path| try resultPath(io, arena, path, diagnostic) else null;
     const schema = if (opts.schema) |value| try Schema.load(io, arena, value, diagnostic) else null;
     if (schema) |s| if (s == .path) {
         turn.schema_path = s.path;
     };
     turn.prompt = try readPrompt(io, arena, opts, diagnostic);
-    const native = if (source) |o| try agent.nativeId(o.session.native_id orelse return error.MissingBinding) else null;
+    // A missing binding fails here, before a fork creates its session. Codex and
+    // Claude IDs are UUIDs. An agy conversation ID is opaque.
+    var native: ?[36]u8 = null;
+    var conversation: ?[]const u8 = null;
+    if (source) |o| {
+        const c = o.session.continuation;
+        const bound = c.nativeId() orelse return error.MissingBinding;
+        switch (c) {
+            .codex_exec, .claude => native = try agent.nativeId(bound),
+            .agy => conversation = bound,
+        }
+    }
     var fresh = if (source == null or fork) try store.Owner.create(io, arena, root, selection) else null;
     defer if (fresh) |o| o.deinit();
     const owner = if (fresh) |*o| o else &source.?;
@@ -1685,6 +1708,16 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .environ_map = &child_env,
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
         } },
+        .agy => agy: {
+            var provider: agent.Agy = .{
+                .workdir = selection.workdir,
+                .model = selection.model,
+                .effort = selection.effort,
+                .environ_map = &child_env,
+            };
+            if (conversation) |bound| try provider.setConversationId(bound);
+            break :agy .{ .agy = provider };
+        },
     };
     const resume_command = try command(arena, executable, state, "resume", owner.session.id, turn.access);
     if (seat) |*s| if (s.session_id == null) try s.join(arena, owner, opts.request.role, diagnostic);
@@ -1740,7 +1773,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         if (seat) |*s| {
             const ended = turnOutcome(err, attempt);
             s.finish(arena, output.*, .{ .run_id = attempt.run.id, .outcome = ended, .run_path = paths.run, .diagnostic = message });
-            if (ended == .unknown or owner.session.native_id != null) s.joined = false;
+            if (ended == .unknown or owner.session.nativeId() != null) s.joined = false;
             s.abandon();
         }
         output.finished(attempt.run, next, null, message) catch {};
@@ -1792,7 +1825,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
 }
 
 fn resumable(session: store.Session) bool {
-    return session.state == .open and session.native_id != null and session.pending == null;
+    return session.state == .open and session.nativeId() != null and session.pending == null;
 }
 
 /// Run an admitted turn with SIGINT and SIGTERM wired to cancel it, and record
@@ -1814,12 +1847,12 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
     const result = harness.runTurn(io, gpa, turn, sink) catch |err| {
         attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {
-            error.ProviderLaunchFailed => .not_started,
+            error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
             // The provider exited or sent its terminal error. Anything the
             // harness stopped itself can still be running remotely.
-            error.CodexFailed => .{ .refused = harness.codex_exec.session_total },
+            error.CodexFailed => .{ .refused = if (harness.* == .codex_exec) harness.codex_exec.session_total else null },
             // A successful Claude turn can also end without the requested structure.
-            error.ClaudeFailed, error.MissingStructuredOutput => .{ .refused = null },
+            error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .{ .refused = null },
             else => .unknown,
         });
         return err;
@@ -1975,7 +2008,7 @@ test "peer state combines the board, the checkpoint and log activity" {
     var left_peer = idle_peer;
     left_peer.active = false;
 
-    const open: store.Session = .{ .id = "s", .selection = .{ .provider = .codex, .transport = .codex_exec, .provider_home = "/h", .workdir = "/w", .model = null, .effort = null } };
+    const open: store.Session = .{ .id = "s", .selection = .{ .provider = .codex, .transport = .codex_exec, .provider_home = "/h", .workdir = "/w", .model = null, .effort = null }, .continuation = .init(.codex_exec, null) };
     var pending = open;
     pending.pending = "run_1";
     var closing = pending;
