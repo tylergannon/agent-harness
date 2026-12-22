@@ -44,6 +44,7 @@ pub const Run = struct {
     finished_ms: ?i64 = null,
     output: ?[]const u8 = null,
     diagnostic: ?[]const u8 = null,
+    diagnostic_details: []const []const u8 = &.{},
     usage: agent.Usage = .{},
     storage_warning: bool = false,
 };
@@ -182,6 +183,13 @@ pub const Attempt = struct {
     run: Run,
     binding: [36]u8 = undefined,
 
+    const Delivery = union(enum) {
+        not_started,
+        /// The provider ended the turn. Retain a usage baseline only when known.
+        refused: ?agent.Tokens,
+        unknown,
+    };
+
     pub fn openLog(self: *Attempt) !Io.File {
         return self.dir.createFile(self.owner.io, "events.jsonl", .{ .exclusive = true, .permissions = private_file });
     }
@@ -201,15 +209,13 @@ pub const Attempt = struct {
         try self.owner.checkpoint();
     }
 
-    /// `refused` means the provider ended the turn itself and nothing is still running.
-    pub fn fail(self: *Attempt, err: anyerror, delivery: enum { not_started, refused, unknown }) !void {
+    pub fn fail(self: *Attempt, err: anyerror, delivery: Delivery) !void {
         self.run.diagnostic = @errorName(err);
         try self.publish();
         if (delivery == .unknown) return;
-        // Either way the binding stays usable. Only a launch that never
-        // started leaves the token baseline consecutive.
+        // A provider that refused the turn leaves an existing binding usable.
         self.owner.session.pending = null;
-        if (delivery == .refused) self.owner.session.session_total = null;
+        if (delivery == .refused) self.owner.session.session_total = delivery.refused;
         if (self.owner.session.native_id == null) {
             self.owner.session.state = .closed;
             self.owner.session.release = if (delivery == .not_started) .local else .unconfirmed;

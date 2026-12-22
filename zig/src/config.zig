@@ -188,10 +188,7 @@ pub const File = struct {
                 break :blk null;
             } else null;
             switch (segment) {
-                .field => |name| {
-                    if (writer.end != 0) try writer.writeByte('.');
-                    try writer.writeAll(name);
-                },
+                .field => |name| try writeField(writer, name),
                 .index => |i| if (key_name) |name| {
                     try writeKey(writer, name);
                 } else {
@@ -204,13 +201,30 @@ pub const File = struct {
             defer key_scanner.deinit();
             const token = key_scanner.nextAlloc(self.arena, .alloc_if_needed) catch .end_of_document;
             switch (token) {
-                .string, .allocated_string => |name| try writeKey(writer, name),
+                .string, .allocated_string => |name| {
+                    if (err == error.UnknownKey) try writeField(writer, name) else try writeKey(writer, name);
+                },
                 else => {},
             }
         }
-        return self.fail(err, writer.buffered(), "{s} at byte {d}", .{ @errorName(err), diagnostic.offset });
+        // Codec uses Syntax for both malformed input and unexpected value types.
+        // Keep Codec authoritative and inspect JSON syntax only to explain a failure.
+        const reason = if (err == error.Syntax and try std.json.validate(self.arena, data))
+            "unexpected JSON value type"
+        else
+            @errorName(err);
+        return self.fail(err, writer.buffered(), "{s} at byte {d}", .{ reason, diagnostic.offset });
     }
 };
+
+fn writeField(writer: *Io.Writer, name: []const u8) !void {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return writeKey(writer, name);
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return writeKey(writer, name);
+    }
+    if (writer.end != 0) try writer.writeByte('.');
+    try writer.writeAll(name);
+}
 
 fn writeKey(writer: *Io.Writer, name: []const u8) !void {
     try writer.writeByte('[');

@@ -27,7 +27,8 @@ pub const Caller = enum {
                 if (caller != .@"conflicting-markers") return caller;
             }
         }
-        const claude = Config.nonempty(env.get("CLAUDECODE")) != null or
+        const claude_marker = Config.nonempty(env.get("CLAUDECODE"));
+        const claude = (claude_marker != null and !std.mem.eql(u8, claude_marker.?, "0")) or
             Config.nonempty(env.get("CLAUDE_CODE_SESSION_ID")) != null;
         const codex = Config.nonempty(env.get("CODEX_THREAD_ID")) != null;
         if (claude and codex) return .@"conflicting-markers";
@@ -146,7 +147,7 @@ pub const Resolver = struct {
             }
         }
         const chosen = route orelse self.catalog.nativeRoute(id) orelse
-            return self.file.fail(error.AmbiguousModel, setting.source, "ambiguous model {s}; specify --provider codex or claude", .{name});
+            return self.file.fail(error.UnknownModel, setting.source, "unknown model '{f}'. Use a catalog family or version, or specify --provider for a native model ID.", .{std.ascii.hexEscape(name, .lower)});
         const provider: store.Provider = switch (chosen) {
             .codex => .codex,
             .claude => .claude,

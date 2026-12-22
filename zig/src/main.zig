@@ -2,6 +2,7 @@ const std = @import("std");
 const agent = @import("agent");
 const Io = std.Io;
 const eql = std.mem.eql;
+const escaped = std.ascii.hexEscape;
 
 const help =
     \\Usage: agent [options] PROMPT
@@ -54,6 +55,7 @@ const Notice = union(enum) {
     tool_started: struct { id: []const u8, name: []const u8, path: ?[]const u8, description: ?[]const u8 },
     tool_finished: struct { id: []const u8, ok: bool },
     session_closed: struct { session_id: []const u8, release: store.Release, warning: ?[]const u8 },
+    diagnostic: struct { message: []const u8 },
 };
 
 fn command(arena: std.mem.Allocator, executable: []const u8, state: []const u8, verb: []const u8, id: []const u8) ![]const u8 {
@@ -74,7 +76,7 @@ const Output = struct {
     writer: *Io.Writer,
 
     fn diagnostic(self: Output, message: []const u8) !void {
-        if (self.events) return store.line(self.writer, agent.Event{ .diagnostic = .{ .message = message } });
+        if (self.events) return store.line(self.writer, Notice{ .diagnostic = .{ .message = message } });
         try self.writer.print("{s}\n", .{message});
         try self.writer.flush();
     }
@@ -104,7 +106,7 @@ const Output = struct {
         if (self.events or session.state != .open or session.native_id == null or session.pending != null) return;
         try self.writer.print("Resume with {s}\n", .{resume_command});
         if (access != .full) {
-            try self.writer.print("Access is chosen again each turn. For {t} access, add --access {t} before the prompt or select it through your role or configuration.\n", .{ access, access });
+            try self.writer.print("This turn used {t} access. Resume resolves access from the next invocation's flags, role and configuration.\n", .{access});
         }
         try self.writer.flush();
     }
@@ -121,8 +123,10 @@ const Output = struct {
 const Sink = struct {
     output: Output,
     attempt: *store.Attempt,
+    arena: std.mem.Allocator,
     log: ?*Io.Writer,
     parent: ?store.Owner = null,
+    failures: std.ArrayList([]const u8) = .empty,
 
     fn releaseParent(self: *Sink) void {
         if (self.parent) |parent| parent.deinit();
@@ -143,6 +147,15 @@ const Sink = struct {
             },
             .step_ended => |step| if (step.session_total != null) {
                 self.attempt.run.usage = .{ .turn = step.turn, .session_total = step.session_total };
+            },
+            .diagnostic => |d| if (d.failure and d.message.len != 0) {
+                // A diagnostic borrows the provider's line buffer. Keep a
+                // copy until we know whether this run ended in failure.
+                for (self.failures.items) |message| {
+                    if (eql(u8, message, d.message)) break;
+                } else {
+                    try self.failures.append(self.arena, try self.arena.dupe(u8, d.message));
+                }
             },
             else => {},
         }
@@ -185,13 +198,39 @@ fn duration(value: []const u8) !Io.Duration {
     return .fromSeconds(count * scale);
 }
 
+const ValueOption = enum {
+    @"--provider",
+    @"--resume",
+    @"--fork",
+    @"--close",
+    @"--state-dir",
+    @"--model",
+    @"--role",
+    @"--effort",
+    @"--access",
+    @"--idle-timeout",
+    @"--output-schema",
+    @"-C",
+};
+
+fn fail(arena: std.mem.Allocator, diagnostic: *?[]const u8, err: anytype, comptime fmt: []const u8, args: anytype) (@TypeOf(err) || std.mem.Allocator.Error) {
+    diagnostic.* = try std.fmt.allocPrint(arena, fmt, args);
+    return err;
+}
+
 pub fn main(init: std.process.Init) u8 {
     var buffer: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
     var output: Output = .{ .writer = &stderr.interface };
     var diagnostic: ?[]const u8 = null;
     run(init, &output, &diagnostic) catch |err| {
-        output.diagnostic(diagnostic orelse @errorName(err)) catch {};
+        output.diagnostic(diagnostic orelse switch (err) {
+            error.MissingPrompt => "Supply a quoted prompt, or use - to read it from stdin.",
+            error.MissingHome => "Set HOME to locate ~/.agent/config.json and the default state directory.",
+            error.InvalidStateDir => "Supply a nonempty --state-dir or AGENT_STATE_DIR.",
+            error.CodexForkUnsupported => "--fork is available for Claude sessions.",
+            else => @errorName(err),
+        }) catch {};
         return 1;
     };
     return 0;
@@ -264,41 +303,43 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         if (eql(u8, arg, "--") or eql(u8, arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
             has_prompt = true;
             turn.prompt = if (eql(u8, arg, "--")) args.next() orelse return error.MissingPrompt else arg;
-            if (args.next() != null) return error.UnexpectedArgument;
+            if (args.next()) |extra| return fail(arena, diagnostic, error.UnexpectedArgument, "Unexpected argument '{f}' after the prompt. Quote a multiword prompt and put options before it.", .{escaped(extra, .lower)});
             break;
         }
-        const value = args.next() orelse return error.MissingOptionValue;
-        if (eql(u8, arg, "--provider")) {
-            opts.provider = std.meta.stringToEnum(Catalog.Route, value) orelse return error.UnknownProvider;
-        } else if (eql(u8, arg, "--resume") or eql(u8, arg, "--fork") or eql(u8, arg, "--close")) {
-            if (id != null) return error.UnexpectedArgument;
-            id = value;
-            fork = eql(u8, arg, "--fork");
-            close = eql(u8, arg, "--close");
-        } else if (eql(u8, arg, "--state-dir")) {
-            state_dir = value;
-        } else if (eql(u8, arg, "--model")) {
-            opts.model = value;
-        } else if (eql(u8, arg, "--role")) {
-            opts.role = value;
-        } else if (eql(u8, arg, "--effort")) {
-            opts.effort = value;
-        } else if (eql(u8, arg, "--access")) {
-            opts.access = std.meta.stringToEnum(agent.Access, value) orelse return error.InvalidAccess;
-        } else if (eql(u8, arg, "--idle-timeout")) {
-            has_timeout = true;
-            turn.idle_timeout = try duration(value);
-        } else if (eql(u8, arg, "--output-schema")) {
-            turn.schema_path = value;
-        } else if (eql(u8, arg, "-C")) {
-            workdir = value;
-        } else return error.UnknownOption;
+        const option = std.meta.stringToEnum(ValueOption, arg) orelse
+            return fail(arena, diagnostic, error.UnknownOption, "Unknown option '{f}'. See --help.", .{escaped(arg, .lower)});
+        const value = args.next() orelse
+            return fail(arena, diagnostic, error.MissingOptionValue, "{t} requires a value.", .{option});
+        switch (option) {
+            .@"--provider" => opts.provider = std.meta.stringToEnum(Catalog.Route, value) orelse
+                return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex or claude.", .{escaped(value, .lower)}),
+            .@"--resume", .@"--fork", .@"--close" => {
+                if (id != null) return fail(arena, diagnostic, error.UnexpectedArgument, "Choose one of --resume, --fork or --close.", .{});
+                id = value;
+                fork = option == .@"--fork";
+                close = option == .@"--close";
+            },
+            .@"--state-dir" => state_dir = value,
+            .@"--model" => opts.model = value,
+            .@"--role" => opts.role = value,
+            .@"--effort" => opts.effort = value,
+            .@"--access" => opts.access = std.meta.stringToEnum(agent.Access, value) orelse
+                return fail(arena, diagnostic, error.InvalidAccess, "Unknown access level '{f}'. Choose full, workspace (Codex only) or read-only.", .{escaped(value, .lower)}),
+            .@"--idle-timeout" => {
+                has_timeout = true;
+                turn.idle_timeout = duration(value) catch |err|
+                    return fail(arena, diagnostic, err, "Invalid --idle-timeout '{f}'. Use a whole number of seconds, minutes or hours, such as 10m.", .{escaped(value, .lower)});
+            },
+            .@"--output-schema" => turn.schema_path = value,
+            .@"-C" => workdir = value,
+        }
     }
     const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
     const turn_options = has_prompt or has_timeout or opts.access != null or opts.role != null or
         opts.model != null or workdir != null or opts.effort != null or turn.schema_path != null;
     if (create_config) {
-        if (explain or id != null or turn_options or opts.provider != null or state_dir != null or output.events) return error.UnexpectedArgument;
+        if (explain or id != null or turn_options or opts.provider != null or state_dir != null or output.events)
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Run --create-config on its own.", .{});
         const config_file = try Config.File.init(home, arena, diagnostic);
         const created = try config_file.create(io);
         var buf: [4096]u8 = undefined;
@@ -306,7 +347,10 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         try stdout.interface.print("{s} {s}\n", .{ if (created) "Created" else "Config already exists at", config_file.path });
         return stdout.interface.flush();
     }
-    if ((explain and (id != null or has_prompt)) or (close and turn_options)) return error.UnexpectedArgument;
+    if (explain and (id != null or has_prompt))
+        return fail(arena, diagnostic, error.UnexpectedArgument, "--explain previews a fresh selection. Pass selection options only.", .{});
+    if (close and turn_options)
+        return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID. Omit the prompt and turn options.", .{});
     if (!explain and !close and !has_prompt) return error.MissingPrompt;
     const resolver: ?selection_cli.Resolver = if (close) null else try .load(try Config.File.init(home, arena, diagnostic), io, init.gpa);
     const decision = if (id == null) try resolver.?.fresh(opts, .detect(init.environ_map)) else null;
@@ -320,7 +364,11 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     const state = try std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init, "."), requested });
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
     const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
-    var source: ?store.Owner = if (id) |key| try store.Owner.open(io, arena, root, key) else null;
+    var source: ?store.Owner = if (id) |key| store.Owner.open(io, arena, root, key) catch |err| switch (err) {
+        error.FileNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} or its checkpoint under '{f}'. Check the ID and use the session's original --state-dir.", .{ key, escaped(root, .lower) }),
+        error.InvalidSessionId => return fail(arena, diagnostic, err, "Invalid session ID '{f}'. Use the session_… ID printed by agent.", .{escaped(key, .lower)}),
+        else => return err,
+    } else null;
     defer if (source) |owner| owner.deinit();
     if (source) |*owner| {
         const s = &owner.session;
@@ -344,10 +392,14 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             return error.SessionPending;
         }
     }
+    const dir = workdir orelse if (source) |owner| owner.session.selection.workdir else ".";
+    const resolved_dir = canonicalDir(init, dir) catch |err|
+        return fail(arena, diagnostic, err, "Cannot open working directory '{f}' ({s}).", .{ escaped(dir, .lower), @errorName(err) });
     const selection: store.Selection = if (source) |owner| blk: {
         const saved = owner.session.selection;
         turn.access = try resolver.?.continued(opts, saved);
-        if (!eql(u8, try canonicalDir(init, workdir orelse saved.workdir), saved.workdir)) return error.WorkdirConflict;
+        if (!eql(u8, resolved_dir, saved.workdir))
+            return fail(arena, diagnostic, error.WorkdirConflict, "Working directory '{f}' conflicts with the saved directory '{f}'. Omit -C to use the saved directory.", .{ escaped(resolved_dir, .lower), escaped(saved.workdir, .lower) });
         try checkProviderHome(init, saved, diagnostic);
         break :blk saved;
     } else blk: {
@@ -358,7 +410,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .transport = chosen.transport,
             .model = chosen.model,
             .effort = chosen.effort,
-            .workdir = try canonicalDir(init, workdir orelse "."),
+            .workdir = resolved_dir,
             .provider_home = try providerHome(init, chosen.provider),
         };
     };
@@ -370,7 +422,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     }
     if (turn.prompt.len == 0) return error.MissingPrompt;
     if (turn.schema_path) |path| {
-        const schema = try Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false });
+        const schema = Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false }) catch |err|
+            return fail(arena, diagnostic, err, "Cannot open --output-schema file '{f}' ({s}).", .{ escaped(path, .lower), @errorName(err) });
         schema.close(io);
         turn.schema_path = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
     }
@@ -404,7 +457,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     defer if (log) |file| file.close(io);
     var buf: [4096]u8 = undefined;
     var writer = if (log) |file| file.writerStreaming(io, &buf) else null;
-    var sink: Sink = .{ .output = output.*, .attempt = &attempt, .log = if (writer) |*w| &w.interface else null };
+    var sink: Sink = .{ .output = output.*, .attempt = &attempt, .arena = arena, .log = if (writer) |*w| &w.interface else null };
     // A fork needs its parent only until Claude confirms a distinct binding.
     // The selection strings live in the invocation arena, independently of the lock.
     if (fork) {
@@ -418,11 +471,13 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     if (log == null) sink.warn();
     const result = harness.runTurn(io, init.gpa, turn, &sink) catch |err| {
+        attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed => .not_started,
             // The provider exited or sent its terminal error. Anything the
             // harness stopped itself can still be running remotely.
-            error.CodexFailed, error.ClaudeFailed => .refused,
+            error.CodexFailed => .{ .refused = harness.codex_exec.session_total },
+            error.ClaudeFailed => .{ .refused = null },
             else => .unknown,
         });
         output.resumeHandoff(owner.session, resume_command, turn.access) catch {};

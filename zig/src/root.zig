@@ -95,7 +95,11 @@ pub const Event = union(enum) {
     },
     step_streamed: struct { message_id: []const u8 },
     file_change: struct { id: []const u8, status: []const u8, changes: []const FileChange },
-    diagnostic: struct { message: []const u8 },
+    diagnostic: struct {
+        message: []const u8,
+        /// A provider error or launch error, as opposed to subprocess stderr.
+        failure: bool = false,
+    },
     raw_native: struct { json: []const u8 },
     step_ended: struct {
         // Claude reports a step per message, Codex a step per turn.
