@@ -2,7 +2,24 @@
 const std = @import("std");
 pub const codec = @import("codec");
 pub const Codex = @import("codex.zig").Codex;
+pub const CodexAppServer = @import("codex_app_server.zig").CodexAppServer;
 pub const Claude = @import("claude.zig").Claude;
+pub const Agy = @import("agy.zig").Agy;
+pub const Pi = @import("pi.zig").Pi;
+pub const PiRouter = @import("pi_http.zig").Router;
+pub const Cancel = @import("process.zig").Cancel;
+pub const Board = @import("board.zig");
+pub const Steering = control_impl.Steering;
+const control_impl = @import("control.zig");
+
+/// Steering and interrupting, from inside a process or from another one.
+pub const control = struct {
+    pub const ControlAction = control_impl.ControlAction;
+    pub const ControlReceipt = control_impl.ControlReceipt;
+    pub const ReceiptStatus = control_impl.ReceiptStatus;
+    pub const Server = control_impl.Server;
+    pub const send = control_impl.send;
+};
 
 pub fn nativeId(value: []const u8) ![36]u8 {
     if (value.len != 36) return error.InvalidThreadId;
@@ -19,11 +36,19 @@ pub fn nativeId(value: []const u8) ![36]u8 {
 pub const Access = enum { full, workspace, @"read-only" };
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
 
+/// Restricts a provider's built-in tools. An empty `allow` leaves none, and an
+/// empty `deny` changes nothing.
+pub const ToolFilter = union(enum) { allow: []const []const u8, deny: []const []const u8 };
+
 pub const Turn = struct {
     prompt: []const u8,
     access: Access,
     idle_timeout: ?std.Io.Duration = null,
     schema_path: ?[]const u8 = null,
+    cancel: ?*const Cancel = null,
+    /// Takes steers and interrupts for this turn, on providers that support
+    /// them. Close it once the turn returns.
+    steering: ?*Steering = null,
 };
 
 pub const Tokens = struct {
@@ -51,49 +76,64 @@ pub const Usage = struct {
 pub const FileChange = struct { path: []const u8, kind: []const u8 };
 
 pub const Text = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
     text: []const u8,
-    message_id: ?[]const u8 = null,
     index: ?usize = null,
+    final: ?bool = null,
+    parent: ?[]const u8 = null,
 };
 
 pub const ToolCall = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
     id: []const u8,
     name: []const u8,
+    description: ?[]const u8 = null,
+    path: ?[]const u8 = null,
     /// Complete provider input, including arbitrary nested arguments.
     input_json: ?[]const u8 = null,
-    path: ?[]const u8 = null,
-    description: ?[]const u8 = null,
-    message_id: ?[]const u8 = null,
     index: ?usize = null,
+    parent: ?[]const u8 = null,
 };
 
-pub const ToolResult = struct { id: []const u8, ok: bool, output: []const u8 };
-pub const PartKind = enum { text, reasoning, tool_input };
-pub const ChildEvent = union(enum) { text: Text, reasoning: Text, tool_started: ToolCall, tool_finished: ToolResult };
+pub const ToolResult = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
 
-/// Strings are borrowed until onEvent returns. Copy only what you keep.
+    id: []const u8,
+    ok: bool,
+    exit_code: ?i32 = null,
+    output: []const u8,
+    parent: ?[]const u8 = null,
+};
+
+pub const PartKind = enum { text, reasoning, tool_input };
+
+/// Slices are borrowed until onEvent returns. Copy only what you keep.
 pub const Event = union(enum) {
     session_bound: struct { native_id: []const u8 },
-    step_started: struct { message_id: ?[]const u8 = null, model: ?[]const u8 = null },
+    step_started: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        step: u32,
+        message_id: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+    },
     part_started: struct {
-        message_id: []const u8,
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        step: u32,
         index: usize,
         kind: PartKind,
         id: ?[]const u8 = null,
         name: ?[]const u8 = null,
     },
-    part_delta: struct { message_id: []const u8, index: usize, kind: PartKind, delta: []const u8 },
+    part_delta: struct { step: u32, index: usize, kind: PartKind, delta: []const u8 },
     text: Text,
     reasoning: Text,
     tool_started: ToolCall,
     tool_finished: ToolResult,
-    tool_progress: struct {
-        /// ID of the parent call. Child tools have their own IDs.
-        id: []const u8,
-        role: ?[]const u8,
-        child: ChildEvent,
-    },
-    step_streamed: struct { message_id: []const u8 },
+    step_streamed: struct { step: u32 },
     file_change: struct { id: []const u8, status: []const u8, changes: []const FileChange },
     diagnostic: struct {
         message: []const u8,
@@ -102,14 +142,20 @@ pub const Event = union(enum) {
     },
     raw_native: struct { json: []const u8 },
     step_ended: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
         // Claude reports a step per message, Codex a step per turn.
-        message_id: ?[]const u8 = null,
+        step: u32,
         finish_reason: ?[]const u8 = null,
         tokens: ?Tokens = null,
         turn: ?Tokens = null,
         session_total: ?Tokens = null,
     },
 };
+
+test "Event is supported by the JSON codec" {
+    _ = codec.Codec(Event);
+}
 
 pub const Result = struct {
     /// Owned independently of the harness and subsequent turns.
@@ -125,12 +171,25 @@ pub const Result = struct {
 
 test {
     _ = @import("codex.zig");
+    _ = @import("codex_app_server.zig");
     _ = @import("claude.zig");
+    _ = @import("agy.zig");
+    _ = @import("process.zig");
+    _ = @import("board.zig");
+    _ = @import("ws.zig");
+    _ = @import("control.zig");
+    _ = @import("pi_http.zig");
+    _ = @import("pi_tools.zig");
+    _ = @import("pi_history.zig");
+    _ = @import("pi.zig");
 }
 
 pub const AgentHarness = union(enum) {
     codex_exec: Codex,
+    codex_app_server: CodexAppServer,
     claude: Claude,
+    agy: Agy,
+    pi: Pi,
 
     /// A sink implements onEvent(Event) !void. Returning an error stops the turn.
     pub fn runTurn(self: *AgentHarness, io: std.Io, gpa: std.mem.Allocator, turn: Turn, sink: anytype) !Result {

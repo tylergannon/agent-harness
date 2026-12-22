@@ -20,7 +20,7 @@ pub const Role = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-const Router = struct {
+pub const Router = struct {
     baseURL: []const u8,
     apiKeyEnv: []const u8,
     contextWindow: ?u64 = null,
@@ -58,7 +58,7 @@ pub const json_schema = .{ .require_nullable_fields = false };
 
 const Codec = codec.Codec(Config);
 
-// Shared Go and Rust starter, including entries for routes Zig does not launch.
+// The starter shared with Go and Rust.
 const starter =
     \\{
     \\  "default": "sol",
@@ -107,8 +107,12 @@ pub const File = struct {
     }
 
     pub fn key(self: File, section: []const u8, name: []const u8, suffix: []const u8) ![]const u8 {
-        const quoted = try std.json.Stringify.valueAlloc(self.arena, name, .{});
-        return std.fmt.allocPrint(self.arena, "{s}[{s}]{s}", .{ section, quoted, suffix });
+        var location: Io.Writer.Allocating = .init(self.arena);
+        const writer = &location.writer;
+        try writer.writeAll(section);
+        try writeKey(writer, name);
+        try writer.writeAll(suffix);
+        return location.toOwnedSlice();
     }
 
     pub fn fail(self: File, err: anyerror, field: []const u8, comptime fmt: []const u8, args: anytype) anyerror {
@@ -147,11 +151,11 @@ pub const File = struct {
     }
 
     pub fn load(self: File, io: Io, gpa: Allocator) !Config {
-        const data = Io.Dir.cwd().readFileAlloc(io, self.path, self.arena, .unlimited) catch |err| switch (err) {
+        const data = Io.Dir.cwd().readFileAlloc(io, self.path, gpa, .unlimited) catch |err| switch (err) {
             error.FileNotFound => return .{},
             else => return self.fail(err, "", "{s}", .{@errorName(err)}),
         };
-        defer self.arena.free(data);
+        defer gpa.free(data);
         var workspace: Codec.Workspace = .init(gpa);
         defer workspace.deinit();
         var segments: [codec.max_depth]codec.Segment = undefined;
@@ -228,7 +232,7 @@ fn writeField(writer: *Io.Writer, name: []const u8) !void {
 
 fn writeKey(writer: *Io.Writer, name: []const u8) !void {
     try writer.writeByte('[');
-    try std.json.Stringify.value(name, .{}, writer);
+    try codec.Codec([]const u8).encode(writer, name);
     try writer.writeByte(']');
 }
 
@@ -282,8 +286,9 @@ pub fn validate(self: Config, file: File, catalog: Catalog) !void {
     }
     for (map(self.callers).entries) |entry| {
         const field = try file.key("callers", entry.key, "");
-        if (!std.mem.eql(u8, entry.key, "claude") and !std.mem.eql(u8, entry.key, "codex")) {
-            return file.fail(error.InvalidConfig, field, "only claude and codex have caller defaults", .{});
+        const caller = std.meta.stringToEnum(enum { claude, codex, agy }, entry.key);
+        if (caller == null) {
+            return file.fail(error.InvalidConfig, field, "only claude, codex and agy have caller defaults", .{});
         }
         try validateName(file, field, entry.value);
     }
@@ -385,4 +390,37 @@ pub fn nonempty(value: ?[]const u8) ?[]const u8 {
 
 pub fn validName(name: []const u8) bool {
     return name.len != 0 and std.mem.findAny(u8, name, " \t\r\n\x0b\x0c\x00") == null;
+}
+
+test "starter config decodes and validates against the embedded catalog" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ws: Codec.Workspace = .init(testing.allocator);
+    defer ws.deinit();
+    const config = try Codec.decodeWithWorkspace(arena, &ws, starter, null);
+    var diagnostic: ?[]const u8 = null;
+    const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
+    try config.validate(file, try Catalog.load(arena, testing.allocator));
+    try testing.expectEqualStrings("sol", config.default.?);
+}
+
+test "caller defaults are limited to claude, codex and agy" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ws: Codec.Workspace = .init(testing.allocator);
+    defer ws.deinit();
+    const catalog = try Catalog.load(arena, testing.allocator);
+    var diagnostic: ?[]const u8 = null;
+    const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
+
+    const accepted = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"claude\":\"sol\",\"codex\":\"opus\",\"agy\":\"sol\"}}", null);
+    try accepted.validate(file, catalog);
+
+    const rejected = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"pi\":\"sol\"}}", null);
+    try testing.expectError(error.InvalidConfig, rejected.validate(file, catalog));
+    try testing.expectEqualStrings("config.json: callers[\"pi\"]: only claude, codex and agy have caller defaults", diagnostic.?);
 }
