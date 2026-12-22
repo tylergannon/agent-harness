@@ -325,6 +325,26 @@ fn checkProviderHome(init: std.process.Init, saved: store.Selection, diagnostic:
     return error.ProviderHomeConflict;
 }
 
+/// The process environment as providers should see it: an empty home override
+/// counts as unset. The caller owns the returned map.
+fn childEnv(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var env = try source.clone(gpa);
+    for (std.enums.values(Provider)) |provider| {
+        const name = providerHomeVariable(provider);
+        const value = env.get(name) orelse continue;
+        if (value.len == 0) _ = env.swapRemove(name);
+    }
+    return env;
+}
+
+/// Published for `handleSignal` while a turn's signal handlers are installed.
+var active_cancel: std.atomic.Value(?*const agent.Cancel) = .init(null);
+
+/// Async-signal-safe: only an atomic load and `Cancel.trigger`.
+fn handleSignal(_: std.posix.SIG) callconv(.c) void {
+    if (active_cancel.load(.acquire)) |cancel| cancel.trigger();
+}
+
 fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -436,7 +456,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             if (s.state != .closed and s.selection.provider == .codex and s.native_id != null) {
                 try checkProviderHome(init, s.selection, diagnostic);
             }
-            owner.retire(init.environ_map) catch |err| {
+            var retire_env = try childEnv(init.gpa, init.environ_map);
+            defer retire_env.deinit();
+            owner.retire(&retire_env) catch |err| {
                 try output.diagnostic("Native release unconfirmed. Retry --close explicitly.");
                 return err;
             };
@@ -487,13 +509,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         turn.schema_path = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
     }
     const native = if (source) |o| try agent.nativeId(o.session.native_id orelse return error.MissingBinding) else null;
-    var child_env = try init.environ_map.clone(init.gpa);
+    var child_env = try childEnv(init.gpa, init.environ_map);
     defer child_env.deinit();
-    for (std.enums.values(Provider)) |provider| {
-        const name = providerHomeVariable(provider);
-        const value = child_env.get(name) orelse continue;
-        if (value.len == 0) _ = child_env.swapRemove(name);
-    }
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     var harness: agent.AgentHarness = switch (selection.transport) {
         .codex_exec => .{ .codex_exec = .{
@@ -534,6 +551,23 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         return err;
     };
     if (log == null) sink.warn();
+    // Defers run in reverse: restore the handlers, unpublish, then close.
+    var cancel = try agent.Cancel.init();
+    defer cancel.deinit();
+    active_cancel.store(&cancel, .release);
+    defer active_cancel.store(null, .release);
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var old_int: std.posix.Sigaction = undefined;
+    var old_term: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, &action, &old_int);
+    defer std.posix.sigaction(.INT, &old_int, null);
+    std.posix.sigaction(.TERM, &action, &old_term);
+    defer std.posix.sigaction(.TERM, &old_term, null);
+    turn.cancel = &cancel;
     const result = harness.runTurn(io, init.gpa, turn, &sink) catch |err| {
         attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {

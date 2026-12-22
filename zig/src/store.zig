@@ -145,6 +145,10 @@ pub const Owner = struct {
                     // Codex ran and refused, as it does for a thread that is
                     // already archived. Retrying cannot change its answer.
                     error.ArchiveFailed => uncertain = true,
+                    // A signal killed Codex before it could answer. The session
+                    // stays `.closing` so --close can retry, as it also does
+                    // for the spawn errors under `else`.
+                    error.ProviderTerminated => return err,
                     else => return err,
                 };
             }
