@@ -20,12 +20,16 @@ pub const Codex = struct {
         const id = self.thread_id orelse return;
         var child = try std.process.spawn(io, .{
             .argv = &.{ "codex", "archive", &id },
+            .environ_map = self.environ_map,
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
         });
         defer child.kill(io);
-        if (!(try child.wait(io)).success()) return error.ArchiveFailed;
+        switch (try child.wait(io)) {
+            .exited => |code| if (code != 0) return error.ArchiveFailed,
+            else => return error.ProviderTerminated,
+        }
         self.thread_id = null;
         self.session_total = null;
     }
@@ -57,26 +61,30 @@ pub const Codex = struct {
 
         var stream: Stream = .{ .session = self, .resuming = self.thread_id != null };
         errdefer if (stream.answer) |a| gpa.free(a);
+        const previous_total = self.session_total;
         var failure_baseline: ?agent.Tokens = null;
         errdefer self.session_total = failure_baseline;
         const term = @import("process.zig").run(io, gpa, .{
             .argv = args.items,
             .environ_map = self.environ_map,
         }, turn, &stream, sink) catch |err| {
-            if (err == error.ProviderLaunchFailed) failure_baseline = self.session_total;
+            if (err == error.ProviderLaunchFailed) failure_baseline = previous_total;
             return err;
         };
-        if (!term.success()) {
-            // The API rejected the schema before returning any model work.
-            // A bare native resume still has no history to subtract.
-            if (stream.schema_rejected and !stream.saw_work)
-                failure_baseline = if (stream.resuming) self.session_total else .{
+        if (stream.terminationError(term)) |err| {
+            if (err == error.ProviderTerminated) {
+                failure_baseline = previous_total;
+            } else if (stream.schema_rejected and !stream.saw_work) {
+                // The API rejected the schema before returning any model work.
+                // A bare native resume still has no history to subtract.
+                failure_baseline = if (stream.resuming) previous_total else .{
                     .input = 0,
                     .output = 0,
                     .reasoning = 0,
                     .cache = .{ .read = 0, .write = 0 },
                 };
-            return error.CodexFailed;
+            }
+            return err;
         }
         if (stream.phase != .completed) return error.IncompleteTurn;
         const answer = stream.answer orelse return error.MissingAnswer;
@@ -153,7 +161,14 @@ const Stream = struct {
     answer: ?[]const u8 = null,
     usage: agent.Usage = .{},
     saw_work: bool = false,
+    saw_failure: bool = false,
     schema_rejected: bool = false,
+
+    fn terminationError(self: *const Stream, term: std.process.Child.Term) ?error{ CodexFailed, ProviderTerminated } {
+        if (term == .exited and self.saw_failure) return error.CodexFailed;
+        if (!term.success()) return error.ProviderTerminated;
+        return null;
+    }
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
         const event = try self.parse(gpa, scratch, line);
@@ -194,10 +209,12 @@ const Stream = struct {
             self.session.session_total = self.usage.session_total;
             return .{ .step_ended = .{ .turn = self.usage.turn, .session_total = self.usage.session_total } };
         }
-        if (eql(u8, msg.type, "error") or eql(u8, msg.type, "turn.failed")) {
+        const failed = eql(u8, msg.type, "turn.failed");
+        if (failed or eql(u8, msg.type, "error")) {
+            if (failed) self.saw_failure = true;
             const message = if (msg.@"error") |e| e.message else msg.message orelse line;
             if (try ApiError.parse(scratch, message)) |api| {
-                if (eql(u8, msg.type, "turn.failed")) {
+                if (failed) {
                     self.schema_rejected = api.status == 400 and eql(u8, api.@"error".code orelse "", "invalid_json_schema");
                 }
                 return .{ .diagnostic = .{ .message = api.@"error".message, .failure = true } };
@@ -242,6 +259,29 @@ const Stream = struct {
         return .{ .raw_native = .{ .json = line } };
     }
 };
+
+test "Codex requires a failed turn frame and a normal exit to confirm refusal" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var codex: Codex = .{};
+    var stream: Stream = .{ .session = &codex, .resuming = false };
+    const Failure = @TypeOf(stream.terminationError(.{ .exited = 0 }));
+
+    _ = try stream.parse(gpa, scratch.allocator(),
+        \\{"type":"error","message":"provider error"}
+    );
+    try std.testing.expectEqual(@as(Failure, null), stream.terminationError(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .exited = 1 }));
+    try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
+
+    _ = try stream.parse(gpa, scratch.allocator(),
+        \\{"type":"turn.failed","error":{"message":"request refused"}}
+    );
+    try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 1 }));
+    try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
+}
 
 test "Codex resume reports cumulative tokens, with a delta only from a known baseline" {
     const gpa = std.testing.allocator;

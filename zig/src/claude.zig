@@ -25,7 +25,12 @@ pub const Claude = struct {
         try args.appendSlice(gpa, &.{ "claude", "-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages" });
         switch (turn.access) {
             .full => try args.append(gpa, "--dangerously-skip-permissions"),
-            .@"read-only" => try args.appendSlice(gpa, &.{ "--permission-mode", "plan" }),
+            .@"read-only" => try args.appendSlice(gpa, &.{
+                "--permission-mode",   "dontAsk",
+                "--tools",             "Read,Glob,Grep",
+                "--allowed-tools",     "Read,Glob,Grep",
+                "--strict-mcp-config",
+            }),
             .workspace => unreachable,
         }
         if (self.model) |model| try args.appendSlice(gpa, &.{ "--model", model });
@@ -39,15 +44,24 @@ pub const Claude = struct {
         defer if (schema) |bytes| gpa.free(bytes);
         if (schema) |bytes| try args.appendSlice(gpa, &.{ "--json-schema", bytes });
 
+        var env = if (self.environ_map) |map| try map.clone(gpa) else null;
+        defer if (env) |*map| map.deinit();
+        if (env) |*map| {
+            _ = map.swapRemove("CLAUDECODE");
+            _ = map.swapRemove("CLAUDE_CODE_EFFORT_LEVEL");
+        }
+
         var stream: Stream = .{ .claude = self, .structured = schema != null };
         defer if (stream.step) |s| s.arena.deinit();
         errdefer if (stream.result) |result| result.deinit(gpa);
         const term = try @import("process.zig").run(io, gpa, .{
             .argv = args.items,
             .cwd = .{ .path = self.workdir },
-            .environ_map = self.environ_map,
+            .environ_map = if (env) |*map| map else null,
         }, turn, &stream, sink);
-        if (!term.success()) return error.ClaudeFailed;
+        if (term != .exited) return error.ProviderTerminated;
+        if (stream.saw_refusal) return error.ClaudeFailed;
+        if (term.exited != 0) return error.ProviderTerminated;
         return stream.result orelse error.IncompleteTurn;
     }
 };
@@ -162,8 +176,8 @@ const Message = struct {
     tool_use_result: FileResult = .{},
 
     fn emit(self: Message, scratch: Allocator, step: ?*Step, parent: ?[]const u8, raw: agent.Event, sink: anytype) !void {
-        const index = if (step) |s| s.index else null;
-        for (self.message.content) |block| {
+        for (self.message.content, 0..) |block, i| {
+            const index = if (self.message.content.len > 1) i else if (step) |s| s.index else null;
             const event: agent.Event = if (eql(u8, block.type, "text"))
                 .{ .text = .{ .text = block.text, .message_id = self.message.id, .index = index } }
             else if (eql(u8, block.type, "thinking"))
@@ -297,8 +311,10 @@ const Stream = struct {
     bound: bool = false,
     step: ?Step = null,
     result: ?agent.Result = null,
+    saw_refusal: bool = false,
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
+        if (self.saw_refusal) return;
         const Header = struct {
             type: []const u8,
             subtype: []const u8 = "",
@@ -338,7 +354,8 @@ const Stream = struct {
                 }
                 for (end.errors) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
                 if (end.result) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
-                return error.ClaudeFailed;
+                self.saw_refusal = true;
+                return;
             }
             if (!self.bound or self.result != null) return error.UnexpectedTurn;
             if (msg.session_id == null) return error.MissingThread;
@@ -359,9 +376,11 @@ const Stream = struct {
             if (part.message) |message| {
                 if (self.step != null) return error.UnexpectedTurn;
                 var arena = std.heap.ArenaAllocator.init(gpa);
+                errdefer arena.deinit();
                 const id = try arena.allocator().dupe(u8, message.id);
+                try sink.onEvent(agent.Event{ .step_started = .{ .message_id = id, .model = message.model } });
                 self.step = .{ .arena = arena, .id = id, .usage = message.usage };
-                return sink.onEvent(agent.Event{ .step_started = .{ .message_id = id, .model = message.model } });
+                return;
             }
             if (self.step) |*step| try step.accept(part, sink);
         } else {
@@ -418,6 +437,40 @@ test "a fork retains its new ID and only the terminal structured answer and turn
     try std.testing.expectEqual(0.25, result.usage.models[0].cost_usd.?);
     try std.testing.expectEqualStrings("second", result.usage.models[1].model);
     try std.testing.expect(result.usage.models[1].cost_usd == null);
+}
+
+test "a multi-block assistant frame emits each content index" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var claude: Claude = .{};
+    var stream: Stream = .{ .claude = &claude, .structured = false, .bound = true };
+    defer if (stream.step) |step| step.arena.deinit();
+    var sink = struct {
+        count: usize = 0,
+
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            const index = switch (event) {
+                .text => |part| part.index,
+                .reasoning => |part| part.index,
+                .tool_started => |part| part.index,
+                .step_started, .part_started => return,
+                else => return error.UnexpectedEvent,
+            };
+            try std.testing.expectEqual(@as(?usize, self.count), index);
+            self.count += 1;
+        }
+    }{};
+    const lines = [_][]const u8{
+        \\{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg","model":"test"}}}
+        ,
+        \\{"type":"stream_event","event":{"type":"content_block_start","index":7,"content_block":{"type":"text"}}}
+        ,
+        \\{"type":"assistant","message":{"id":"msg","content":[{"type":"text","text":"Working"},{"type":"thinking","thinking":"Plan"},{"type":"tool_use","id":"read","name":"Read","input":{}}]}}
+        ,
+    };
+    for (lines) |line| try stream.onLine(gpa, scratch.allocator(), line, &sink);
+    try std.testing.expectEqual(3, sink.count);
 }
 
 test "a failed tool result does not report a file change" {

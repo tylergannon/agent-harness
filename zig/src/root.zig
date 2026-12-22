@@ -3,6 +3,7 @@ const std = @import("std");
 pub const codec = @import("codec");
 pub const Codex = @import("codex.zig").Codex;
 pub const Claude = @import("claude.zig").Claude;
+pub const Cancel = @import("process.zig").Cancel;
 
 pub fn nativeId(value: []const u8) ![36]u8 {
     if (value.len != 36) return error.InvalidThreadId;
@@ -24,6 +25,7 @@ pub const Turn = struct {
     access: Access,
     idle_timeout: ?std.Io.Duration = null,
     schema_path: ?[]const u8 = null,
+    cancel: ?*const Cancel = null,
 };
 
 pub const Tokens = struct {
@@ -126,6 +128,7 @@ pub const Result = struct {
 test {
     _ = @import("codex.zig");
     _ = @import("claude.zig");
+    _ = @import("process.zig");
 }
 
 pub const AgentHarness = union(enum) {
