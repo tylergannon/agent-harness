@@ -28,7 +28,7 @@ const Family = struct {
     }
 };
 
-const ModelInfo = struct {
+pub const ModelInfo = struct {
     context_window: ?u64 = null,
     max_input_tokens: ?u64 = null,
     max_output_tokens: ?u64 = null,
@@ -77,6 +77,12 @@ pub fn shorthand(self: Catalog, name: []const u8) ?Shorthand {
         }
     }
     return null;
+}
+
+pub fn modelInfo(self: Catalog, provider: []const u8, model_id: []const u8) ?ModelInfo {
+    const table = self.models.get(provider) orelse return null;
+    const info = table.get(model_id) orelse return null;
+    return info.*;
 }
 
 pub fn nativeRoute(self: Catalog, id: []const u8) ?Route {

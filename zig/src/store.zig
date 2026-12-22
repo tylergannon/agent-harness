@@ -54,16 +54,17 @@ pub fn validateHarnessArgsContinuation(saved: Selection, access: agent.Access, h
     if (access != .full) return error.HarnessArgsAccessConflict;
 }
 
-pub const Release = enum { none, archived, local, unconfirmed };
+pub const Release = agent.Release;
 
-/// The router a Pi session keeps. It names the variable holding the API key,
-/// and never the key itself.
+/// The router a Pi session keeps. It names the variable or keyring secret
+/// holding the API key, and never the key itself.
 pub const SavedRouter = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
     name: ?[]const u8 = null,
     base_url: []const u8,
-    api_key_env: []const u8,
+    api_key_env: ?[]const u8 = null,
+    secret_name: ?[]const u8 = null,
     context_window: ?u32 = null,
     max_tokens: ?u32 = null,
 
@@ -72,6 +73,7 @@ pub const SavedRouter = struct {
             .name = router.name,
             .base_url = router.base_url,
             .api_key_env = router.api_key_env,
+            .secret_name = router.secret_name,
             .context_window = router.context_window,
             .max_tokens = router.max_tokens,
         };
@@ -82,6 +84,7 @@ pub const SavedRouter = struct {
             .name = self.name,
             .base_url = self.base_url,
             .api_key_env = self.api_key_env,
+            .secret_name = self.secret_name,
             .context_window = self.context_window,
             .max_tokens = self.max_tokens,
         };

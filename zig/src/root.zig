@@ -7,6 +7,7 @@ pub const Claude = @import("claude.zig").Claude;
 pub const Agy = @import("agy.zig").Agy;
 pub const Pi = @import("pi.zig").Pi;
 pub const PiRouter = @import("pi_http.zig").Router;
+pub const secret = @import("secret.zig");
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 pub const Steering = control_impl.Steering;
@@ -35,6 +36,7 @@ pub fn nativeId(value: []const u8) ![36]u8 {
 
 pub const Access = enum { full, workspace, @"read-only" };
 pub const Effort = enum { none, minimal, low, medium, high, xhigh, max };
+pub const Release = enum { none, archived, local, unconfirmed };
 
 /// Restricts a provider's built-in tools. An empty `allow` leaves none, and an
 /// empty `deny` changes nothing.
@@ -104,14 +106,52 @@ pub const ToolResult = struct {
     ok: bool,
     exit_code: ?i32 = null,
     output: []const u8,
+    /// Size of the complete output, which can exceed `output` on stderr.
+    output_bytes: ?u64 = null,
+    truncated: ?bool = null,
     parent: ?[]const u8 = null,
 };
 
 pub const PartKind = enum { text, reasoning, tool_input };
 
+/// The unified event stream shared by providers, `--events`, and `events.jsonl`.
 /// Slices are borrowed until onEvent returns. Copy only what you keep.
 pub const Event = union(enum) {
-    session_bound: struct { native_id: []const u8 },
+    run_started: struct {
+        session_id: []const u8,
+        run_id: []const u8,
+        session_path: []const u8,
+        run_path: []const u8,
+        events_path: []const u8,
+        access: Access,
+        resume_command: []const u8,
+    },
+    session_bound: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        session_id: ?[]const u8 = null,
+        native_id: []const u8,
+    },
+    run_finished: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        ok: bool,
+        diagnostic: ?[]const u8 = null,
+        usage: Usage = .{},
+        resumable: bool,
+        /// Present only when the session is resumable.
+        resume_command: ?[]const u8 = null,
+        access: Access,
+        /// The board message that carries the answer, with `--post-answer`.
+        posted_seq: ?u64 = null,
+    },
+    session_closed: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        session_id: []const u8,
+        release: Release,
+        warning: ?[]const u8 = null,
+    },
     step_started: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
@@ -182,6 +222,7 @@ test {
     _ = @import("pi_tools.zig");
     _ = @import("pi_history.zig");
     _ = @import("pi.zig");
+    _ = @import("secret.zig");
 }
 
 pub const AgentHarness = union(enum) {

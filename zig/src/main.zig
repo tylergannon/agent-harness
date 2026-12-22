@@ -22,6 +22,7 @@ const help =
     \\       agent --board BOARD --to NAME --interrupt [--json]
     \\       agent --as NAME | --to NAME --board BOARD [options] PROMPT
     \\       agent board COMMAND
+    \\       agent secret COMMAND
     \\       agent --explain [selection options]
     \\       agent --create-config
     \\
@@ -51,6 +52,8 @@ const help =
     \\                        diffusion. Selects --provider pi
     \\  --api-key-env VAR     Variable holding the router's API key. The session
     \\                        saves its name, never the key. Selects --provider pi
+    \\  --secret NAME         Secret name in the native OS keyring vault (fallback
+    \\                        after --api-key-env). Selects --provider pi
     \\  --access LEVEL        full (default), read-only, or workspace (Codex and Pi)
     \\                        Chosen again on every turn, including --resume
     \\  --harness-args ARGS   Extra provider flags, shell-quoted and saved with the
@@ -140,6 +143,23 @@ const board_help =
     \\
 ;
 
+const secret_help =
+    \\Usage: agent secret COMMAND [options]   Manage secrets in the native OS keyring
+    \\
+    \\  set NAME                             Store a secret from stdin or a hidden prompt
+    \\  list [--json]                        List stored secret names and metadata
+    \\  delete NAME                          Remove a secret from the vault
+    \\
+    \\Secret values are never accepted as command-line arguments.
+    \\When running headless without a keyring, set the router's environment variable
+    \\(for example DIFFUSION_API_KEY) instead.
+    \\
+    \\  agent secret set diffusion
+    \\  agent secret list --json
+    \\  agent secret delete diffusion
+    \\
+;
+
 const store = @import("store.zig");
 const Provider = store.Provider;
 
@@ -160,81 +180,7 @@ test {
 pub const EventMode = enum { none, action, live };
 pub const Tier = enum { action, live, debug };
 
-/// The JSONL contract shared by stderr and the private `events.jsonl`.
-pub const CliEvent = union(enum) {
-    run_started: struct {
-        session_id: []const u8,
-        run_id: []const u8,
-        session_path: []const u8,
-        run_path: []const u8,
-        events_path: []const u8,
-        access: agent.Access,
-        resume_command: []const u8,
-    },
-    session_bound: struct { session_id: []const u8, native_id: []const u8 },
-    run_finished: struct {
-        pub const json_schema = .{ .require_nullable_fields = false };
-
-        ok: bool,
-        diagnostic: ?[]const u8 = null,
-        usage: agent.Usage = .{},
-        resumable: bool,
-        /// Present only when the session is resumable.
-        resume_command: ?[]const u8 = null,
-        access: agent.Access,
-        /// The board message that carries the answer, with `--post-answer`.
-        posted_seq: ?u64 = null,
-    },
-    session_closed: struct {
-        pub const json_schema = .{ .require_nullable_fields = false };
-
-        session_id: []const u8,
-        release: store.Release,
-        warning: ?[]const u8 = null,
-    },
-    step_started: @FieldType(agent.Event, "step_started"),
-    part_started: @FieldType(agent.Event, "part_started"),
-    part_delta: @FieldType(agent.Event, "part_delta"),
-    step_streamed: @FieldType(agent.Event, "step_streamed"),
-    text: agent.Text,
-    reasoning: agent.Text,
-    tool_started: agent.ToolCall,
-    tool_finished: struct {
-        pub const json_schema = .{ .require_nullable_fields = false };
-
-        id: []const u8,
-        ok: bool,
-        exit_code: ?i32 = null,
-        output: []const u8,
-        /// Size of the complete output, which can exceed `output` on stderr.
-        output_bytes: u64,
-        truncated: bool,
-        parent: ?[]const u8 = null,
-    },
-    file_change: @FieldType(agent.Event, "file_change"),
-    diagnostic: @FieldType(agent.Event, "diagnostic"),
-    raw_native: @FieldType(agent.Event, "raw_native"),
-    step_ended: @FieldType(agent.Event, "step_ended"),
-
-    /// Complete and untruncated. Slices stay borrowed from `event`.
-    fn from(event: agent.Event, session_id: []const u8) CliEvent {
-        return switch (event) {
-            .session_bound => |bound| .{ .session_bound = .{ .session_id = session_id, .native_id = bound.native_id } },
-            .tool_finished => |result| .{ .tool_finished = .{
-                .id = result.id,
-                .ok = result.ok,
-                .exit_code = result.exit_code,
-                .output = result.output,
-                .output_bytes = result.output.len,
-                .truncated = false,
-                .parent = result.parent,
-            } },
-            inline else => |payload, tag| @unionInit(CliEvent, @tagName(tag), payload),
-        };
-    }
-};
-
-pub fn tier(tag: std.meta.Tag(CliEvent)) Tier {
+pub fn tier(tag: std.meta.Tag(agent.Event)) Tier {
     return switch (tag) {
         .run_started,
         .session_bound,
@@ -254,9 +200,9 @@ pub fn tier(tag: std.meta.Tag(CliEvent)) Tier {
     };
 }
 
-test "every CLI event encodes and has a tier" {
-    _ = Codec(CliEvent);
-    for (std.enums.values(std.meta.Tag(CliEvent))) |tag| {
+test "every event encodes via Codec(agent.Event) and has a tier" {
+    _ = Codec(agent.Event);
+    for (std.enums.values(std.meta.Tag(agent.Event))) |tag| {
         const expected: Tier = switch (tag) {
             .part_started, .part_delta, .step_streamed => .live,
             .raw_native => .debug,
@@ -335,7 +281,7 @@ test "the output tail never splits a codepoint" {
             try testing.expectEqualStrings(text[codepoint.len..], tail.slice);
             try testing.expect(std.unicode.utf8ValidateSlice(tail.slice));
             out.clearRetainingCapacity();
-            try Codec(CliEvent).encode(&out.writer, .{ .tool_finished = .{
+            try Codec(agent.Event).encode(&out.writer, .{ .tool_finished = .{
                 .id = "tool",
                 .ok = true,
                 .output = tail.slice,
@@ -424,7 +370,7 @@ const Output = struct {
     reported: bool = false,
     writer: *Io.Writer,
 
-    fn emit(self: Output, event: CliEvent) !void {
+    fn emit(self: Output, event: agent.Event) !void {
         switch (self.events) {
             .none => {
                 if (event != .diagnostic) return;
@@ -439,9 +385,10 @@ const Output = struct {
             .tool_finished => |result| {
                 const tail = tailUtf8(result.output, stderr_tail_bytes);
                 var shown = result;
+                shown.output_bytes = result.output_bytes orelse result.output.len;
                 shown.output = tail.slice;
                 shown.truncated = tail.truncated;
-                return store.line(self.writer, CliEvent{ .tool_finished = shown });
+                return store.line(self.writer, agent.Event{ .tool_finished = shown });
             },
             else => {},
         }
@@ -503,9 +450,8 @@ test "stderr tiers filter events and shorten only tool output" {
         defer out.deinit();
         const output: Output = .{ .events = case[0], .writer = &out.writer };
         for (events) |event| {
-            const full: CliEvent = .from(event, "session_1");
-            if (full == .tool_finished) try testing.expectEqual(long.len, full.tool_finished.output.len);
-            try output.emit(full);
+            if (event == .tool_finished) try testing.expectEqual(long.len, event.tool_finished.output.len);
+            try output.emit(event);
         }
         const text = out.written();
         try testing.expectEqual(case[1], std.mem.countScalar(u8, text, '\n'));
@@ -539,10 +485,16 @@ const Sink = struct {
     }
 
     pub fn onEvent(self: *Sink, event: agent.Event) !void {
+        var enriched = event;
         switch (event) {
             .session_bound => |bound| {
                 try self.attempt.bind(bound.native_id);
                 self.releaseParent();
+                enriched.session_bound.session_id = self.attempt.run.session_id;
+            },
+            .tool_finished => |result| {
+                enriched.tool_finished.output_bytes = result.output_bytes orelse result.output.len;
+                enriched.tool_finished.truncated = result.truncated orelse false;
             },
             .step_ended => |step| if (step.session_total != null) {
                 self.attempt.run.usage = .{ .turn = step.turn, .session_total = step.session_total };
@@ -558,9 +510,8 @@ const Sink = struct {
             },
             else => {},
         }
-        const full: CliEvent = .from(event, self.attempt.run.session_id);
-        if (self.log) |writer| store.line(writer, full) catch self.warn();
-        try self.output.emit(full);
+        if (self.log) |writer| store.line(writer, enriched) catch self.warn();
+        try self.output.emit(enriched);
     }
 };
 
@@ -637,6 +588,7 @@ const ValueOption = enum {
     @"--harness-args",
     @"--router",
     @"--api-key-env",
+    @"--secret",
 };
 
 fn optionValue(arena: Allocator, argv: []const [:0]const u8, i: *usize, attached: ?[]const u8, name: []const u8, diagnostic: *?[]const u8) ![]const u8 {
@@ -794,6 +746,53 @@ const BoardCommand = struct {
     }
 };
 
+const SecretVerb = enum { help, set, list, delete };
+
+const SecretCommand = struct {
+    verb: SecretVerb = .help,
+    name: ?[]const u8 = null,
+    json: bool = false,
+
+    fn parse(arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !SecretCommand {
+        if (argv.len == 0 or BoardCommand.isHelp(argv[0])) return .{};
+        const verb = std.meta.stringToEnum(SecretVerb, argv[0]) orelse
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Unknown secret command '{f}'. Choose set, list or delete. To send a prompt, use agent -- PROMPT.", .{escaped(argv[0], .lower)});
+        var self: SecretCommand = .{ .verb = verb };
+        var i: usize = 1;
+        while (i < argv.len) {
+            const arg = argv[i];
+            i += 1;
+            if (BoardCommand.isHelp(arg)) return .{};
+            if (Options.looksLikeFlag(arg)) {
+                const name: []const u8, const attached: ?[]const u8 = if (std.mem.cutScalar(u8, arg, '=')) |pair| .{ pair[0], pair[1] } else .{ arg, null };
+                if (eql(u8, name, "--json")) {
+                    if (verb != .list) return fail(arena, diagnostic, error.UnexpectedArgument, "secret {t} does not take --json.", .{verb});
+                    if (attached != null) return fail(arena, diagnostic, error.UnexpectedArgument, "--json does not take a value.", .{});
+                    self.json = true;
+                    continue;
+                }
+                return fail(arena, diagnostic, error.UnknownOption, "Unknown option '{f}'. See agent secret --help.", .{escaped(name, .lower)});
+            }
+            if (verb == .list) {
+                return fail(arena, diagnostic, error.UnexpectedArgument, "Unexpected argument '{f}' after secret list.", .{escaped(arg, .lower)});
+            }
+            if (self.name != null) {
+                if (verb == .set) {
+                    return fail(arena, diagnostic, error.UnexpectedArgument, "Do not pass secret values as command-line arguments. Run 'agent secret set {s}' to enter it interactively or pipe it on stdin.", .{self.name.?});
+                }
+                return fail(arena, diagnostic, error.UnexpectedArgument, "Unexpected argument '{f}' after secret {t}.", .{ escaped(arg, .lower), verb });
+            }
+            agent.secret.validateName(arg) catch |err|
+                return fail(arena, diagnostic, err, "Invalid secret name '{f}'. Use 1 to 64 ASCII letters, digits, ., _ or -.", .{escaped(arg, .lower)});
+            self.name = arg;
+        }
+        if ((verb == .set or verb == .delete) and self.name == null) {
+            return fail(arena, diagnostic, error.MissingSecretName, "secret {t} requires a secret NAME. Example: agent secret {t} diffusion", .{ verb, verb });
+        }
+        return self;
+    }
+};
+
 /// The parsed command line. Strings borrow from argv.
 const Options = struct {
     request: selection_cli.Request = .{},
@@ -801,6 +800,7 @@ const Options = struct {
     info: ?enum { help, version } = null,
     verb: ?Verb = null,
     board_command: ?BoardCommand = null,
+    secret_command: ?SecretCommand = null,
     inspect_id: ?[]const u8 = null,
     saved: ?struct { action: enum { @"resume", fork, close }, id: []const u8 } = null,
     prompt: ?union(enum) { text: []const u8, stdin, file: []const u8 } = null,
@@ -847,6 +847,12 @@ const Options = struct {
                 if (eql(u8, arg, "board")) {
                     if (turn_flag) |flag| return fail(arena, diagnostic, error.UnexpectedArgument, "{s} cannot come before the board command. Put board options after it, as in agent board read --board NAME. To send board as a prompt, use -- board.", .{flag});
                     self.board_command = try .parse(arena, argv[i..], diagnostic);
+                    return;
+                }
+                if (eql(u8, arg, "secret")) {
+                    if (turn_flag) |flag| return fail(arena, diagnostic, error.UnexpectedArgument, "{s} cannot come before the secret command. Put secret options after it, as in agent secret list --json. To send secret as a prompt, use -- secret.", .{flag});
+                    if (self.state_dir != null) return fail(arena, diagnostic, error.UnexpectedArgument, "--state-dir does not apply to agent secret.", .{});
+                    self.secret_command = try .parse(arena, argv[i..], diagnostic);
                     return;
                 }
                 if (!separator) if (std.meta.stringToEnum(Verb, arg)) |verb| {
@@ -920,6 +926,7 @@ const Options = struct {
                 .@"--harness-args" => self.harness_args = value,
                 .@"--router" => self.request.router = value,
                 .@"--api-key-env" => self.request.api_key_env = value,
+                .@"--secret" => self.request.secret = value,
             }
         }
 
@@ -934,7 +941,8 @@ const Options = struct {
             self.result_file != null or self.workdir != null or self.harness_args != null;
         const selection_options = self.request.model != null or self.request.role != null or
             self.request.effort != null or self.request.access != null or
-            self.request.router != null or self.request.api_key_env != null;
+            self.request.router != null or self.request.api_key_env != null or
+            self.request.secret != null;
         const seated = self.as != null or self.to != null;
         const board_options = seated or self.board != null or self.post_answer != null;
         if (self.create_config) {
@@ -977,6 +985,7 @@ const Options = struct {
             .{ self.request.provider != null, "--provider" },
             .{ self.request.router != null, "--router" },
             .{ self.request.api_key_env != null, "--api-key-env" },
+            .{ self.request.secret != null, "--secret" },
             .{ self.workdir != null, "--workdir" },
             .{ self.schema != null, "--output-schema" },
             .{ self.result_file != null, "--result-file" },
@@ -1095,10 +1104,20 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.ClaudeFailed => "Claude ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.AgyFailed => "Antigravity (agy) ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.PiFailed => "Pi ended the turn with an error. Its messages precede this one and are saved in run.json.",
-        error.MissingApiKey, error.InvalidApiKey => "The Pi router's API key is missing or malformed. Set its environment variable, or pass --router URL --api-key-env VAR.",
+        error.MissingApiKey, error.InvalidApiKey => "The Pi router's API key is missing or malformed. Set its environment variable, store it with 'agent secret set NAME', or pass --router URL --api-key-env VAR / --secret NAME.",
         error.InvalidBaseUrl => "The Pi router needs an https URL, or http on localhost, without credentials, query or fragment.",
         error.InvalidApiKeyEnv => "--api-key-env takes the name of an environment variable, and never the key itself.",
-        error.MissingApiKeyEnv => "--router: a custom router URL requires --api-key-env VAR.",
+        error.MissingApiKeyEnv, error.MissingAuthSource => "--router: a custom router URL requires --api-key-env VAR or --secret NAME.",
+        error.InvalidSecretName => "Secret names must be 1 to 64 ASCII characters using letters, digits, ., _ or -.",
+        error.MissingSecretName => "Supply a secret NAME. Example: agent secret set diffusion",
+        error.EmptySecretValue => "Secret value must not be empty or whitespace only.",
+        error.InvalidSecretValue => "Secret value contains invalid control characters.",
+        error.SecretNotFound => "No such secret in the OS keyring. Run agent secret list to see stored secrets.",
+        error.KeyringUnavailable => "The native OS keyring is unavailable in this environment. Set the router's environment variable (for example DIFFUSION_API_KEY) instead, or unlock/enable your OS keyring.",
+        error.KeyringFailed => "The native OS keyring command failed. Check keyring permissions or set the router's environment variable instead.",
+        error.InvalidVault => "The OS keyring vault data is corrupted and could not be decoded.",
+        error.UnsupportedVaultVersion => "The OS keyring vault uses an unsupported version. Upgrade agent to read it.",
+        error.VaultFull => "The OS keyring vault has reached its maximum of 256 secrets. Delete unused secrets first.",
         error.MissingHistory => "This Pi session's history.jsonl is missing, so its conversation cannot be continued. Restore the file in the session directory, or start a new session.",
         error.InvalidTokenLimits => "The Pi router's maxTokens and contextWindow must be positive, with maxTokens no larger than contextWindow.",
         error.MissingStructuredOutput => "The provider finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
@@ -1483,6 +1502,51 @@ fn closePeer(init: std.process.Init, output: Output, state: []const u8, board: a
 }
 
 const BoardList = struct { boards: []const []const u8 };
+const SecretList = struct { secrets: []const agent.secret.Summary };
+
+fn runSecret(init: std.process.Init, opts: Options, cmd: SecretCommand, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const gpa = init.gpa;
+    if (cmd.verb == .help) return Io.File.stdout().writeStreamingAll(io, secret_help);
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const writer = &stdout.interface;
+    switch (cmd.verb) {
+        .help => unreachable,
+        .set => {
+            const name = cmd.name.?;
+            const prompt = try std.fmt.allocPrint(arena, "Enter secret value for '{s}': ", .{name});
+            const value = try agent.secret.readSecretInput(io, gpa, Io.File.stdin(), Io.File.stderr(), prompt);
+            defer agent.secret.scrubAndFree(gpa, value);
+            try agent.secret.setApiKey(io, gpa, name, value, init.environ_map);
+            try writer.print("Stored secret '{s}' in OS keyring.\n", .{name});
+            return writer.flush();
+        },
+        .list => {
+            const json = cmd.json or opts.json;
+            const summaries = try agent.secret.list(io, gpa, arena, init.environ_map);
+            if (json) return store.line(writer, SecretList{ .secrets = summaries });
+            if (summaries.len == 0) {
+                try writer.writeAll("(no secrets)\n");
+                return writer.flush();
+            }
+            for (summaries) |item| {
+                try writer.print("{s}\t{t}\n", .{ item.name, item.kind });
+            }
+            return writer.flush();
+        },
+        .delete => {
+            const name = cmd.name.?;
+            const deleted = try agent.secret.delete(io, gpa, name, init.environ_map);
+            if (!deleted) {
+                return fail(arena, diagnostic, error.SecretNotFound, "Secret '{s}' was not found in the OS keyring.", .{name});
+            }
+            try writer.print("Deleted secret '{s}'.\n", .{name});
+            return writer.flush();
+        },
+    }
+}
 
 /// The stored form of a message, with its exact timestamp.
 fn postedRecord(io: Io, arena: Allocator, gpa: Allocator, board: agent.Board.Board, seq: u64) ?agent.Board.BoardRecord {
@@ -1841,6 +1905,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         .version => version,
     });
     if (opts.board_command) |cmd| return runBoard(init, output, opts, cmd, diagnostic);
+    if (opts.secret_command) |cmd| return runSecret(init, opts, cmd, diagnostic);
     if (opts.verb) |verb| return discover(init, opts, verb, diagnostic);
     if (opts.create_config) {
         const config_file = try configFile(init, diagnostic);
@@ -2012,10 +2077,11 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             break :agy .{ .agy = provider };
         },
         .pi => pi: {
-            const router = if (saved_pi) |saved| saved.router else try resolver.?.router(opts.request);
+            const model_id = selection.model orelse return error.InvalidSession;
+            const router = if (saved_pi) |saved| saved.router else try resolver.?.routerForModel(opts.request, model_id);
             var provider: agent.Pi = .{
                 .workdir = selection.workdir,
-                .model = selection.model orelse return error.InvalidSession,
+                .model = model_id,
                 .router = router,
                 .effort = selection.effort,
                 .tools = mapToolFilter(role_tools),
@@ -2203,7 +2269,7 @@ fn execute(
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
             error.ThreadBusy, error.ThreadArchived, error.DaemonNotRunning => .not_started,
-            error.MissingApiKey, error.InvalidApiKey, error.InvalidBaseUrl, error.InvalidApiKeyEnv, error.MissingApiKeyEnv, error.InvalidTokenLimits => .not_started,
+            error.MissingApiKey, error.InvalidApiKey, error.InvalidBaseUrl, error.InvalidApiKeyEnv, error.MissingApiKeyEnv, error.InvalidSecretName, error.MissingAuthSource, error.KeyringUnavailable, error.KeyringFailed, error.InvalidVault, error.UnsupportedVaultVersion, error.InvalidTokenLimits => .not_started,
             error.MissingHistory => .not_started,
             // The app-server checks the thread before it submits the prompt. The
             // other providers have the prompt by the time they name their thread.
@@ -2460,10 +2526,57 @@ test "steer and interrupt take one target and no turn options" {
         "--model=m",         "--role=r",         "--effort=low",    "--access=full",
         "--provider=agy",    "--workdir=/w",     "--result-file=r", "--output-schema={}",
         "--idle-timeout=1m", "--harness-args=x", "--router=r",      "--api-key-env=K",
+        "--secret=s",
     }) |option| {
         for ([_][]const [:0]const u8{
             &.{ "--resume", "session_1", option, "--interrupt" },
             &.{ "--to", "amy", option, "--steer", "hi" },
         }) |argv| try testing.expectError(error.UnexpectedArgument, parseForTest(arena, argv, &diagnostic));
+    }
+}
+
+test "secret commands parse and refuse secret values on argv" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+
+    for ([_][]const [:0]const u8{ &.{"secret"}, &.{ "secret", "--help" }, &.{ "secret", "-h" }, &.{ "secret", "set", "--help" } }) |argv| {
+        try testing.expectEqual(SecretVerb.help, (try parseForTest(arena, argv, &diagnostic)).secret_command.?.verb);
+    }
+    const set = (try parseForTest(arena, &.{ "secret", "set", "diffusion" }, &diagnostic)).secret_command.?;
+    try testing.expectEqual(SecretVerb.set, set.verb);
+    try testing.expectEqualStrings("diffusion", set.name.?);
+
+    const list = (try parseForTest(arena, &.{ "secret", "list", "--json" }, &diagnostic)).secret_command.?;
+    try testing.expectEqual(SecretVerb.list, list.verb);
+    try testing.expect(list.json);
+
+    const del = (try parseForTest(arena, &.{ "secret", "delete", "diffusion" }, &diagnostic)).secret_command.?;
+    try testing.expectEqual(SecretVerb.delete, del.verb);
+    try testing.expectEqualStrings("diffusion", del.name.?);
+
+    const prompt = try parseForTest(arena, &.{ "--", "secret" }, &diagnostic);
+    try testing.expect(prompt.secret_command == null);
+    try testing.expectEqualStrings("secret", prompt.prompt.?.text);
+
+    // Passing a secret value on argv must be rejected with clear guidance.
+    try testing.expectError(error.UnexpectedArgument, parseForTest(arena, &.{ "secret", "set", "diffusion", "sk-never-argv" }, &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "Do not pass secret values") != null);
+    try testing.expect(std.mem.find(u8, diagnostic.?, "sk-never-argv") == null);
+
+    for ([_]struct { anyerror, []const [:0]const u8 }{
+        .{ error.UnexpectedArgument, &.{ "secret", "get", "diffusion" } },
+        .{ error.UnexpectedArgument, &.{ "secret", "list", "extra" } },
+        .{ error.UnexpectedArgument, &.{ "secret", "set", "diffusion", "--json" } },
+        .{ error.UnexpectedArgument, &.{ "--state-dir", "/s", "secret", "list" } },
+        .{ error.MissingSecretName, &.{ "secret", "set" } },
+        .{ error.MissingSecretName, &.{ "secret", "delete" } },
+        .{ error.InvalidSecretName, &.{ "secret", "set", "bad/name" } },
+        .{ error.UnknownOption, &.{ "secret", "list", "--nope" } },
+    }) |case| {
+        try testing.expectError(case[0], parseForTest(arena, case[1], &diagnostic));
+        try testing.expect(diagnostic != null);
     }
 }

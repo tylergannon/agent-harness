@@ -14,11 +14,13 @@ pub const Request = struct {
     /// A configured router's name, or a base URL.
     router: ?[]const u8 = null,
     api_key_env: ?[]const u8 = null,
+    secret: ?[]const u8 = null,
 
     /// The flag that asks for a Pi router, which only a fresh Pi session takes.
     fn routerFlag(self: Request) ?[]const u8 {
         if (self.router != null) return "--router";
-        return if (self.api_key_env != null) "--api-key-env" else null;
+        if (self.api_key_env != null) return "--api-key-env";
+        return if (self.secret != null) "--secret" else null;
     }
 };
 
@@ -172,17 +174,27 @@ pub const Resolver = struct {
     /// The router for a fresh Pi session. The API key is only looked up when a
     /// turn starts.
     pub fn router(self: Resolver, req: Request) !agent.PiRouter {
+        return self.routerForModel(req, null);
+    }
+
+    pub fn routerForModel(self: Resolver, req: Request, model_id: ?[]const u8) !agent.PiRouter {
         const name = req.router orelse Config.nonempty(self.config.router) orelse "diffusion";
         const source: []const u8 = if (req.router != null) "--router" else "router";
         const is_url = std.ascii.startsWithIgnoreCase(name, "http://") or std.ascii.startsWithIgnoreCase(name, "https://");
         const custom_url = req.router != null and is_url;
-        var chosen: agent.PiRouter = if (custom_url)
-            // Only Diffusion's own URL may default to Diffusion's key.
-            .{ .base_url = name, .api_key_env = if ((agent.PiRouter{ .base_url = name, .api_key_env = "" }).isDiffusion()) agent.PiRouter.diffusion.api_key_env else "" }
-        else if (Config.map(self.config.routers).get(name)) |entry| .{
+        var chosen: agent.PiRouter = if (custom_url) blk: {
+            // Only Diffusion's own URL may default to Diffusion's credentials.
+            const probe: agent.PiRouter = .{ .base_url = name };
+            break :blk if (probe.isDiffusion()) .{
+                .base_url = name,
+                .api_key_env = agent.PiRouter.diffusion.api_key_env,
+                .secret_name = agent.PiRouter.diffusion.secret_name,
+            } else probe;
+        } else if (Config.map(self.config.routers).get(name)) |entry| .{
             .name = name,
             .base_url = entry.baseURL,
             .api_key_env = entry.apiKeyEnv,
+            .secret_name = entry.secret orelse if (agent.secret.validateName(name)) |_| name else |_| null,
             .context_window = try self.tokenLimit(name, ".contextWindow", entry.contextWindow),
             .max_tokens = try self.tokenLimit(name, ".maxTokens", entry.maxTokens),
         } else if (std.mem.eql(u8, name, "diffusion"))
@@ -190,12 +202,28 @@ pub const Resolver = struct {
         else
             return self.file.fail(error.UnknownRouter, source, "unknown router '{f}'; name an entry under routers in {s}, or pass an http(s) URL", .{ std.ascii.hexEscape(name, .lower), self.file.path });
         if (req.api_key_env) |variable| chosen.api_key_env = variable;
+        if (req.secret) |sec| chosen.secret_name = sec;
+        if (chosen.context_window == null and chosen.isDiffusion()) {
+            if (model_id) |id| {
+                const info = self.catalog.modelInfo("pi", id) orelse blk: {
+                    if (!std.mem.startsWith(u8, id, "diffusion/")) {
+                        const prefixed = try std.mem.concat(self.file.arena, u8, &.{ "diffusion/", id });
+                        break :blk self.catalog.modelInfo("pi", prefixed);
+                    }
+                    break :blk null;
+                };
+                if (info) |entry| {
+                    if (entry.context_window) |window| {
+                        if (window > 0) chosen.context_window = std.math.cast(u32, window);
+                    }
+                }
+            }
+        }
         chosen.validate() catch |err| return switch (err) {
             error.InvalidBaseUrl => self.file.fail(err, source, "expected an https router URL, or http on localhost, without credentials, query or fragment", .{}),
-            error.InvalidApiKeyEnv => if (custom_url and req.api_key_env == null)
-                self.file.fail(error.MissingApiKeyEnv, "--router", "a custom router URL requires --api-key-env VAR.", .{})
-            else
-                self.file.fail(err, if (req.api_key_env != null) "--api-key-env" else source, "expected the name of an environment variable, and never the key itself", .{}),
+            error.MissingAuthSource => self.file.fail(error.MissingApiKeyEnv, "--router", "a custom router URL requires --api-key-env VAR or --secret NAME.", .{}),
+            error.InvalidApiKeyEnv => self.file.fail(err, if (req.api_key_env != null) "--api-key-env" else source, "expected the name of an environment variable, and never the key itself", .{}),
+            error.InvalidSecretName => self.file.fail(err, if (req.secret != null) "--secret" else source, "expected a secret name (1..64 ASCII letters, digits, ., _ or -), and never the key itself", .{}),
             error.InvalidTokenLimits => self.file.fail(err, source, "router '{s}' has a maxTokens above its contextWindow", .{name}),
         };
         return chosen;
@@ -209,10 +237,11 @@ pub const Resolver = struct {
         chosen.validate() catch |err| {
             const problem = switch (err) {
                 error.InvalidBaseUrl => "base URL",
-                error.InvalidApiKeyEnv => "API key variable",
+                error.InvalidApiKeyEnv, error.MissingAuthSource => "API key variable",
+                error.InvalidSecretName => "secret name",
                 error.InvalidTokenLimits => "token limits",
             };
-            self.file.diagnostic.* = try std.fmt.allocPrint(self.file.arena, "This session's saved Pi router has an invalid {s}, so it cannot be continued. Start a new session with --router URL --api-key-env VAR.", .{problem});
+            self.file.diagnostic.* = try std.fmt.allocPrint(self.file.arena, "This session's saved Pi router has an invalid {s}, so it cannot be continued. Start a new session with --router URL --api-key-env VAR or --secret NAME.", .{problem});
             return err;
         };
         return chosen;
@@ -366,7 +395,7 @@ pub const Resolver = struct {
         const effort = try self.requestedEffort(req, selected) orelse Effort{ .value = null, .source = "provider" };
         try self.validateTurn(chosen.provider, chosen.id, access, effort);
         const tools = try self.roleTools(req.role, chosen.provider, access.value);
-        const chosen_router: ?agent.PiRouter = if (chosen.provider == .pi) try self.router(req) else null;
+        const chosen_router: ?agent.PiRouter = if (chosen.provider == .pi) try self.routerForModel(req, chosen.id) else null;
         return .{
             .provider = chosen.provider,
             .transport = chosen.transport,
@@ -389,7 +418,7 @@ pub const Resolver = struct {
     /// for this turn. The caller continues to use the saved selection.
     pub fn continued(self: Resolver, req: Request, saved: store.Selection) !agent.Access {
         if (req.routerFlag()) |flag| {
-            return self.file.fail(error.RouterConflict, flag, "resumed and forked Pi sessions keep their saved router. Omit --router and --api-key-env, or start a new session", .{});
+            return self.file.fail(error.RouterConflict, flag, "resumed and forked Pi sessions keep their saved router. Omit --router, --api-key-env and --secret, or start a new session", .{});
         }
         const selected = try self.role(req.role);
         const saved_route: Catalog.Route = switch (saved.transport) {
@@ -852,6 +881,7 @@ test "Pi resolves its model and router offline" {
     resolver.config.providers = .{ .entries = &.{.{ .key = "pi", .value = "deepseek-flash" }} };
     resolver.config.routers = .{ .entries = &.{
         .{ .key = "local", .value = .{ .baseURL = "http://127.0.0.1:8000/v1", .apiKeyEnv = "LOCAL_KEY", .contextWindow = 8192, .maxTokens = 0 } },
+        .{ .key = "local/v1", .value = .{ .baseURL = "http://127.0.0.1:8001/v1", .apiKeyEnv = "LOCAL_V1_KEY" } },
         .{ .key = "huge", .value = .{ .baseURL = "https://example.com/v1", .apiKeyEnv = "HUGE_KEY", .contextWindow = 1 << 32 } },
     } };
     const Case = struct { req: Request, router: agent.PiRouter, provider_source: []const u8 };
@@ -859,7 +889,12 @@ test "Pi resolves its model and router offline" {
         .{ .req = .{ .provider = .pi }, .router = .diffusion, .provider_source = "--provider" },
         .{
             .req = .{ .router = "local" },
-            .router = .{ .name = "local", .base_url = "http://127.0.0.1:8000/v1", .api_key_env = "LOCAL_KEY", .context_window = 8192 },
+            .router = .{ .name = "local", .base_url = "http://127.0.0.1:8000/v1", .api_key_env = "LOCAL_KEY", .secret_name = "local", .context_window = 8192 },
+            .provider_source = "--router",
+        },
+        .{
+            .req = .{ .router = "local/v1" },
+            .router = .{ .name = "local/v1", .base_url = "http://127.0.0.1:8001/v1", .api_key_env = "LOCAL_V1_KEY", .secret_name = null },
             .provider_source = "--router",
         },
         .{
@@ -868,14 +903,24 @@ test "Pi resolves its model and router offline" {
             .provider_source = "--router",
         },
         .{
+            .req = .{ .router = "https://example.com/v1", .secret = "my_secret", .model = "gpt-native" },
+            .router = .{ .base_url = "https://example.com/v1", .secret_name = "my_secret" },
+            .provider_source = "--router",
+        },
+        .{
             .req = .{ .router = "https://router.diffusion.io/v1" },
-            .router = .{ .base_url = "https://router.diffusion.io/v1", .api_key_env = "DIFFUSION_API_KEY" },
+            .router = .{ .base_url = "https://router.diffusion.io/v1", .api_key_env = "DIFFUSION_API_KEY", .secret_name = "diffusion" },
             .provider_source = "--router",
         },
         .{
             .req = .{ .api_key_env = "MY_KEY" },
-            .router = .{ .name = "diffusion", .api_key_env = "MY_KEY" },
+            .router = .{ .name = "diffusion", .api_key_env = "MY_KEY", .secret_name = "diffusion" },
             .provider_source = "--api-key-env",
+        },
+        .{
+            .req = .{ .secret = "alt-key" },
+            .router = .{ .name = "diffusion", .api_key_env = "DIFFUSION_API_KEY", .secret_name = "alt-key" },
+            .provider_source = "--secret",
         },
     }) |case| {
         const decision = try resolver.fresh(case.req, .shell);
@@ -885,16 +930,24 @@ test "Pi resolves its model and router offline" {
         try testing.expectEqualDeep(case.router, try resolver.router(case.req));
     }
 
+    // Catalog context_window is applied automatically for Diffusion Router.
+    const diff_router = try resolver.routerForModel(.{}, "diffusion/deepseek-4.1-flash");
+    try testing.expectEqual(@as(?u32, 1048576), diff_router.context_window);
+    const bare_diff_router = try resolver.routerForModel(.{}, "deepseek-4.1-flash");
+    try testing.expectEqual(@as(?u32, 1048576), bare_diff_router.context_window);
+
     const Rejected = struct { req: Request, err: anyerror, message: []const []const u8 };
     for ([_]Rejected{
         .{ .req = .{ .provider = .claude, .router = "local" }, .err = error.ProviderConflict, .message = &.{ "--router:", "only pi", "claude" } },
         .{ .req = .{ .provider = .codex, .api_key_env = "MY_KEY" }, .err = error.ProviderConflict, .message = &.{"--api-key-env:"} },
+        .{ .req = .{ .provider = .codex, .secret = "my_secret" }, .err = error.ProviderConflict, .message = &.{"--secret:"} },
         .{ .req = .{ .router = "local", .model = "fable" }, .err = error.ModelProviderMismatch, .message = &.{ "fable selects claude", "--router, which selects pi" } },
         .{ .req = .{ .router = "nope" }, .err = error.UnknownRouter, .message = &.{ "--router:", "'nope'" } },
         .{ .req = .{ .router = "http://example.com/v1" }, .err = error.InvalidBaseUrl, .message = &.{"--router:"} },
-        .{ .req = .{ .router = "https://example.com/v1" }, .err = error.MissingApiKeyEnv, .message = &.{"--router: a custom router URL requires --api-key-env VAR."} },
-        .{ .req = .{ .router = "https://router.diffusion.io/v2" }, .err = error.MissingApiKeyEnv, .message = &.{"--api-key-env VAR"} },
+        .{ .req = .{ .router = "https://example.com/v1" }, .err = error.MissingApiKeyEnv, .message = &.{"--router: a custom router URL requires --api-key-env VAR or --secret NAME."} },
+        .{ .req = .{ .router = "https://router.diffusion.io/v2" }, .err = error.MissingApiKeyEnv, .message = &.{ "--api-key-env VAR", "--secret NAME" } },
         .{ .req = .{ .router = "https://example.com/v1", .api_key_env = "" }, .err = error.InvalidApiKeyEnv, .message = &.{"--api-key-env:"} },
+        .{ .req = .{ .router = "https://example.com/v1", .secret = "bad/secret" }, .err = error.InvalidSecretName, .message = &.{"--secret:"} },
         .{ .req = .{ .router = "huge" }, .err = error.InvalidTokenLimits, .message = &.{"routers[\"huge\"].contextWindow"} },
         .{ .req = .{ .api_key_env = "sk-secret" }, .err = error.InvalidApiKeyEnv, .message = &.{"--api-key-env:"} },
         .{ .req = .{ .provider = .pi, .effort = "low" }, .err = error.InvalidEffort, .message = &.{"--effort: pi does not support"} },
@@ -932,7 +985,7 @@ test "Pi roles filter its own tools, and a continuation keeps its router" {
 
     try testing.expectEqual(agent.Access.workspace, try resolver.continued(.{ .provider = .pi, .model = "deepseek-flash", .access = .workspace }, saved));
     try testing.expectError(error.InvalidEffort, resolver.continued(.{ .effort = "high" }, saved));
-    for ([_]Request{ .{ .router = "diffusion" }, .{ .api_key_env = "MY_KEY" } }) |req| {
+    for ([_]Request{ .{ .router = "diffusion" }, .{ .api_key_env = "MY_KEY" }, .{ .secret = "my_secret" } }) |req| {
         try testing.expectError(error.RouterConflict, resolver.continued(req, saved));
         try expectDiagnostic(diagnostic, &.{"keep their saved router"});
     }

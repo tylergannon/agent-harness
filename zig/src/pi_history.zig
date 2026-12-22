@@ -1,6 +1,7 @@
 //! The Pi transcript: one `HistoryEntry` per JSONL line, private to its owner.
 const std = @import("std");
 const agent = @import("root.zig");
+const pi_http = @import("pi_http.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Codec = agent.codec.Codec;
@@ -8,7 +9,7 @@ const Codec = agent.codec.Codec;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 
-pub const ToolCall = struct { id: []const u8, name: []const u8, arguments: []const u8 };
+pub const ToolCall = pi_http.ToolCall;
 pub const UserEntry = struct { text: []const u8 };
 pub const AssistantEntry = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
