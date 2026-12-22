@@ -49,6 +49,33 @@ pub const Agy = struct {
         return if (self.effort) |effort| @tagName(effort) else null;
     }
 
+    /// The result and the strings formatted for it belong to `arena`; the rest are borrowed.
+    fn turnArgv(
+        self: *const Agy,
+        arena: Allocator,
+        turn: agent.Turn,
+        settings: []const u8,
+        temp_root: []const u8,
+        name: []const u8,
+    ) ![]const []const u8 {
+        var args: std.ArrayList([]const u8) = .empty;
+        // One argument, so a prompt such as "--help" is never read as an agy flag.
+        const prompt = try std.fmt.allocPrint(arena, "--print={s}", .{turn.prompt});
+        try args.appendSlice(arena, &.{ "agy", prompt, "--output-format", "stream-json", "--add-dir", self.workdir });
+        if (self.conversationId()) |id| {
+            try args.appendSlice(arena, &.{ "--conversation", id });
+        } else {
+            try args.append(arena, "--new-project");
+        }
+        if (self.model) |model| try args.appendSlice(arena, &.{ "--model", model });
+        if (self.effortFlag()) |effort| try args.appendSlice(arena, &.{ "--effort", effort });
+        if (turn.schema_path) |schema| try args.appendSlice(arena, &.{ "--json-schema", schema });
+        try args.appendSlice(arena, &.{ "--print-timeout", "0s", "--settings", settings });
+        if (turn.access == .full) try args.append(arena, "--dangerously-skip-permissions");
+        try args.appendSlice(arena, &.{ "--add-dir", temp_root, "--agent", name });
+        return args.items;
+    }
+
     pub fn runTurn(self: *Agy, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
         if (turn.prompt.len > 120 * 1024) return error.PromptTooLarge;
         try validate(turn.access, self.model, self.effort);
@@ -74,24 +101,12 @@ pub const Agy = struct {
         defer Io.Dir.cwd().deleteTree(io, temp_root) catch {};
         try writeAgentDefinition(io, temporary, temp_root, name);
 
-        var args: std.ArrayList([]const u8) = .empty;
-        try args.appendSlice(temporary, &.{ "agy", "-p", turn.prompt, "--output-format", "stream-json", "--add-dir", self.workdir });
-        if (self.conversationId()) |id| {
-            try args.appendSlice(temporary, &.{ "--conversation", id });
-        } else {
-            try args.append(temporary, "--new-project");
-        }
-        if (self.model) |model| try args.appendSlice(temporary, &.{ "--model", model });
-        if (self.effortFlag()) |effort| try args.appendSlice(temporary, &.{ "--effort", effort });
-        if (turn.schema_path) |schema| try args.appendSlice(temporary, &.{ "--json-schema", schema });
-        try args.appendSlice(temporary, &.{ "--print-timeout", "0s", "--settings", out.written() });
-        if (turn.access == .full) try args.append(temporary, "--dangerously-skip-permissions");
-        try args.appendSlice(temporary, &.{ "--add-dir", temp_root, "--agent", name });
+        const args = try self.turnArgv(temporary, turn, out.written(), temp_root, name);
 
         var stream: Stream = .{ .agy = self, .structured = turn.schema_path != null };
         defer stream.deinit(gpa);
         const term = try process.runWithOptions(io, gpa, .{
-            .argv = args.items,
+            .argv = args,
             .cwd = .{ .path = self.workdir },
             .environ_map = self.environ_map,
         }, .{ .send_stdin = false }, turn, &stream, sink);
@@ -483,6 +498,22 @@ test "Agy validates access and model effort and omits redundant effort flags" {
     }
     try std.testing.expectEqual(null, (Agy{ .model = "gemini" }).effortFlag());
     try std.testing.expectEqualStrings("medium", (Agy{ .model = "gemini", .effort = .medium }).effortFlag().?);
+}
+
+test "Agy passes a prompt that looks like a flag as part of --print" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const agy: Agy = .{};
+    for ([_][2][]const u8{ .{ "--help", "--print=--help" }, .{ "-h", "--print=-h" } }) |case| {
+        const prompt, const expected = case;
+        const argv = try agy.turnArgv(scratch.allocator(), .{ .prompt = prompt, .access = .full }, "{}", "/tmp/root", "agent");
+        try std.testing.expectEqualStrings("agy", argv[0]);
+        try std.testing.expectEqualStrings(expected, argv[1]);
+        for (argv) |arg| {
+            try std.testing.expect(!eql(u8, arg, "-p"));
+            try std.testing.expect(!eql(u8, arg, prompt));
+        }
+    }
 }
 
 test "Agy settings encode policy in declaration order and omit null permissions" {

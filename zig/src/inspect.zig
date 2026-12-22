@@ -189,11 +189,12 @@ pub fn listModels(gpa: Allocator, arena: Allocator, cfg: *const Config) !ModelLi
                 .provider = entry.provider,
                 .transport = switch (entry.provider) {
                     .codex => @tagName(store.Transport.codex_exec),
+                    .@"codex-app-server" => @tagName(store.Transport.codex_app_server),
                     else => @tagName(entry.provider),
                 },
                 .id = entry.id,
                 .historical = entry.historical orelse false,
-                .available = entry.provider == .codex or entry.provider == .claude or entry.provider == .agy,
+                .available = entry.provider != .pi,
             };
         }
         family.* = .{
@@ -777,6 +778,9 @@ test "sessions saved by either version read, whatever their transport" {
         .{ .digit = '3', .transport = .agy, .native = "conv/opaque:7", .json =
         \\{"version":2,"id":"ID","selection":{"provider":"agy","transport":"agy","provider_home":"/account","workdir":"/project","model":"gemini-helium-low","effort":null},"continuation":{"type":"agy","conversation_id":"conv/opaque:7"},"session_total":null,"pending":null,"state":"open","release":"none"}
         },
+        .{ .digit = '4', .transport = .codex_app_server, .native = uuid, .json =
+        \\{"version":2,"id":"ID","selection":{"provider":"codex","transport":"codex_app_server","provider_home":"/account","workdir":"/project","model":"m","effort":"low"},"continuation":{"type":"codex_app_server","thread_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
+        },
     };
     for (cases) |case| {
         const digits: [32]u8 = @splat(case.digit);
@@ -994,7 +998,7 @@ test "models report the alias pin and availability, and roles sort by name" {
             pinned += 1;
         }
         for (family.members) |member| {
-            try testing.expectEqual(member.provider == .codex or member.provider == .claude or member.provider == .agy, member.available);
+            try testing.expectEqual(member.provider != .pi, member.available);
             if (member.provider == .codex) try testing.expectEqualStrings("codex_exec", member.transport);
             if (member.available) available += 1 else unavailable += 1;
         }

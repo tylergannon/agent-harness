@@ -75,6 +75,7 @@ const Effort = Setting(?agent.Effort);
 
 const Model = struct {
     provider: store.Provider,
+    transport: store.Transport,
     id: []const u8,
     provider_source: []const u8,
     pin_source: ?[]const u8,
@@ -167,12 +168,13 @@ pub const Resolver = struct {
         const chosen = route orelse self.catalog.nativeRoute(id) orelse
             return self.file.fail(error.UnknownModel, setting.source, "unknown model '{f}'. Use a catalog family or version, or specify --provider for a native model ID.", .{std.ascii.hexEscape(name, .lower)});
         const provider: store.Provider = switch (chosen) {
-            .codex => .codex,
+            .codex, .@"codex-app-server" => .codex,
             .claude => .claude,
             .agy => .agy,
-            else => return self.file.fail(error.UnsupportedRoute, if (explicit != null) "--provider" else setting.source, "route {t} is unavailable in Zig; choose codex, claude, or agy", .{chosen}),
+            .pi => return self.file.fail(error.UnsupportedRoute, if (explicit != null) "--provider" else setting.source, "route {t} is unavailable in Zig; choose codex, codex-app-server, claude, or agy", .{chosen}),
         };
-        return .{ .provider = provider, .id = id, .provider_source = provider_source, .pin_source = pin_source };
+        const transport: store.Transport = if (chosen == .@"codex-app-server") .codex_app_server else store.providerTransport(provider);
+        return .{ .provider = provider, .transport = transport, .id = id, .provider_source = provider_source, .pin_source = pin_source };
     }
 
     fn accessSetting(self: Resolver, req: Request, selected: Config.Role) !Access {
@@ -239,7 +241,7 @@ pub const Resolver = struct {
         try self.validateTurn(chosen.provider, chosen.id, access, effort);
         return .{
             .provider = chosen.provider,
-            .transport = store.providerTransport(chosen.provider),
+            .transport = chosen.transport,
             .model = chosen.id,
             .effort = effort.value,
             .access = access.value,
@@ -257,8 +259,9 @@ pub const Resolver = struct {
     /// for this turn. The caller continues to use the saved selection.
     pub fn continued(self: Resolver, req: Request, saved: store.Selection) !agent.Access {
         const selected = try self.role(req.role);
-        const saved_route: Catalog.Route = switch (saved.provider) {
-            .codex => .codex,
+        const saved_route: Catalog.Route = switch (saved.transport) {
+            .codex_exec => .codex,
+            .codex_app_server => .@"codex-app-server",
             .claude => .claude,
             .agy => .agy,
         };
@@ -498,7 +501,7 @@ test "agy routes resolve and reject settings agy cannot honour" {
         .{
             .req = .{ .model = "gemini-helium-low", .provider = .pi },
             .err = error.UnsupportedRoute,
-            .message = &.{"choose codex, claude, or agy"},
+            .message = &.{"choose codex, codex-app-server, claude, or agy"},
         },
     }) |case| {
         diagnostic = null;
@@ -557,4 +560,59 @@ test "an agy continuation may change access but not effort" {
     saved.model = "gemini-helium";
     try testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "high" }, saved));
     try expectDiagnostic(diagnostic, &.{"high conflicts with the saved effort low"});
+}
+
+test "codex-app-server resolves to the codex provider with every access and effort" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    const resolver = try testResolver(scratch.allocator(), &diagnostic);
+
+    for (std.enums.values(agent.Access)) |access| {
+        for (std.enums.values(agent.Effort)) |effort| {
+            const decision = try resolver.fresh(.{ .provider = .@"codex-app-server", .model = "luna", .access = access, .effort = @tagName(effort) }, .shell);
+            try testing.expectEqual(store.Provider.codex, decision.provider);
+            try testing.expectEqual(store.Transport.codex_app_server, decision.transport);
+            try testing.expectEqualStrings("gpt-6-luna", decision.model);
+            try testing.expectEqual(access, decision.access);
+            try testing.expectEqual(effort, decision.effort.?);
+        }
+    }
+    const native = try resolver.fresh(.{ .provider = .@"codex-app-server", .model = "gpt-6-luna" }, .shell);
+    try testing.expectEqual(store.Transport.codex_app_server, native.transport);
+    try testing.expectEqualStrings("gpt-6-luna", native.model);
+    const exec = try resolver.fresh(.{ .provider = .codex, .model = "luna" }, .shell);
+    try testing.expectEqual(store.Transport.codex_exec, exec.transport);
+    try testing.expectError(error.ModelProviderMismatch, resolver.fresh(.{ .provider = .@"codex-app-server", .model = "haiku" }, .shell));
+}
+
+test "a codex-app-server continuation keeps its transport" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    const resolver = try testResolver(scratch.allocator(), &diagnostic);
+    var saved: store.Selection = .{
+        .provider = .codex,
+        .transport = .codex_app_server,
+        .model = "gpt-6-luna",
+        .effort = .high,
+        .workdir = "/project",
+        .provider_home = "/account",
+    };
+
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{}, saved));
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .provider = .@"codex-app-server", .model = "luna" }, saved));
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .model = "luna", .effort = "high" }, saved));
+    for (std.enums.values(agent.Access)) |access| {
+        try testing.expectEqual(access, try resolver.continued(.{ .access = access }, saved));
+    }
+    try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .codex }, saved));
+    try testing.expectError(error.ModelConflict, resolver.continued(.{ .model = "sol" }, saved));
+    try testing.expectError(error.ModelConflict, resolver.continued(.{ .model = "haiku" }, saved));
+    try testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "low" }, saved));
+
+    saved.transport = .codex_exec;
+    try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .@"codex-app-server" }, saved));
 }

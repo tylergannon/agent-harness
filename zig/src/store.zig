@@ -10,13 +10,22 @@ const private_file: Io.File.Permissions = .fromMode(0o600);
 pub const Provider = enum { codex, claude, agy };
 
 /// Saved in session.json and run.json, so these names stay stable.
-pub const Transport = enum { codex_exec, claude, agy };
+pub const Transport = enum { codex_exec, codex_app_server, claude, agy };
 
 pub fn providerTransport(provider: Provider) Transport {
     return switch (provider) {
         .codex => .codex_exec,
         .claude => .claude,
         .agy => .agy,
+    };
+}
+
+/// A provider may offer transports besides its default.
+pub fn validProviderTransport(provider: Provider, transport: Transport) bool {
+    return switch (provider) {
+        .codex => transport == .codex_exec or transport == .codex_app_server,
+        .claude => transport == .claude,
+        .agy => transport == .agy,
     };
 }
 
@@ -39,6 +48,11 @@ pub const Continuation = union(enum) {
 
         pub const json_schema = .{ .require_nullable_fields = false };
     },
+    codex_app_server: struct {
+        thread_id: ?[]const u8 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
     claude: struct {
         session_id: ?[]const u8 = null,
 
@@ -53,6 +67,7 @@ pub const Continuation = union(enum) {
     pub fn init(t: Transport, id: ?[]const u8) Continuation {
         return switch (t) {
             .codex_exec => .{ .codex_exec = .{ .thread_id = id } },
+            .codex_app_server => .{ .codex_app_server = .{ .thread_id = id } },
             .claude => .{ .claude = .{ .session_id = id } },
             .agy => .{ .agy = .{ .conversation_id = id } },
         };
@@ -61,6 +76,7 @@ pub const Continuation = union(enum) {
     pub fn transport(self: Continuation) Transport {
         return switch (self) {
             .codex_exec => .codex_exec,
+            .codex_app_server => .codex_app_server,
             .claude => .claude,
             .agy => .agy,
         };
@@ -69,6 +85,7 @@ pub const Continuation = union(enum) {
     pub fn nativeId(self: Continuation) ?[]const u8 {
         return switch (self) {
             .codex_exec => |c| c.thread_id,
+            .codex_app_server => |c| c.thread_id,
             .claude => |c| c.session_id,
             .agy => |c| c.conversation_id,
         };
@@ -80,7 +97,7 @@ const max_binding = 128;
 /// Codex and Claude IDs are UUIDs. An agy conversation ID is opaque.
 pub fn validateBinding(transport: Transport, native: []const u8) !void {
     switch (transport) {
-        .codex_exec, .claude => _ = try agent.nativeId(native),
+        .codex_exec, .codex_app_server, .claude => _ = try agent.nativeId(native),
         .agy => {
             if (native.len == 0 or native.len > max_binding) return error.InvalidThreadId;
             for (native) |c| if (std.ascii.isWhitespace(c)) return error.InvalidThreadId;
@@ -192,7 +209,7 @@ pub fn decodeSession(arena: Allocator, bytes: []const u8) !Session {
             .release = old.release,
         };
     };
-    if (session.selection.transport != providerTransport(session.selection.provider)) return error.InvalidSession;
+    if (!validProviderTransport(session.selection.provider, session.selection.transport)) return error.InvalidSession;
     if (session.transport() != session.selection.transport) return error.InvalidSession;
     if (session.nativeId()) |native| try validateBinding(session.transport(), native);
     return session;
@@ -291,25 +308,31 @@ pub const Owner = struct {
         const s = &self.session;
         if (s.state == .closed) return;
         var uncertain = s.pending != null or s.nativeId() == null;
-        if (s.selection.provider == .codex) {
-            if (s.nativeId()) |id| {
-                s.state = .closing;
-                s.release = .unconfirmed;
-                try self.checkpoint();
-                var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id), .environ_map = environ_map };
-                codex.archive(self.io) catch |err| switch (err) {
-                    // Codex ran and refused, as it does for a thread that is
-                    // already archived. Retrying cannot change its answer.
-                    error.ArchiveFailed => uncertain = true,
-                    // A signal killed Codex before it could answer. The session
-                    // stays `.closing` so --close can retry, as it also does
-                    // for the spawn errors under `else`.
-                    error.ProviderTerminated => return err,
-                    else => return err,
-                };
-            }
-            s.release = .archived;
-        } else s.release = .local;
+        switch (s.selection.transport) {
+            .codex_exec => {
+                if (s.nativeId()) |id| {
+                    s.state = .closing;
+                    s.release = .unconfirmed;
+                    try self.checkpoint();
+                    var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id), .environ_map = environ_map };
+                    codex.archive(self.io) catch |err| switch (err) {
+                        // Codex ran and refused, as it does for a thread that is
+                        // already archived. Retrying cannot change its answer.
+                        error.ArchiveFailed => uncertain = true,
+                        // A signal killed Codex before it could answer. The session
+                        // stays `.closing` so --close can retry, as it also does
+                        // for the spawn errors under `else`.
+                        error.ProviderTerminated => return err,
+                        else => return err,
+                    };
+                }
+                s.release = .archived;
+            },
+            // Placeholder: Builder 5B routes this to CodexAppServer.archive once
+            // codex_app_server.zig lands. Until then the session is left as it was.
+            .codex_app_server => return error.UnsupportedTransport,
+            .claude, .agy => s.release = .local,
+        }
         if (uncertain) s.release = .unconfirmed;
         s.state = .closed;
         try self.checkpoint();
@@ -429,19 +452,23 @@ test "a session round-trips for every transport, bound and unbound" {
     defer scratch.deinit();
     const arena = scratch.allocator();
 
-    const Case = struct { provider: Provider, id: ?[]const u8, json: []const u8 };
+    const Case = struct { provider: Provider, transport: ?Transport = null, id: ?[]const u8, json: []const u8 };
     for ([_]Case{
         .{ .provider = .codex, .id = null, .json = "\"continuation\":{\"type\":\"codex_exec\"}" },
         .{ .provider = .codex, .id = test_uuid, .json = "\"continuation\":{\"type\":\"codex_exec\",\"thread_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .codex, .transport = .codex_app_server, .id = null, .json = "\"continuation\":{\"type\":\"codex_app_server\"}" },
+        .{ .provider = .codex, .transport = .codex_app_server, .id = test_uuid, .json = "\"continuation\":{\"type\":\"codex_app_server\",\"thread_id\":\"" ++ test_uuid ++ "\"}" },
         .{ .provider = .claude, .id = null, .json = "\"continuation\":{\"type\":\"claude\"}" },
         .{ .provider = .claude, .id = test_uuid, .json = "\"continuation\":{\"type\":\"claude\",\"session_id\":\"" ++ test_uuid ++ "\"}" },
         .{ .provider = .agy, .id = null, .json = "\"continuation\":{\"type\":\"agy\"}" },
         .{ .provider = .agy, .id = "conv/opaque:7", .json = "\"continuation\":{\"type\":\"agy\",\"conversation_id\":\"conv/opaque:7\"}" },
     }) |case| {
-        const transport = providerTransport(case.provider);
+        const transport = case.transport orelse providerTransport(case.provider);
+        var selection = testSelection(case.provider);
+        selection.transport = transport;
         const json = try encoded(arena, Session{
             .id = test_session_id,
-            .selection = testSelection(case.provider),
+            .selection = selection,
             .continuation = .init(transport, case.id),
             .session_total = .{ .input = 1, .output = 2, .reasoning = 3, .cache = .{ .read = 4, .write = 5 } },
         });
@@ -468,6 +495,7 @@ test "a v1 session decodes as v2, and damaged records are refused" {
 
     for ([_]struct { []const u8, []const u8, Transport }{
         .{ "codex", "codex_exec", .codex_exec },
+        .{ "codex", "codex_app_server", .codex_app_server },
         .{ "claude", "claude", .claude },
     }) |case| {
         const provider, const name, const transport = case;
@@ -487,6 +515,7 @@ test "a v1 session decodes as v2, and damaged records are refused" {
     }
     try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "codex", "claude", null)));
     try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "claude", "codex_exec", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "claude", "codex_app_server", null)));
 
     const good: Session = .{ .id = test_session_id, .selection = testSelection(.claude), .continuation = .init(.claude, test_uuid) };
     var bad = good;
@@ -500,6 +529,16 @@ test "a v1 session decodes as v2, and damaged records are refused" {
     try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
     bad = good;
     bad.continuation = .init(.claude, "not-a-uuid");
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, try encoded(arena, bad)));
+
+    bad = good;
+    bad.selection.transport = .codex_app_server;
+    bad.continuation = .init(.codex_app_server, test_uuid);
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    bad.selection.provider = .codex;
+    bad.continuation = .init(.codex_exec, test_uuid);
+    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    bad.continuation = .init(.codex_app_server, "not-a-uuid");
     try testing.expectError(error.InvalidThreadId, decodeSession(arena, try encoded(arena, bad)));
 }
 

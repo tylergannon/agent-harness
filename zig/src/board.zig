@@ -654,7 +654,12 @@ fn writePreambleIntro(
             .broadcast => "all",
             .peer => |peer| try normalizePeerName(peer),
         };
-        try writer.print("\nYour final output will be auto-posted to @{s}; avoid duplicate board post calls.", .{target});
+        if (opts.access != .@"read-only") {
+            try writer.print("\nYour final output will be auto-posted to @{s}; avoid duplicate board post calls.", .{target});
+        } else switch (answer) {
+            .peer => try writer.print("\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to @{s} by the harness.", .{target}),
+            .broadcast => try writer.writeAll("\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to the board (@all) by the harness."),
+        }
     }
     if (opts.access != .@"read-only") {
         try writer.print("\nRead/post: $AGENT_BIN board read --board {s} | $AGENT_BIN board post --board {s} --to <peer|all> \"...\"", .{ board_name, board_name });
@@ -924,7 +929,7 @@ test "refused turns re-offer messages and completed turns commit them" {
     const first = try board.buildPreamble(io, a, gpa, opts);
     try testing.expectEqual(offered, first.offered_through);
     try testing.expect(std.mem.indexOf(u8, first.text, "@bob (claude/fable, reviewer)") != null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "auto-posted to @bob") != null);
+    try testing.expect(std.mem.indexOf(u8, first.text, "\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to @bob by the harness.") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "$AGENT_BIN") == null);
     try testing.expect(std.mem.indexOf(u8, first.text, "[to you] A direct handoff.") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "[to @all] A broadcast.") != null);
@@ -993,6 +998,14 @@ test "preamble prioritizes direct and broadcast messages without acknowledging g
     try testing.expect(std.mem.endsWith(u8, brief.text, "\nseq 3 @bob [to @all] before\nseq 5 @bob [to you] direct\nseq 6 @bob [to @all] broadcast"));
     try testing.expect(std.mem.indexOf(u8, brief.text, "auto-posted to @all") != null);
     try testing.expect(std.mem.indexOf(u8, brief.text, "$AGENT_BIN") != null);
+
+    const read_only = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", fold, .{
+        .peer_name = "alice",
+        .access = .@"read-only",
+        .post_answer = .broadcast,
+    });
+    try testing.expect(std.mem.indexOf(u8, read_only.text, "\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to the board (@all) by the harness.") != null);
+    try testing.expect(std.mem.indexOf(u8, read_only.text, "$AGENT_BIN") == null);
 
     const full = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", fold, .{ .peer_name = "alice" });
     try testing.expectEqual(@as(u64, 6), full.offered_through);
