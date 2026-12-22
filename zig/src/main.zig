@@ -24,7 +24,7 @@ const help =
     \\  --output-schema PATH  Forward a JSON schema to the provider
     \\  --events              Write JSONL events to stderr
     \\  -C DIR                Work in DIR
-    \\Use - for a prompt from stdin. IDs are session_... values, not native UUIDs.
+    \\Use - for a prompt from stdin, or -- - for a literal hyphen. IDs are session_... values, not native UUIDs.
     \\Fresh model order: --model, role model, explicit provider default, caller, global default.
     \\Access is resolved anew each turn in order: --access, role, home config, full.
     \\Resume and fork keep the saved model and effort. Role tool filters are unsupported.
@@ -40,6 +40,8 @@ const selection_cli = @import("selection.zig");
 
 test {
     _ = selection_cli;
+    _ = Catalog;
+    _ = Config;
 }
 
 const Notice = union(enum) {
@@ -195,7 +197,13 @@ fn duration(value: []const u8) !Io.Duration {
         else => return error.InvalidDuration,
     };
     const count = try std.fmt.parseInt(u32, value[0 .. value.len - 1], 10);
+    if (count == 0) return error.InvalidDuration;
     return .fromSeconds(count * scale);
+}
+
+test "idle timeout must be positive" {
+    for ([_][]const u8{ "0s", "0m", "0h" }) |value| try std.testing.expectError(error.InvalidDuration, duration(value));
+    try std.testing.expectEqual(120, (try duration("2m")).toSeconds());
 }
 
 const ValueOption = enum {
@@ -236,10 +244,56 @@ pub fn main(init: std.process.Init) u8 {
     return 0;
 }
 
-fn canonicalDir(init: std.process.Init, path: []const u8) ![]const u8 {
-    const dir = try Io.Dir.cwd().openDir(init.io, path, .{});
-    defer dir.close(init.io);
-    return dir.realPathFileAlloc(init.io, ".", init.arena.allocator());
+fn canonicalDir(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const dir = try Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    return dir.realPathFileAlloc(io, ".", arena);
+}
+
+/// Resolve a directory that may not exist yet. The filesystem resolves the
+/// deepest existing ancestor, including any `..` that follows a symlink. Only
+/// the missing remainder is resolved lexically.
+fn resolvePath(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var ancestor: ?[]const u8 = path;
+    while (ancestor) |prefix| : (ancestor = std.fs.path.dirname(prefix)) {
+        const real = canonicalDir(io, arena, prefix) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => continue,
+            else => return err,
+        };
+        const missing = std.mem.trimStart(u8, path[prefix.len..], std.fs.path.sep_str);
+        return std.fs.path.resolveAlloc(arena, &.{ real, missing });
+    }
+    return std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(io, arena, "."), path });
+}
+
+test "state paths follow symlinks before resolving missing components" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    (try tmp.dir.createDirPathOpen(io, "real/child", .{})).close(io);
+    try tmp.dir.symLink(io, "real/child", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    for ([_][2][]const u8{
+        .{ "link", "real/child" },
+        .{ "link/..", "real" },
+        .{ "link/new/leaf", "real/child/new/leaf" },
+        .{ "link/../new/", "real/new" },
+        .{ "link/new/../other", "real/child/other" },
+    }) |case| {
+        const expected = try std.fs.path.join(arena, &.{ base, case[1] });
+        const absolute = try std.fs.path.join(arena, &.{ base, case[0] });
+        try testing.expectEqualStrings(expected, try resolvePath(io, arena, absolute));
+        const relative = try std.fs.path.join(arena, &.{ ".zig-cache/tmp", &tmp.sub_path, case[0] });
+        try testing.expectEqualStrings(expected, try resolvePath(io, arena, relative));
+    }
+    const missing = "missing-" ++ tmp.sub_path;
+    const expected = try std.fs.path.join(arena, &.{ try canonicalDir(io, arena, "."), missing });
+    try testing.expectEqualStrings(expected, try resolvePath(io, arena, missing));
 }
 
 fn providerHomeVariable(provider: Provider) []const u8 {
@@ -251,14 +305,16 @@ fn providerHomeVariable(provider: Provider) []const u8 {
 
 fn providerHome(init: std.process.Init, provider: Provider) ![]const u8 {
     const arena = init.arena.allocator();
-    const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
-    const default_dir = switch (provider) {
-        .codex => ".codex",
-        .claude => ".claude",
+    const path = Config.nonempty(init.environ_map.get(providerHomeVariable(provider))) orelse blk: {
+        const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
+        const default_dir = switch (provider) {
+            .codex => ".codex",
+            .claude => ".claude",
+        };
+        break :blk try std.fs.path.join(arena, &.{ home, default_dir });
     };
-    const path = init.environ_map.get(providerHomeVariable(provider)) orelse try std.fs.path.join(arena, &.{ home, default_dir });
-    return canonicalDir(init, path) catch |err| switch (err) {
-        error.FileNotFound => std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init, "."), path }),
+    return canonicalDir(init.io, arena, path) catch |err| switch (err) {
+        error.FileNotFound => resolvePath(init.io, arena, path),
         else => err,
     };
 }
@@ -284,6 +340,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     var explain = false;
     var create_config = false;
     var has_prompt = false;
+    var prompt_from_stdin = false;
     var has_timeout = false;
     var turn: agent.Turn = .{ .access = .full, .idle_timeout = .fromSeconds(600), .prompt = "" };
     while (args.next()) |arg| {
@@ -302,6 +359,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         }
         if (eql(u8, arg, "--") or eql(u8, arg, "-") or !std.mem.startsWith(u8, arg, "-")) {
             has_prompt = true;
+            prompt_from_stdin = eql(u8, arg, "-");
             turn.prompt = if (eql(u8, arg, "--")) args.next() orelse return error.MissingPrompt else arg;
             if (args.next()) |extra| return fail(arena, diagnostic, error.UnexpectedArgument, "Unexpected argument '{f}' after the prompt. Quote a multiword prompt and put options before it.", .{escaped(extra, .lower)});
             break;
@@ -328,43 +386,44 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .@"--idle-timeout" => {
                 has_timeout = true;
                 turn.idle_timeout = duration(value) catch |err|
-                    return fail(arena, diagnostic, err, "Invalid --idle-timeout '{f}'. Use a whole number of seconds, minutes or hours, such as 10m.", .{escaped(value, .lower)});
+                    return fail(arena, diagnostic, err, "Invalid --idle-timeout '{f}'. Use a positive whole number of seconds, minutes or hours, such as 10m.", .{escaped(value, .lower)});
             },
             .@"--output-schema" => turn.schema_path = value,
             .@"-C" => workdir = value,
         }
     }
-    const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
+    const home = Config.nonempty(init.environ_map.get("HOME"));
     const turn_options = has_prompt or has_timeout or opts.access != null or opts.role != null or
         opts.model != null or workdir != null or opts.effort != null or turn.schema_path != null;
     if (create_config) {
         if (explain or id != null or turn_options or opts.provider != null or state_dir != null or output.events)
             return fail(arena, diagnostic, error.UnexpectedArgument, "Run --create-config on its own.", .{});
-        const config_file = try Config.File.init(home, arena, diagnostic);
+        const config_file = try Config.File.init(home orelse return error.MissingHome, arena, diagnostic);
         const created = try config_file.create(io);
         var buf: [4096]u8 = undefined;
         var stdout = Io.File.stdout().writerStreaming(io, &buf);
         try stdout.interface.print("{s} {s}\n", .{ if (created) "Created" else "Config already exists at", config_file.path });
         return stdout.interface.flush();
     }
-    if (explain and (id != null or has_prompt))
+    if (explain and (id != null or has_prompt or has_timeout or turn.schema_path != null or workdir != null))
         return fail(arena, diagnostic, error.UnexpectedArgument, "--explain previews a fresh selection. Pass selection options only.", .{});
     if (close and turn_options)
         return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID. Omit the prompt and turn options.", .{});
     if (!explain and !close and !has_prompt) return error.MissingPrompt;
-    const resolver: ?selection_cli.Resolver = if (close) null else try .load(try Config.File.init(home, arena, diagnostic), io, init.gpa);
+    const resolver: ?selection_cli.Resolver = if (close) null else try .load(try Config.File.init(home orelse return error.MissingHome, arena, diagnostic), io, init.gpa);
     const decision = if (id == null) try resolver.?.fresh(opts, .detect(init.environ_map)) else null;
     if (explain) {
         var buf: [4096]u8 = undefined;
         var stdout = Io.File.stdout().writerStreaming(io, &buf);
         return store.line(&stdout.interface, decision.?);
     }
-    const requested = state_dir orelse init.environ_map.get("AGENT_STATE_DIR") orelse try std.fs.path.join(arena, &.{ home, ".agent" });
+    const requested = state_dir orelse init.environ_map.get("AGENT_STATE_DIR") orelse
+        try std.fs.path.join(arena, &.{ home orelse return error.MissingHome, ".agent" });
     if (requested.len == 0) return error.InvalidStateDir;
-    const state = try std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init, "."), requested });
+    const state = try resolvePath(io, arena, requested);
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
     const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
-    var source: ?store.Owner = if (id) |key| store.Owner.open(io, arena, root, key) catch |err| switch (err) {
+    var source: ?store.Owner = if (id) |key| store.Owner.open(io, arena, init.gpa, root, key) catch |err| switch (err) {
         error.FileNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} or its checkpoint under '{f}'. Check the ID and use the session's original --state-dir.", .{ key, escaped(root, .lower) }),
         error.InvalidSessionId => return fail(arena, diagnostic, err, "Invalid session ID '{f}'. Use the session_… ID printed by agent.", .{escaped(key, .lower)}),
         else => return err,
@@ -377,7 +436,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             if (s.state != .closed and s.selection.provider == .codex and s.native_id != null) {
                 try checkProviderHome(init, s.selection, diagnostic);
             }
-            owner.retire() catch |err| {
+            owner.retire(init.environ_map) catch |err| {
                 try output.diagnostic("Native release unconfirmed. Retry --close explicitly.");
                 return err;
             };
@@ -393,7 +452,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         }
     }
     const dir = workdir orelse if (source) |owner| owner.session.selection.workdir else ".";
-    const resolved_dir = canonicalDir(init, dir) catch |err|
+    const resolved_dir = canonicalDir(io, arena, dir) catch |err|
         return fail(arena, diagnostic, err, "Cannot open working directory '{f}' ({s}).", .{ escaped(dir, .lower), @errorName(err) });
     const selection: store.Selection = if (source) |owner| blk: {
         const saved = owner.session.selection;
@@ -415,7 +474,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         };
     };
     if (selection.provider == .codex and fork) return error.CodexForkUnsupported;
-    if (eql(u8, turn.prompt, "-")) {
+    if (prompt_from_stdin) {
         var buf: [4096]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(io, &buf);
         turn.prompt = try input.interface.allocRemaining(arena, .unlimited);
@@ -430,6 +489,11 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     const native = if (source) |o| try agent.nativeId(o.session.native_id orelse return error.MissingBinding) else null;
     var child_env = try init.environ_map.clone(init.gpa);
     defer child_env.deinit();
+    for (std.enums.values(Provider)) |provider| {
+        const name = providerHomeVariable(provider);
+        const value = child_env.get(name) orelse continue;
+        if (value.len == 0) _ = child_env.swapRemove(name);
+    }
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     var harness: agent.AgentHarness = switch (selection.transport) {
         .codex_exec => .{ .codex_exec = .{
@@ -477,7 +541,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             // The provider exited or sent its terminal error. Anything the
             // harness stopped itself can still be running remotely.
             error.CodexFailed => .{ .refused = harness.codex_exec.session_total },
-            error.ClaudeFailed => .{ .refused = null },
+            // A successful Claude turn can also end without the requested structure.
+            error.ClaudeFailed, error.MissingStructuredOutput => .{ .refused = null },
             else => .unknown,
         });
         output.resumeHandoff(owner.session, resume_command, turn.access) catch {};

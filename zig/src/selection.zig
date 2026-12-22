@@ -80,7 +80,7 @@ pub const Resolver = struct {
 
     pub fn load(file: Config.File, io: std.Io, gpa: std.mem.Allocator) !Resolver {
         const config = try file.load(io, gpa);
-        const catalog = try Catalog.load(file.arena);
+        const catalog = try Catalog.load(file.arena, gpa);
         try config.validate(file, catalog);
         return .{ .file = file, .config = config, .catalog = catalog };
     }
@@ -301,7 +301,7 @@ test "continuation ignores fresh defaults and treats supplied identity settings 
     var diagnostic: ?[]const u8 = null;
     const resolver: Resolver = .{
         .file = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic },
-        .catalog = try Catalog.load(arena),
+        .catalog = try Catalog.load(arena, std.testing.allocator),
         .config = .{
             .default = "sol",
             .aliases = .{ .entries = &.{.{ .key = "fable", .value = "claude-fable-5-1" }} },

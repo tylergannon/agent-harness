@@ -38,7 +38,7 @@ pub const Run = struct {
     selection: Selection,
     prompt: []const u8,
     access: agent.Access,
-    idle_timeout_ms: i64,
+    idle_timeout_ms: ?i64,
     schema_path: ?[]const u8,
     started_ms: i64,
     finished_ms: ?i64 = null,
@@ -86,6 +86,8 @@ pub const Owner = struct {
     dir: Io.Dir,
     lock: Io.File,
     session: Session,
+    /// Backs `session.native_id` once a turn binds. Keep the owner in place after that.
+    binding: [36]u8 = undefined,
 
     pub fn create(io: Io, arena: Allocator, root: []const u8, selection: Selection) !Owner {
         const id = try newId(arena, io, "session_");
@@ -101,7 +103,7 @@ pub const Owner = struct {
         return .{ .io = io, .dir = dir, .lock = lock, .session = .{ .id = id, .selection = selection } };
     }
 
-    pub fn open(io: Io, arena: Allocator, root: []const u8, id: []const u8) !Owner {
+    pub fn open(io: Io, arena: Allocator, gpa: Allocator, root: []const u8, id: []const u8) !Owner {
         if (!validId(id, "session_")) return error.InvalidSessionId;
         const sessions = try Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
         defer sessions.close(io);
@@ -110,7 +112,8 @@ pub const Owner = struct {
         const lock = try dir.openFile(io, "owner.lock", .{ .mode = .read_write, .follow_symlinks = false });
         errdefer lock.close(io);
         if (!try lock.tryLock(io, .exclusive)) return error.SessionBusy;
-        const bytes = try dir.readFileAlloc(io, "session.json", arena, .unlimited);
+        const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
+        defer gpa.free(bytes);
         const session = try Codec(Session).decode(arena, bytes, null);
         if (session.version != 1 or !std.mem.eql(u8, id, session.id)) return error.InvalidSession;
         if ((session.selection.provider == .codex) != (session.selection.transport == .codex_exec)) return error.InvalidSession;
@@ -128,7 +131,7 @@ pub const Owner = struct {
         try save(self.io, self.dir, "session.json", self.session);
     }
 
-    pub fn retire(self: *Owner) !void {
+    pub fn retire(self: *Owner, environ_map: ?*const std.process.Environ.Map) !void {
         const s = &self.session;
         if (s.state == .closed) return;
         var uncertain = s.pending != null or s.native_id == null;
@@ -137,7 +140,7 @@ pub const Owner = struct {
                 s.state = .closing;
                 s.release = .unconfirmed;
                 try self.checkpoint();
-                var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id) };
+                var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id), .environ_map = environ_map };
                 codex.archive(self.io) catch |err| switch (err) {
                     // Codex ran and refused, as it does for a thread that is
                     // already archived. Retrying cannot change its answer.
@@ -166,7 +169,7 @@ pub const Owner = struct {
             .selection = self.session.selection,
             .prompt = turn.prompt,
             .access = turn.access,
-            .idle_timeout_ms = turn.idle_timeout.?.toMilliseconds(),
+            .idle_timeout_ms = if (turn.idle_timeout) |d| d.toMilliseconds() else null,
             .schema_path = turn.schema_path,
             .started_ms = now(self.io),
         };
@@ -181,7 +184,6 @@ pub const Attempt = struct {
     owner: *Owner,
     dir: Io.Dir,
     run: Run,
-    binding: [36]u8 = undefined,
 
     const Delivery = union(enum) {
         not_started,
@@ -195,8 +197,8 @@ pub const Attempt = struct {
     }
 
     pub fn bind(self: *Attempt, native: []const u8) !void {
-        self.binding = try agent.nativeId(native);
-        self.owner.session.native_id = &self.binding;
+        self.owner.binding = try agent.nativeId(native);
+        self.owner.session.native_id = &self.owner.binding;
         try self.owner.checkpoint();
     }
 

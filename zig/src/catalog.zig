@@ -1,5 +1,6 @@
 //! Model spellings from the shared, embedded catalog.
 const std = @import("std");
+const codec = @import("agent").codec;
 const eql = std.mem.eql;
 const startsWith = std.mem.startsWith;
 
@@ -9,6 +10,9 @@ const Member = struct {
     version: []const u8,
     provider: Route,
     id: []const u8,
+    historical: ?bool = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 const Family = struct {
@@ -24,11 +28,31 @@ const Family = struct {
     }
 };
 
-const Catalog = @This();
-families: []const Family,
+const ModelInfo = struct {
+    context_window: ?u64 = null,
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
+    capabilities: ?[]const []const u8 = null,
+    price_per_million_tokens: ?struct { input: f64, output: f64 } = null,
 
-pub fn load(arena: std.mem.Allocator) !Catalog {
-    return std.json.parseFromSliceLeaky(Catalog, arena, @embedFile("catalog"), .{ .ignore_unknown_fields = true });
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
+// The codec rejects unknown keys, so this lists every field of models.json.
+const Catalog = @This();
+version: u32,
+sha256: []const u8,
+source: struct { repository: []const u8, commit: []const u8, package: []const u8 },
+sources: []const []const u8,
+families: []const Family,
+models: codec.Map(codec.Map(ModelInfo)),
+
+/// The catalog's strings live in `arena`. `gpa` holds decoding scratch only.
+pub fn load(arena: std.mem.Allocator, gpa: std.mem.Allocator) !Catalog {
+    const Codec = codec.Codec(Catalog);
+    var ws: Codec.Workspace = .init(gpa);
+    defer ws.deinit();
+    return Codec.decodeWithWorkspace(arena, &ws, @embedFile("catalog"), null);
 }
 
 pub const Shorthand = struct {
@@ -37,12 +61,14 @@ pub const Shorthand = struct {
     unversioned: bool,
 };
 
+/// A historical model needs its version spelled out.
 pub fn shorthand(self: Catalog, name: []const u8) ?Shorthand {
     for (self.families) |family| {
         const latest = family.member(family.latest) orelse @panic("catalog family has no latest member");
         const claude_short = latest.provider == .claude and startsWith(u8, name, "claude-") and
             eql(u8, name["claude-".len..], family.name);
         if (eql(u8, name, family.name) or claude_short) {
+            if (latest.historical orelse false) return null;
             return .{ .member = latest, .family = family.name, .unversioned = true };
         }
         if (name.len <= family.name.len or name[family.name.len] != '-' or !startsWith(u8, name, family.name)) continue;
@@ -67,4 +93,21 @@ pub fn nativeRoute(self: Catalog, id: []const u8) ?Route {
         if (eql(u8, id, prefix) or startsWith(u8, id, prefix ++ "-")) return .codex;
     }
     return null;
+}
+
+test "embedded catalog resolves active families and requires a version for historical ones" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const catalog = try load(arena.allocator(), testing.allocator);
+    for ([_][]const u8{ "flash", "pro" }) |name| try testing.expect(catalog.shorthand(name) == null);
+
+    const flash = catalog.shorthand("flash-3.8").?;
+    try testing.expectEqualStrings("gemini-3.8-flash-medium", flash.member.id);
+    try testing.expect(!flash.unversioned);
+    for ([_][2][]const u8{ .{ "sol", "sol" }, .{ "claude-fable", "fable" } }) |case| {
+        const active = catalog.shorthand(case[0]).?;
+        try testing.expectEqualStrings(case[1], active.family);
+        try testing.expect(active.unversioned);
+    }
 }
