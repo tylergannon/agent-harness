@@ -59,9 +59,7 @@ pub const Claude = struct {
             .cwd = .{ .path = self.workdir },
             .environ_map = if (env) |*map| map else null,
         }, turn, &stream, sink);
-        if (term != .exited) return error.ProviderTerminated;
-        if (stream.saw_refusal) return error.ClaudeFailed;
-        if (term.exited != 0) return error.ProviderTerminated;
+        if (stream.terminationError(term)) |err| return err;
         return stream.result orelse error.IncompleteTurn;
     }
 };
@@ -106,11 +104,11 @@ const Partial = struct {
     usage: Counters = .{},
 };
 
-// Only IDs and the stop reason have to outlive the line buffer. The
+// Only pending tool IDs and the stop reason have to outlive the line buffer. The
 // assistant frames already carry complete blocks, including tool input.
 const Step = struct {
     arena: std.heap.ArenaAllocator,
-    id: []const u8,
+    num: u32,
     index: ?usize = null,
     pending: std.StringHashMapUnmanaged(void) = .empty,
     usage: Counters,
@@ -129,7 +127,7 @@ const Step = struct {
             else
                 return;
             try sink.onEvent(agent.Event{ .part_started = .{
-                .message_id = self.id,
+                .step = self.num,
                 .index = part.index,
                 .kind = kind,
                 .id = block.id,
@@ -138,7 +136,7 @@ const Step = struct {
         } else if (eql(u8, part.type, "content_block_delta")) {
             const d = part.delta;
             try sink.onEvent(agent.Event{ .part_delta = .{
-                .message_id = self.id,
+                .step = self.num,
                 .index = part.index,
                 .kind = if (d.text != null) .text else if (d.thinking != null) .reasoning else .tool_input,
                 .delta = d.text orelse d.thinking orelse d.partial_json orelse return,
@@ -148,7 +146,7 @@ const Step = struct {
             self.usage.update(part.usage);
         } else if (eql(u8, part.type, "message_stop")) {
             self.streamed = true;
-            try sink.onEvent(agent.Event{ .step_streamed = .{ .message_id = self.id } });
+            try sink.onEvent(agent.Event{ .step_streamed = .{ .step = self.num } });
         }
     }
 };
@@ -172,25 +170,25 @@ const Block = struct {
 };
 
 const Message = struct {
-    message: struct { id: ?[]const u8 = null, role: ?[]const u8 = null, content: []const Block },
+    message: struct { content: []const Block },
     tool_use_result: FileResult = .{},
 
     fn emit(self: Message, scratch: Allocator, step: ?*Step, parent: ?[]const u8, raw: agent.Event, sink: anytype) !void {
         for (self.message.content, 0..) |block, i| {
             const index = if (self.message.content.len > 1) i else if (step) |s| s.index else null;
             const event: agent.Event = if (eql(u8, block.type, "text"))
-                .{ .text = .{ .text = block.text, .message_id = self.message.id, .index = index } }
+                .{ .text = .{ .text = block.text, .index = index, .parent = parent } }
             else if (eql(u8, block.type, "thinking"))
-                .{ .reasoning = .{ .text = block.thinking, .message_id = self.message.id, .index = index } }
+                .{ .reasoning = .{ .text = block.thinking, .index = index, .parent = parent } }
             else if (eql(u8, block.type, "tool_use"))
                 .{ .tool_started = .{
                     .id = block.id,
                     .name = block.name,
-                    .message_id = self.message.id,
-                    .index = index,
-                    .input_json = try std.json.Stringify.valueAlloc(scratch, block.input, .{}),
-                    .path = block.inputString("file_path"),
                     .description = block.inputString("description"),
+                    .path = block.inputString("file_path"),
+                    .input_json = try std.json.Stringify.valueAlloc(scratch, block.input, .{}),
+                    .index = index,
+                    .parent = parent,
                 } }
             else if (eql(u8, block.type, "tool_result"))
                 .{ .tool_finished = .{
@@ -201,23 +199,12 @@ const Message = struct {
                         .null => "",
                         else => try std.json.Stringify.valueAlloc(scratch, block.content, .{}),
                     },
+                    .parent = parent,
                 } }
             else
                 raw;
-            if (parent) |id| {
-                switch (event) {
-                    inline .text, .reasoning, .tool_started, .tool_finished => |payload, tag| {
-                        try sink.onEvent(agent.Event{ .tool_progress = .{
-                            .id = id,
-                            .role = self.message.role,
-                            .child = @unionInit(agent.ChildEvent, @tagName(tag), payload),
-                        } });
-                    },
-                    else => try sink.onEvent(raw),
-                }
-                continue;
-            }
             try sink.onEvent(event);
+            if (parent != null) continue;
             if (step) |s| switch (event) {
                 .tool_started => |call| {
                     const arena = s.arena.allocator();
@@ -309,9 +296,17 @@ const Stream = struct {
     claude: *Claude,
     structured: bool,
     bound: bool = false,
+    next_step: u32 = 0,
     step: ?Step = null,
     result: ?agent.Result = null,
     saw_refusal: bool = false,
+
+    fn terminationError(self: *const Stream, term: std.process.Child.Term) ?error{ ClaudeFailed, ProviderTerminated } {
+        if (term != .exited) return error.ProviderTerminated;
+        if (self.saw_refusal) return error.ClaudeFailed;
+        if (term.exited != 0) return if (!self.bound) error.ClaudeFailed else error.ProviderTerminated;
+        return null;
+    }
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
         if (self.saw_refusal) return;
@@ -373,13 +368,16 @@ const Stream = struct {
         if (!is_message and msg.event == null) return sink.onEvent(raw);
         if (!self.bound or self.result != null) return error.UnexpectedTurn;
         if (msg.event) |part| {
-            if (part.message) |message| {
+            if (eql(u8, part.type, "message_start")) {
+                const message = part.message orelse return error.UnexpectedTurn;
                 if (self.step != null) return error.UnexpectedTurn;
-                var arena = std.heap.ArenaAllocator.init(gpa);
-                errdefer arena.deinit();
-                const id = try arena.allocator().dupe(u8, message.id);
-                try sink.onEvent(agent.Event{ .step_started = .{ .message_id = id, .model = message.model } });
-                self.step = .{ .arena = arena, .id = id, .usage = message.usage };
+                self.next_step += 1;
+                try sink.onEvent(agent.Event{ .step_started = .{
+                    .step = self.next_step,
+                    .message_id = message.id,
+                    .model = message.model,
+                } });
+                self.step = .{ .arena = .init(gpa), .num = self.next_step, .usage = message.usage };
                 return;
             }
             if (self.step) |*step| try step.accept(part, sink);
@@ -391,7 +389,7 @@ const Stream = struct {
         if (self.step) |*step| {
             if (!step.streamed or step.pending.count() != 0) return;
             try sink.onEvent(agent.Event{ .step_ended = .{
-                .message_id = step.id,
+                .step = step.num,
                 .finish_reason = step.reason,
                 .tokens = step.usage.tokens(),
             } });
@@ -400,6 +398,28 @@ const Stream = struct {
         }
     }
 };
+
+test "Claude distinguishes pre-protocol refusal from a bound crash and signal death" {
+    var claude: Claude = .{};
+    var stream: Stream = .{ .claude = &claude, .structured = false };
+    const Failure = @TypeOf(stream.terminationError(.{ .exited = 0 }));
+
+    try std.testing.expectEqual(@as(Failure, error.ClaudeFailed), stream.terminationError(.{ .exited = 1 }));
+    stream.bound = true;
+    try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .exited = 1 }));
+    try std.testing.expectEqual(@as(Failure, null), stream.terminationError(.{ .exited = 0 }));
+    stream.saw_refusal = true;
+    try std.testing.expectEqual(@as(Failure, error.ClaudeFailed), stream.terminationError(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(Failure, error.ClaudeFailed), stream.terminationError(.{ .exited = 1 }));
+
+    for ([_]bool{ false, true }) |bound| {
+        stream.bound = bound;
+        for ([_]bool{ false, true }) |refusal| {
+            stream.saw_refusal = refusal;
+            try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
+        }
+    }
+}
 
 test "a fork retains its new ID and only the terminal structured answer and turn counts" {
     const gpa = std.testing.allocator;
@@ -454,7 +474,21 @@ test "a multi-block assistant frame emits each content index" {
                 .text => |part| part.index,
                 .reasoning => |part| part.index,
                 .tool_started => |part| part.index,
-                .step_started, .part_started => return,
+                .step_started => |part| {
+                    try std.testing.expectEqual(1, part.step);
+                    try std.testing.expectEqualStrings("msg", part.message_id.?);
+                    return;
+                },
+                .part_started => |part| {
+                    try std.testing.expectEqual(1, part.step);
+                    try std.testing.expectEqual(7, part.index);
+                    return;
+                },
+                .part_delta => |part| {
+                    try std.testing.expectEqual(1, part.step);
+                    try std.testing.expectEqualStrings("Working", part.delta);
+                    return;
+                },
                 else => return error.UnexpectedEvent,
             };
             try std.testing.expectEqual(@as(?usize, self.count), index);
@@ -465,6 +499,8 @@ test "a multi-block assistant frame emits each content index" {
         \\{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg","model":"test"}}}
         ,
         \\{"type":"stream_event","event":{"type":"content_block_start","index":7,"content_block":{"type":"text"}}}
+        ,
+        \\{"type":"stream_event","event":{"type":"content_block_delta","index":7,"delta":{"text":"Working"}}}
         ,
         \\{"type":"assistant","message":{"id":"msg","content":[{"type":"text","text":"Working"},{"type":"thinking","thinking":"Plan"},{"type":"tool_use","id":"read","name":"Read","input":{}}]}}
         ,
@@ -503,15 +539,30 @@ test "a delegated result ends its streamed step even after the line buffer is re
     var stream: Stream = .{ .claude = &claude, .structured = false, .bound = true };
     defer if (stream.step) |step| step.arena.deinit();
     var sink = struct {
+        saw_child: bool = false,
         ended: bool = false,
 
         pub fn onEvent(self: *@This(), event: agent.Event) !void {
-            if (event == .step_ended) {
-                try std.testing.expectEqualStrings("msg", event.step_ended.message_id.?);
-                try std.testing.expectEqualStrings("tool_use", event.step_ended.finish_reason.?);
-                try std.testing.expectEqual(9, event.step_ended.tokens.?.input);
-                try std.testing.expectEqual(7, event.step_ended.tokens.?.output);
-                self.ended = true;
+            switch (event) {
+                .step_started, .tool_started => {},
+                .step_streamed => |step| try std.testing.expectEqual(1, step.step),
+                .tool_finished => |result| {
+                    if (std.mem.eql(u8, result.id, "child")) {
+                        try std.testing.expectEqualStrings("parent", result.parent.?);
+                        self.saw_child = true;
+                    } else {
+                        try std.testing.expectEqualStrings("parent", result.id);
+                        try std.testing.expectEqual(@as(?[]const u8, null), result.parent);
+                    }
+                },
+                .step_ended => |step| {
+                    try std.testing.expectEqual(1, step.step);
+                    try std.testing.expectEqualStrings("tool_use", step.finish_reason.?);
+                    try std.testing.expectEqual(9, step.tokens.?.input);
+                    try std.testing.expectEqual(7, step.tokens.?.output);
+                    self.ended = true;
+                },
+                else => return error.UnexpectedEvent,
             }
         }
     }{};
@@ -524,7 +575,7 @@ test "a delegated result ends its streamed step even after the line buffer is re
         ,
         \\{"type":"stream_event","event":{"type":"message_stop"}}
         ,
-        \\{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"child","content":"ok"}]}}
+        \\{"type":"user","parent_tool_use_id":"parent","message":{"content":[{"type":"tool_result","tool_use_id":"child","content":"ok"}]},"tool_use_result":{"type":"create","filePath":"summary.md"}}
         ,
         \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"parent","content":"verified"}]}}
         ,
@@ -535,6 +586,7 @@ test "a delegated result ends its streamed step even after the line buffer is re
         try stream.onLine(gpa, scratch.allocator(), bytes, &sink);
         _ = scratch.reset(.free_all);
     }
+    try std.testing.expect(sink.saw_child);
     try std.testing.expect(sink.ended);
 }
 

@@ -53,49 +53,64 @@ pub const Usage = struct {
 pub const FileChange = struct { path: []const u8, kind: []const u8 };
 
 pub const Text = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
     text: []const u8,
-    message_id: ?[]const u8 = null,
     index: ?usize = null,
+    final: ?bool = null,
+    parent: ?[]const u8 = null,
 };
 
 pub const ToolCall = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
     id: []const u8,
     name: []const u8,
+    description: ?[]const u8 = null,
+    path: ?[]const u8 = null,
     /// Complete provider input, including arbitrary nested arguments.
     input_json: ?[]const u8 = null,
-    path: ?[]const u8 = null,
-    description: ?[]const u8 = null,
-    message_id: ?[]const u8 = null,
     index: ?usize = null,
+    parent: ?[]const u8 = null,
 };
 
-pub const ToolResult = struct { id: []const u8, ok: bool, output: []const u8 };
-pub const PartKind = enum { text, reasoning, tool_input };
-pub const ChildEvent = union(enum) { text: Text, reasoning: Text, tool_started: ToolCall, tool_finished: ToolResult };
+pub const ToolResult = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
 
-/// Strings are borrowed until onEvent returns. Copy only what you keep.
+    id: []const u8,
+    ok: bool,
+    exit_code: ?i32 = null,
+    output: []const u8,
+    parent: ?[]const u8 = null,
+};
+
+pub const PartKind = enum { text, reasoning, tool_input };
+
+/// Slices are borrowed until onEvent returns. Copy only what you keep.
 pub const Event = union(enum) {
     session_bound: struct { native_id: []const u8 },
-    step_started: struct { message_id: ?[]const u8 = null, model: ?[]const u8 = null },
+    step_started: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        step: u32,
+        message_id: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+    },
     part_started: struct {
-        message_id: []const u8,
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        step: u32,
         index: usize,
         kind: PartKind,
         id: ?[]const u8 = null,
         name: ?[]const u8 = null,
     },
-    part_delta: struct { message_id: []const u8, index: usize, kind: PartKind, delta: []const u8 },
+    part_delta: struct { step: u32, index: usize, kind: PartKind, delta: []const u8 },
     text: Text,
     reasoning: Text,
     tool_started: ToolCall,
     tool_finished: ToolResult,
-    tool_progress: struct {
-        /// ID of the parent call. Child tools have their own IDs.
-        id: []const u8,
-        role: ?[]const u8,
-        child: ChildEvent,
-    },
-    step_streamed: struct { message_id: []const u8 },
+    step_streamed: struct { step: u32 },
     file_change: struct { id: []const u8, status: []const u8, changes: []const FileChange },
     diagnostic: struct {
         message: []const u8,
@@ -104,14 +119,20 @@ pub const Event = union(enum) {
     },
     raw_native: struct { json: []const u8 },
     step_ended: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
         // Claude reports a step per message, Codex a step per turn.
-        message_id: ?[]const u8 = null,
+        step: u32,
         finish_reason: ?[]const u8 = null,
         tokens: ?Tokens = null,
         turn: ?Tokens = null,
         session_total: ?Tokens = null,
     },
 };
+
+test "Event is supported by the JSON codec" {
+    _ = codec.Codec(Event);
+}
 
 pub const Result = struct {
     /// Owned independently of the harness and subsequent turns.

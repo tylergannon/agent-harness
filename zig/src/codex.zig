@@ -83,6 +83,8 @@ pub const Codex = struct {
                     .reasoning = 0,
                     .cache = .{ .read = 0, .write = 0 },
                 };
+            } else if (stream.phase == .fresh) {
+                failure_baseline = previous_total;
             }
             return err;
         }
@@ -121,10 +123,15 @@ const Wire = struct {
     item: ?struct {
         type: []const u8,
         id: []const u8 = "",
+        phase: ?[]const u8 = null,
         text: ?[]const u8 = null,
         message: ?[]const u8 = null,
         command: ?[]const u8 = null,
         tool: ?[]const u8 = null,
+        server: ?[]const u8 = null,
+        arguments: ?std.json.Value = null,
+        result: ?std.json.Value = null,
+        @"error": ?struct { message: []const u8 } = null,
         aggregated_output: ?[]const u8 = null,
         exit_code: ?i32 = null,
         status: []const u8 = "",
@@ -158,6 +165,7 @@ const Stream = struct {
     session: *Codex,
     resuming: bool,
     phase: enum { fresh, bound, running, completed } = .fresh,
+    step: u32 = 0,
     answer: ?[]const u8 = null,
     usage: agent.Usage = .{},
     saw_work: bool = false,
@@ -165,7 +173,7 @@ const Stream = struct {
     schema_rejected: bool = false,
 
     fn terminationError(self: *const Stream, term: std.process.Child.Term) ?error{ CodexFailed, ProviderTerminated } {
-        if (term == .exited and self.saw_failure) return error.CodexFailed;
+        if (term == .exited and (self.saw_failure or (term.exited != 0 and self.phase == .fresh))) return error.CodexFailed;
         if (!term.success()) return error.ProviderTerminated;
         return null;
     }
@@ -191,7 +199,8 @@ const Stream = struct {
         if (eql(u8, msg.type, "turn.started")) {
             if (self.phase != .bound) return error.UnexpectedTurn;
             self.phase = .running;
-            return .{ .step_started = .{} };
+            self.step += 1;
+            return .{ .step_started = .{ .step = self.step } };
         }
         if (eql(u8, msg.type, "turn.completed")) {
             if (self.phase != .running) return error.UnexpectedTurn;
@@ -207,7 +216,7 @@ const Stream = struct {
                 self.usage.turn = if (!self.resuming) total else if (self.session.session_total) |prev| delta(prev, total) else null;
             }
             self.session.session_total = self.usage.session_total;
-            return .{ .step_ended = .{ .turn = self.usage.turn, .session_total = self.usage.session_total } };
+            return .{ .step_ended = .{ .step = self.step, .turn = self.usage.turn, .session_total = self.usage.session_total } };
         }
         const failed = eql(u8, msg.type, "turn.failed");
         if (failed or eql(u8, msg.type, "error")) {
@@ -234,7 +243,9 @@ const Stream = struct {
                 const copy = try gpa.dupe(u8, text);
                 if (self.answer) |old| gpa.free(old);
                 self.answer = copy;
-                return .{ .text = .{ .text = text } };
+                const phase = item.phase orelse "";
+                const final: ?bool = if (eql(u8, phase, "final_answer")) true else if (eql(u8, phase, "commentary")) false else null;
+                return .{ .text = .{ .text = text, .final = final } };
             }
             if (done and eql(u8, item.type, "reasoning")) {
                 return .{ .reasoning = .{ .text = item.text orelse "" } };
@@ -244,15 +255,37 @@ const Stream = struct {
                 .status = item.status,
                 .changes = item.changes,
             } };
-            if (eql(u8, item.type, "command_execution") or eql(u8, item.type, "mcp_tool_call") or eql(u8, item.type, "tool_call")) {
-                if (eql(u8, msg.type, "item.started")) return .{ .tool_started = .{
-                    .id = item.id,
-                    .name = item.command orelse item.tool orelse item.type,
-                } };
+            const command = eql(u8, item.type, "command_execution");
+            const mcp = eql(u8, item.type, "mcp_tool_call");
+            if (command or mcp or eql(u8, item.type, "tool_call")) {
+                if (eql(u8, msg.type, "item.started")) {
+                    const name = if (command)
+                        "command"
+                    else if (mcp)
+                        item.tool orelse item.server orelse "mcp"
+                    else
+                        item.tool orelse item.type;
+                    const description = if (!mcp) item.command else if (item.tool != null) item.server else null;
+                    const arguments = if (command) null else item.arguments;
+                    return .{ .tool_started = .{
+                        .id = item.id,
+                        .name = name,
+                        .description = description,
+                        .input_json = if (arguments) |args| try std.json.Stringify.valueAlloc(scratch, args, .{}) else null,
+                    } };
+                }
                 if (done) return .{ .tool_finished = .{
                     .id = item.id,
                     .ok = if (item.exit_code) |code| code == 0 else eql(u8, item.status, "completed"),
-                    .output = item.aggregated_output orelse item.text orelse "",
+                    .exit_code = item.exit_code,
+                    .output = item.aggregated_output orelse item.text orelse if (command)
+                        ""
+                    else if (item.result) |res|
+                        try std.json.Stringify.valueAlloc(scratch, res, .{})
+                    else if (item.@"error") |err|
+                        err.message
+                    else
+                        "",
                 } };
             }
         }
@@ -260,7 +293,7 @@ const Stream = struct {
     }
 };
 
-test "Codex requires a failed turn frame and a normal exit to confirm refusal" {
+test "Codex distinguishes pre-protocol and explicit refusals from crashes" {
     const gpa = std.testing.allocator;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
@@ -268,10 +301,17 @@ test "Codex requires a failed turn frame and a normal exit to confirm refusal" {
     var stream: Stream = .{ .session = &codex, .resuming = false };
     const Failure = @TypeOf(stream.terminationError(.{ .exited = 0 }));
 
+    try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 1 }));
     _ = try stream.parse(gpa, scratch.allocator(),
         \\{"type":"error","message":"provider error"}
     );
     try std.testing.expectEqual(@as(Failure, null), stream.terminationError(.{ .exited = 0 }));
+    try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 1 }));
+    try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
+
+    _ = try stream.parse(gpa, scratch.allocator(),
+        \\{"type":"thread.started","thread_id":"01234567-89ab-cdef-0123-456789abcdef"}
+    );
     try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .exited = 1 }));
     try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
 
@@ -281,6 +321,66 @@ test "Codex requires a failed turn frame and a normal exit to confirm refusal" {
     try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 0 }));
     try std.testing.expectEqual(@as(Failure, error.CodexFailed), stream.terminationError(.{ .exited = 1 }));
     try std.testing.expectEqual(@as(Failure, error.ProviderTerminated), stream.terminationError(.{ .signal = .TERM }));
+}
+
+test "Codex emits numbered steps, answer phases, and tool details" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const allocator = scratch.allocator();
+    var session: Codex = .{};
+    var stream: Stream = .{ .session = &session, .resuming = false, .phase = .bound };
+    defer if (stream.answer) |answer| gpa.free(answer);
+
+    try std.testing.expectEqual(0, stream.step);
+    const start = try stream.parse(gpa, allocator,
+        \\{"type":"turn.started"}
+    );
+    try std.testing.expectEqual(1, start.step_started.step);
+
+    const commentary = try stream.parse(gpa, allocator,
+        \\{"type":"item.completed","item":{"type":"agent_message","text":"Checking files","phase":"commentary"}}
+    );
+    try std.testing.expectEqual(@as(?bool, false), commentary.text.final);
+
+    const command_start = try stream.parse(gpa, allocator,
+        \\{"type":"item.started","item":{"type":"command_execution","id":"cmd","command":"cat README.md"}}
+    );
+    try std.testing.expectEqualStrings("command", command_start.tool_started.name);
+    try std.testing.expectEqualStrings("cat README.md", command_start.tool_started.description.?);
+    const command_end = try stream.parse(gpa, allocator,
+        \\{"type":"item.completed","item":{"type":"command_execution","id":"cmd","status":"completed","exit_code":2,"aggregated_output":"failed"}}
+    );
+    try std.testing.expectEqual(@as(?i32, 2), command_end.tool_finished.exit_code);
+    try std.testing.expect(!command_end.tool_finished.ok);
+    try std.testing.expectEqualStrings("failed", command_end.tool_finished.output);
+
+    const mcp_start = try stream.parse(gpa, allocator,
+        \\{"type":"item.started","item":{"type":"mcp_tool_call","id":"mcp","server":"files","tool":"search","arguments":{"query":{"path":"README.md"}}}}
+    );
+    try std.testing.expectEqualStrings("search", mcp_start.tool_started.name);
+    try std.testing.expectEqualStrings("files", mcp_start.tool_started.description.?);
+    try std.testing.expectEqualStrings("{\"query\":{\"path\":\"README.md\"}}", mcp_start.tool_started.input_json.?);
+    const mcp_end = try stream.parse(gpa, allocator,
+        \\{"type":"item.completed","item":{"type":"mcp_tool_call","id":"mcp","status":"completed","result":{"found":true}}}
+    );
+    try std.testing.expect(mcp_end.tool_finished.ok);
+    try std.testing.expectEqualStrings("{\"found\":true}", mcp_end.tool_finished.output);
+
+    const final = try stream.parse(gpa, allocator,
+        \\{"type":"item.completed","item":{"type":"agent_message","text":"Explicit final","phase":"final_answer"}}
+    );
+    try std.testing.expectEqual(@as(?bool, true), final.text.final);
+    const unmarked = try stream.parse(gpa, allocator,
+        \\{"type":"item.completed","item":{"type":"agent_message","text":"Last message"}}
+    );
+    try std.testing.expectEqual(@as(?bool, null), unmarked.text.final);
+    try std.testing.expectEqualStrings("Last message", stream.answer.?);
+
+    const end = try stream.parse(gpa, allocator,
+        \\{"type":"turn.completed"}
+    );
+    try std.testing.expectEqual(start.step_started.step, end.step_ended.step);
 }
 
 test "Codex resume reports cumulative tokens, with a delta only from a known baseline" {
@@ -294,11 +394,11 @@ test "Codex resume reports cumulative tokens, with a delta only from a known bas
     const resumed =
         \\{"type":"turn.completed","usage":{"input_tokens":70254,"cached_input_tokens":64839,"output_tokens":345}}
     ;
-    var first: Stream = .{ .session = &session, .resuming = false, .phase = .running };
+    var first: Stream = .{ .session = &session, .resuming = false, .phase = .running, .step = 1 };
     const a = (try first.parse(gpa, scratch.allocator(), initial)).step_ended;
     try std.testing.expectEqual(5150, a.turn.?.input);
 
-    var next: Stream = .{ .session = &session, .resuming = true, .phase = .running };
+    var next: Stream = .{ .session = &session, .resuming = true, .phase = .running, .step = 1 };
     const b = (try next.parse(gpa, scratch.allocator(), resumed)).step_ended;
     try std.testing.expectEqual(265, b.turn.?.input);
     try std.testing.expectEqual(28, b.turn.?.output);
@@ -306,7 +406,7 @@ test "Codex resume reports cumulative tokens, with a delta only from a known bas
 
     try std.testing.expect(delta(b.session_total.?, a.session_total.?) == null);
     session.session_total = null;
-    var detached: Stream = .{ .session = &session, .resuming = true, .phase = .running };
+    var detached: Stream = .{ .session = &session, .resuming = true, .phase = .running, .step = 1 };
     const c = (try detached.parse(gpa, scratch.allocator(), resumed)).step_ended;
     try std.testing.expect(c.turn == null);
     try std.testing.expectEqual(345, c.session_total.?.output);

@@ -6,7 +6,7 @@ const Observer = struct {
     pub fn onEvent(_: Observer, event: agent.Event) !void {
         switch (event) {
             .session_bound => |e| std.debug.print("Thread {s}\n", .{e.native_id}),
-            .tool_started => |e| std.debug.print("Running {s}\n", .{e.name}),
+            .tool_started => |e| std.debug.print("Running {s}\n", .{e.description orelse e.name}),
             .diagnostic => |e| std.debug.print("{s}\n", .{e.message}),
             else => {},
         }
