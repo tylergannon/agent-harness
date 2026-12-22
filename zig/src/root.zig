@@ -3,6 +3,7 @@ const std = @import("std");
 pub const codec = @import("codec");
 pub const Codex = @import("codex.zig").Codex;
 pub const Claude = @import("claude.zig").Claude;
+pub const Agy = @import("agy.zig").Agy;
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 
@@ -150,6 +151,7 @@ pub const Result = struct {
 test {
     _ = @import("codex.zig");
     _ = @import("claude.zig");
+    _ = @import("agy.zig");
     _ = @import("process.zig");
     _ = @import("board.zig");
 }
@@ -157,6 +159,7 @@ test {
 pub const AgentHarness = union(enum) {
     codex_exec: Codex,
     claude: Claude,
+    agy: Agy,
 
     /// A sink implements onEvent(Event) !void. Returning an error stops the turn.
     pub fn runTurn(self: *AgentHarness, io: std.Io, gpa: std.mem.Allocator, turn: Turn, sink: anytype) !Result {

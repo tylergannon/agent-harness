@@ -25,6 +25,10 @@ pub const Cancel = struct {
     pub fn trigger(self: *const Cancel) void {
         self.state.trigger();
     }
+
+    pub fn isTriggered(self: *const Cancel) !bool {
+        return self.state.triggered();
+    }
 };
 
 // Keep the kernel operations for signal handlers, process groups and
@@ -110,9 +114,23 @@ pub fn run(
     stream: anytype,
     sink: anytype,
 ) !Child.Term {
+    return runWithOptions(io, gpa, options, .{}, turn, stream, sink);
+}
+
+pub const RunOptions = struct { send_stdin: bool = true };
+
+pub fn runWithOptions(
+    io: Io,
+    gpa: std.mem.Allocator,
+    options: std.process.SpawnOptions,
+    run_options: RunOptions,
+    turn: agent.Turn,
+    stream: anytype,
+    sink: anytype,
+) !Child.Term {
     try checkCancelled(turn.cancel);
     var spawn = options;
-    spawn.stdin = .pipe;
+    spawn.stdin = if (run_options.send_stdin) .pipe else .ignore;
     spawn.stdout = .pipe;
     spawn.stderr = .pipe;
     spawn.pgid = 0;
@@ -139,9 +157,11 @@ pub fn run(
     defer scratch.deinit();
     var writes: Io.Group = .init;
     var written: Io.File.Writer.Error!void = undefined;
-    try writes.concurrent(io, writePrompt, .{ io, child.stdin.?, turn.prompt, &written });
-    child.stdin = null; // The writer owns this handle from here on.
-    defer writes.cancel(io);
+    if (run_options.send_stdin) {
+        try writes.concurrent(io, writePrompt, .{ io, child.stdin.?, turn.prompt, &written });
+        child.stdin = null; // The writer owns this handle from here on.
+    }
+    defer if (run_options.send_stdin) writes.cancel(io);
 
     var idle = idleDeadline(io, turn.idle_timeout);
     while (true) {
@@ -170,6 +190,7 @@ pub fn run(
             try stream.onLine(gpa, scratch.allocator(), out.buffered()[0..end], sink);
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             out.toss(end + 1);
+            if (@hasDecl(@TypeOf(stream.*), "isComplete") and stream.isComplete()) return .{ .exited = 0 };
         }
     }
     try pipes.checkAnyError();
@@ -177,10 +198,12 @@ pub fn run(
     if (out.bufferedLen() != 0) return error.IncompleteTurn;
 
     const term = try waitForExit(io, &child, idle, turn.cancel);
-    // A descendant may still hold the stdin read end after the provider exits.
-    writes.cancel(io);
+    if (run_options.send_stdin) {
+        // A descendant may still hold the stdin read end after the provider exits.
+        writes.cancel(io);
+    }
     try io.checkCancel();
-    written catch |e| switch (e) {
+    if (run_options.send_stdin) written catch |e| switch (e) {
         error.Canceled => {}, // Joining can interrupt a pending write.
         else => return e,
     };
@@ -205,7 +228,7 @@ fn cleanup(io: Io, child: *Child, failed_group: ?posix.pid_t) void {
 }
 
 fn checkCancelled(cancel: ?*const Cancel) !void {
-    if (cancel) |handle| if (try handle.state.triggered()) return error.Cancelled;
+    if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
 }
 
 fn idleDeadline(io: Io, timeout: ?Io.Duration) ?Io.Clock.Timestamp {
@@ -285,5 +308,54 @@ test "stderr sanitizer replaces invalid UTF-8 subparts" {
         const sanitized = try sanitizeUtf8(scratch.allocator(), case.raw);
         try std.testing.expect(std.unicode.utf8ValidateSlice(sanitized));
         try std.testing.expectEqualStrings(case.expected, sanitized);
+    }
+}
+
+test "Cancel.isTriggered stays set after trigger" {
+    var cancel = try Cancel.init();
+    defer cancel.deinit();
+    try std.testing.expect(!try cancel.isTriggered());
+    cancel.trigger();
+    try std.testing.expect(try cancel.isTriggered());
+    try std.testing.expect(try cancel.isTriggered());
+}
+
+test "runWithOptions stops a lingering child after its terminal line with stdin ignored" {
+    const Stream = struct {
+        complete: bool = false,
+
+        pub fn onLine(self: *@This(), _: std.mem.Allocator, _: std.mem.Allocator, line: []const u8, sink: anytype) !void {
+            try std.testing.expectEqualStrings("done", line);
+            self.complete = true;
+            try sink.onEvent(.{ .diagnostic = .{ .message = line } });
+        }
+
+        pub fn isComplete(self: *const @This()) bool {
+            return self.complete;
+        }
+    };
+    const Sink = struct {
+        reject: bool,
+
+        pub fn onEvent(self: @This(), _: agent.Event) !void {
+            if (self.reject) return error.ObserverStopped;
+        }
+    };
+    const io = std.testing.io;
+    const options: std.process.SpawnOptions = .{ .argv = &.{
+        "/bin/sh", "-c", "if IFS= read -r line; then exit 42; fi; printf 'done\\n'; exec /bin/sleep 30",
+    } };
+    const turn: agent.Turn = .{ .prompt = "must not be delivered\n", .access = .full, .idle_timeout = .fromSeconds(5) };
+    for ([_]bool{ false, true }) |reject| {
+        const start = Io.Clock.awake.now(io);
+        var stream: Stream = .{};
+        const term = runWithOptions(io, std.testing.allocator, options, .{ .send_stdin = false }, turn, &stream, Sink{ .reject = reject });
+        if (reject) {
+            try std.testing.expectError(error.ObserverStopped, term);
+        } else {
+            try std.testing.expectEqual(Child.Term{ .exited = 0 }, try term);
+        }
+        try std.testing.expect(stream.isComplete());
+        try std.testing.expect(start.durationTo(Io.Clock.awake.now(io)).nanoseconds < Io.Duration.fromSeconds(4).nanoseconds);
     }
 }
