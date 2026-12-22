@@ -12,6 +12,9 @@ pub const Agy = struct {
     effort: ?agent.Effort = null,
     /// Native arguments borrowed for each turn.
     extra_args: []const []const u8 = &.{},
+    /// Optional environment borrowed for agy's subprocess. agy receives a copy
+    /// without the SSH session markers; see `localSessionEnv`. With null, agy
+    /// inherits this process's environment unchanged.
     environ_map: ?*const std.process.Environ.Map = null,
     id_buf: [128]u8 = undefined,
     id_len: u8 = 0,
@@ -116,12 +119,15 @@ pub const Agy = struct {
         defer if (main_agent) |definition| Io.Dir.cwd().deleteTree(io, definition.root) catch {};
         const args = try self.turnArgv(temporary, turn, out.written(), main_agent);
 
+        var env = if (self.environ_map) |map| try localSessionEnv(gpa, map) else null;
+        defer if (env) |*map| map.deinit();
+
         var stream: Stream = .{ .agy = self, .structured = turn.schema_path != null };
         defer stream.deinit(gpa);
         const term = try process.runWithOptions(io, gpa, .{
             .argv = args,
             .cwd = .{ .path = self.workdir },
-            .environ_map = self.environ_map,
+            .environ_map = if (env) |*map| map else null,
         }, .{ .send_stdin = false }, turn, &stream, sink);
         if (stream.saw_refusal) return error.AgyFailed;
         if (stream.missing_structured_output) return error.MissingStructuredOutput;
@@ -477,6 +483,58 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 
 fn outputText(scratch: Allocator, value: Value) ![]const u8 {
     return if (value == .string) value.string else std.json.Stringify.valueAlloc(scratch, value, .{});
+}
+
+/// The variables sshd sets for a login, which agy reads as "this is an SSH session".
+const ssh_session_markers = [_][]const u8{ "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY" };
+
+/// A copy of `source` in which agy cannot tell that it was reached over SSH.
+/// The caller owns the copy.
+///
+/// Why: agy keeps its sign-in in one of two places and picks by environment.
+/// In a local session it reads the OS keyring. When it sees an SSH session it
+/// reads a separate file-based store instead, and logs "Using file-based token
+/// storage because SSH session detected". A person who signed in at the machine
+/// therefore appears signed out to every agy started over SSH: agy waits 60
+/// seconds, then fails with "authentication failed or timed out". Observed with
+/// agy 1.5.30 on Linux on 2026-12-22, where unsetting SSH_CLIENT and
+/// SSH_CONNECTION alone made the same account work.
+///
+/// Agents routinely drive this harness over SSH (desktop apps and remote
+/// sessions reach the machine that way), and the people using it today sign in
+/// to agy locally. So agy is always shown a local session, and no one has to
+/// remember to sign in a second time from an SSH shell.
+///
+/// This is a stopgap chosen for our own machines, and it trades one case for
+/// another: a machine whose only agy sign-in was made over SSH, or whose
+/// keyring is locked or absent in SSH sessions (untested: macOS over SSH),
+/// keeps its token in the file store and will now look signed out. Revisit
+/// with https://github.com/tylergannon/agent-harness/issues/96
+/// before anyone else depends on this.
+///
+/// SSH_AUTH_SOCK stays: it is the key agent, which agy's tools need for git,
+/// and agy did not treat it as a session marker when observed.
+fn localSessionEnv(gpa: Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var env = try source.clone(gpa);
+    for (ssh_session_markers) |name| _ = env.swapRemove(name);
+    return env;
+}
+
+test "Agy hides the SSH session from its subprocess and keeps the key agent" {
+    var source: std.process.Environ.Map = .init(std.testing.allocator);
+    defer source.deinit();
+    try source.put("SSH_CLIENT", "192.0.2.1 50000 22");
+    try source.put("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
+    try source.put("SSH_TTY", "/dev/pts/2");
+    try source.put("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent");
+    try source.put("HOME", "/home/someone");
+
+    var env = try localSessionEnv(std.testing.allocator, &source);
+    defer env.deinit();
+    for (ssh_session_markers) |name| try std.testing.expect(env.get(name) == null);
+    try std.testing.expectEqualStrings("/run/user/1000/ssh-agent", env.get("SSH_AUTH_SOCK").?);
+    try std.testing.expectEqualStrings("/home/someone", env.get("HOME").?);
+    try std.testing.expect(source.get("SSH_CONNECTION") != null);
 }
 
 test "Agy owns and validates its conversation ID" {
