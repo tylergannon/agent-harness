@@ -29,14 +29,13 @@ pub const Cancel = struct {
     pub fn isTriggered(self: *const Cancel) !bool {
         return self.state.triggered();
     }
-
-    /// Becomes readable once triggered, and stays so. Only for this package's
-    /// own poll loops in ws.zig, codex_app_server.zig, claude.zig and
-    /// control.zig. Do not read from it.
-    pub fn pollFd(self: *const Cancel) posix.fd_t {
-        return self.state.pollFd();
-    }
 };
+
+/// Becomes readable once `cancel` is triggered, and stays so. Only for this
+/// package's own poll loops. Do not read from it. Not exported by root.zig.
+pub fn cancelFd(cancel: *const Cancel) posix.fd_t {
+    return cancel.state.pollFd();
+}
 
 /// A pipe that makes a poll loop return. Package-internal: `Cancel` and
 /// `Steering` are the public handles built on it.

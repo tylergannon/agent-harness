@@ -7,6 +7,7 @@ const Io = std.Io;
 const Codec = agent.codec.Codec;
 const Cancel = agent.Cancel;
 const Steering = agent.Steering;
+const steeringFd = @import("control.zig").steeringFd;
 
 pub const default_diffusion_base_url: []const u8 = "https://router.diffusion.io/v1";
 pub const default_diffusion_api_key_env: []const u8 = "DIFFUSION_API_KEY";
@@ -17,7 +18,8 @@ pub const ApiKeyError = error{ MissingApiKey, InvalidApiKey };
 pub const Router = struct {
     name: ?[]const u8 = null,
     base_url: []const u8 = default_diffusion_base_url,
-    api_key_env: []const u8 = default_diffusion_api_key_env,
+    /// Required, so that no router is sent another one's key by default.
+    api_key_env: []const u8,
     context_window: ?u32 = null,
     max_tokens: ?u32 = null,
 
@@ -537,7 +539,7 @@ const Watchdog = struct {
         }
         if (req.steering) |steering| {
             var poll_fds = [1]std.posix.pollfd{.{
-                .fd = steering.pollFd(),
+                .fd = steeringFd(steering),
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
@@ -716,7 +718,7 @@ test "Pi router validates URLs, environment names and token limits" {
         "http://127.0.0.1:8000/v1",
         "http://[::1]:8000/v1",
         "http://::1/v1",
-    }) |url| try (Router{ .base_url = url }).validate();
+    }) |url| try (Router{ .base_url = url, .api_key_env = "KEY" }).validate();
 
     for ([_][]const u8{
         "http://example.com/v1",
@@ -736,20 +738,20 @@ test "Pi router validates URLs, environment names and token limits" {
         "https://example.com/%2",
         "https://[::1]unexpected/v1",
         "https://example.com:+80/v1",
-    }) |url| try testing.expectError(error.InvalidBaseUrl, (Router{ .base_url = url }).validate());
+    }) |url| try testing.expectError(error.InvalidBaseUrl, (Router{ .base_url = url, .api_key_env = "KEY" }).validate());
 
     try (Router{ .api_key_env = "_ROUTER_2", .context_window = 8, .max_tokens = 8 }).validate();
     for ([_][]const u8{ "", "9TOKEN", "KEY-NAME", "KEY\r", "KEY\x7f", "KEY=value" }) |name|
         try testing.expectError(error.InvalidApiKeyEnv, (Router{ .api_key_env = name }).validate());
     for ([_]Router{
-        .{ .context_window = 0 },
-        .{ .max_tokens = 0 },
-        .{ .context_window = 8, .max_tokens = 9 },
+        .{ .api_key_env = "KEY", .context_window = 0 },
+        .{ .api_key_env = "KEY", .max_tokens = 0 },
+        .{ .api_key_env = "KEY", .context_window = 8, .max_tokens = 9 },
     }) |router| try testing.expectError(error.InvalidTokenLimits, router.validate());
 
     try testing.expect(Router.diffusion.isDiffusion());
-    try testing.expect((Router{ .base_url = default_diffusion_base_url ++ "///" }).isDiffusion());
-    try testing.expect(!(Router{ .base_url = "https://router.diffusion.io/v2" }).isDiffusion());
+    try testing.expect((Router{ .base_url = default_diffusion_base_url ++ "///", .api_key_env = "KEY" }).isDiffusion());
+    try testing.expect(!(Router{ .base_url = "https://router.diffusion.io/v2", .api_key_env = "KEY" }).isDiffusion());
     const endpoint = try endpointUrl(test_gpa, default_diffusion_base_url ++ "///");
     defer test_gpa.free(endpoint);
     try testing.expectEqualStrings(default_diffusion_base_url ++ "/chat/completions", endpoint);
@@ -785,7 +787,7 @@ test "Pi Chat Completions request encoding" {
     var writer: Io.Writer.Allocating = .init(test_gpa);
     defer writer.deinit();
     var req: CompletionRequest = .{
-        .router = .{ .max_tokens = 17 },
+        .router = .{ .api_key_env = "KEY", .max_tokens = 17 },
         .api_key = "test-token",
         .model = "model\"name",
         .messages = &.{.{ .role = .user, .content = "Hello\nworld" }},
@@ -964,7 +966,7 @@ const HttpFixture = struct {
         return .{
             .router = .{ .base_url = try std.fmt.bufPrint(url, "http://127.0.0.1:{d}/v1", .{
                 self.listener.socket.address.getPort(),
-            }) },
+            }), .api_key_env = "KEY" },
             .api_key = "loopback-test-key",
             .model = "fixture",
             .messages = &.{.{ .role = .user, .content = "Please check the weather." }},
@@ -1189,7 +1191,7 @@ test "Pi HTTP stops for steering and leaves the wake and action pending" {
     req.steering = &steering;
     try expectInterruptedStream(error.SteeringPending, &fixture, req);
 
-    var ready = [_]std.posix.pollfd{.{ .fd = steering.pollFd(), .events = std.posix.POLL.IN, .revents = 0 }};
+    var ready = [_]std.posix.pollfd{.{ .fd = steeringFd(&steering), .events = std.posix.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(usize, 1), try std.posix.poll(&ready, 0));
     const action = steering.take(io) orelse return error.LostSteeringAction;
     try testing.expectEqualStrings("Change course.", action.steer.text);

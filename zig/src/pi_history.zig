@@ -22,8 +22,17 @@ pub const HistoryEntry = union(enum) { user: UserEntry, assistant: AssistantEntr
 
 /// A missing file is an empty history. The entries belong to `arena`.
 pub fn load(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]HistoryEntry {
+    return loadRequired(io, gpa, arena, path) catch |err| switch (err) {
+        error.MissingHistory => &.{},
+        else => err,
+    };
+}
+
+/// `load` for a conversation that already exists: a missing file is
+/// `error.MissingHistory`.
+pub fn loadRequired(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]HistoryEntry {
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |err| switch (err) {
-        error.FileNotFound => return &.{},
+        error.FileNotFound => return error.MissingHistory,
         else => return err,
     };
     defer gpa.free(bytes);

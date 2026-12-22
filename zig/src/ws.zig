@@ -579,7 +579,7 @@ pub const Posix = struct {
     pub fn waitReady(fd: posix.fd_t, io: Io, events: i16, deadline: ?Deadline, cancel: ?*const Cancel) !void {
         var fds: [2]posix.pollfd = .{
             .{ .fd = fd, .events = events, .revents = 0 },
-            .{ .fd = if (cancel) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (cancel) |handle| process.cancelFd(handle) else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         const monitored = fds[0..@as(usize, if (cancel == null) 1 else 2)];
         while (true) {

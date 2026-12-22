@@ -13,6 +13,7 @@ const Deadline = Io.Clock.Timestamp;
 const Cancel = agent.Cancel;
 const Steering = agent.Steering;
 const process = @import("process.zig");
+const steeringFd = @import("control.zig").steeringFd;
 const Codec = agent.codec.Codec;
 const Value = std.json.Value;
 const StringSet = std.StringHashMapUnmanaged(void);
@@ -155,8 +156,8 @@ const Posix = struct {
     fn waitReadable(stream: ?Io.net.Stream, io: Io, deadline: ?Deadline, cancel: ?*const Cancel, steering: ?*const Steering) !void {
         var fds: [3]posix.pollfd = .{
             .{ .fd = if (stream) |s| s.socket.handle else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (cancel) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (steering) |handle| handle.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (cancel) |handle| process.cancelFd(handle) else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (steering) |handle| steeringFd(handle) else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         while (true) {
             const ms: i32 = if (deadline) |end| ms: {

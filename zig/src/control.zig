@@ -109,12 +109,6 @@ pub const Steering = struct {
         return true;
     }
 
-    /// Becomes readable when a command arrives. Only for the providers' own
-    /// poll loops, which follow up with `take`.
-    pub fn pollFd(self: *const Steering) posix.fd_t {
-        return self.wake.pollFd();
-    }
-
     /// For the provider: claims the waiting command, if there is one. Its text
     /// stays valid until `respond`, which has to follow.
     pub fn take(self: *Steering, io: Io) ?ControlAction {
@@ -158,6 +152,12 @@ pub const Steering = struct {
         }
     }
 };
+
+/// Becomes readable when a command arrives. Only for the providers' own poll
+/// loops, which follow up with `take`. Not exported by root.zig.
+pub fn steeringFd(steering: *const Steering) posix.fd_t {
+    return steering.wake.pollFd();
+}
 
 /// The length of the longest prefix within `max` that splits no character.
 fn utf8Prefix(text: []const u8, max: usize) usize {
@@ -462,7 +462,7 @@ fn testProvider(steering: *Steering, count: usize) void {
     var left = count;
     while (left > 0) : (left -= 1) {
         const action = while (true) {
-            ws.Posix.waitReady(steering.pollFd(), io, posix.POLL.IN, null, null) catch unreachable;
+            ws.Posix.waitReady(steeringFd(steering), io, posix.POLL.IN, null, null) catch unreachable;
             if (steering.take(io)) |action| break action;
         };
         // The receipt has to outlive this buffer.
@@ -513,7 +513,7 @@ test "closing answers a waiting caller and every later one" {
     var buffer: [Steering.max_detail]u8 = undefined;
     var receipt: ControlReceipt = undefined;
     const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &steering, &buffer, &receipt });
-    try ws.Posix.waitReady(steering.pollFd(), io, posix.POLL.IN, within(io, .fromSeconds(5)), null);
+    try ws.Posix.waitReady(steeringFd(&steering), io, posix.POLL.IN, within(io, .fromSeconds(5)), null);
     steering.close(io);
     waiter.join();
     try testing.expectEqualDeep(idle_receipt, receipt);
@@ -647,7 +647,7 @@ test "neither a silent client nor an unanswered one holds up deinit" {
         defer stream.close(io);
         try ws.Posix.writeAll(stream.socket.handle, io, bytes, null, null);
         if (bytes.len > 0) {
-            try ws.Posix.waitReady(steering.pollFd(), io, posix.POLL.IN, within(io, .fromSeconds(5)), null);
+            try ws.Posix.waitReady(steeringFd(&steering), io, posix.POLL.IN, within(io, .fromSeconds(5)), null);
         } else try io.sleep(.fromMilliseconds(50), .awake);
         const start = Io.Clock.awake.now(io);
         server.deinit(io);

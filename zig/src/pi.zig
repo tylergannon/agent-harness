@@ -30,8 +30,8 @@ pub const Pi = struct {
     tools: ?agent.ToolFilter = null,
     /// Pi has no effort setting. Anything but null is refused.
     effort: ?agent.Effort = null,
-    /// Supplies the router's API key, and is the environment of `bash`.
-    /// Borrowed.
+    /// Supplies the router's API key. `bash` gets a copy without the router's
+    /// key variable and `DIFFUSION_API_KEY`. Borrowed.
     environ_map: ?*const std.process.Environ.Map = null,
     id_buf: [id_prefix.len + max_id_digits]u8 = undefined,
     id_len: u8 = 0,
@@ -48,6 +48,15 @@ pub const Pi = struct {
     /// Null until a turn binds or `setSessionId` succeeds.
     pub fn sessionId(self: *const Pi) ?[]const u8 {
         return if (self.id_len == 0) null else self.id_buf[0..self.id_len];
+    }
+
+    pub fn isKnownTool(name: []const u8) bool {
+        return pi_tools.ToolSet.parseName(name) != null;
+    }
+
+    /// Refuses a filter that names an unknown tool, or one `access` rules out.
+    pub fn validateToolFilter(access: agent.Access, filter: ?agent.ToolFilter) !void {
+        _ = try pi_tools.resolveTools(access, filter);
     }
 
     pub fn setSessionId(self: *Pi, id: []const u8) !void {
@@ -83,6 +92,12 @@ pub const Pi = struct {
             return error.InvalidModel;
         }
 
+        // Resolving the key proved that there is a map. The caller's stays as is.
+        var tool_env = try self.environ_map.?.clone(gpa);
+        defer tool_env.deinit();
+        _ = tool_env.swapRemove(self.router.api_key_env);
+        _ = tool_env.swapRemove(pi_http.default_diffusion_api_key_env);
+
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -92,29 +107,37 @@ pub const Pi = struct {
         var client: std.http.Client = .{ .allocator = gpa, .io = io };
         defer client.deinit();
 
+        // A bound session that is not being forked has a transcript already.
+        const is_resume = self.sessionId() != null and self.fork_from == null;
+        if (self.fork_from) |parent| {
+            const child = self.history_path orelse @panic("Pi.fork_from needs a history_path to copy to");
+            pi_history.forkHistory(io, gpa, parent, child) catch |err| return historyFailed(arena, sink, "copy", parent, err);
+        }
+
+        var loop: Loop = .{ .pi = self, .io = io, .gpa = gpa, .arena = arena, .turn = turn, .tool_env = &tool_env };
+        if (self.history_path) |path| {
+            const load = if (is_resume) &pi_history.loadRequired else &pi_history.load;
+            const saved = load(io, gpa, arena, path) catch |err| switch (err) {
+                error.MissingHistory => return err,
+                else => return historyFailed(arena, sink, "read", path, err),
+            };
+            try loop.entries.appendSlice(arena, saved);
+            // A process that was killed can leave unanswered tool calls behind.
+            if (settledLen(saved) != saved.len) try loop.settle();
+        }
+        errdefer loop.abandon();
+        // Saved before the session binds, so a bound session has a transcript.
+        try loop.record(.{ .user = .{ .text = turn.prompt } });
+
         if (self.id_len == 0) {
             var bytes: [16]u8 = undefined;
             io.random(&bytes);
             const id = std.fmt.bufPrint(&self.id_buf, id_prefix ++ "{x}", .{&bytes}) catch unreachable;
             self.id_len = @intCast(id.len);
         }
-        if (self.fork_from) |parent| {
-            const child = self.history_path orelse @panic("Pi.fork_from needs a history_path to copy to");
-            pi_history.forkHistory(io, gpa, parent, child) catch |err| return historyFailed(arena, sink, "copy", parent, err);
-            self.fork_from = null;
-        }
+        self.fork_from = null;
         // The binding is the caller's cue that a forked parent is free again.
         try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = self.sessionId().? } });
-
-        var loop: Loop = .{ .pi = self, .io = io, .gpa = gpa, .arena = arena, .turn = turn };
-        if (self.history_path) |path| {
-            const saved = pi_history.load(io, gpa, arena, path) catch |err| return historyFailed(arena, sink, "read", path, err);
-            try loop.entries.appendSlice(arena, saved);
-            // A process that was killed can leave unanswered tool calls behind.
-            if (settledLen(saved) != saved.len) try loop.settle();
-        }
-        errdefer loop.abandon();
-        try loop.record(.{ .user = .{ .text = turn.prompt } });
 
         var total: ?agent.Tokens = null;
         var step: u32 = 1;
@@ -219,6 +242,8 @@ const Loop = struct {
     gpa: Allocator,
     arena: Allocator,
     turn: agent.Turn,
+    /// What `bash` sees.
+    tool_env: *const std.process.Environ.Map,
     entries: std.ArrayList(HistoryEntry) = .empty,
     /// Accepted steers. They wait for the end of a tool batch, because results
     /// have to follow their calls directly.
@@ -297,7 +322,7 @@ const Loop = struct {
         const Worker = struct {
             fn run(loop: *const Loop, tools: pi_tools.ToolSet, c: pi_history.ToolCall, cancel: *const agent.Cancel, finished: *Io.Event, output: @TypeOf(sink)) anyerror!pi_tools.ExecutionResult {
                 defer finished.set(loop.io);
-                return pi_tools.execute(loop.io, loop.gpa, loop.pi.workdir, loop.turn.access, tools, c.id, c.name, c.arguments, loop.turn.idle_timeout, cancel, loop.pi.environ_map, output);
+                return pi_tools.execute(loop.io, loop.gpa, loop.pi.workdir, loop.turn.access, tools, c.id, c.name, c.arguments, loop.turn.idle_timeout, cancel, loop.tool_env, output);
             }
         };
         var future = try self.io.concurrent(Worker.run, .{ self, tool_set, call, &stop, &done, sink });
@@ -402,7 +427,7 @@ test "Pi validates settings before a turn" {
     for (std.enums.values(agent.Effort)) |effort| try testing.expectError(error.InvalidEffort, pi.validate(.full, effort, null));
     try testing.expectError(error.UnsupportedToolFilter, pi.validate(.full, null, .{ .allow = &.{"Read"} }));
     try testing.expectError(error.UnsupportedToolFilter, pi.validate(.@"read-only", null, .{ .allow = &.{"bash"} }));
-    try testing.expectError(error.InvalidBaseUrl, (Pi{ .router = .{ .base_url = "http://example.com" } }).validate(.full, null, null));
+    try testing.expectError(error.InvalidBaseUrl, (Pi{ .router = .{ .base_url = "http://example.com", .api_key_env = "KEY" } }).validate(.full, null, null));
 }
 
 test "Pi session IDs" {
@@ -822,6 +847,43 @@ test "Pi runs bash with the caller's environment" {
     const result = try f.run(&pi, .{ .prompt = "Who?", .access = .full }, &.{ toolCall("bash", "{\\\"command\\\":\\\"echo $AGENT_BOARD/$AGENT_PEER\\\"}"), .{ .delta = "{\"content\":\"amy\"}" } });
     defer result.deinit(test_gpa);
     try testing.expectEqualStrings("parser/amy\n", f.sink.tool_output);
+}
+
+test "Pi keeps router keys out of bash and leaves the caller's environment alone" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.env.put("DIFFUSION_API_KEY", "diffusion-secret");
+    try f.env.put("AGENT_BOARD", "parser");
+    try f.env.put("AGENT_PEER", "amy");
+    var pi = try f.pi();
+    const command = "echo ${PI_TEST_KEY-unset} ${DIFFUSION_API_KEY-unset} $AGENT_BOARD $AGENT_PEER";
+    const result = try f.run(&pi, .{ .prompt = "Look.", .access = .full }, &.{ toolCall("bash", "{\\\"command\\\":\\\"" ++ command ++ "\\\"}"), .{ .delta = "{\"content\":\"Done.\"}" } });
+    defer result.deinit(test_gpa);
+    try testing.expectEqualStrings("unset unset parser amy\n", f.sink.tool_output);
+    try testing.expectEqualStrings(test_key, f.env.get("PI_TEST_KEY").?);
+    try testing.expectEqualStrings("diffusion-secret", f.env.get("DIFFUSION_API_KEY").?);
+}
+
+test "Pi refuses to resume a session whose history is gone" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var first = try f.pi();
+    (try f.run(&first, .{ .prompt = "hi", .access = .full }, &.{.{ .delta = "{\"content\":\"one\"}" }})).deinit(test_gpa);
+    const path = first.history_path.?;
+    try Io.Dir.cwd().deleteFile(testing.io, path);
+
+    var resumed = try f.pi();
+    try resumed.setSessionId(first.sessionId().?);
+    // Nothing serves here: a request would fail as `PiFailed` instead.
+    resumed.router.base_url = "http://127.0.0.1:1/v1";
+    const bound = f.sink.bound;
+    for ([_]*Pi{ &resumed, &first }) |harness| {
+        try testing.expectError(error.MissingHistory, harness.runTurn(testing.io, test_gpa, .{ .prompt = "again", .access = .full }, &f.sink));
+        try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
+    }
+    try testing.expectEqual(bound, f.sink.bound);
 }
 
 test "Pi explains router failures and an empty answer" {

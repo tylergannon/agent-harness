@@ -2,6 +2,7 @@ const std = @import("std");
 const agent = @import("root.zig");
 const process = @import("process.zig");
 const ws = @import("ws.zig");
+const steeringFd = @import("control.zig").steeringFd;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -508,9 +509,9 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
             out.poll(),
             err.poll(),
             .{ .fd = input.progress.pollFd(), .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (turn.cancel) |cancel| cancel.pollFd() else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (turn.cancel) |cancel| process.cancelFd(cancel) else -1, .events = posix.POLL.IN, .revents = 0 },
             // A command that arrives behind a claimed one waits its turn.
-            .{ .fd = if (control.state == .ready) if (turn.steering) |steering| steering.pollFd() else -1 else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (control.state == .ready) if (turn.steering) |steering| steeringFd(steering) else -1 else -1, .events = posix.POLL.IN, .revents = 0 },
         };
         const remaining = @max(0, end.durationFromNow(io).raw.nanoseconds);
         _ = try posix.poll(&fds, @intCast(std.math.divCeil(i96, remaining, std.time.ns_per_ms) catch unreachable));

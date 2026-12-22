@@ -1098,6 +1098,8 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.MissingApiKey, error.InvalidApiKey => "The Pi router's API key is missing or malformed. Set its environment variable, or pass --router URL --api-key-env VAR.",
         error.InvalidBaseUrl => "The Pi router needs an https URL, or http on localhost, without credentials, query or fragment.",
         error.InvalidApiKeyEnv => "--api-key-env takes the name of an environment variable, and never the key itself.",
+        error.MissingApiKeyEnv => "--router: a custom router URL requires --api-key-env VAR.",
+        error.MissingHistory => "This Pi session's history.jsonl is missing, so its conversation cannot be continued. Restore the file in the session directory, or start a new session.",
         error.InvalidTokenLimits => "The Pi router's maxTokens and contextWindow must be positive, with maxTokens no larger than contextWindow.",
         error.MissingStructuredOutput => "The provider finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
         error.ProviderTerminated => "The provider stopped before finishing the turn. Its outcome is unknown, so retire this session with --close and start another.",
@@ -1956,7 +1958,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .pi => |pi| saved_pi = .{
                 .session_id = bound,
                 .history_path = pi.history_path orelse return error.InvalidSession,
-                .router = (pi.router orelse return error.InvalidSession).toRouter(),
+                .router = try resolver.?.savedRouter(pi.router orelse return error.InvalidSession),
             },
         }
     }
@@ -2201,7 +2203,8 @@ fn execute(
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
             error.ThreadBusy, error.ThreadArchived, error.DaemonNotRunning => .not_started,
-            error.MissingApiKey, error.InvalidApiKey, error.InvalidBaseUrl, error.InvalidApiKeyEnv, error.InvalidTokenLimits => .not_started,
+            error.MissingApiKey, error.InvalidApiKey, error.InvalidBaseUrl, error.InvalidApiKeyEnv, error.MissingApiKeyEnv, error.InvalidTokenLimits => .not_started,
+            error.MissingHistory => .not_started,
             // The app-server checks the thread before it submits the prompt. The
             // other providers have the prompt by the time they name their thread.
             error.UnexpectedThread => if (harness.* == .codex_app_server) .not_started else .unknown,

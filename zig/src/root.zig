@@ -6,15 +6,20 @@ pub const CodexAppServer = @import("codex_app_server.zig").CodexAppServer;
 pub const Claude = @import("claude.zig").Claude;
 pub const Agy = @import("agy.zig").Agy;
 pub const Pi = @import("pi.zig").Pi;
-pub const PiRouter = pi_http.Router;
-pub const pi_http = @import("pi_http.zig");
-pub const pi_tools = @import("pi_tools.zig");
-pub const pi_history = @import("pi_history.zig");
+pub const PiRouter = @import("pi_http.zig").Router;
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
-pub const ws = @import("ws.zig");
-pub const control = @import("control.zig");
-pub const Steering = control.Steering;
+pub const Steering = control_impl.Steering;
+const control_impl = @import("control.zig");
+
+/// Steering and interrupting, from inside a process or from another one.
+pub const control = struct {
+    pub const ControlAction = control_impl.ControlAction;
+    pub const ControlReceipt = control_impl.ControlReceipt;
+    pub const ReceiptStatus = control_impl.ReceiptStatus;
+    pub const Server = control_impl.Server;
+    pub const send = control_impl.send;
+};
 
 pub fn nativeId(value: []const u8) ![36]u8 {
     if (value.len != 36) return error.InvalidThreadId;
