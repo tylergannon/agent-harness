@@ -4,6 +4,7 @@ pub const codec = @import("codec");
 pub const Codex = @import("codex.zig").Codex;
 pub const Claude = @import("claude.zig").Claude;
 pub const Cancel = @import("process.zig").Cancel;
+pub const Board = @import("board.zig");
 
 pub fn nativeId(value: []const u8) ![36]u8 {
     if (value.len != 36) return error.InvalidThreadId;
@@ -150,6 +151,7 @@ test {
     _ = @import("codex.zig");
     _ = @import("claude.zig");
     _ = @import("process.zig");
+    _ = @import("board.zig");
 }
 
 pub const AgentHarness = union(enum) {
