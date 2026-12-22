@@ -45,6 +45,12 @@ pub const Caller = enum {
     }
 };
 
+/// The codec writes each list as a named field after the union discriminator.
+pub const ToolFilter = union(enum) {
+    allow: struct { names: []const []const u8 },
+    deny: struct { names: []const []const u8 },
+};
+
 pub const Decision = struct {
     provider: store.Provider,
     transport: store.Transport,
@@ -58,6 +64,7 @@ pub const Decision = struct {
     effort_source: []const u8,
     access_source: []const u8,
     pin_source: ?[]const u8,
+    tools: ?ToolFilter = null,
 
     pub const json_schema = .{
         .require_nullable_fields = false,
@@ -104,15 +111,34 @@ pub const Resolver = struct {
         return .{ .file = file, .config = config, .catalog = catalog };
     }
 
-    fn role(self: Resolver, requested: ?[]const u8) !Config.Role {
+    pub fn role(self: Resolver, requested: ?[]const u8) !Config.Role {
         const name = requested orelse return .{};
         const selected = Config.map(self.config.roles).get(name) orelse
             return self.file.fail(error.MissingRole, try self.file.key("roles", name, ""), "no such role", .{});
-        if (selected.tools) |tools| {
-            const suffix = if (tools.allow != null) ".tools.allow" else if (tools.deny != null) ".tools.deny" else return selected.*;
-            return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "Zig cannot enforce role tool filters", .{});
-        }
         return selected.*;
+    }
+
+    pub fn roleTools(self: Resolver, requested: ?[]const u8, provider: store.Provider, access: agent.Access) !?ToolFilter {
+        const name = requested orelse return null;
+        const selected = try self.role(name);
+        const tools = selected.tools orelse return null;
+        const names = tools.allow orelse tools.deny orelse return null;
+        const allow = tools.allow != null;
+        const suffix = if (allow) ".tools.allow" else ".tools.deny";
+        if (provider != .claude) {
+            return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "role tool filters are supported only on claude", .{});
+        }
+        for (names) |tool| {
+            if (std.mem.startsWith(u8, tool, "mcp__")) {
+                return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "MCP tool {s} is unsupported", .{tool});
+            }
+            if (allow and access == .@"read-only" and
+                !std.mem.eql(u8, tool, "Read") and !std.mem.eql(u8, tool, "Glob") and !std.mem.eql(u8, tool, "Grep"))
+            {
+                return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "cannot allow {s} with read-only access; choose Read, Glob or Grep", .{tool});
+            }
+        }
+        return if (allow) .{ .allow = .{ .names = names } } else .{ .deny = .{ .names = names } };
     }
 
     fn requestedModel(self: Resolver, req: Request, selected: Config.Role) !?Text {
@@ -239,6 +265,7 @@ pub const Resolver = struct {
         const access = try self.accessSetting(req, selected);
         const effort = try self.requestedEffort(req, selected) orelse Effort{ .value = null, .source = "provider" };
         try self.validateTurn(chosen.provider, chosen.id, access, effort);
+        const tools = try self.roleTools(req.role, chosen.provider, access.value);
         return .{
             .provider = chosen.provider,
             .transport = chosen.transport,
@@ -252,6 +279,7 @@ pub const Resolver = struct {
             .effort_source = effort.source,
             .access_source = access.source,
             .pin_source = chosen.pin_source,
+            .tools = tools,
         };
     }
 
@@ -290,6 +318,7 @@ pub const Resolver = struct {
         }
         const access = try self.accessSetting(req, selected);
         try self.validateTurn(saved.provider, saved.model, access, .{ .value = saved.effort, .source = "saved effort" });
+        _ = try self.roleTools(req.role, saved.provider, access.value);
         return access.value;
     }
 };
@@ -428,6 +457,92 @@ fn expectDiagnostic(diagnostic: ?[]const u8, parts: []const []const u8) !void {
         if (std.mem.find(u8, text, part) != null) continue;
         std.debug.print("missing \"{s}\" in: {s}\n", .{ part, text });
         return error.TestExpectedContains;
+    }
+}
+
+test "Claude role tool lists resolve and encode in an explain decision" {
+    const testing = std.testing;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    var resolver = try testResolver(arena, &diagnostic);
+    const read_tools: []const []const u8 = &.{ "Read", "Glob", "Grep" };
+    resolver.config.roles = .{ .entries = &.{
+        .{ .key = "reader", .value = .{ .access = "read-only", .tools = .{ .allow = read_tools } } },
+        .{ .key = "deny", .value = .{ .tools = .{ .deny = &.{"Bash"} } } },
+        .{ .key = "text", .value = .{ .tools = .{ .allow = &.{} } } },
+        .{ .key = "no-denials", .value = .{ .tools = .{ .deny = &.{} } } },
+        .{ .key = "no-lists", .value = .{ .tools = .{} } },
+        .{ .key = "no-tools", .value = .{} },
+    } };
+    try testing.expectEqualDeep(read_tools, (try resolver.role("reader")).tools.?.allow.?);
+    try testing.expectEqualDeep(read_tools, (try resolver.roleTools("reader", .claude, .@"read-only")).?.allow.names);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"Bash"}), (try resolver.roleTools("deny", .claude, .full)).?.deny.names);
+    try testing.expectEqual(0, (try resolver.roleTools("text", .claude, .@"read-only")).?.allow.names.len);
+    try testing.expectEqual(0, (try resolver.roleTools("no-denials", .claude, .full)).?.deny.names.len);
+    try testing.expectEqual(null, try resolver.roleTools("no-lists", .codex, .full));
+    try testing.expectEqual(null, try resolver.roleTools("no-tools", .agy, .full));
+
+    const Codec = agent.codec.Codec(Decision);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const decision = try resolver.fresh(.{ .provider = .claude, .model = "claude-native", .role = "reader" }, .shell);
+    try Codec.encode(&out.writer, decision);
+    try testing.expectEqualStrings(
+        \\{"provider":"claude","transport":"claude","model":"claude-native","effort":null,"access":"read-only","caller":"shell","role":"reader","source":"--model","provider_source":"--provider","effort_source":"provider","access_source":"roles[\"reader\"].access","tools":{"type":"allow","names":["Read","Glob","Grep"]}}
+    , out.written());
+
+    out.clearRetainingCapacity();
+    const unfiltered = try resolver.fresh(.{ .provider = .claude, .model = "claude-native" }, .shell);
+    try Codec.encode(&out.writer, unfiltered);
+    try testing.expectEqualStrings(
+        \\{"provider":"claude","transport":"claude","model":"claude-native","effort":null,"access":"full","caller":"shell","source":"--model","provider_source":"--provider","effort_source":"provider","access_source":"built-in"}
+    , out.written());
+}
+
+test "fresh and continued role tool filters reject unsupported providers and tools" {
+    const testing = std.testing;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    var resolver = try testResolver(scratch.allocator(), &diagnostic);
+    resolver.config.roles = .{ .entries = &.{
+        .{ .key = "read", .value = .{ .tools = .{ .allow = &.{"Read"} } } },
+        .{ .key = "bash", .value = .{ .tools = .{ .allow = &.{"Bash"} } } },
+        .{ .key = "allow-mcp", .value = .{ .tools = .{ .allow = &.{"mcp__server__tool"} } } },
+        .{ .key = "deny-mcp", .value = .{ .tools = .{ .deny = &.{"mcp__server__tool"} } } },
+    } };
+    var saved: store.Selection = .{
+        .provider = .claude,
+        .transport = .claude,
+        .provider_home = "/account",
+        .workdir = "/project",
+        .model = "claude-native",
+        .effort = null,
+    };
+    for ([_][]const u8{ "allow-mcp", "deny-mcp" }) |role_name| {
+        try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .provider = .claude, .model = "claude-native", .role = role_name }, .shell));
+        try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = role_name }, saved));
+        try expectDiagnostic(diagnostic, &.{ role_name, "mcp__server__tool" });
+    }
+    try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .provider = .claude, .model = "claude-native", .role = "bash", .access = .@"read-only" }, .shell));
+    try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "bash", .access = .@"read-only" }, saved));
+    try expectDiagnostic(diagnostic, &.{ "Bash", "read-only" });
+    try testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{ .role = "read", .access = .@"read-only" }, saved));
+    try testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{ .access = .@"read-only" }, saved));
+    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .role = "bash" }, saved));
+
+    const Case = struct { route: Catalog.Route, provider: store.Provider, transport: store.Transport };
+    for ([_]Case{
+        .{ .route = .codex, .provider = .codex, .transport = .codex_exec },
+        .{ .route = .@"codex-app-server", .provider = .codex, .transport = .codex_app_server },
+        .{ .route = .agy, .provider = .agy, .transport = .agy },
+    }) |case| {
+        saved.provider = case.provider;
+        saved.transport = case.transport;
+        try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .provider = case.route, .model = "native-model", .role = "read" }, .shell));
+        try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "read" }, saved));
+        try expectDiagnostic(diagnostic, &.{ "roles[\"read\"].tools.allow", "role tool filters are supported only on claude" });
     }
 }
 

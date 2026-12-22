@@ -36,7 +36,21 @@ pub const Selection = struct {
     workdir: []const u8,
     model: ?[]const u8,
     effort: ?agent.Effort,
+    harness_args: ?[]const []const u8 = null,
+
+    pub const json_schema = .{
+        .fields = .{
+            .harness_args = .{ .required = false },
+        },
+    };
 };
+
+pub fn validateHarnessArgsContinuation(saved: Selection, access: agent.Access, has_new_harness_args: bool) !void {
+    const args = saved.harness_args orelse return;
+    if (args.len == 0) return;
+    if (has_new_harness_args) return error.HarnessArgsConflict;
+    if (access != .full) return error.HarnessArgsAccessConflict;
+}
 
 pub const Release = enum { none, archived, local, unconfirmed };
 
@@ -191,13 +205,19 @@ fn validId(id: []const u8, comptime prefix: []const u8) bool {
 
 /// Decodes either version of `session.json`. A v1 record comes back as v2, and
 /// is only rewritten by the next checkpoint. The result belongs to `arena`.
-pub fn decodeSession(arena: Allocator, bytes: []const u8) !Session {
-    const session: Session = if (Codec(Session).decode(arena, bytes, null)) |v2| v2: {
+pub fn decodeSession(arena: Allocator, gpa: Allocator, bytes: []const u8) !Session {
+    const Workspace = Codec(Session).Workspace;
+    var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{};
+    defer ws.deinit();
+    const session: Session = if (Codec(Session).decodeWithWorkspace(arena, &ws, bytes, null)) |v2| v2: {
         if (v2.version != 2) return error.InvalidSession;
         break :v2 v2;
     } else |err| v1: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const old = try Codec(SessionV1).decode(arena, bytes, null);
+        const OldWorkspace = Codec(SessionV1).Workspace;
+        var old_ws: OldWorkspace = if (@hasDecl(OldWorkspace, "init")) .init(gpa) else .{};
+        defer old_ws.deinit();
+        const old = try Codec(SessionV1).decodeWithWorkspace(arena, &old_ws, bytes, null);
         if (old.version != 1) return error.InvalidSession;
         break :v1 .{
             .id = old.id,
@@ -216,11 +236,11 @@ pub fn decodeSession(arena: Allocator, bytes: []const u8) !Session {
 }
 
 /// Reads and validates `session.json` in a session directory. The result
-/// belongs to `arena`; `gpa` only holds the file while it is decoded.
+/// belongs to `arena`; `gpa` holds the file and decode workspace temporarily.
 fn readSession(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir, id: []const u8) !Session {
     const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
     defer gpa.free(bytes);
-    const session = try decodeSession(arena, bytes);
+    const session = try decodeSession(arena, gpa, bytes);
     if (!std.mem.eql(u8, id, session.id)) return error.InvalidSession;
     if (session.pending) |run_id| if (!validId(run_id, "run_")) return error.InvalidRunId;
     return session;
@@ -489,7 +509,7 @@ test "a session round-trips for every transport, bound and unbound" {
         });
         try testing.expectStringStartsWith(json, "{\"version\":2,");
         try testing.expect(std.mem.find(u8, json, case.json) != null);
-        const decoded = try decodeSession(arena, json);
+        const decoded = try decodeSession(arena, testing.allocator, json);
         try testing.expectEqual(transport, decoded.transport());
         try testing.expectEqualDeep(case.id, decoded.nativeId());
         try testing.expectEqualStrings(json, try encoded(arena, decoded));
@@ -515,7 +535,7 @@ test "a v1 session decodes as v2, and damaged records are refused" {
     }) |case| {
         const provider, const name, const transport = case;
         for ([_]?[]const u8{ null, test_uuid }) |native| {
-            const session = try decodeSession(arena, try v1Json(arena, 1, provider, name, native));
+            const session = try decodeSession(arena, testing.allocator, try v1Json(arena, 1, provider, name, native));
             try testing.expectEqual(2, session.version);
             try testing.expectEqualStrings(test_session_id, session.id);
             try testing.expectEqual(transport, session.transport());
@@ -525,43 +545,79 @@ test "a v1 session decodes as v2, and damaged records are refused" {
             try testing.expect(session.state == .closed);
             try testing.expectEqual(Release.unconfirmed, session.release);
         }
-        try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 2, provider, name, null)));
-        try testing.expectError(error.InvalidThreadId, decodeSession(arena, try v1Json(arena, 1, provider, name, "not-a-uuid")));
+        try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 2, provider, name, null)));
+        try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try v1Json(arena, 1, provider, name, "not-a-uuid")));
     }
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "codex", "claude", null)));
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "claude", "codex_exec", null)));
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try v1Json(arena, 1, "claude", "codex_app_server", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "codex", "claude", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "claude", "codex_exec", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "claude", "codex_app_server", null)));
 
     const good: Session = .{ .id = test_session_id, .selection = testSelection(.claude), .continuation = .init(.claude, test_uuid) };
     var bad = good;
     bad.version = 1;
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
     bad = good;
     bad.selection.transport = .agy;
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
     bad = good;
     bad.continuation = .init(.agy, "conversation");
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
     bad = good;
     bad.continuation = .init(.claude, "not-a-uuid");
-    try testing.expectError(error.InvalidThreadId, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
 
     bad = good;
     bad.selection.transport = .codex_app_server;
     bad.continuation = .init(.codex_app_server, test_uuid);
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
     bad.selection.provider = .codex;
     bad.continuation = .init(.codex_exec, test_uuid);
-    try testing.expectError(error.InvalidSession, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
     bad.continuation = .init(.codex_app_server, "not-a-uuid");
-    try testing.expectError(error.InvalidThreadId, decodeSession(arena, try encoded(arena, bad)));
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
 }
 
 test "decoding a session reports exhausted memory instead of trying the older layout" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    const json = try encoded(scratch.allocator(), Session{ .id = test_session_id, .selection = testSelection(.agy), .continuation = .init(.agy, "c") });
-    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, json));
+    var selection = testSelection(.agy);
+    selection.harness_args = &.{"--some-native-flag"};
+    const json = try encoded(scratch.allocator(), Session{ .id = test_session_id, .selection = selection, .continuation = .init(.agy, "c") });
+    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, testing.allocator, json));
+    const v1 = try v1Json(scratch.allocator(), 1, "codex", "codex_exec", test_uuid);
+    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, testing.allocator, v1));
+}
+
+test "v1 and v2 sessions preserve optional harness args and explicit model and effort nulls" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const harness_args: []const []const u8 = &.{ "--color", "never" };
+    const base = "{\"provider\":\"codex\",\"transport\":\"codex_exec\",\"provider_home\":\"/account\",\"workdir\":\"/project\",\"model\":null,\"effort\":null";
+    const tail = ",\"session_total\":null,\"pending\":null,\"state\":\"open\",\"release\":\"none\"}";
+    inline for (.{ false, true }) |with_args| {
+        const selection = base ++ (if (with_args) ",\"harness_args\":[\"--color\",\"never\"]" else "") ++ "}";
+        const v1 = "{\"version\":1,\"id\":\"s\",\"selection\":" ++ selection ++ ",\"native_id\":null" ++ tail;
+        const v2 = "{\"version\":2,\"id\":\"s\",\"selection\":" ++ selection ++ ",\"continuation\":{\"type\":\"codex_exec\"}" ++ tail;
+        for ([_][]const u8{ v1, v2 }) |json| {
+            const session = try decodeSession(arena, testing.allocator, json);
+            const expected: ?[]const []const u8 = if (with_args) harness_args else null;
+            try testing.expectEqualDeep(expected, session.selection.harness_args);
+            try testing.expectEqualStrings(v2, try encoded(arena, session));
+        }
+    }
+}
+
+test "continued sessions with saved harness args retain those args and full access" {
+    var saved = testSelection(.codex);
+    try validateHarnessArgsContinuation(saved, .@"read-only", true);
+    saved.harness_args = &.{};
+    try validateHarnessArgsContinuation(saved, .workspace, true);
+    saved.harness_args = &.{ "--color", "never" };
+    try validateHarnessArgsContinuation(saved, .full, false);
+    try testing.expectError(error.HarnessArgsConflict, validateHarnessArgsContinuation(saved, .full, true));
+    try testing.expectError(error.HarnessArgsAccessConflict, validateHarnessArgsContinuation(saved, .@"read-only", false));
+    try testing.expectError(error.HarnessArgsAccessConflict, validateHarnessArgsContinuation(saved, .workspace, false));
 }
 
 test "an opaque agy conversation ID survives reopening, and retiring it is local" {

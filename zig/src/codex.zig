@@ -8,6 +8,8 @@ pub const Codex = struct {
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
+    /// Native arguments borrowed for each turn.
+    extra_args: []const []const u8 = &.{},
     /// Optional environment borrowed for the provider's subprocess.
     environ_map: ?*const std.process.Environ.Map = null,
     thread_id: ?[36]u8 = null,
@@ -34,38 +36,44 @@ pub const Codex = struct {
         self.session_total = null;
     }
 
-    pub fn runTurn(self: *Codex, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
+    fn turnArgv(self: *const Codex, arena: Allocator, turn: agent.Turn, effort_buf: *[64]u8) ![]const []const u8 {
         var args: std.ArrayList([]const u8) = .empty;
-        defer args.deinit(gpa);
         const sandbox: []const u8 = switch (turn.access) {
             .full => "danger-full-access",
             .workspace => "workspace-write",
             .@"read-only" => "read-only",
         };
-        try args.appendSlice(gpa, &.{
+        try args.appendSlice(arena, &.{
             "codex",     "exec",  "--json", "--skip-git-repo-check", "-C", self.workdir,
             "--sandbox", sandbox, "-c",     "approval_policy=never",
         });
-        if (self.model) |m| try args.appendSlice(gpa, &.{ "--model", m });
-        var buf: [64]u8 = undefined;
+        if (self.model) |m| try args.appendSlice(arena, &.{ "--model", m });
         if (self.effort) |effort| {
-            const cfg = try std.fmt.bufPrint(&buf, "model_reasoning_effort=\"{t}\"", .{effort});
-            try args.appendSlice(gpa, &.{ "-c", cfg });
+            const cfg = try std.fmt.bufPrint(effort_buf, "model_reasoning_effort=\"{t}\"", .{effort});
+            try args.appendSlice(arena, &.{ "-c", cfg });
         }
-        if (turn.schema_path) |path| try args.appendSlice(gpa, &.{ "--output-schema", path });
+        if (turn.schema_path) |path| try args.appendSlice(arena, &.{ "--output-schema", path });
+        try args.appendSlice(arena, self.extra_args);
         if (self.thread_id) |*id| {
-            try args.appendSlice(gpa, &.{ "resume", "--", id, "-" });
+            try args.appendSlice(arena, &.{ "resume", "--", id, "-" });
         } else {
-            try args.appendSlice(gpa, &.{ "--", "-" });
+            try args.appendSlice(arena, &.{ "--", "-" });
         }
+        return args.items;
+    }
 
+    pub fn runTurn(self: *Codex, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var effort_buf: [64]u8 = undefined;
+        const args = try self.turnArgv(arena.allocator(), turn, &effort_buf);
         var stream: Stream = .{ .session = self, .resuming = self.thread_id != null };
         errdefer if (stream.answer) |a| gpa.free(a);
         const previous_total = self.session_total;
         var failure_baseline: ?agent.Tokens = null;
         errdefer self.session_total = failure_baseline;
         const term = @import("process.zig").run(io, gpa, .{
-            .argv = args.items,
+            .argv = args,
             .environ_map = self.environ_map,
         }, turn, &stream, sink) catch |err| {
             if (err == error.ProviderLaunchFailed) failure_baseline = previous_total;
@@ -292,6 +300,25 @@ const Stream = struct {
         return .{ .raw_native = .{ .json = line } };
     }
 };
+
+test "Codex puts extra args before the fresh delimiter and the resume subcommand" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    const turn: agent.Turn = .{ .prompt = "hello", .access = .full };
+    var codex: Codex = .{ .extra_args = &.{ "--color", "never" } };
+    var effort_buf: [64]u8 = undefined;
+
+    const fresh = try codex.turnArgv(arena, turn, &effort_buf);
+    const fresh_tail: []const []const u8 = &.{ "--color", "never", "--", "-" };
+    try std.testing.expectEqualDeep(fresh_tail, fresh[fresh.len - fresh_tail.len ..]);
+
+    codex.thread_id = try Codex.threadId(id);
+    const resumed = try codex.turnArgv(arena, turn, &effort_buf);
+    const resumed_tail: []const []const u8 = &.{ "--color", "never", "resume", "--", id, "-" };
+    try std.testing.expectEqualDeep(resumed_tail, resumed[resumed.len - resumed_tail.len ..]);
+}
 
 test "Codex distinguishes pre-protocol and explicit refusals from crashes" {
     const gpa = std.testing.allocator;

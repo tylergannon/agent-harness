@@ -10,6 +10,8 @@ pub const Agy = struct {
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
+    /// Native arguments borrowed for each turn.
+    extra_args: []const []const u8 = &.{},
     environ_map: ?*const std.process.Environ.Map = null,
     id_buf: [128]u8 = undefined,
     id_len: u8 = 0,
@@ -55,8 +57,7 @@ pub const Agy = struct {
         arena: Allocator,
         turn: agent.Turn,
         settings: []const u8,
-        temp_root: []const u8,
-        name: []const u8,
+        main_agent: ?MainAgent,
     ) ![]const []const u8 {
         var args: std.ArrayList([]const u8) = .empty;
         // One argument, so a prompt such as "--help" is never read as an agy flag.
@@ -72,8 +73,32 @@ pub const Agy = struct {
         if (turn.schema_path) |schema| try args.appendSlice(arena, &.{ "--json-schema", schema });
         try args.appendSlice(arena, &.{ "--print-timeout", "0s", "--settings", settings });
         if (turn.access == .full) try args.append(arena, "--dangerously-skip-permissions");
-        try args.appendSlice(arena, &.{ "--add-dir", temp_root, "--agent", name });
+        if (self.extra_args.len > 0) {
+            try args.appendSlice(arena, self.extra_args);
+        } else {
+            const definition = main_agent.?;
+            try args.appendSlice(arena, &.{ "--add-dir", definition.root, "--agent", definition.name });
+        }
         return args.items;
+    }
+
+    const MainAgent = struct { root: []const u8, name: []const u8 };
+
+    fn prepareMainAgent(self: *const Agy, io: Io, arena: Allocator) !MainAgent {
+        const cwd = Io.Dir.cwd();
+        const configured_tmp = if (self.environ_map) |env| env.get("TMPDIR") orelse "" else "";
+        const tmp = if (configured_tmp.len == 0) "/tmp" else configured_tmp;
+        // Resolve a relative TMPDIR before spawning in workdir.
+        const tmp_path = if (Io.Dir.path.isAbsolute(tmp)) tmp else try cwd.realPathFileAlloc(io, tmp, arena);
+        var bytes: [16]u8 = undefined;
+        io.random(&bytes);
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        const name = try std.fmt.allocPrint(arena, "agent-harness-agy-{s}", .{&hex});
+        const root = try Io.Dir.path.join(arena, &.{ tmp_path, name });
+        try cwd.createDir(io, root, .fromMode(0o700));
+        errdefer cwd.deleteTree(io, root) catch {};
+        try writeAgentDefinition(io, arena, root, name);
+        return .{ .root = root, .name = name };
     }
 
     pub fn runTurn(self: *Agy, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
@@ -87,21 +112,9 @@ pub const Agy = struct {
         defer out.deinit();
         try agent.codec.Codec(AgySettings).encode(&out.writer, settingsFor(turn.access));
 
-        const cwd = Io.Dir.cwd();
-        const configured_tmp = if (self.environ_map) |env| env.get("TMPDIR") orelse "" else "";
-        const tmp = if (configured_tmp.len == 0) "/tmp" else configured_tmp;
-        // Resolve a relative TMPDIR before spawning in workdir.
-        const tmp_path = if (Io.Dir.path.isAbsolute(tmp)) tmp else try cwd.realPathFileAlloc(io, tmp, temporary);
-        var bytes: [16]u8 = undefined;
-        io.random(&bytes);
-        const hex = std.fmt.bytesToHex(bytes, .lower);
-        const name = try std.fmt.allocPrint(temporary, "agent-harness-agy-{s}", .{&hex});
-        const temp_root = try Io.Dir.path.join(temporary, &.{ tmp_path, name });
-        try cwd.createDir(io, temp_root, .fromMode(0o700));
-        defer Io.Dir.cwd().deleteTree(io, temp_root) catch {};
-        try writeAgentDefinition(io, temporary, temp_root, name);
-
-        const args = try self.turnArgv(temporary, turn, out.written(), temp_root, name);
+        const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary) else null;
+        defer if (main_agent) |definition| Io.Dir.cwd().deleteTree(io, definition.root) catch {};
+        const args = try self.turnArgv(temporary, turn, out.written(), main_agent);
 
         var stream: Stream = .{ .agy = self, .structured = turn.schema_path != null };
         defer stream.deinit(gpa);
@@ -506,7 +519,7 @@ test "Agy passes a prompt that looks like a flag as part of --print" {
     const agy: Agy = .{};
     for ([_][2][]const u8{ .{ "--help", "--print=--help" }, .{ "-h", "--print=-h" } }) |case| {
         const prompt, const expected = case;
-        const argv = try agy.turnArgv(scratch.allocator(), .{ .prompt = prompt, .access = .full }, "{}", "/tmp/root", "agent");
+        const argv = try agy.turnArgv(scratch.allocator(), .{ .prompt = prompt, .access = .full }, "{}", .{ .root = "/tmp/root", .name = "agent" });
         try std.testing.expectEqualStrings("agy", argv[0]);
         try std.testing.expectEqualStrings(expected, argv[1]);
         for (argv) |arg| {
@@ -514,6 +527,19 @@ test "Agy passes a prompt that looks like a flag as part of --print" {
             try std.testing.expect(!eql(u8, arg, prompt));
         }
     }
+}
+
+test "Agy passes extra args in place of the temporary main agent flags" {
+    var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer scratch.deinit();
+    const agy: Agy = .{ .workdir = "/project", .extra_args = &.{"--some-native-flag"} };
+    const argv = try agy.turnArgv(scratch.allocator(), .{ .prompt = "hello", .access = .full }, "{}", null);
+    const expected: []const []const u8 = &.{
+        "agy",                "--print=hello",   "--output-format", "stream-json", "--add-dir", "/project",
+        "--new-project",      "--print-timeout", "0s",              "--settings",  "{}",        "--dangerously-skip-permissions",
+        "--some-native-flag",
+    };
+    try std.testing.expectEqualDeep(expected, argv);
 }
 
 test "Agy settings encode policy in declaration order and omit null permissions" {

@@ -464,12 +464,12 @@ const Reader = struct {
     run_workspace: Codec(SavedRun).Workspace,
 
     fn init(io: Io, gpa: Allocator) Reader {
+        const Workspace = Codec(SavedRun).Workspace;
         return .{
             .io = io,
             .gpa = gpa,
             .scratch = .init(gpa),
-            // SavedRun needs no growable scratch, so its workspace is inline.
-            .run_workspace = .{},
+            .run_workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{},
         };
     }
 
@@ -505,7 +505,7 @@ const Reader = struct {
     fn session(self: *Reader, dir: Io.Dir, id: []const u8) !?store.Session {
         const bytes = try self.readFile(dir, "session.json") orelse return null;
         defer self.gpa.free(bytes);
-        const saved = try store.decodeSession(self.scratch.allocator(), bytes);
+        const saved = try store.decodeSession(self.scratch.allocator(), self.gpa, bytes);
         if (!std.mem.eql(u8, id, saved.id)) return error.InvalidSession;
         return saved;
     }
@@ -764,10 +764,16 @@ test "sessions saved by either version read, whatever their transport" {
     const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const uuid = "01234567-89ab-cdef-0123-456789abcdef";
 
-    const Case = struct { digit: u8, transport: store.Transport, native: ?[]const u8, json: []const u8 };
+    const Case = struct {
+        digit: u8,
+        transport: store.Transport,
+        native: ?[]const u8,
+        harness_args: ?[]const []const u8 = null,
+        json: []const u8,
+    };
     const cases = [_]Case{
-        .{ .digit = '0', .transport = .codex_exec, .native = uuid, .json =
-        \\{"version":1,"id":"ID","selection":{"provider":"codex","transport":"codex_exec","provider_home":"/account","workdir":"/project","model":"m","effort":null},"native_id":"01234567-89ab-cdef-0123-456789abcdef","session_total":null,"pending":null,"state":"open","release":"none"}
+        .{ .digit = '0', .transport = .codex_exec, .native = uuid, .harness_args = &.{ "--color", "never" }, .json =
+        \\{"version":1,"id":"ID","selection":{"provider":"codex","transport":"codex_exec","provider_home":"/account","workdir":"/project","model":"m","effort":null,"harness_args":["--color","never"]},"native_id":"01234567-89ab-cdef-0123-456789abcdef","session_total":null,"pending":null,"state":"open","release":"none"}
         },
         .{ .digit = '1', .transport = .claude, .native = null, .json =
         \\{"version":1,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"native_id":null,"session_total":null,"pending":null,"state":"closed","release":"local"}
@@ -775,8 +781,8 @@ test "sessions saved by either version read, whatever their transport" {
         .{ .digit = '2', .transport = .claude, .native = uuid, .json =
         \\{"version":2,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"continuation":{"type":"claude","session_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
         },
-        .{ .digit = '3', .transport = .agy, .native = "conv/opaque:7", .json =
-        \\{"version":2,"id":"ID","selection":{"provider":"agy","transport":"agy","provider_home":"/account","workdir":"/project","model":"gemini-helium-low","effort":null},"continuation":{"type":"agy","conversation_id":"conv/opaque:7"},"session_total":null,"pending":null,"state":"open","release":"none"}
+        .{ .digit = '3', .transport = .agy, .native = "conv/opaque:7", .harness_args = &.{"--native-flag"}, .json =
+        \\{"version":2,"id":"ID","selection":{"provider":"agy","transport":"agy","provider_home":"/account","workdir":"/project","model":"gemini-helium-low","effort":null,"harness_args":["--native-flag"]},"continuation":{"type":"agy","conversation_id":"conv/opaque:7"},"session_total":null,"pending":null,"state":"open","release":"none"}
         },
         .{ .digit = '4', .transport = .codex_app_server, .native = uuid, .json =
         \\{"version":2,"id":"ID","selection":{"provider":"codex","transport":"codex_app_server","provider_home":"/account","workdir":"/project","model":"m","effort":"low"},"continuation":{"type":"codex_app_server","thread_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
@@ -803,6 +809,8 @@ test "sessions saved by either version read, whatever their transport" {
         const info = try inspectSession(io, gpa, arena, state, summary.id);
         try testing.expectEqual(case.transport, info.session.transport);
         try testing.expectEqualDeep(case.native, info.native_id);
+        const saved = try store.readSessionSnapshot(io, gpa, arena, state, summary.id);
+        try testing.expectEqualDeep(case.harness_args, saved.selection.harness_args);
     }
 }
 
@@ -835,7 +843,7 @@ test "a damaged run is skipped and the healthy run still counts" {
     try testing.expectEqualStrings(healthy.run.id, info.latest_run.?.id);
 }
 
-test "board metadata is optional on a run, and other nulls stay explicit" {
+test "runs preserve optional board metadata and harness args with other nulls explicit" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -855,25 +863,29 @@ test "board metadata is optional on a run, and other nulls stay explicit" {
     for ([_][]const u8{ "\"output\":null", "\"diagnostic\":null", "\"finished_ms\":null" }) |text| {
         try expectContains(bare, text);
     }
-    for ([_][]const u8{ "\"preamble\"", "\"board\"", "\"peer\"" }) |key| {
+    for ([_][]const u8{ "\"preamble\"", "\"board\"", "\"peer\"", "\"harness_args\"" }) |key| {
         try testing.expect(std.mem.find(u8, bare, key) == null);
     }
 
     run.preamble = "You are a peer.";
     run.board = "/boards/one";
     run.peer = "critic";
+    run.selection.harness_args = &.{ "--color", "never" };
     const full = try encoded(arena, run);
 
     var workspace: Codec(store.Run).Workspace = if (@hasDecl(Codec(store.Run).Workspace, "init")) .init(testing.allocator) else .{};
     defer workspace.deinit();
-    var saved_workspace: Codec(SavedRun).Workspace = .{};
+    var saved_workspace: Codec(SavedRun).Workspace = if (@hasDecl(Codec(SavedRun).Workspace, "init")) .init(testing.allocator) else .{};
     defer saved_workspace.deinit();
-    for ([_][]const u8{ bare, full }) |json| {
+    for ([_][]const u8{ bare, full }, [_]bool{ false, true }) |json, with_args| {
         const decoded = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
         try testing.expectEqualStrings(json, try encoded(arena, decoded));
         const saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
+        const expected = if (with_args) run.selection.harness_args else null;
+        try testing.expectEqualDeep(expected, decoded.selection.harness_args);
+        try testing.expectEqualDeep(expected, saved.selection.harness_args);
         inline for (.{ "preamble", "board", "peer" }) |name| {
-            if (json.ptr == full.ptr) {
+            if (with_args) {
                 try testing.expectEqualStrings(@field(run, name).?, @field(decoded, name).?);
                 try testing.expectEqualStrings(@field(run, name).?, @field(saved, name).?);
             } else {
@@ -890,10 +902,16 @@ test "board metadata is optional on a run, and other nulls stay explicit" {
         \\"prompt":"hi","access":"full","idle_timeout_ms":null,"schema_path":null,"started_ms":5,"finished_ms":null,
         \\"output":null,"diagnostic":null,"diagnostic_details":[],"usage":{"models":[],"turn":null,"session_total":null},"storage_warning":false}
     ;
-    const old = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, v1, null);
-    try testing.expect(old.preamble == null and old.board == null and old.peer == null);
-    const old_saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, v1, null);
-    try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
+    const v1_with_args = try std.mem.replaceOwned(u8, arena, v1, "\"effort\":null", "\"effort\":null,\"harness_args\":[\"--color\",\"never\"]");
+    for ([_][]const u8{ v1, v1_with_args }, [_]bool{ false, true }) |json, with_args| {
+        const expected = if (with_args) run.selection.harness_args else null;
+        const old = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
+        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
+        try testing.expectEqualDeep(expected, old.selection.harness_args);
+        const old_saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
+        try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
+        try testing.expectEqualDeep(expected, old_saved.selection.harness_args);
+    }
 }
 
 test "a run records the board metadata it began with" {
