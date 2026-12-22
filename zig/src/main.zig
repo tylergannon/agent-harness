@@ -30,7 +30,10 @@ const help =
     \\Selection:
     \\  --model NAME          Family (fable, opus, sonnet, sol, helium, hydrogen,
     \\                        carbon, neon), version (fable-5.2) or native ID
-    \\  --provider NAME       codex, claude, or agy
+    \\  --provider NAME       codex             Codex CLI, run directly
+    \\                        codex-app-server  Shared Codex daemon. Adds live text to
+    \\                                          --events=live, and --fork
+    \\                        claude, agy
     \\  --role NAME           Role from ~/.agent/config.json
     \\  --effort LEVEL        codex:  none minimal low medium high xhigh max
     \\                        claude: low medium high xhigh max
@@ -51,7 +54,7 @@ const help =
     \\
     \\Sessions:
     \\  --resume ID           Continue a session, keeping its model and effort
-    \\  --fork ID             Branch a session (Claude only)
+    \\  --fork ID             Branch a session (Claude and codex-app-server)
     \\  --close ID            Retire a session and exit
     \\  --state-dir DIR       State root (default AGENT_STATE_DIR, then ~/.agent)
     \\
@@ -99,7 +102,8 @@ const board_help =
     \\  read [--after SEQ] [--for NAME] [--from NAME] [--kind KIND] [--all-events] [--limit N]
     \\  wait [--after SEQ] [--for NAME] [--from NAME] [--kind KIND] [--timeout TIME]
     \\  status                               Show each peer and its state
-    \\  leave [--as NAME] [--reason TEXT]    Give up a seat
+    \\  leave [--as NAME] [--reason TEXT] [--close]
+    \\                                       Give up a seat (and close its session)
     \\
     \\Every command takes --state-dir DIR, all but list take --board NAME, and all but
     \\leave take --json. KIND is brief, note (default), question, handoff or done.
@@ -318,9 +322,22 @@ test "the output tail never splits a codepoint" {
 /// A shell command that continues or closes a session. A resumed turn resolves
 /// access afresh, so the command repeats any restriction.
 fn command(arena: Allocator, executable: []const u8, state: []const u8, verb: []const u8, id: []const u8, access: ?agent.Access) ![]const u8 {
-    const escaped_executable = try std.mem.replaceOwned(u8, arena, executable, "'", "'\\''");
-    const escaped_state = try std.mem.replaceOwned(u8, arena, state, "'", "'\\''");
-    const base = try std.fmt.allocPrint(arena, "'{s}' --state-dir '{s}' --{s} {s}", .{ escaped_executable, escaped_state, verb, id });
+    const target = try std.fmt.allocPrint(arena, "--{s} {s}", .{ verb, id });
+    return handoff(arena, executable, state, target, access);
+}
+
+/// A shell command that gives a named peer its next turn.
+fn peerCommand(arena: Allocator, executable: []const u8, state: []const u8, board_name: []const u8, peer_name: []const u8, access: ?agent.Access) ![]const u8 {
+    const target = try std.fmt.allocPrint(arena, "--board {s} --to {s}", .{ try shellQuote(arena, board_name), peer_name });
+    return handoff(arena, executable, state, target, access);
+}
+
+fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "'\\''")});
+}
+
+fn handoff(arena: Allocator, executable: []const u8, state: []const u8, target: []const u8, access: ?agent.Access) ![]const u8 {
+    const base = try std.fmt.allocPrint(arena, "{s} --state-dir {s} {s}", .{ try shellQuote(arena, executable), try shellQuote(arena, state), target });
     const level = access orelse return base;
     if (level == .full) return base;
     return std.fmt.allocPrint(arena, "{s} --access {t}", .{ base, level });
@@ -338,6 +355,22 @@ test "session handoff quotes paths and repeats restricted access" {
         .{ .workspace, base ++ " --access workspace" },
     }) |case| {
         const actual = try command(arena, "/opt/team's tools/agent", "/var/team's state", "resume", "session_0123456789abcdef", case[0]);
+        try std.testing.expectEqualStrings(case[1], actual);
+    }
+}
+
+test "a board turn hands off by peer name" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const base = "'/opt/team'\\''s tools/agent' --state-dir '/var/team'\\''s state' --board 'parser' --to amy";
+    for ([_]struct { ?agent.Access, []const u8 }{
+        .{ null, base },
+        .{ .full, base },
+        .{ .@"read-only", base ++ " --access read-only" },
+        .{ .workspace, base ++ " --access workspace" },
+    }) |case| {
+        const actual = try peerCommand(arena, "/opt/team's tools/agent", "/var/team's state", "parser", "amy", case[0]);
         try std.testing.expectEqualStrings(case[1], actual);
     }
 }
@@ -621,6 +654,7 @@ const BoardOption = enum {
     @"--limit",
     @"--timeout",
     @"--reason",
+    @"--close",
 
     fn appliesTo(self: BoardOption, verb: BoardVerb) bool {
         return switch (self) {
@@ -633,7 +667,7 @@ const BoardOption = enum {
             .@"--after", .@"--for", .@"--from" => verb == .read or verb == .wait,
             .@"--all-events", .@"--limit" => verb == .read,
             .@"--timeout" => verb == .wait,
-            .@"--reason" => verb == .leave,
+            .@"--reason", .@"--close" => verb == .leave,
         };
     }
 };
@@ -652,6 +686,8 @@ const BoardCommand = struct {
     filter: agent.Board.ReadFilter = .{},
     timeout: ?Io.Duration = null,
     reason: ?[]const u8 = null,
+    /// Retire the peer's session before it leaves.
+    close: bool = false,
 
     fn parse(arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !BoardCommand {
         if (argv.len == 0 or isHelp(argv[0])) return .{};
@@ -679,14 +715,20 @@ const BoardCommand = struct {
                 return fail(arena, diagnostic, error.UnknownOption, "Unknown option '{f}'. See agent board --help.", .{escaped(name, .lower)});
             if (!option.appliesTo(verb))
                 return fail(arena, diagnostic, error.UnexpectedArgument, "board {t} does not take {s}. See agent board --help.", .{ verb, name });
-            if (option == .@"--json" or option == .@"--all-events") {
+            const switched: ?*bool = switch (option) {
+                .@"--json" => &self.json,
+                .@"--all-events" => &self.filter.all_events,
+                .@"--close" => &self.close,
+                else => null,
+            };
+            if (switched) |on| {
                 if (attached != null) return fail(arena, diagnostic, error.UnexpectedArgument, "{s} does not take a value.", .{name});
-                if (option == .@"--json") self.json = true else self.filter.all_events = true;
+                on.* = true;
                 continue;
             }
             const value = try optionValue(arena, argv, &i, attached, name, diagnostic);
             switch (option) {
-                .@"--json", .@"--all-events" => unreachable,
+                .@"--json", .@"--all-events", .@"--close" => unreachable,
                 .@"--state-dir" => self.state_dir = value,
                 .@"--board" => self.board = try boardName(arena, name, value, diagnostic),
                 .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
@@ -816,7 +858,7 @@ const Options = struct {
             const value = try optionValue(arena, argv, &i, attached, name, diagnostic);
             switch (option) {
                 .@"--provider" => self.request.provider = std.meta.stringToEnum(Catalog.Route, value) orelse
-                    return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex or claude.", .{escaped(value, .lower)}),
+                    return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex, codex-app-server, claude or agy.", .{escaped(value, .lower)}),
                 .@"--resume", .@"--fork", .@"--close" => {
                     if (self.saved != null) return fail(arena, diagnostic, error.UnexpectedArgument, "Choose one of --resume, --fork or --close.", .{});
                     self.saved = .{ .id = value, .action = switch (option) {
@@ -949,9 +991,9 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.InvalidStateDir => "Supply a nonempty --state-dir or AGENT_STATE_DIR.",
         error.InvalidDuration => "Use a positive whole number of seconds, minutes or hours, such as 10m.",
         error.InvalidAccess => "Choose --access full, workspace (Codex only) or read-only.",
-        error.UnknownProvider => "Choose --provider codex, claude or agy.",
-        error.CodexForkUnsupported => "--fork is available for Claude sessions. Start a new Codex session or use --resume.",
-        error.AgyForkUnsupported => "--fork is only available for Claude sessions (not Antigravity/agy).",
+        error.UnknownProvider => "Choose --provider codex, codex-app-server, claude or agy.",
+        error.CodexForkUnsupported => "--fork is available for Claude and codex-app-server sessions (not direct codex exec). Start with --provider codex-app-server to fork a Codex thread.",
+        error.AgyForkUnsupported => "--fork is available for Claude and codex-app-server sessions (not Antigravity/agy).",
         error.AgyWorkspaceUnsupported => "agy supports --access full and read-only. workspace is available on Codex only.",
         error.EffortConflict => "The model already includes a conflicting effort suffix (e.g. gemini-helium-low). Use the matching native ID (e.g. gemini-helium-high) or omit --effort.",
         error.PromptTooLarge => "agy takes the prompt as a command argument, limited to 120 KiB. Save long content to a file and name its path in the prompt.",
@@ -966,12 +1008,18 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.ProviderConflict => "--provider differs from the session's provider. Omit it to use the saved one.",
         error.ProviderHomeConflict => "The provider home differs from the one that created this session. Restore CODEX_HOME, CLAUDE_CONFIG_DIR or ANTIGRAVITY_HOME.",
         error.ProviderLaunchFailed => "The provider did not start. Install codex, claude or agy, sign in and check PATH.",
+        error.ThreadArchived => "This Codex thread is archived and cannot be resumed or forked. Start a new session.",
+        error.ThreadBusy => "This Codex thread already has an active turn running in another client. Wait for it to finish and retry; no work was interrupted.",
+        error.DaemonNotRunning => "The Codex app-server daemon is not running. Start it with 'codex app-server daemon start' and retry.",
+        error.AppServerFailed => "The Codex app-server daemon ended the turn with an error. Its messages precede this one and are saved in run.json.",
+        error.ArchiveFailed => "The provider refused to archive this thread. Its messages precede this one and are saved in run.json.",
         error.CodexFailed => "Codex ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.ClaudeFailed => "Claude ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.AgyFailed => "Antigravity (agy) ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.MissingStructuredOutput => "The provider finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
         error.ProviderTerminated => "The provider stopped before finishing the turn. Its outcome is unknown, so retire this session with --close and start another.",
-        error.IncompleteTurn, error.MissingAnswer => "The provider exited without a complete answer. Read events.jsonl, then retire this session with --close and start another.",
+        error.MissingAnswer => "The provider finished without an answer. Read events.jsonl. If no resume command follows, retire this session with --close and start another.",
+        error.IncompleteTurn => "The provider exited without a complete answer. Read events.jsonl, then retire this session with --close and start another.",
         error.MissingThread, error.UnexpectedThread, error.UnexpectedTurn => "The provider sent an unexpected event sequence. Check that its CLI version is supported and read events.jsonl.",
         error.IdleTimeout => "The provider was silent for the whole --idle-timeout and was stopped. Its outcome is unknown. Retire this session with --close, and allow more time on the next one.",
         error.Canceled, error.Cancelled => "The turn was canceled and the local provider stopped. Its outcome is unknown, so retire this session with --close before starting another.",
@@ -1091,6 +1139,22 @@ fn checkProviderHome(init: std.process.Init, saved: store.Selection, diagnostic:
     if (eql(u8, try providerHome(init, saved.provider), saved.provider_home)) return;
     diagnostic.* = try std.fmt.allocPrint(init.arena.allocator(), "This session belongs to provider home {s}. Set {s} to that directory and retry.", .{ saved.provider_home, providerHomeVariable(saved.provider) });
     return error.ProviderHomeConflict;
+}
+
+/// Retires a session on request, archiving its Codex thread if it has one.
+fn closeSession(init: std.process.Init, owner: *store.Owner, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const s = &owner.session;
+    if (s.state != .closed and s.selection.provider == .codex and s.nativeId() != null) {
+        try checkProviderHome(init, s.selection, diagnostic);
+    }
+    var env = try childEnv(init.gpa, init.environ_map, null);
+    defer env.deinit();
+    owner.retire(init.gpa, &env) catch |err| {
+        if (err == error.DaemonNotRunning)
+            return fail(arena, diagnostic, err, "The Codex app-server daemon is not running. Start it with 'codex app-server daemon start' and retry --close.", .{});
+        return fail(arena, diagnostic, err, "Native release unconfirmed ({s}). Run --close again to retry.", .{@errorName(err)});
+    };
 }
 
 /// The variables that tell a provider's shell which seat it holds. The fields
@@ -1277,11 +1341,41 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         },
         .leave => {
             const name = self_name orelse return fail(arena, diagnostic, error.MissingPeer, "Name the peer with --as NAME, or set AGENT_PEER.", .{});
+            // A close that can be retried has to leave the seat in place.
+            if (cmd.close) try closePeer(init, output.*, state, board, name, diagnostic);
             const seq = try board.leave(io, gpa, name, cmd.reason);
             try writer.print("Left board {s} as {s} (seq {d})\n", .{ board.name, name, seq });
         },
     }
     try writer.flush();
+}
+
+/// Closes the session of the peer that holds `name`. With no session left to
+/// close it says so, and the peer can still leave.
+fn closePeer(init: std.process.Init, output: Output, state: []const u8, board: agent.Board.Board, name: []const u8, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const fold = try board.foldPeers(init.io, arena, init.gpa);
+    const id = for (fold.peers) |peer| {
+        if (peer.active and eql(u8, peer.name, name)) break peer.session_id;
+    } else {
+        const message = try std.fmt.allocPrint(arena, "No active peer @{s} on board {s}, so there is no session to close.", .{ name, board.name });
+        return output.emit(.{ .diagnostic = .{ .message = message } });
+    };
+    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+    var owner = store.Owner.open(init.io, arena, init.gpa, root, id) catch |err| switch (err) {
+        error.FileNotFound => {
+            const message = try std.fmt.allocPrint(arena, "Session {s} is missing, so there is nothing to close.", .{id});
+            return output.emit(.{ .diagnostic = .{ .message = message } });
+        },
+        else => return err,
+    };
+    defer owner.deinit();
+    if (owner.session.state == .closed) {
+        const message = try std.fmt.allocPrint(arena, "Session {s} is already closed ({t}).", .{ id, owner.session.release });
+        return output.emit(.{ .diagnostic = .{ .message = message } });
+    }
+    try closeSession(init, &owner, diagnostic);
+    try output.closed(owner.session);
 }
 
 const BoardList = struct { boards: []const []const u8 };
@@ -1498,7 +1592,13 @@ const Seat = struct {
 fn turnOutcome(err: anyerror, attempt: store.Attempt) agent.Board.TurnOutcome {
     if (attempt.owner.session.pending != null or attempt.run.output != null) return .unknown;
     return switch (err) {
-        error.CodexFailed, error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .refused,
+        error.CodexFailed,
+        error.AppServerFailed,
+        error.ClaudeFailed,
+        error.AgyFailed,
+        error.MissingStructuredOutput,
+        error.MissingAnswer,
+        => .refused,
         else => .not_started,
     };
 }
@@ -1616,14 +1716,16 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     if (source) |*owner| {
         const s = &owner.session;
         if (close) {
-            if (opts.request.provider) |p| if (!eql(u8, @tagName(p), @tagName(s.selection.provider))) return error.ProviderConflict;
-            if (s.state != .closed and s.selection.provider == .codex and s.nativeId() != null) {
-                try checkProviderHome(init, s.selection, diagnostic);
+            if (opts.request.provider) |p| {
+                const same = switch (s.selection.transport) {
+                    .codex_exec => p == .codex,
+                    .codex_app_server => p == .@"codex-app-server",
+                    .claude => p == .claude,
+                    .agy => p == .agy,
+                };
+                if (!same) return error.ProviderConflict;
             }
-            var retire_env = try childEnv(init.gpa, init.environ_map, null);
-            defer retire_env.deinit();
-            owner.retire(&retire_env) catch |err|
-                return fail(arena, diagnostic, err, "Native release unconfirmed ({s}). Run --close again to retry.", .{@errorName(err)});
+            try closeSession(init, owner, diagnostic);
             return output.closed(s.*);
         }
         if (s.state != .open) {
@@ -1659,7 +1761,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .provider_home = try providerHome(init, chosen.provider),
         };
     };
-    if (selection.provider == .codex and fork) return error.CodexForkUnsupported;
+    if (selection.transport == .codex_exec and fork) return error.CodexForkUnsupported;
     if (selection.provider == .agy and fork) return error.AgyForkUnsupported;
     const result_file = if (opts.result_file) |path| try resultPath(io, arena, path, diagnostic) else null;
     const schema = if (opts.schema) |value| try Schema.load(io, arena, value, diagnostic) else null;
@@ -1675,7 +1777,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         const c = o.session.continuation;
         const bound = c.nativeId() orelse return error.MissingBinding;
         switch (c) {
-            .codex_exec, .claude => native = try agent.nativeId(bound),
+            .codex_exec, .codex_app_server, .claude => native = try agent.nativeId(bound),
             .agy => conversation = bound,
         }
     }
@@ -1701,6 +1803,13 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .thread_id = native,
             .session_total = if (source) |o| o.session.session_total else null,
         } },
+        .codex_app_server => .{ .codex_app_server = .{
+            .workdir = selection.workdir,
+            .model = selection.model,
+            .effort = selection.effort,
+            .environ_map = &child_env,
+            .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
+        } },
         .claude => .{ .claude = .{
             .workdir = selection.workdir,
             .model = selection.model,
@@ -1719,7 +1828,10 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             break :agy .{ .agy = provider };
         },
     };
-    const resume_command = try command(arena, executable, state, "resume", owner.session.id, turn.access);
+    const resume_command = if (seat) |s|
+        try peerCommand(arena, executable, state, s.board.name, s.name, turn.access)
+    else
+        try command(arena, executable, state, "resume", owner.session.id, turn.access);
     if (seat) |*s| if (s.session_id == null) try s.join(arena, owner, opts.request.role, diagnostic);
     const preamble: ?agent.Board.PreambleResult = if (seat) |s| try s.board.buildPreamble(io, arena, init.gpa, .{
         .peer_name = s.name,
@@ -1737,7 +1849,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     var buf: [4096]u8 = undefined;
     var writer = if (log) |file| file.writerStreaming(io, &buf) else null;
     var sink: Sink = .{ .output = output.*, .attempt = &attempt, .arena = arena, .log = if (writer) |*w| &w.interface else null };
-    // A fork needs its parent only until Claude confirms a distinct binding.
+    // A fork needs its parent only until the provider confirms a distinct binding.
     // The selection strings live in the invocation arena, independently of the lock.
     if (fork) {
         sink.parent = source;
@@ -1848,11 +1960,17 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
         attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
+            error.ThreadBusy, error.ThreadArchived, error.DaemonNotRunning => .not_started,
+            // The app-server checks the thread before it submits the prompt. The
+            // other providers have the prompt by the time they name their thread.
+            error.UnexpectedThread => if (harness.* == .codex_app_server) .not_started else .unknown,
             // The provider exited or sent its terminal error. Anything the
             // harness stopped itself can still be running remotely.
             error.CodexFailed => .{ .refused = if (harness.* == .codex_exec) harness.codex_exec.session_total else null },
             // A successful Claude turn can also end without the requested structure.
-            error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .{ .refused = null },
+            error.AppServerFailed, error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .{ .refused = null },
+            // The daemon confirmed that the turn completed, just without text.
+            error.MissingAnswer => if (harness.* == .codex_app_server) .{ .refused = null } else .unknown,
             else => .unknown,
         });
         return err;
@@ -1907,6 +2025,10 @@ test "board commands parse and reject options that do not apply" {
     try testing.expectEqual(BoardVerb.status, (try parseForTest(arena, &.{ "board", "status" }, &diagnostic)).board_command.?.verb);
     const leave = (try parseForTest(arena, &.{ "board", "leave", "--as", "amy", "--reason", "done" }, &diagnostic)).board_command.?;
     try testing.expectEqualStrings("done", leave.reason.?);
+    try testing.expect(!leave.close);
+    const closing = (try parseForTest(arena, &.{ "board", "leave", "--close", "--as", "amy" }, &diagnostic)).board_command.?;
+    try testing.expect(closing.close);
+    try testing.expectEqualStrings("amy", closing.as.?);
 
     for ([_]struct { anyerror, []const [:0]const u8 }{
         .{ error.UnexpectedArgument, &.{ "board", "shout" } },
@@ -1915,6 +2037,8 @@ test "board commands parse and reject options that do not apply" {
         .{ error.UnexpectedArgument, &.{ "board", "post", "two", "words" } },
         .{ error.UnexpectedArgument, &.{ "board", "status", "--limit", "2" } },
         .{ error.UnexpectedArgument, &.{ "board", "read", "--json=yes" } },
+        .{ error.UnexpectedArgument, &.{ "board", "leave", "--close=yes" } },
+        .{ error.UnexpectedArgument, &.{ "board", "post", "--close", "hi" } },
         .{ error.UnknownOption, &.{ "board", "read", "--nope" } },
         .{ error.MissingOptionValue, &.{ "board", "read", "--board", "--json" } },
         .{ error.MissingMessage, &.{ "board", "post" } },

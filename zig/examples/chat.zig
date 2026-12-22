@@ -21,6 +21,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.next()) |provider| {
         if (std.mem.eql(u8, provider, "claude")) {
             harness = .{ .claude = .{} };
+        } else if (std.mem.eql(u8, provider, "codex-app-server")) {
+            harness = .{ .codex_app_server = .{} };
         } else if (std.mem.eql(u8, provider, "agy")) {
             harness = .{ .agy = .{} };
         } else return error.UnknownProvider;

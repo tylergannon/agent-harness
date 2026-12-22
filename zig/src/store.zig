@@ -304,7 +304,7 @@ pub const Owner = struct {
         try save(self.io, self.dir, "session.json", self.session);
     }
 
-    pub fn retire(self: *Owner, environ_map: ?*const std.process.Environ.Map) !void {
+    pub fn retire(self: *Owner, gpa: Allocator, environ_map: ?*const std.process.Environ.Map) !void {
         const s = &self.session;
         if (s.state == .closed) return;
         var uncertain = s.pending != null or s.nativeId() == null;
@@ -328,9 +328,24 @@ pub const Owner = struct {
                 }
                 s.release = .archived;
             },
-            // Placeholder: Builder 5B routes this to CodexAppServer.archive once
-            // codex_app_server.zig lands. Until then the session is left as it was.
-            .codex_app_server => return error.UnsupportedTransport,
+            .codex_app_server => {
+                if (s.nativeId()) |id| {
+                    s.state = .closing;
+                    s.release = .unconfirmed;
+                    try self.checkpoint();
+                    var app_server: agent.CodexAppServer = .{ .session = .{ .existing = try agent.nativeId(id) }, .environ_map = environ_map };
+                    app_server.archive(self.io, gpa) catch |err| switch (err) {
+                        // Codex Desktop or an earlier --close got there first.
+                        error.ThreadArchived => {},
+                        // The daemon answered and refused.
+                        error.ArchiveFailed => uncertain = true,
+                        // The daemon is stopped, the thread is busy, or no answer
+                        // came. The session stays `.closing` so --close can retry.
+                        else => return err,
+                    };
+                }
+                s.release = .archived;
+            },
             .claude, .agy => s.release = .local,
         }
         if (uncertain) s.release = .unconfirmed;
@@ -581,10 +596,38 @@ test "an opaque agy conversation ID survives reopening, and retiring it is local
         defer owner.deinit();
         try testing.expectEqual(Transport.agy, owner.session.transport());
         try testing.expectEqualStrings(native, owner.session.nativeId().?);
-        try owner.retire(null);
+        try owner.retire(testing.allocator, null);
         const closed = try readSession(io, gpa, arena, owner.dir, id);
         try testing.expect(closed.state == .closed);
         try testing.expectEqual(Release.local, closed.release);
         try testing.expectEqualStrings(native, closed.nativeId().?);
     }
+}
+
+test "retiring an app-server session keeps it closing until the daemon answers" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+    // No codex command here, so the daemon cannot be found.
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", root);
+    var selection = testSelection(.codex);
+    selection.transport = .codex_app_server;
+
+    var bound = try Owner.create(io, arena, root, selection);
+    defer bound.deinit();
+    bound.session.continuation = .init(.codex_app_server, test_uuid);
+    if (bound.retire(testing.allocator, &env)) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expect(bound.session.state == .closing);
+    try testing.expectEqual(Release.unconfirmed, bound.session.release);
+
+    var unbound = try Owner.create(io, arena, root, selection);
+    defer unbound.deinit();
+    try unbound.retire(testing.allocator, &env);
+    try testing.expect(unbound.session.state == .closed);
+    try testing.expectEqual(Release.unconfirmed, unbound.session.release);
 }
