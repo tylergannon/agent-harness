@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sha256": "acef47f0bbda6320032de9af3595eba1e8869957d1ec9fd24935f0236288f71a",
+  "sha256": "e961c255f5ab6b9102c13bf38fca9631e0fd9647b504f65b31289df8e1153c19",
   "source": {
     "repository": "https://github.com/tylergannon/agent-harness",
     "commit": "f95cbfe626e60d25b74a05b9f74bbd0dce65decb",
@@ -29,6 +29,17 @@
           "version": "6.3",
           "provider": "codex",
           "id": "gpt-6.3-astra"
+        }
+      ]
+    },
+    {
+      "name": "carbon",
+      "latest": "4",
+      "members": [
+        {
+          "version": "4",
+          "provider": "agy",
+          "id": "gemini-4-carbon-low"
         }
       ]
     },
@@ -164,6 +175,28 @@
       ]
     },
     {
+      "name": "helium",
+      "latest": "1",
+      "members": [
+        {
+          "version": "1",
+          "provider": "agy",
+          "id": "gemini-helium-low"
+        }
+      ]
+    },
+    {
+      "name": "hydrogen",
+      "latest": "4",
+      "members": [
+        {
+          "version": "4",
+          "provider": "agy",
+          "id": "gemini-4-hydrogen-low"
+        }
+      ]
+    },
+    {
       "name": "luna",
       "latest": "6",
       "members": [
@@ -192,7 +225,7 @@
     },
     {
       "name": "opus",
-      "latest": "5.5",
+      "latest": "5.6",
       "members": [
         {
           "version": "4.5",
@@ -223,6 +256,11 @@
           "version": "5.5",
           "provider": "claude",
           "id": "claude-opus-5-5"
+        },
+        {
+          "version": "5.6",
+          "provider": "claude",
+          "id": "claude-opus-5-6"
         }
       ]
     },
@@ -266,7 +304,7 @@
     },
     {
       "name": "sonnet",
-      "latest": "5.5",
+      "latest": "5.6",
       "members": [
         {
           "version": "4.6",
@@ -282,6 +320,11 @@
           "version": "5.5",
           "provider": "claude",
           "id": "claude-sonnet-5-5"
+        },
+        {
+          "version": "5.6",
+          "provider": "claude",
+          "id": "claude-sonnet-5-6"
         }
       ]
     },
@@ -308,7 +351,10 @@
       "gemini-3.6-flash-medium": {},
       "gemini-3.7-flash-medium": {},
       "gemini-3.8-flash-medium": {},
-      "gemini-4-neon-low": {}
+      "gemini-4-carbon-low": {},
+      "gemini-4-hydrogen-low": {},
+      "gemini-4-neon-low": {},
+      "gemini-helium-low": {}
     },
     "claude": {
       "claude-fable-5": {
@@ -476,6 +522,7 @@
           "output": 20
         }
       },
+      "claude-opus-5-6": {},
       "claude-sonnet-4-6": {
         "context_window": 1000000,
         "max_output_tokens": 128000,
@@ -520,7 +567,8 @@
           "input": 2,
           "output": 10
         }
-      }
+      },
+      "claude-sonnet-5-6": {}
     },
     "codex": {
       "gpt-5.6-luna": {
