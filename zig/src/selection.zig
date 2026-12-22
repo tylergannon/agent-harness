@@ -27,14 +27,21 @@ pub const Caller = enum {
                 if (caller != .@"conflicting-markers") return caller;
             }
         }
-        const claude_marker = Config.nonempty(env.get("CLAUDECODE"));
-        const claude = (claude_marker != null and !std.mem.eql(u8, claude_marker.?, "0")) or
+        const claude = flagged(env, "CLAUDECODE") or
             Config.nonempty(env.get("CLAUDE_CODE_SESSION_ID")) != null;
         const codex = Config.nonempty(env.get("CODEX_THREAD_ID")) != null;
-        if (claude and codex) return .@"conflicting-markers";
+        const agy = flagged(env, "ANTIGRAVITY_AGENT");
+        const active = @as(u2, @intFromBool(claude)) + @intFromBool(codex) + @intFromBool(agy);
+        if (active > 1) return .@"conflicting-markers";
         if (claude) return .claude;
         if (codex) return .codex;
+        if (agy) return .agy;
         return .shell;
+    }
+
+    fn flagged(env: *const std.process.Environ.Map, name: []const u8) bool {
+        const value = Config.nonempty(env.get(name)) orelse return false;
+        return !std.mem.eql(u8, value, "0");
     }
 };
 
@@ -330,4 +337,43 @@ test "continuation ignores fresh defaults and treats supplied identity settings 
         .effort = "high",
     }, saved));
     try std.testing.expectError(error.ClaudeWorkspaceUnsupported, resolver.continued(.{ .role = "reader", .access = .workspace }, saved));
+}
+
+test "caller detection covers Antigravity, the override and conflicting markers" {
+    const Pair = struct { []const u8, []const u8 };
+    const cases = [_]struct { env: []const Pair, caller: Caller }{
+        .{ .env = &.{.{ "ANTIGRAVITY_AGENT", "1" }}, .caller = .agy },
+        .{ .env = &.{.{ "ANTIGRAVITY_AGENT", "0" }}, .caller = .shell },
+        .{ .env = &.{.{ "ANTIGRAVITY_AGENT", "" }}, .caller = .shell },
+        .{ .env = &.{ .{ "ANTIGRAVITY_AGENT", "1" }, .{ "AGENT_CALLER", "codex" } }, .caller = .codex },
+        .{ .env = &.{ .{ "ANTIGRAVITY_AGENT", "1" }, .{ "CODEX_THREAD_ID", "thread" } }, .caller = .@"conflicting-markers" },
+        .{ .env = &.{ .{ "ANTIGRAVITY_AGENT", "1" }, .{ "CLAUDECODE", "1" } }, .caller = .@"conflicting-markers" },
+        .{ .env = &.{ .{ "CLAUDECODE", "1" }, .{ "CODEX_THREAD_ID", "thread" }, .{ "ANTIGRAVITY_AGENT", "1" } }, .caller = .@"conflicting-markers" },
+    };
+    for (cases) |case| {
+        var env: std.process.Environ.Map = .init(std.testing.allocator);
+        defer env.deinit();
+        for (case.env) |pair| try env.put(pair[0], pair[1]);
+        try std.testing.expectEqual(case.caller, Caller.detect(&env));
+    }
+}
+
+test "an agy caller default decodes, validates and selects the model" {
+    const testing = std.testing;
+    const io = testing.io;
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    const file = try Config.File.init(try home.dir.realPathFileAlloc(io, ".", arena), arena, &diagnostic);
+    try home.dir.createDir(io, ".agent", .default_dir);
+    try home.dir.writeFile(io, .{ .sub_path = ".agent/config.json", .data = "{\"callers\":{\"agy\":\"sol\"}}" });
+
+    const resolver = try Resolver.load(file, io, testing.allocator);
+    const decision = try resolver.fresh(.{}, .agy);
+    try testing.expectEqual(store.Provider.codex, decision.provider);
+    try testing.expectEqual(Caller.agy, decision.caller);
+    try testing.expectEqualStrings("callers[\"agy\"]", decision.source);
 }

@@ -286,8 +286,9 @@ pub fn validate(self: Config, file: File, catalog: Catalog) !void {
     }
     for (map(self.callers).entries) |entry| {
         const field = try file.key("callers", entry.key, "");
-        if (!std.mem.eql(u8, entry.key, "claude") and !std.mem.eql(u8, entry.key, "codex")) {
-            return file.fail(error.InvalidConfig, field, "only claude and codex have caller defaults", .{});
+        const caller = std.meta.stringToEnum(enum { claude, codex, agy }, entry.key);
+        if (caller == null) {
+            return file.fail(error.InvalidConfig, field, "only claude, codex and agy have caller defaults", .{});
         }
         try validateName(file, field, entry.value);
     }
@@ -403,4 +404,23 @@ test "starter config decodes and validates against the embedded catalog" {
     const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
     try config.validate(file, try Catalog.load(arena, testing.allocator));
     try testing.expectEqualStrings("sol", config.default.?);
+}
+
+test "caller defaults are limited to claude, codex and agy" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ws: Codec.Workspace = .init(testing.allocator);
+    defer ws.deinit();
+    const catalog = try Catalog.load(arena, testing.allocator);
+    var diagnostic: ?[]const u8 = null;
+    const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
+
+    const accepted = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"claude\":\"sol\",\"codex\":\"opus\",\"agy\":\"sol\"}}", null);
+    try accepted.validate(file, catalog);
+
+    const rejected = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"pi\":\"sol\"}}", null);
+    try testing.expectError(error.InvalidConfig, rejected.validate(file, catalog));
+    try testing.expectEqualStrings("config.json: callers[\"pi\"]: only claude, codex and agy have caller defaults", diagnostic.?);
 }
