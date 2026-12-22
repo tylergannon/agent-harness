@@ -57,12 +57,27 @@ pub const Codex = struct {
 
         var stream: Stream = .{ .session = self, .resuming = self.thread_id != null };
         errdefer if (stream.answer) |a| gpa.free(a);
-        errdefer self.session_total = null;
-        const term = try @import("process.zig").run(io, gpa, .{
+        var failure_baseline: ?agent.Tokens = null;
+        errdefer self.session_total = failure_baseline;
+        const term = @import("process.zig").run(io, gpa, .{
             .argv = args.items,
             .environ_map = self.environ_map,
-        }, turn, &stream, sink);
-        if (!term.success()) return error.CodexFailed;
+        }, turn, &stream, sink) catch |err| {
+            if (err == error.ProviderLaunchFailed) failure_baseline = self.session_total;
+            return err;
+        };
+        if (!term.success()) {
+            // The API rejected the schema before returning any model work.
+            // A bare native resume still has no history to subtract.
+            if (stream.schema_rejected and !stream.saw_work)
+                failure_baseline = if (stream.resuming) self.session_total else .{
+                    .input = 0,
+                    .output = 0,
+                    .reasoning = 0,
+                    .cache = .{ .read = 0, .write = 0 },
+                };
+            return error.CodexFailed;
+        }
         if (stream.phase != .completed) return error.IncompleteTurn;
         const answer = stream.answer orelse return error.MissingAnswer;
         // Exec gives us counters but no price or provider-selected model.
@@ -116,12 +131,29 @@ const Wire = struct {
     } = null,
 };
 
+const ApiError = struct {
+    status: u16,
+    @"error": struct { message: []const u8, code: ?[]const u8 = null },
+
+    fn parse(scratch: Allocator, message: []const u8) Allocator.Error!?ApiError {
+        // Exec 0.177.3 wraps API errors as JSON inside the diagnostic string.
+        return std.json.parseFromSliceLeaky(ApiError, scratch, message, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+};
+
 const Stream = struct {
     session: *Codex,
     resuming: bool,
     phase: enum { fresh, bound, running, completed } = .fresh,
     answer: ?[]const u8 = null,
     usage: agent.Usage = .{},
+    saw_work: bool = false,
+    schema_rejected: bool = false,
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
         const event = try self.parse(gpa, scratch, line);
@@ -163,7 +195,14 @@ const Stream = struct {
             return .{ .step_ended = .{ .turn = self.usage.turn, .session_total = self.usage.session_total } };
         }
         if (eql(u8, msg.type, "error") or eql(u8, msg.type, "turn.failed")) {
-            return .{ .diagnostic = .{ .message = if (msg.@"error") |e| e.message else msg.message orelse line } };
+            const message = if (msg.@"error") |e| e.message else msg.message orelse line;
+            if (try ApiError.parse(scratch, message)) |api| {
+                if (eql(u8, msg.type, "turn.failed")) {
+                    self.schema_rejected = api.status == 400 and eql(u8, api.@"error".code orelse "", "invalid_json_schema");
+                }
+                return .{ .diagnostic = .{ .message = api.@"error".message, .failure = true } };
+            }
+            return .{ .diagnostic = .{ .message = message, .failure = true } };
         }
         if (msg.item) |item| {
             const done = eql(u8, msg.type, "item.completed");
@@ -172,6 +211,7 @@ const Stream = struct {
                 return .{ .diagnostic = .{ .message = item.message orelse line } };
             }
             if (self.phase != .running) return error.UnexpectedTurn;
+            self.saw_work = true;
             if (done and eql(u8, item.type, "agent_message")) {
                 const text = item.text orelse return error.MissingAnswer;
                 const copy = try gpa.dupe(u8, text);

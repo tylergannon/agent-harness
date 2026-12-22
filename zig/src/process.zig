@@ -20,7 +20,9 @@ pub fn run(
         if (err == error.Canceled) return error.Canceled;
         // No child received stdin. Preserve the OS diagnostic and distinguish
         // this from the same I/O errors after delivery has begun.
-        try sink.onEvent(agent.Event{ .diagnostic = .{ .message = @errorName(err) } });
+        const message = try std.fmt.allocPrint(gpa, "Could not start {s} ({s}). Check that the provider CLI is installed and available on PATH.", .{ spawn.argv[0], @errorName(err) });
+        defer gpa.free(message);
+        try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
         return error.ProviderLaunchFailed;
     };
     defer child.kill(io);

@@ -333,11 +333,11 @@ const Stream = struct {
         if (eql(u8, msg.type, "result")) {
             const end = try std.json.parseFromSliceLeaky(Completion, scratch, line, opts);
             if (end.is_error or !eql(u8, msg.subtype, "success")) {
-                // Startup failures already print the explanation on stderr.
                 if (end.startup_failure_reason) |reason| {
-                    try sink.onEvent(agent.Event{ .diagnostic = .{ .message = reason } });
-                } else for (end.errors) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message } });
-                if (end.result) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message } });
+                    try sink.onEvent(agent.Event{ .diagnostic = .{ .message = reason, .failure = true } });
+                }
+                for (end.errors) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
+                if (end.result) |message| try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
                 return error.ClaudeFailed;
             }
             if (!self.bound or self.result != null) return error.UnexpectedTurn;
