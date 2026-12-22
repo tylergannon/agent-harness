@@ -17,11 +17,11 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Yes |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
-| Embedded Pi with configurable model routing | Yes | Yes | [`--router` and `--api-key-env`](zig/README.md#embedded-pi). No `--effort` or compaction |
+| Embedded Pi with configurable model routing | Yes | Yes | [`--router`, `--api-key-env`, `--secret`, and native OS keyring vault (`agent secret`)](zig/README.md#embedded-pi). No `--effort` or compaction |
 | Shared home configuration and offline selection preview | Provider and caller defaults, roles, family pins | Provider and caller defaults, roles, family pins | Provider and caller defaults, roles, family pins, [private setup and `--explain`](zig/README.md#configuration-and-selection) |
 | Stream turn events and cancel a turn | Yes | Yes | [Claude and Pi message steps and tool inputs, Claude delegated work, native Codex exec records, live app-server text, Antigravity `--events=live` text deltas](zig/README.md#following-a-turn). Sink errors stop the local provider child |
 | Token counts by model | Yes | Yes | [Claude model counts and reported USD costs](zig/README.md#usage). Pi counts as reported by its router. Codex needs a known model and turn counts. Neither has a reported price |
-| Validate answers against JSON Schema | Yes | Yes | Codex, Claude and Antigravity get `--output-schema` natively. Pi puts the schema in its instructions and checks locally, with `std.json.validate`, only that the answer is JSON. No local schema validator |
+| Validate answers against JSON Schema | Yes | Yes | Codex, Claude and Antigravity get `--output-schema` natively. Pi sends native `response_format` (`json_schema`) on Diffusion Router alongside prompt instructions, and checks locally with `std.json.validate`. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
 | Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state). Close archives Codex and retires Claude, Antigravity and Pi locally |
 | Fork sessions and steer active turns | Provider dependent | Provider dependent | `--fork` for Claude, [codex-app-server](zig/README.md#codex-app-server) and Pi. [`--steer`](zig/README.md#steering-and-interrupting) on those three. `--interrupt` on every route, resumable on those three only |

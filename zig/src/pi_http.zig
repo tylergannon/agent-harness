@@ -1,7 +1,7 @@
 //! Chat Completions transport for the embedded Pi provider.
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("root.zig");
+const secret = @import("secret.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Codec = agent.codec.Codec;
@@ -11,15 +11,21 @@ const steeringFd = @import("control.zig").steeringFd;
 
 pub const default_diffusion_base_url: []const u8 = "https://router.diffusion.io/v1";
 pub const default_diffusion_api_key_env: []const u8 = "DIFFUSION_API_KEY";
+pub const default_diffusion_secret_name: []const u8 = "diffusion";
 
-pub const RouterError = error{ InvalidBaseUrl, InvalidApiKeyEnv, InvalidTokenLimits };
+pub const RouterError = error{ InvalidBaseUrl, InvalidApiKeyEnv, InvalidSecretName, MissingAuthSource, InvalidTokenLimits };
 pub const ApiKeyError = error{ MissingApiKey, InvalidApiKey };
 
 pub const Router = struct {
     name: ?[]const u8 = null,
     base_url: []const u8 = default_diffusion_base_url,
-    /// Required, so that no router is sent another one's key by default.
-    api_key_env: []const u8,
+    /// Optional environment variable holding the API key. At least one of
+    /// `api_key_env` or `secret_name` is required so no router receives another
+    /// router's credentials by default.
+    api_key_env: ?[]const u8 = null,
+    /// Optional secret name in the native OS keyring vault, consulted when
+    /// `api_key_env` is unset or empty.
+    secret_name: ?[]const u8 = null,
     context_window: ?u32 = null,
     max_tokens: ?u32 = null,
 
@@ -27,15 +33,21 @@ pub const Router = struct {
         .name = "diffusion",
         .base_url = default_diffusion_base_url,
         .api_key_env = default_diffusion_api_key_env,
+        .secret_name = default_diffusion_secret_name,
     };
 
     pub fn validate(self: Router) RouterError!void {
         _ = try parseRouterUrl(self.base_url);
-        const env = self.api_key_env;
-        if (env.len == 0 or (!std.ascii.isAlphabetic(env[0]) and env[0] != '_'))
-            return error.InvalidApiKeyEnv;
-        for (env[1..]) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidApiKeyEnv;
+        if (self.api_key_env == null and self.secret_name == null) return error.MissingAuthSource;
+        if (self.api_key_env) |env| {
+            if (env.len == 0 or (!std.ascii.isAlphabetic(env[0]) and env[0] != '_'))
+                return error.InvalidApiKeyEnv;
+            for (env[1..]) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidApiKeyEnv;
+            }
+        }
+        if (self.secret_name) |name| {
+            secret.validateName(name) catch return error.InvalidSecretName;
         }
         if (self.context_window) |window| {
             if (window == 0 or (self.max_tokens orelse 0) > window) return error.InvalidTokenLimits;
@@ -47,24 +59,92 @@ pub const Router = struct {
         return std.mem.eql(u8, std.mem.trimEnd(u8, self.base_url, "/"), default_diffusion_base_url);
     }
 
-    /// Borrows the key from the environment map.
-    pub fn resolveApiKey(self: Router, environ_map: ?*const std.process.Environ.Map) ApiKeyError![]const u8 {
-        const map = environ_map orelse return error.MissingApiKey;
-        const key = map.get(self.api_key_env) orelse return error.MissingApiKey;
-        try validateApiKey(key);
-        return key;
+    /// Model ID sent on the wire. Diffusion Router expects bare model IDs
+    /// without the local `diffusion/` routing prefix; custom routers keep
+    /// their model ID verbatim.
+    pub fn wireModel(self: Router, model: []const u8) []const u8 {
+        const prefix = "diffusion/";
+        if (self.isDiffusion() and std.mem.startsWith(u8, model, prefix) and model.len > prefix.len) {
+            return model[prefix.len..];
+        }
+        return model;
     }
 
-    pub fn missingApiKeyMessage(self: Router, gpa: Allocator) Allocator.Error![]u8 {
-        return std.fmt.allocPrint(gpa, "Environment variable {s} is not set (required by Pi router '{s}'). Set it or pass --router URL --api-key-env VAR.", .{
-            self.api_key_env, self.name orelse self.base_url,
-        });
+    /// Resolves the API key: environment variable first, then OS keyring vault.
+    /// Caller owns the returned slice and must release it with `secret.scrubAndFree`.
+    pub fn resolveApiKey(self: Router, io: Io, gpa: Allocator, environ_map: ?*const std.process.Environ.Map) ![]u8 {
+        if (self.api_key_env) |env_name| {
+            if (environ_map) |map| {
+                if (map.get(env_name)) |raw| {
+                    if (std.mem.trim(u8, raw, &std.ascii.whitespace).len != 0) {
+                        try validateApiKey(raw);
+                        return try gpa.dupe(u8, raw);
+                    }
+                }
+            }
+        }
+        if (self.secret_name) |name| {
+            if (try secret.get(io, gpa, name, environ_map)) |value| {
+                errdefer secret.scrubAndFree(gpa, value);
+                try validateApiKey(value);
+                return value;
+            }
+        }
+        return error.MissingApiKey;
+    }
+
+    pub fn missingApiKeyMessage(self: Router, gpa: Allocator, keyring_unavailable: bool) Allocator.Error![]u8 {
+        const router_label = self.name orelse self.base_url;
+        if (self.api_key_env) |env_name| {
+            if (self.secret_name) |sec_name| {
+                if (keyring_unavailable) {
+                    return std.fmt.allocPrint(
+                        gpa,
+                        "Environment variable {s} is not set and the OS keyring is unavailable (required by Pi router '{s}'). Set {s}, or configure your OS keyring and run: agent secret set {s}",
+                        .{ env_name, router_label, env_name, sec_name },
+                    );
+                }
+                return std.fmt.allocPrint(
+                    gpa,
+                    "Environment variable {s} is not set and secret '{s}' was not found in the OS keyring (required by Pi router '{s}'). Set {s} or run: agent secret set {s}",
+                    .{ env_name, sec_name, router_label, env_name, sec_name },
+                );
+            }
+            return std.fmt.allocPrint(
+                gpa,
+                "Environment variable {s} is not set (required by Pi router '{s}'). Set it or pass --router URL --api-key-env VAR / --secret NAME.",
+                .{ env_name, router_label },
+            );
+        }
+        if (self.secret_name) |sec_name| {
+            if (keyring_unavailable) {
+                return std.fmt.allocPrint(
+                    gpa,
+                    "OS keyring is unavailable to read secret '{s}' (required by Pi router '{s}'). Pass --api-key-env VAR to provide the key via an environment variable, or configure your OS keyring.",
+                    .{ sec_name, router_label },
+                );
+            }
+            return std.fmt.allocPrint(
+                gpa,
+                "Secret '{s}' was not found in the OS keyring (required by Pi router '{s}'). Run: agent secret set {s}",
+                .{ sec_name, router_label, sec_name },
+            );
+        }
+        return std.fmt.allocPrint(
+            gpa,
+            "No API key source configured for Pi router '{s}'. Pass --api-key-env VAR or --secret NAME.",
+            .{router_label},
+        );
     }
 
     pub fn invalidApiKeyMessage(self: Router, gpa: Allocator) Allocator.Error![]u8 {
-        return std.fmt.allocPrint(gpa, "Environment variable {s} contains invalid control characters (required by Pi router '{s}').", .{
-            self.api_key_env, self.name orelse self.base_url,
-        });
+        const router_label = self.name orelse self.base_url;
+        if (self.api_key_env) |env_name| {
+            return std.fmt.allocPrint(gpa, "API key from {s} contains invalid control characters (required by Pi router '{s}').", .{
+                env_name, router_label,
+            });
+        }
+        return std.fmt.allocPrint(gpa, "API key for Pi router '{s}' contains invalid control characters.", .{router_label});
     }
 };
 
@@ -137,8 +217,6 @@ pub fn endpointUrl(gpa: Allocator, base_url: []const u8) Allocator.Error![]u8 {
     return std.mem.concat(gpa, u8, &.{ std.mem.trimEnd(u8, base_url, "/"), "/chat/completions" });
 }
 
-pub const Role = enum { system, user, assistant, tool };
-
 /// Strings in a returned tool call belong to the completion result.
 pub const ToolCall = struct {
     id: []const u8,
@@ -152,19 +230,60 @@ pub const ToolCall = struct {
     }
 };
 
-pub const Message = struct {
-    role: Role,
-    content: ?[]const u8 = null,
-    reasoning: ?[]const u8 = null,
-    tool_calls: []const ToolCall = &.{},
-    tool_call_id: ?[]const u8 = null,
-    name: ?[]const u8 = null,
+pub const WireToolCall = struct {
+    id: []const u8,
+    type: []const u8 = "function",
+    function: struct { name: []const u8, arguments: []const u8 },
 };
 
-pub const ToolDef = struct {
+pub const Message = union(enum) {
+    pub const json_schema = .{ .discriminator = "role" };
+
+    system: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+        content: ?[]const u8 = null,
+    },
+    user: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+        content: ?[]const u8 = null,
+    },
+    assistant: struct {
+        pub const json_schema = .{
+            .fields = .{
+                .reasoning_content = .{ .required = false },
+                .tool_calls = .{ .required = false },
+            },
+        };
+        content: ?[]const u8 = null,
+        reasoning_content: ?[]const u8 = null,
+        tool_calls: ?[]const WireToolCall = null,
+    },
+    tool: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+        content: ?[]const u8 = null,
+        tool_call_id: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+    },
+};
+
+pub const ToolProperty = struct { type: []const u8, description: []const u8 };
+pub const ToolProperties = agent.codec.Map(ToolProperty);
+pub const ToolParameters = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    type: []const u8 = "object",
+    properties: ToolProperties = .{},
+    required: ?[]const []const u8 = null,
+    additionalProperties: ?bool = null,
+};
+pub const ToolFunction = struct {
     name: []const u8,
     description: []const u8,
-    parameters_json: []const u8,
+    parameters: ToolParameters,
+};
+pub const ToolDef = struct {
+    type: []const u8 = "function",
+    function: ToolFunction,
 };
 
 pub const CompletionRequest = struct {
@@ -173,8 +292,12 @@ pub const CompletionRequest = struct {
     model: []const u8,
     messages: []const Message,
     tools: []const ToolDef = &.{},
+    /// Validated JSON Schema document. Sent as native `response_format` when
+    /// targeting Diffusion Router.
+    response_schema_json: ?[]const u8 = null,
     max_tokens: ?u32 = null,
     step: u32 = 1,
+    max_retries: u8 = 2,
     idle_timeout: ?Io.Duration = null,
     cancel: ?*const Cancel = null,
     steering: ?*Steering = null,
@@ -197,108 +320,65 @@ pub const CompletionResult = struct {
     }
 };
 
-const WireToolCall = struct {
-    id: []const u8,
-    type: []const u8 = "function",
-    function: struct { name: []const u8, arguments: []const u8 },
-};
-
 const StreamOptions = struct { include_usage: bool = true };
 
-pub fn encodeRequestBody(writer: *Io.Writer, req: CompletionRequest) !void {
-    try writer.writeAll("{\"model\":");
-    try Codec([]const u8).encode(writer, req.model);
-    try writer.writeAll(",\"messages\":[");
-    for (req.messages, 0..) |message, i| {
-        if (i != 0) try writer.writeByte(',');
-        try encodeMessage(writer, message);
-    }
-    try writer.writeByte(']');
-    if (req.tools.len != 0) {
-        try writer.writeAll(",\"tools\":[");
-        for (req.tools, 0..) |tool, i| {
-            if (i != 0) try writer.writeByte(',');
-            try encodeTool(writer, tool);
-        }
-        try writer.writeByte(']');
-    }
-    try writer.writeAll(",\"stream\":");
-    try Codec(bool).encode(writer, true);
-    try writer.writeAll(",\"stream_options\":");
-    try Codec(StreamOptions).encode(writer, .{});
-    if (req.max_tokens orelse req.router.max_tokens) |limit| {
-        try writer.writeAll(",\"max_tokens\":");
-        try Codec(u32).encode(writer, limit);
-    }
-    try writer.writeByte('}');
-}
+const WireRequest = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
 
-fn encodeMessage(writer: *Io.Writer, message: Message) !void {
-    try writer.writeAll("{\"role\":");
-    try Codec(Role).encode(writer, message.role);
-    if (message.content != null or (message.role == .assistant and message.tool_calls.len != 0)) {
-        try writer.writeAll(",\"content\":");
-        try Codec(?[]const u8).encode(writer, message.content);
-    }
-    if (message.role == .assistant) {
-        if (message.reasoning) |reasoning| {
-            try writer.writeAll(",\"reasoning_content\":");
-            try Codec([]const u8).encode(writer, reasoning);
-        }
-    }
-    if (message.tool_calls.len != 0) {
-        try writer.writeAll(",\"tool_calls\":[");
-        for (message.tool_calls, 0..) |call, i| {
-            if (i != 0) try writer.writeByte(',');
-            try Codec(WireToolCall).encode(writer, .{
-                .id = call.id,
-                .function = .{ .name = call.name, .arguments = call.arguments },
-            });
-        }
-        try writer.writeByte(']');
-    }
-    if (message.role == .tool) {
-        if (message.tool_call_id) |id| {
-            try writer.writeAll(",\"tool_call_id\":");
-            try Codec([]const u8).encode(writer, id);
-        }
-        if (message.name) |name| {
-            try writer.writeAll(",\"name\":");
-            try Codec([]const u8).encode(writer, name);
-        }
-    }
-    try writer.writeByte('}');
-}
+    model: []const u8,
+    messages: []const Message,
+    tools: ?[]const ToolDef = null,
+    stream: bool = true,
+    stream_options: StreamOptions = .{},
+    max_tokens: ?u32 = null,
+};
 
-fn encodeTool(writer: *Io.Writer, tool: ToolDef) !void {
-    const allocator = if (builtin.is_test) std.testing.allocator else std.heap.page_allocator;
-    if (!try std.json.validate(allocator, tool.parameters_json)) return error.InvalidToolParameters;
-    try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-    try Codec([]const u8).encode(writer, tool.name);
-    try writer.writeAll(",\"description\":");
-    try Codec([]const u8).encode(writer, tool.description);
-    try writer.writeAll(",\"parameters\":");
-    try writer.writeAll(tool.parameters_json);
-    try writer.writeAll("}}");
+pub fn encodeRequestBody(out: *Io.Writer.Allocating, req: CompletionRequest) !void {
+    const wire: WireRequest = .{
+        .model = req.router.wireModel(req.model),
+        .messages = req.messages,
+        .tools = if (req.tools.len == 0) null else req.tools,
+        .stream = true,
+        .stream_options = .{},
+        .max_tokens = req.max_tokens orelse req.router.max_tokens,
+    };
+    try Codec(WireRequest).encode(&out.writer, wire);
+    if (req.router.isDiffusion()) {
+        if (req.response_schema_json) |schema| {
+            // The pinned codec has no raw-JSON leaf type (L2), so splice the
+            // already-validated schema right before the closing object brace.
+            const written = out.written();
+            std.debug.assert(written.len > 0 and written[written.len - 1] == '}');
+            out.writer.end -= 1;
+            try out.writer.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"response\",\"schema\":");
+            try out.writer.writeAll(schema);
+            try out.writer.writeAll("}}}");
+        }
+    }
 }
 
 const UsageChunk = struct {
     prompt_tokens: ?u64 = null,
     completion_tokens: ?u64 = null,
+    reasoning_tokens: ?u64 = null,
     cached_tokens: ?u64 = null,
     prompt_cache_hit_tokens: ?u64 = null,
     prompt_tokens_details: ?PromptDetails = null,
     completion_tokens_details: ?CompletionDetails = null,
 
-    const PromptDetails = struct { cached_tokens: ?u64 = null, cache_write_tokens: ?u64 = null };
+    const PromptDetails = struct {
+        cached_tokens: ?u64 = null,
+        cache_write_tokens: ?u64 = null,
+        created_cache_tokens: ?u64 = null,
+    };
     const CompletionDetails = struct { reasoning_tokens: ?u64 = null };
 
     fn tokens(self: UsageChunk) agent.Tokens {
         const prompt: PromptDetails = self.prompt_tokens_details orelse .{};
         const completion: CompletionDetails = self.completion_tokens_details orelse .{};
         const read = prompt.cached_tokens orelse self.prompt_cache_hit_tokens orelse self.cached_tokens orelse 0;
-        const write = prompt.cache_write_tokens orelse 0;
-        const reasoning = completion.reasoning_tokens orelse 0;
+        const write = prompt.cache_write_tokens orelse prompt.created_cache_tokens orelse 0;
+        const reasoning = completion.reasoning_tokens orelse self.reasoning_tokens orelse 0;
         return .{
             .input = (self.prompt_tokens orelse 0) -| read -| write,
             .output = (self.completion_tokens orelse 0) -| reasoning,
@@ -396,6 +476,7 @@ pub const SseParser = struct {
         const data = if (std.mem.startsWith(u8, field, " ")) field[1..] else field;
         if (data.len == 0) return false;
         if (std.mem.eql(u8, data, "[DONE]")) return true;
+        try sink.onEvent(agent.Event{ .raw_native = .{ .json = data } });
 
         const scratch = self.scratch.allocator();
         const chunk = try std.json.parseFromSliceLeaky(Chunk, scratch, data, .{ .ignore_unknown_fields = true });
@@ -584,22 +665,100 @@ pub fn streamCompletion(client: *std.http.Client, gpa: Allocator, req: Completio
     return future.await(io);
 }
 
+fn isRetryableStatus(status: std.http.Status) bool {
+    return switch (status) {
+        .too_many_requests, .bad_gateway, .service_unavailable, .gateway_timeout => true,
+        else => false,
+    };
+}
+
+fn isRetryablePreStreamError(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory,
+        error.Canceled,
+        error.Cancelled,
+        error.IdleTimeout,
+        error.SteeringPending,
+        error.TooManyHttpRedirects,
+        error.InvalidBaseUrl,
+        error.PiFailed,
+        => false,
+        else => true,
+    };
+}
+
+fn retryBackoff(io: Io, req: CompletionRequest, activity: *Watchdog, attempt: u8) !void {
+    const delay_ms: i64 = if (attempt == 0) 250 else 750;
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(delay_ms), .clock = .awake });
+    while (true) {
+        try activity.check(io, req);
+        const remaining = deadline.durationFromNow(io).raw;
+        if (remaining.nanoseconds <= 0) return;
+        const step = @min(remaining.nanoseconds, Watchdog.interval.raw.nanoseconds);
+        io.sleep(.{ .nanoseconds = step }, .awake) catch |err| switch (err) {
+            error.Canceled => return error.Cancelled,
+        };
+    }
+}
+
 fn streamHttp(client: *std.http.Client, gpa: Allocator, req: CompletionRequest, sink: anytype, activity: *Watchdog) !CompletionResult {
     const io = client.io;
     var payload: Io.Writer.Allocating = .init(gpa);
     defer payload.deinit();
-    try encodeRequestBody(&payload.writer, req);
+    try encodeRequestBody(&payload, req);
     const endpoint = try endpointUrl(gpa, req.router.base_url);
     defer gpa.free(endpoint);
     const uri = try parseRouterUrl(endpoint);
     const authorization = try std.fmt.allocPrint(gpa, "Bearer {s}", .{req.api_key});
-    defer gpa.free(authorization);
+    defer secret.scrubAndFree(gpa, authorization);
 
+    const ipv6_loopback = std.mem.eql(u8, uri.scheme, "http") and
+        std.mem.eql(u8, uri.host.?.percent_encoded, "[::1]");
+
+    var attempt: u8 = 0;
+    while (true) {
+        const can_retry = attempt < req.max_retries;
+        var response_started = false;
+        const outcome = streamHttpOnce(client, gpa, req, sink, activity, uri, ipv6_loopback, authorization, payload.written(), can_retry, &response_started) catch |err| {
+            if (!response_started and can_retry and isRetryablePreStreamError(err)) {
+                try retryBackoff(io, req, activity, attempt);
+                attempt += 1;
+                continue;
+            }
+            return err;
+        };
+        switch (outcome) {
+            .completed => |result| return result,
+            .retry_http => {
+                try retryBackoff(io, req, activity, attempt);
+                attempt += 1;
+            },
+        }
+    }
+}
+
+const AttemptOutcome = union(enum) {
+    completed: CompletionResult,
+    retry_http,
+};
+
+fn streamHttpOnce(
+    client: *std.http.Client,
+    gpa: Allocator,
+    req: CompletionRequest,
+    sink: anytype,
+    activity: *Watchdog,
+    uri: std.Uri,
+    ipv6_loopback: bool,
+    authorization: []const u8,
+    body: []u8,
+    can_retry: bool,
+    response_started: *bool,
+) !AttemptOutcome {
+    const io = client.io;
     activity.touch(io);
     // Client.request's hostname validator rejects IPv6 literals. Connect to the
     // validated HTTP loopback address while preserving the bracketed Host header.
-    const ipv6_loopback = std.mem.eql(u8, uri.scheme, "http") and
-        std.mem.eql(u8, uri.host.?.percent_encoded, "[::1]");
     const connection = if (ipv6_loopback)
         try client.connectTcp(.{ .bytes = "::1" }, uri.port orelse 80, .plain)
     else
@@ -626,7 +785,7 @@ fn streamHttp(client: *std.http.Client, gpa: Allocator, req: CompletionRequest, 
         conn.closing = true;
     };
 
-    try http_req.sendBodyComplete(payload.written());
+    try http_req.sendBodyComplete(body);
     var response = http_req.receiveHead(&.{}) catch |err| switch (err) {
         error.TooManyHttpRedirects => {
             try diagnose(gpa, null, "Router returned an HTTP redirect; redirects are disallowed to avoid leaking credentials.", sink);
@@ -647,6 +806,7 @@ fn streamHttp(client: *std.http.Client, gpa: Allocator, req: CompletionRequest, 
                 len += readAvailable(reader, excerpt[len..], io, activity) catch break;
             }
         }
+        if (can_retry and isRetryableStatus(status)) return .retry_http;
         const message = try std.fmt.allocPrint(gpa, "Pi router returned HTTP {d} {s}. {s}", .{
             @backingInt(status), status.phrase() orelse "", excerpt[0..len],
         });
@@ -654,6 +814,13 @@ fn streamHttp(client: *std.http.Client, gpa: Allocator, req: CompletionRequest, 
         try diagnose(gpa, req.api_key, message, sink);
         return error.PiFailed;
     }
+
+    response_started.* = true;
+    const SinkType = switch (@typeInfo(@TypeOf(sink))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(sink),
+    };
+    if (comptime @hasDecl(SinkType, "onResponseStarted")) try sink.onResponseStarted();
 
     var parser: SseParser = .init(gpa, req.step);
     defer parser.deinit();
@@ -665,7 +832,7 @@ fn streamHttp(client: *std.http.Client, gpa: Allocator, req: CompletionRequest, 
             else => return err,
         };
     }
-    return parser.finish();
+    return .{ .completed = try parser.finish() };
 }
 
 fn readSse(reader: *Io.Reader, parser: *SseParser, sink: anytype, io: Io, activity: *Watchdog) !void {
@@ -741,8 +908,12 @@ test "Pi router validates URLs, environment names and token limits" {
     }) |url| try testing.expectError(error.InvalidBaseUrl, (Router{ .base_url = url, .api_key_env = "KEY" }).validate());
 
     try (Router{ .api_key_env = "_ROUTER_2", .context_window = 8, .max_tokens = 8 }).validate();
+    try (Router{ .secret_name = "my_secret-1.prod" }).validate();
+    try testing.expectError(error.MissingAuthSource, (Router{}).validate());
     for ([_][]const u8{ "", "9TOKEN", "KEY-NAME", "KEY\r", "KEY\x7f", "KEY=value" }) |name|
         try testing.expectError(error.InvalidApiKeyEnv, (Router{ .api_key_env = name }).validate());
+    for ([_][]const u8{ "", "bad name", "bad/name" }) |name|
+        try testing.expectError(error.InvalidSecretName, (Router{ .secret_name = name }).validate());
     for ([_]Router{
         .{ .api_key_env = "KEY", .context_window = 0 },
         .{ .api_key_env = "KEY", .max_tokens = 0 },
@@ -752,31 +923,44 @@ test "Pi router validates URLs, environment names and token limits" {
     try testing.expect(Router.diffusion.isDiffusion());
     try testing.expect((Router{ .base_url = default_diffusion_base_url ++ "///", .api_key_env = "KEY" }).isDiffusion());
     try testing.expect(!(Router{ .base_url = "https://router.diffusion.io/v2", .api_key_env = "KEY" }).isDiffusion());
+    try testing.expectEqualStrings("deepseek-4.1-flash", Router.diffusion.wireModel("diffusion/deepseek-4.1-flash"));
+    try testing.expectEqualStrings("deepseek-4.1-flash", Router.diffusion.wireModel("deepseek-4.1-flash"));
+    try testing.expectEqualStrings("diffusion/", Router.diffusion.wireModel("diffusion/"));
+    const custom: Router = .{ .base_url = "https://example.com/v1", .api_key_env = "KEY" };
+    try testing.expectEqualStrings("diffusion/deepseek-4.1-flash", custom.wireModel("diffusion/deepseek-4.1-flash"));
     const endpoint = try endpointUrl(test_gpa, default_diffusion_base_url ++ "///");
     defer test_gpa.free(endpoint);
     try testing.expectEqualStrings(default_diffusion_base_url ++ "/chat/completions", endpoint);
 }
 
 test "Pi router resolves and diagnoses its API key" {
+    const io = testing.io;
     const router: Router = .{ .name = "local", .api_key_env = "PI_TEST_KEY" };
     var env: std.process.Environ.Map = .init(test_gpa);
     defer env.deinit();
-    try testing.expectError(error.MissingApiKey, router.resolveApiKey(null));
-    try testing.expectError(error.MissingApiKey, router.resolveApiKey(&env));
+    try testing.expectError(error.MissingApiKey, router.resolveApiKey(io, test_gpa, null));
+    try testing.expectError(error.MissingApiKey, router.resolveApiKey(io, test_gpa, &env));
     for ([_][]const u8{ "", " ", " \t\r\n\x0b\x0c" }) |key| {
-        try env.put(router.api_key_env, key);
-        try testing.expectError(error.MissingApiKey, router.resolveApiKey(&env));
+        try env.put(router.api_key_env.?, key);
+        try testing.expectError(error.MissingApiKey, router.resolveApiKey(io, test_gpa, &env));
     }
     for ([_][]const u8{ "A\rB", "A\nB", "A\x00B", "A\x1fB", "A\x7fB", "A\tB" }) |key| {
-        try env.put(router.api_key_env, key);
-        try testing.expectError(error.InvalidApiKey, router.resolveApiKey(&env));
+        try env.put(router.api_key_env.?, key);
+        try testing.expectError(error.InvalidApiKey, router.resolveApiKey(io, test_gpa, &env));
     }
-    try env.put(router.api_key_env, "test-token");
-    try testing.expectEqualStrings("test-token", try router.resolveApiKey(&env));
+    try env.put(router.api_key_env.?, "test-token");
+    const resolved = try router.resolveApiKey(io, test_gpa, &env);
+    defer secret.scrubAndFree(test_gpa, resolved);
+    try testing.expectEqualStrings("test-token", resolved);
 
-    const missing = try router.missingApiKeyMessage(test_gpa);
+    const missing = try router.missingApiKeyMessage(test_gpa, false);
     defer test_gpa.free(missing);
-    try testing.expectEqualStrings("Environment variable PI_TEST_KEY is not set (required by Pi router 'local'). Set it or pass --router URL --api-key-env VAR.", missing);
+    try testing.expect(std.mem.find(u8, missing, "PI_TEST_KEY is not set (required by Pi router 'local')") != null);
+    const diff_missing = try Router.diffusion.missingApiKeyMessage(test_gpa, true);
+    defer test_gpa.free(diff_missing);
+    try testing.expect(std.mem.find(u8, diff_missing, "DIFFUSION_API_KEY") != null);
+    try testing.expect(std.mem.find(u8, diff_missing, "agent secret set diffusion") != null);
+    try testing.expect(std.mem.find(u8, diff_missing, "keyring is unavailable") != null);
     const invalid = try router.invalidApiKeyMessage(test_gpa);
     defer test_gpa.free(invalid);
     try testing.expect(std.mem.find(u8, invalid, "PI_TEST_KEY") != null);
@@ -787,44 +971,59 @@ test "Pi Chat Completions request encoding" {
     var writer: Io.Writer.Allocating = .init(test_gpa);
     defer writer.deinit();
     var req: CompletionRequest = .{
-        .router = .{ .api_key_env = "KEY", .max_tokens = 17 },
+        .router = .{ .base_url = "https://example.com/v1", .api_key_env = "KEY", .max_tokens = 17 },
         .api_key = "test-token",
         .model = "model\"name",
-        .messages = &.{.{ .role = .user, .content = "Hello\nworld" }},
+        .messages = &.{.{ .user = .{ .content = "Hello\nworld" } }},
     };
-    try encodeRequestBody(&writer.writer, req);
+    try encodeRequestBody(&writer, req);
     try testing.expectEqualStrings(
         \\{"model":"model\"name","messages":[{"role":"user","content":"Hello\nworld"}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":17}
     , writer.written());
 
     writer.clearRetainingCapacity();
     req.messages = &.{
-        .{
-            .role = .assistant,
-            .reasoning = "try lookup",
-            .tool_calls = &.{.{ .id = "call-1", .name = "lookup", .arguments = "{\"x\":1}" }},
-        },
-        .{ .role = .tool, .content = "found", .tool_call_id = "call-1", .name = "lookup" },
+        .{ .assistant = .{
+            .reasoning_content = "try lookup",
+            .tool_calls = &.{.{ .id = "call-1", .function = .{ .name = "lookup", .arguments = "{\"x\":1}" } }},
+        } },
+        .{ .tool = .{ .content = "found", .tool_call_id = "call-1", .name = "lookup" } },
     };
-    req.tools = &.{.{ .name = "lookup", .description = "Find an item", .parameters_json = "{\"type\":\"object\",\"properties\":{}}" }};
+    req.tools = &.{.{ .function = .{
+        .name = "lookup",
+        .description = "Find an item",
+        .parameters = .{},
+    } }};
     req.max_tokens = 5;
-    try encodeRequestBody(&writer.writer, req);
+    try encodeRequestBody(&writer, req);
     try testing.expectEqualStrings(
         \\{"model":"model\"name","messages":[{"role":"assistant","content":null,"reasoning_content":"try lookup","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{\"x\":1}"}}]},{"role":"tool","content":"found","tool_call_id":"call-1","name":"lookup"}],"tools":[{"type":"function","function":{"name":"lookup","description":"Find an item","parameters":{"type":"object","properties":{}}}}],"stream":true,"stream_options":{"include_usage":true},"max_tokens":5}
     , writer.written());
 
-    for ([_][]const u8{ "", " ", "{} , \"injected\":true" }) |parameters| {
-        writer.clearRetainingCapacity();
-        req.tools = &.{.{ .name = "lookup", .description = "", .parameters_json = parameters }};
-        try testing.expectError(error.InvalidToolParameters, encodeRequestBody(&writer.writer, req));
-    }
+    // Diffusion strips leading `diffusion/` and attaches native response_format.
+    writer.clearRetainingCapacity();
+    req.router = .diffusion;
+    req.model = "diffusion/deepseek-4.1-flash";
+    req.tools = &.{};
+    req.max_tokens = null;
+    req.messages = &.{.{ .user = .{ .content = "Hi" } }};
+    req.response_schema_json = "{\"type\":\"object\"}";
+    try encodeRequestBody(&writer, req);
+    try testing.expectEqualStrings(
+        \\{"model":"deepseek-4.1-flash","messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true},"response_format":{"type":"json_schema","json_schema":{"name":"response","schema":{"type":"object"}}}}
+    , writer.written());
 }
 
 const ExpectedSink = struct {
     events: []const agent.Event,
     seen: usize = 0,
+    raw_count: usize = 0,
 
     fn onEvent(self: *ExpectedSink, event: agent.Event) !void {
+        if (event == .raw_native) {
+            self.raw_count += 1;
+            return;
+        }
         try testing.expect(self.seen < self.events.len);
         try testing.expectEqualDeep(self.events[self.seen], event);
         self.seen += 1;
@@ -904,6 +1103,18 @@ test "Pi SSE reads EOF without a newline and uses usage fallbacks" {
         .reasoning = 0,
         .cache = .{ .read = 8, .write = 0 },
     }, (UsageChunk{ .cached_tokens = 8 }).tokens());
+    // DeepSeek created_cache_tokens and GLM top-level reasoning_tokens.
+    try testing.expectEqualDeep(agent.Tokens{
+        .input = 50,
+        .output = 7,
+        .reasoning = 5,
+        .cache = .{ .read = 30, .write = 20 },
+    }, (UsageChunk{
+        .prompt_tokens = 100,
+        .completion_tokens = 12,
+        .reasoning_tokens = 5,
+        .prompt_tokens_details = .{ .cached_tokens = 30, .created_cache_tokens = 20 },
+    }).tokens());
 }
 
 test "Pi SSE reports an inline error without exposing the API key" {
@@ -921,10 +1132,17 @@ const HttpTestSink = struct {
     first_delta: Io.Event = .unset,
     started: usize = 0,
     deltas: usize = 0,
+    raw_count: usize = 0,
+    responses_started: usize = 0,
     diagnostic: ?[]u8 = null,
+
+    pub fn onResponseStarted(self: *HttpTestSink) !void {
+        self.responses_started += 1;
+    }
 
     fn onEvent(self: *HttpTestSink, event: agent.Event) !void {
         switch (event) {
+            .raw_native => self.raw_count += 1,
             .part_started => self.started += 1,
             .part_delta => {
                 self.deltas += 1;
@@ -949,7 +1167,7 @@ const HttpFixture = struct {
     sink: HttpTestSink = .{},
     returned: Io.Event = .unset,
 
-    const Reply = union(enum) { stream, redirect: []const u8, failure, hang };
+    const Reply = union(enum) { stream, redirect: []const u8, failure, retry_once_then_stream, hang };
     const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
 
     fn init() !HttpFixture {
@@ -969,11 +1187,27 @@ const HttpFixture = struct {
             }), .api_key_env = "KEY" },
             .api_key = "loopback-test-key",
             .model = "fixture",
-            .messages = &.{.{ .role = .user, .content = "Please check the weather." }},
+            .messages = &.{.{ .user = .{ .content = "Please check the weather." } }},
         };
     }
 
     fn serve(self: *HttpFixture, reply: Reply) !void {
+        if (reply == .retry_once_then_stream) {
+            try self.serveOnce(.service_unavailable);
+            return self.serveOnce(.stream);
+        }
+        return self.serveOnce(switch (reply) {
+            .stream => .stream,
+            .redirect => |loc| .{ .redirect = loc },
+            .failure => .failure,
+            .hang => .hang,
+            .retry_once_then_stream => unreachable,
+        });
+    }
+
+    const SingleReply = union(enum) { stream, redirect: []const u8, failure, service_unavailable, hang };
+
+    fn serveOnce(self: *HttpFixture, reply: SingleReply) !void {
         const io = testing.io;
         const stream = try self.listener.accept(io);
         defer stream.close(io);
@@ -1016,6 +1250,10 @@ const HttpFixture = struct {
                 .status = .internal_server_error,
                 .keep_alive = false,
                 .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            }),
+            .service_unavailable => try incoming.respond("overloaded", .{
+                .status = .service_unavailable,
+                .keep_alive = false,
             }),
             .stream, .hang => {
                 const writer = &output.interface;
@@ -1206,4 +1444,59 @@ test "Pi HTTP times out a hanging SSE response after inactivity" {
     var req = try fixture.request(&url);
     req.idle_timeout = .fromMilliseconds(150);
     try expectInterruptedStream(error.IdleTimeout, &fixture, req);
+}
+
+test "Pi HTTP retries transient pre-stream HTTP 503 and streams on recovery" {
+    const io = testing.io;
+    var fixture = try HttpFixture.init();
+    defer fixture.deinit();
+    var server = try io.concurrent(HttpFixture.serve, .{ &fixture, .retry_once_then_stream });
+    defer server.cancel(io) catch {};
+    var client: std.http.Client = .{ .allocator = test_gpa, .io = io };
+    defer client.deinit();
+    var url: [128]u8 = undefined;
+    var req = try fixture.request(&url);
+    req.idle_timeout = .fromSeconds(3);
+    const completion = streamCompletion(&client, test_gpa, req, &fixture.sink);
+    fixture.returned.set(io);
+    try server.await(io);
+    var result = try completion;
+    defer result.deinit(test_gpa);
+    try testing.expectEqual(@as(usize, 1), fixture.sink.responses_started);
+    try testing.expectEqual(@as(?[]u8, null), fixture.sink.diagnostic);
+    try testing.expectEqualStrings("Forecast", result.content);
+}
+
+test "Pi HTTP never retries once streaming has started or the sink fails" {
+    const FailingSink = struct {
+        responses_started: usize = 0,
+        events: usize = 0,
+
+        pub fn onResponseStarted(self: *@This()) !void {
+            self.responses_started += 1;
+        }
+
+        pub fn onEvent(self: *@This(), _: agent.Event) !void {
+            self.events += 1;
+            return error.BrokenPipe;
+        }
+    };
+
+    const io = testing.io;
+    var fixture = try HttpFixture.init();
+    defer fixture.deinit();
+    var server = try io.concurrent(HttpFixture.serve, .{ &fixture, .hang });
+    defer server.cancel(io) catch {};
+    var client: std.http.Client = .{ .allocator = test_gpa, .io = io };
+    defer client.deinit();
+    var url: [128]u8 = undefined;
+    var req = try fixture.request(&url);
+    req.idle_timeout = .fromSeconds(2);
+    var failing_sink: FailingSink = .{};
+    const outcome = streamCompletion(&client, test_gpa, req, &failing_sink);
+    fixture.returned.set(io);
+    try server.await(io);
+    try testing.expectError(error.BrokenPipe, outcome);
+    try testing.expectEqual(@as(usize, 1), failing_sink.responses_started);
+    try testing.expectEqual(@as(usize, 1), failing_sink.events);
 }

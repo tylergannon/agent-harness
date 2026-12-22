@@ -49,18 +49,20 @@ A turn starts the daemon if needed. The harness never stops or restarts it, beca
 `--provider pi` runs the agent loop inside the harness, against any router that speaks streaming Chat Completions with tool calls. It needs no provider CLI. Catalog families such as `deepseek-flash` select it too.
 
 ```sh
-export DIFFUSION_API_KEY=...
+# Provide a key via environment variable, or store it in the native OS keyring:
+zig/zig-out/bin/agent secret set diffusion
 zig/zig-out/bin/agent --model deepseek-flash --access read-only 'Read the main module.'
 zig/zig-out/bin/agent --router http://localhost:8000/v1 --api-key-env LOCAL_KEY --model my-model 'Fix the failing test.'
 ```
 
 - `--router` takes a name under `routers` in `~/.agent/config.json`, or a base URL. URLs need HTTPS, or HTTP on localhost. Without it, Pi uses the configured `router`, then the built-in `diffusion`.
-- `--api-key-env` names the environment variable that holds the key, and overrides the router's own. A custom URL requires `--api-key-env VAR` and is refused without it. Only Diffusion's own URL, `https://router.diffusion.io/v1`, defaults to `DIFFUSION_API_KEY`. The key itself is never saved.
+- Credentials resolve environment variable first (`--api-key-env VAR` or router `apiKeyEnv`), then the native OS keyring vault (`--secret NAME`, router `secret`, or the named router's own name). A custom URL requires `--api-key-env VAR` or `--secret NAME` and is refused without either. Only Diffusion's own URL, `https://router.diffusion.io/v1`, defaults to `DIFFUSION_API_KEY` and secret `diffusion`. The key itself is never saved to config or session files.
+- `agent secret set NAME` reads a value from stdin or a hidden TTY prompt (never argv), `agent secret list [--json]` prints secret metadata only, and `agent secret delete NAME` removes an entry. Vault data is stored as a single base64-encoded `Codec(Vault)` JSON payload under service `agent-harness` / account `vault` (macOS Keychain via `/usr/bin/security -i`, Linux Secret Service via `secret-tool`, serialized with `0600` `~/.agent/secret.lock`). When a keyring is unavailable (such as headless Linux without D-Bus), set the router's environment variable instead.
 - `bash` gets your environment without the router's key variable and `DIFFUSION_API_KEY`, so a nested Pi turn that needs either cannot find it. This prevents accidental exposure and is not a sandbox: a command can still read files or process state that hold a key.
-- Either flag selects Pi. A session keeps its router, so neither works with `--resume` or `--fork`. `--explain` shows the router and needs no key.
+- `--router`, `--api-key-env`, and `--secret` each select Pi. A session keeps its router, so none work with `--resume` or `--fork`. `--explain` shows the router and needs no key.
 - The tools are `read`, `grep`, `find`, `ls`, `bash`, `edit` and `write`. `read-only` leaves the first four. `workspace` confines `edit` and `write` to the working directory, but `bash` is not sandboxed.
-- Pi has no `--effort` and takes no `--harness-args`. A turn stops after 64 steps. The oldest messages are left out of requests once they exceed a router's `contextWindow`.
-- `--output-schema` puts the schema in the instructions. The harness checks that the answer is JSON, and not that it matches.
+- Pi has no `--effort` and takes no `--harness-args`. A turn stops after 64 steps. When targeting Diffusion Router, Pi strips the local `diffusion/` prefix on the wire, applies the catalog's `context_window` automatically when unconfigured, retries transient pre-stream transport and HTTP 429/502/503/504 errors, and defers binding a fresh session until HTTP 2xx so immediate failures never leave a broken resumable session.
+- `--output-schema` puts the schema in the instructions and, on Diffusion Router, also sends native `response_format` (`json_schema`). The harness checks locally that the answer is valid JSON.
 - The transcript is `pi/history.jsonl` in the session directory. A fork copies it. Resuming a session requires its `history.jsonl`. Without it the turn fails with `MissingHistory` and nothing is sent. An interrupted turn drops a tool batch it had not finished, though files the tools changed stay changed.
 
 ### Steering and interrupting
@@ -101,7 +103,7 @@ zig/zig-out/bin/agent models
 zig/zig-out/bin/agent roles
 ```
 
-To send one of these words, or `board`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
+To send one of these words, or `board` or `secret`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
 
 ### Boards and named peers
 
@@ -248,7 +250,7 @@ const result = try harness.runTurn(io, gpa, .{
 defer result.deinit(gpa);
 ```
 
-[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment. Pi requires one, and reads its API key from it. Keep it alive for the turn. Reuse the harness for automatic resume. To continue a known Claude or app-server session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Both bind the new ID before the turn runs. Pi keeps its conversation in `history_path`, and starts afresh every turn without one. To continue a Pi session, set the same path, which must still exist, and call `setSessionId`. To branch, set `fork_from` to the parent's path and `history_path` to a new one.
+[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment; Pi reads its API key from `environ_map` first and falls back to the native OS keyring vault (`agent.secret`). Keep `environ_map` alive for the turn. Reuse the harness for automatic resume. To continue a known Claude or app-server session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Both bind the new ID before the turn runs. Pi keeps its conversation in `history_path`, and starts afresh every turn without one. To continue a Pi session, set the same path, which must still exist, and call `setSessionId`. To branch, set `fork_from` to the parent's path and `history_path` to a new one.
 
 Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Pi calls `onEvent` from worker threads, one call at a time. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
 
@@ -256,7 +258,7 @@ Each successful result owns its answer and model rows. Call `result.deinit(gpa)`
 
 ### Following a turn
 
-Stderr and the private `events.jsonl` share one event format. Each line is an object with `type` first.
+Stderr, `events.jsonl`, and provider callbacks share one unified `agent.Event` union serialized directly by `agent.codec.Codec(agent.Event)`. Each line is an object with `type` first.
 
 | Mode | Stderr |
 | --- | --- |

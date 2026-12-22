@@ -21,16 +21,11 @@ const max_text_file_bytes = 8 * 1024 * 1024;
 const max_walk_entries = 100_000;
 const poll_interval: Io.Duration = .fromMilliseconds(20);
 
-const Property = struct { type: []const u8, description: []const u8 };
-const Properties = agent.codec.Map(Property);
-const Parameters = struct {
-    type: []const u8 = "object",
-    properties: Properties,
-    required: []const []const u8,
-    additionalProperties: bool = false,
-};
-const Function = struct { name: []const u8, description: []const u8, parameters: Parameters };
-const Definition = struct { type: []const u8 = "function", function: Function };
+const Property = pi_http.ToolProperty;
+const Properties = pi_http.ToolProperties;
+const Parameters = pi_http.ToolParameters;
+const Function = pi_http.ToolFunction;
+const Definition = pi_http.ToolDef;
 
 fn string(comptime name: []const u8, description: []const u8) Properties.Entry {
     return .{ .key = name, .value = .{ .type = "string", .description = description } };
@@ -75,7 +70,11 @@ fn describe(tool: Tool) Definition {
     return .{ .function = .{
         .name = @tagName(tool),
         .description = spec[0],
-        .parameters = .{ .properties = .{ .entries = spec[1] }, .required = spec[2] },
+        .parameters = .{
+            .properties = .{ .entries = spec[1] },
+            .required = spec[2],
+            .additionalProperties = false,
+        },
     } };
 }
 
@@ -113,31 +112,23 @@ pub const ToolSet = struct {
         var defs: std.ArrayList(pi_http.ToolDef) = .empty;
         for (std.enums.values(Tool)) |tool| {
             if (!self.isEnabled(tool)) continue;
-            const function = definition(tool).function;
-            var parameters: Io.Writer.Allocating = .init(arena);
-            try Codec(Parameters).encode(&parameters.writer, function.parameters);
-            try defs.append(arena, .{
-                .name = function.name,
-                .description = function.description,
-                .parameters_json = parameters.written(),
-            });
+            try defs.append(arena, definition(tool));
         }
         return defs.items;
     }
 
     /// The enabled tools as an OpenAI Chat Completions `tools` array.
     pub fn definitionsJson(self: ToolSet, gpa: Allocator) ![]u8 {
-        var out: Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
-        try out.writer.writeByte('[');
-        var first = true;
+        var defs: [std.enums.values(Tool).len]Definition = undefined;
+        var count_enabled: usize = 0;
         for (std.enums.values(Tool)) |tool| {
             if (!self.isEnabled(tool)) continue;
-            if (!first) try out.writer.writeByte(',');
-            first = false;
-            try Codec(Definition).encode(&out.writer, definition(tool));
+            defs[count_enabled] = definition(tool);
+            count_enabled += 1;
         }
-        try out.writer.writeByte(']');
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try Codec([]const Definition).encode(&out.writer, defs[0..count_enabled]);
         return out.toOwnedSlice();
     }
 };
@@ -840,16 +831,15 @@ test "pi_tools: definitions list only enabled tools" {
         for (parsed) |item| {
             try testing.expectEqualStrings("function", item.type);
             try testing.expect(set.isEnabled(ToolSet.parseName(item.function.name).?));
-            for (item.function.parameters.required) |key| try testing.expect(item.function.parameters.properties.get(key) != null);
+            for (item.function.parameters.required orelse &.{}) |key| try testing.expect(item.function.parameters.properties.get(key) != null);
         }
 
         const defs = try set.toolDefs(arena.allocator());
         try testing.expectEqual(parsed.len, defs.len);
         for (parsed, defs) |item, def| {
-            try testing.expectEqualStrings(item.function.name, def.name);
-            try testing.expectEqualStrings(item.function.description, def.description);
-            try testing.expect(try std.json.validate(testing.allocator, def.parameters_json));
-            try testing.expect(std.mem.find(u8, json, def.parameters_json) != null);
+            try testing.expectEqualStrings(item.function.name, def.function.name);
+            try testing.expectEqualStrings(item.function.description, def.function.description);
+            try testing.expectEqualDeep(item.function.parameters.required, def.function.parameters.required);
         }
     }
 }

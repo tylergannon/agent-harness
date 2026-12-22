@@ -22,7 +22,8 @@ pub const Role = struct {
 
 pub const Router = struct {
     baseURL: []const u8,
-    apiKeyEnv: []const u8,
+    apiKeyEnv: ?[]const u8 = null,
+    secret: ?[]const u8 = null,
     contextWindow: ?u64 = null,
     maxTokens: ?u64 = null,
 
@@ -364,8 +365,15 @@ fn validateRouter(file: File, name: []const u8, router: Router) !void {
     if (!std.ascii.eqlIgnoreCase(url.scheme, "https") and !(std.ascii.eqlIgnoreCase(url.scheme, "http") and loopback)) {
         return file.fail(error.InvalidConfig, try file.key("routers", name, ".baseURL"), "requires HTTPS or loopback HTTP", .{});
     }
-    if (!validEnvName(router.apiKeyEnv)) {
-        return file.fail(error.InvalidConfig, try file.key("routers", name, ".apiKeyEnv"), "expected an environment variable name", .{});
+    if (router.apiKeyEnv) |env| {
+        if (!validEnvName(env)) {
+            return file.fail(error.InvalidConfig, try file.key("routers", name, ".apiKeyEnv"), "expected an environment variable name", .{});
+        }
+    }
+    if (router.secret) |sec| {
+        agent.secret.validateName(sec) catch {
+            return file.fail(error.InvalidConfig, try file.key("routers", name, ".secret"), "expected a secret name (1..64 ASCII letters, digits, ., _ or -)", .{});
+        };
     }
     const window = router.contextWindow orelse 0;
     if (window != 0 and (router.maxTokens orelse 0) > window) {

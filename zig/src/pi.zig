@@ -78,30 +78,35 @@ pub const Pi = struct {
             if (err == error.InvalidEffort) try report(sink, "Pi does not support effort levels. Omit the effort.");
             return err;
         };
-        const api_key = self.router.resolveApiKey(self.environ_map) catch |err| {
-            const message = try switch (err) {
-                error.MissingApiKey => self.router.missingApiKeyMessage(gpa),
-                error.InvalidApiKey => self.router.invalidApiKeyMessage(gpa),
+        const api_key = self.router.resolveApiKey(io, gpa, self.environ_map) catch |err| {
+            const message = switch (err) {
+                error.MissingApiKey => try self.router.missingApiKeyMessage(gpa, false),
+                error.KeyringUnavailable => try self.router.missingApiKeyMessage(gpa, true),
+                error.InvalidApiKey => try self.router.invalidApiKeyMessage(gpa),
+                else => return err,
             };
             defer gpa.free(message);
             try report(sink, message);
-            return err;
+            return if (err == error.KeyringUnavailable) error.MissingApiKey else err;
         };
+        defer agent.secret.scrubAndFree(gpa, api_key);
         if (self.model.len == 0) {
             try report(sink, "Pi needs a model, such as diffusion/deepseek-4.1-flash.");
             return error.InvalidModel;
         }
 
-        // Resolving the key proved that there is a map. The caller's stays as is.
-        var tool_env = try self.environ_map.?.clone(gpa);
-        defer tool_env.deinit();
-        _ = tool_env.swapRemove(self.router.api_key_env);
-        _ = tool_env.swapRemove(pi_http.default_diffusion_api_key_env);
+        var tool_env: ?std.process.Environ.Map = if (self.environ_map) |map| try map.clone(gpa) else null;
+        defer if (tool_env) |*env| env.deinit();
+        if (tool_env) |*env| {
+            if (self.router.api_key_env) |var_name| _ = env.swapRemove(var_name);
+            _ = env.swapRemove(pi_http.default_diffusion_api_key_env);
+        }
 
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const instructions = if (turn.schema_path) |path| try schemaInstructions(io, gpa, arena, path) else null;
+        const schema_json = if (turn.schema_path) |path| try readSchemaJson(io, gpa, arena, path) else null;
+        const instructions = if (schema_json) |schema| try schemaInstructions(arena, schema) else null;
         const tool_defs = try tool_set.toolDefs(arena);
         // One client for the whole turn, so the CA bundle is scanned once.
         var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -114,7 +119,15 @@ pub const Pi = struct {
             pi_history.forkHistory(io, gpa, parent, child) catch |err| return historyFailed(arena, sink, "copy", parent, err);
         }
 
-        var loop: Loop = .{ .pi = self, .io = io, .gpa = gpa, .arena = arena, .turn = turn, .tool_env = &tool_env };
+        var loop: Loop = .{
+            .pi = self,
+            .io = io,
+            .gpa = gpa,
+            .arena = arena,
+            .turn = turn,
+            .tool_env = if (tool_env) |*env| env else null,
+            .bound = self.id_len != 0,
+        };
         if (self.history_path) |path| {
             const load = if (is_resume) &pi_history.loadRequired else &pi_history.load;
             const saved = load(io, gpa, arena, path) catch |err| switch (err) {
@@ -126,18 +139,14 @@ pub const Pi = struct {
             if (settledLen(saved) != saved.len) try loop.settle();
         }
         errdefer loop.abandon();
-        // Saved before the session binds, so a bound session has a transcript.
-        try loop.record(.{ .user = .{ .text = turn.prompt } });
-
-        if (self.id_len == 0) {
-            var bytes: [16]u8 = undefined;
-            io.random(&bytes);
-            const id = std.fmt.bufPrint(&self.id_buf, id_prefix ++ "{x}", .{&bytes}) catch unreachable;
-            self.id_len = @intCast(id.len);
+        if (loop.bound) {
+            try loop.record(.{ .user = .{ .text = turn.prompt } });
+            try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = self.sessionId().? } });
+        } else {
+            // Defer persisting and binding a fresh session until step 1 gets HTTP 2xx,
+            // so immediate HTTP 400/401/5xx errors do not leave a zombie session.
+            try loop.entries.append(arena, .{ .user = .{ .text = turn.prompt } });
         }
-        self.fork_from = null;
-        // The binding is the caller's cue that a forked parent is free again.
-        try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = self.sessionId().? } });
 
         var total: ?agent.Tokens = null;
         var step: u32 = 1;
@@ -145,17 +154,17 @@ pub const Pi = struct {
             try loop.attend();
             while (loop.steers.items.len > 0) try loop.record(.{ .user = .{ .text = loop.steers.orderedRemove(0) } });
 
-            try sink.onEvent(agent.Event{ .step_started = .{ .step = step, .model = self.model } });
             var completion = completion: {
                 var scratch: std.heap.ArenaAllocator = .init(gpa);
                 defer scratch.deinit();
-                var relay: Relay(@TypeOf(sink)) = .{ .sink = sink };
+                var relay: Relay(@TypeOf(sink)) = .{ .sink = sink, .loop = &loop, .step = step };
                 break :completion pi_http.streamCompletion(&client, gpa, .{
                     .router = self.router,
                     .api_key = api_key,
                     .model = self.model,
                     .messages = try loop.messages(scratch.allocator(), instructions),
                     .tools = tool_defs,
+                    .response_schema_json = schema_json,
                     .step = step,
                     .idle_timeout = turn.idle_timeout,
                     .cancel = turn.cancel,
@@ -198,6 +207,8 @@ pub const Pi = struct {
                     .ok = executed.ok,
                     .exit_code = executed.exit_code,
                     .output = executed.output,
+                    .output_bytes = executed.output.len,
+                    .truncated = false,
                 } });
                 try loop.record(.{ .tool_result = .{
                     .call_id = call.id,
@@ -237,23 +248,42 @@ pub const Pi = struct {
 /// The conversation while a turn runs. Its strings live in `arena`, which only
 /// the turn's own thread uses.
 const Loop = struct {
-    pi: *const Pi,
+    pi: *Pi,
     io: Io,
     gpa: Allocator,
     arena: Allocator,
     turn: agent.Turn,
     /// What `bash` sees.
-    tool_env: *const std.process.Environ.Map,
+    tool_env: ?*const std.process.Environ.Map,
     entries: std.ArrayList(HistoryEntry) = .empty,
     /// Accepted steers. They wait for the end of a tool batch, because results
     /// have to follow their calls directly.
     steers: std.ArrayList([]const u8) = .empty,
+    /// True once the session is bound and its initial prompt is persisted.
+    bound: bool = false,
     /// An interrupt is claimed, and `abandon` answers it.
     interrupted: bool = false,
 
+    fn bindSession(self: *Loop, sink: anytype) !void {
+        if (self.bound) return;
+        if (self.pi.history_path) |path| try pi_history.replace(self.io, self.gpa, path, self.entries.items);
+        if (self.pi.id_len == 0) {
+            var bytes: [16]u8 = undefined;
+            self.io.random(&bytes);
+            const id = std.fmt.bufPrint(&self.pi.id_buf, id_prefix ++ "{x}", .{&bytes}) catch unreachable;
+            self.pi.id_len = @intCast(id.len);
+        }
+        self.pi.fork_from = null;
+        self.bound = true;
+        // The binding is the caller's cue that a forked parent is free again.
+        try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = self.pi.sessionId().? } });
+    }
+
     fn record(self: *Loop, entry: HistoryEntry) !void {
         try self.entries.append(self.arena, entry);
-        if (self.pi.history_path) |path| try pi_history.append(self.io, self.gpa, path, entry);
+        if (self.bound) {
+            if (self.pi.history_path) |path| try pi_history.append(self.io, self.gpa, path, entry);
+        }
     }
 
     /// Copies the tool calls into the history, and returns the copies.
@@ -281,15 +311,29 @@ const Loop = struct {
         else
             self.entries.items;
         var list: std.ArrayList(pi_http.Message) = try .initCapacity(arena, visible.len + 1);
-        if (instructions) |text| list.appendAssumeCapacity(.{ .role = .system, .content = text });
+        if (instructions) |text| list.appendAssumeCapacity(.{ .system = .{ .content = text } });
         for (visible) |entry| list.appendAssumeCapacity(switch (entry) {
-            .user => |user| .{ .role = .user, .content = user.text },
+            .user => |user| .{ .user = .{ .content = user.text } },
             .assistant => |assistant| assistant: {
-                const calls = try arena.alloc(pi_http.ToolCall, assistant.tool_calls.len);
-                for (calls, assistant.tool_calls) |*out, call| out.* = .{ .id = call.id, .name = call.name, .arguments = call.arguments };
-                break :assistant .{ .role = .assistant, .content = assistant.text, .reasoning = assistant.reasoning, .tool_calls = calls };
+                const calls: ?[]const pi_http.WireToolCall = if (assistant.tool_calls.len == 0) null else calls: {
+                    const out_calls = try arena.alloc(pi_http.WireToolCall, assistant.tool_calls.len);
+                    for (out_calls, assistant.tool_calls) |*out, call| out.* = .{
+                        .id = call.id,
+                        .function = .{ .name = call.name, .arguments = call.arguments },
+                    };
+                    break :calls out_calls;
+                };
+                break :assistant .{ .assistant = .{
+                    .content = assistant.text,
+                    .reasoning_content = assistant.reasoning,
+                    .tool_calls = calls,
+                } };
             },
-            .tool_result => |tool| .{ .role = .tool, .content = tool.output, .tool_call_id = tool.call_id, .name = tool.name },
+            .tool_result => |tool| .{ .tool = .{
+                .content = tool.output,
+                .tool_call_id = tool.call_id,
+                .name = tool.name,
+            } },
         });
         return list.items;
     }
@@ -351,8 +395,8 @@ const Loop = struct {
 
     /// Leaves the session resumable, whatever ended the turn.
     fn abandon(self: *Loop) void {
-        // The next turn drops an unsettled tail too, should this fail.
-        self.settle() catch {};
+        // Only persist settled history if the session actually bound.
+        if (self.bound) self.settle() catch {};
         if (self.interrupted) self.turn.steering.?.respond(self.io, .{ .status = .interrupted, .detail = "Turn interrupted gracefully." });
     }
 };
@@ -366,11 +410,25 @@ fn settledLen(entries: []const HistoryEntry) usize {
     return if (entries[start - 1].assistant.tool_calls.len > entries.len - start) start - 1 else entries.len;
 }
 
-/// Tells an observer's own failure apart from the router's.
+/// Tells an observer's own failure apart from the router's, and binds fresh
+/// sessions on HTTP 2xx before emitting `step_started`.
 fn Relay(comptime Sink: type) type {
     return struct {
         sink: Sink,
+        loop: *Loop,
+        step: u32,
         failure: ?anyerror = null,
+
+        pub fn onResponseStarted(self: *@This()) !void {
+            self.loop.bindSession(self.sink) catch |err| {
+                self.failure = err;
+                return err;
+            };
+            self.sink.onEvent(agent.Event{ .step_started = .{ .step = self.step, .model = self.loop.pi.model } }) catch |err| {
+                self.failure = err;
+                return err;
+            };
+        }
 
         pub fn onEvent(self: *@This(), event: agent.Event) !void {
             self.sink.onEvent(event) catch |err| {
@@ -392,9 +450,15 @@ fn historyFailed(arena: Allocator, sink: anytype, what: []const u8, path: []cons
     return error.PiFailed;
 }
 
-fn schemaInstructions(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]const u8 {
-    const schema = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
-    defer gpa.free(schema);
+fn readSchemaJson(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) ![]const u8 {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(raw);
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (!try std.json.validate(gpa, trimmed)) return error.InvalidSchema;
+    return arena.dupe(u8, trimmed);
+}
+
+fn schemaInstructions(arena: Allocator, schema: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "Your final answer must be one JSON document that matches this JSON Schema. Reply with only the JSON, without prose or a code fence.\n\n{s}", .{schema});
 }
 
@@ -522,6 +586,7 @@ const Fixture = struct {
         /// Streams some text and then waits for the client to hang up.
         hang,
         failure,
+        bad_request,
     };
 
     fn init(self: *Fixture) !void {
@@ -598,6 +663,7 @@ const Fixture = struct {
 
         const writer = &output.interface;
         if (reply == .failure) return incoming.respond("overloaded", .{ .status = .service_unavailable, .keep_alive = false });
+        if (reply == .bad_request) return incoming.respond("bad model", .{ .status = .bad_request, .keep_alive = false });
         try writer.writeAll("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
         switch (reply) {
             .delta => |delta| try writer.print(
@@ -605,7 +671,7 @@ const Fixture = struct {
                 .{delta},
             ),
             .hang => try writer.writeAll("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"),
-            .failure => unreachable,
+            .failure, .bad_request => unreachable,
         }
         try writer.flush();
         if (reply == .hang) _ = input.interface.discardRemaining() catch {};
@@ -886,20 +952,34 @@ test "Pi refuses to resume a session whose history is gone" {
     try testing.expectEqual(bound, f.sink.bound);
 }
 
-test "Pi explains router failures and an empty answer" {
+test "Pi explains router failures and does not bind a failed first turn" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     var pi = try f.pi();
     const turn: agent.Turn = .{ .prompt = "hi", .access = .full };
-    try testing.expectError(error.PiFailed, f.run(&pi, turn, &.{.failure}));
+    // Immediate HTTP 400 on a fresh turn must not bind or write history.
+    try testing.expectError(error.PiFailed, f.run(&pi, turn, &.{.bad_request}));
+    try testing.expect(std.mem.find(u8, f.sink.diagnostic, "HTTP 400") != null);
+    try testing.expectEqual(@as(?[]const u8, null), pi.sessionId());
+    try testing.expectEqual(@as(usize, 0), f.sink.bound);
+    try testing.expectEqual(@as(usize, 0), (try f.history(pi.history_path.?)).len);
+
+    // Transient HTTP 503 exhausts retries without binding a fresh session.
+    try testing.expectError(error.PiFailed, f.run(&pi, turn, &.{ .failure, .failure, .failure }));
     try testing.expect(std.mem.find(u8, f.sink.diagnostic, "HTTP 503") != null);
+    try testing.expectEqual(@as(?[]const u8, null), pi.sessionId());
+
+    // HTTP 200 with an empty answer binds the session and records the prompt.
     try testing.expectError(error.MissingAnswer, f.run(&pi, turn, &.{.{ .delta = "{}" }}));
+    try testing.expect(pi.sessionId() != null);
+    try testing.expectEqual(@as(usize, 1), f.sink.bound);
+
+    // Subsequent failure on the already-bound session keeps the prompt.
     pi.router.base_url = "http://127.0.0.1:1/v1";
     try testing.expectError(error.PiFailed, pi.runTurn(testing.io, test_gpa, turn, &f.sink));
     try testing.expect(std.mem.find(u8, f.sink.diagnostic, "router 'loopback' failed (ConnectionRefused)") != null);
-    // Every prompt is kept, and no empty answer.
-    try testing.expectEqual(3, (try f.history(pi.history_path.?)).len);
+    try testing.expectEqual(2, (try f.history(pi.history_path.?)).len);
 }
 
 test "Pi stops at the step limit" {
