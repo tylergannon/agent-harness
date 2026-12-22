@@ -65,6 +65,8 @@ const reserved = std.StaticStringMap(void).initComptime(.{
 pub fn validate(transport: store.Transport, access: agent.Access, args: []const []const u8) !void {
     if (access != .full or (transport != .codex_exec and transport != .agy)) return error.UnsupportedHarnessArgs;
     for (args) |arg| {
+        // It would end the provider's options, including the harness's own.
+        if (std.mem.eql(u8, arg, "--")) return error.InvalidHarnessArgs;
         if (std.mem.startsWith(u8, arg, "-")) {
             const start: usize = if (std.mem.startsWith(u8, arg, "--")) 2 else 1;
             const name = arg[start .. std.mem.findScalar(u8, arg, '=') orelse arg.len];
@@ -115,7 +117,7 @@ test "harness args require full access on Codex exec or agy" {
 
 test "harness args reject reserved flags and Codex exec subcommands" {
     for ([_]store.Transport{ .codex_exec, .agy }) |transport| {
-        for ([_][]const u8{ "--conversation", "--output-format=json", "--json=1", "--model", "--sandbox=read-only", "-r", "-c", "-m", "-C", "-m=value", "-C=/project" }) |flag| {
+        for ([_][]const u8{ "--conversation", "--output-format=json", "--json=1", "--model", "--sandbox=read-only", "-r", "-c", "-m", "-C", "-m=value", "-C=/project", "--" }) |flag| {
             try testing.expectError(error.InvalidHarnessArgs, validate(transport, .full, &.{ "--profile", "dev", flag }));
         }
     }

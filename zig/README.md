@@ -44,6 +44,33 @@ A turn starts the daemon if needed. The harness never stops or restarts it, beca
 | `DaemonNotRunning` | `--close` found the daemon stopped, and does not start it. Run `codex app-server daemon start` and retry |
 | `ProviderTerminated` | The outcome is unknown. The daemon stayed unreachable, or the thread was archived during the turn |
 
+### Steering and interrupting
+
+From another process, target a running turn by session ID or by peer name. `--board` defaults to `AGENT_BOARD`, and both forms take the session's `--state-dir`.
+
+```sh
+agent=zig/zig-out/bin/agent
+$agent --resume SESSION_ID --steer 'Also check the tests.'
+$agent --board parser --to reviewer --steer --json - <notes.txt
+$agent --resume SESSION_ID --interrupt
+```
+
+`--steer` takes a prompt, `-` or `--prompt-file`. `--interrupt` takes none. Neither accepts turn or selection options. Stdout gets the receipt, a `status` with an optional `detail`, as one line of text or, with `--json`, one JSON object. `steered` means the provider was handed the text, and not that the model has read it.
+
+| Route | `--steer` | `--interrupt` |
+| --- | --- | --- |
+| Claude, codex-app-server | Sends text to the running turn | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable |
+| Codex exec, Antigravity | `unsupported` | Cancels the turn. Its outcome is unknown, so retire the session with `--close` |
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | `steered` or `interrupted`. Elsewhere, success, including a `board wait` that woke |
+| 1 | `unsupported`, `uncertain` or any other error |
+| 2 | `idle`: no turn is running. Start one with `--resume` or `--to` |
+| 3 | `board wait` timed out |
+
+`uncertain` means the outcome of the command is unknown. You can also get it just after a turn starts, before its control socket is ready.
+
 ### Discovery
 
 These commands read saved state without taking a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
@@ -124,11 +151,36 @@ Known native model IDs such as `gpt-6.3-astra` also select a route. Supply `--pr
 
 `--effort` overrides the role and `--effort ""` requests the provider default. Access follows `--access`, the selected role's `access`, the home `access`, then built-in `full`. `--explain` emits one JSON object with the effective provider, transport, model, effort, access, caller, optional role, and the sources of those choices. `effort: null` delegates effort to the provider. A `pin_source` identifies the applied family pin. The preview is limited to selection and skips checks for the working directory, output schema, and provider availability. It creates no session or event log.
 
-Zig runs Claude Code, Codex exec, the Codex app-server and Antigravity (`agy`). The shared file can contain Pi settings for other implementations. Selecting Pi or a role with an allow or deny list, including an empty list, fails before launch.
+Zig runs Claude Code, Codex exec, the Codex app-server and Antigravity (`agy`). The shared file can contain Pi settings for other implementations. Selecting Pi fails before launch.
 
 Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
 
 Antigravity supports `full` and `read-only`. `full` skips permission prompts. `read-only` allows file reads and denies writes, commands, MCP and URL access through agy's permission settings. `agy` takes the prompt as a command argument, so a prompt over 120 KiB, including a board preamble, fails with `PromptTooLarge`. Name a file path in the prompt instead.
+
+### Role tool filters
+
+On Claude, a role can narrow the built-in tools with `tools.allow` or `tools.deny`, but not both.
+
+```json
+{ "roles": { "reader": { "model": "sonnet", "tools": { "allow": ["Read", "Grep"] } } } }
+```
+
+- Use Claude's exact tool names. A name Claude does not list stops the turn with `UnsupportedToolFilter`. The prompt has been sent by then. A bound session stays resumable.
+- An `allow` list also drops your MCP servers, and an empty one allows no tools. MCP tool names are refused in either list.
+- With `--output-schema`, `StructuredOutput` is added to an `allow` list.
+- Under `read-only`, `allow` can name only `Read`, `Glob` and `Grep`.
+- The filter applies to the invocation that passes `--role` and is not saved. Repeat `--role` on `--resume` and `--fork` to keep it.
+- On other routes, a role with either list fails before launch.
+
+### Extra provider arguments
+
+`--harness-args` passes extra flags to `codex exec` or `agy`. Attach the value with `=`. It is split like shell words, without expansion.
+
+```sh
+zig/zig-out/bin/agent --model sol --harness-args='--color never' 'Find the entry point.'
+```
+
+It needs a new session with `--access full`. The arguments are saved and reused on every resume, which then requires `full` too. Passing `--harness-args` with `--resume` or `--to` is an error. It cannot contain `--` or set what the harness controls, such as the model, effort, access, output format or session.
 
 ## Retained state
 
@@ -154,7 +206,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 ### Turn options
 
 - The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is [JSONL](#following-a-turn).
-- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1.
+- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1, including an interrupted one.
 - `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
 - Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
 - `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Missing structured output fails the turn.

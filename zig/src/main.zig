@@ -16,6 +16,10 @@ const help =
     \\       agent [options] --prompt-file PATH
     \\       agent --resume ID | --fork ID [options] PROMPT
     \\       agent --close ID
+    \\       agent --resume ID --steer [--json] TEXT|-
+    \\       agent --resume ID --interrupt [--json]
+    \\       agent --board BOARD --to NAME --steer [--json] TEXT|-
+    \\       agent --board BOARD --to NAME --interrupt [--json]
     \\       agent --as NAME | --to NAME --board BOARD [options] PROMPT
     \\       agent board COMMAND
     \\       agent --explain [selection options]
@@ -42,6 +46,9 @@ const help =
     \\                        "" uses the provider default
     \\  --access LEVEL        full (default), read-only, or workspace (Codex only)
     \\                        Chosen again on every turn, including --resume
+    \\  --harness-args ARGS   Extra provider flags, shell-quoted and saved with the
+    \\                        session. New codex exec and agy sessions with full
+    \\                        access only. Write --harness-args=ARGS
     \\  --explain             Print the fresh selection and its sources as JSON
     \\
     \\Turn:
@@ -57,6 +64,14 @@ const help =
     \\  --fork ID             Branch a session (Claude and codex-app-server)
     \\  --close ID            Retire a session and exit
     \\  --state-dir DIR       State root (default AGENT_STATE_DIR, then ~/.agent)
+    \\
+    \\Running turns (target --resume ID or --to NAME, from another process):
+    \\  --steer               Send more text to the turn (Claude and
+    \\                        codex-app-server)
+    \\  --interrupt           Stop the turn. On Claude and codex-app-server a
+    \\                        confirmed interrupt leaves the session resumable.
+    \\                        On codex exec and agy it cancels the turn, and the
+    \\                        session has to be retired with --close
     \\
     \\Boards:
     \\  board                 Post, read and wait for messages. See agent board --help
@@ -78,8 +93,11 @@ const help =
     \\
     \\Every value option also accepts --flag=VALUE, which allows a leading -.
     \\Stdout carries only the result. Stderr carries progress, paths and errors.
-    \\The exit status is 0 on success and 1 on failure. A board wait that times out
-    \\exits with 3.
+    \\Exit status:
+    \\  0  Success, including steered, interrupted and a board wait that woke
+    \\  1  Failure, including an unsupported or uncertain steer or interrupt
+    \\  2  The steer or interrupt target is idle. Start a turn with --resume or --to
+    \\  3  board wait timed out
     \\
     \\Model order: --model, role, --provider default, caller default, global default.
     \\AGENT_CALLER (claude, codex, agy, pi, shell) names the caller. Otherwise it is
@@ -122,8 +140,10 @@ const Config = @import("config.zig");
 const Catalog = @import("catalog.zig");
 const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
+const harness_args = @import("harness_args.zig");
 
 test {
+    _ = harness_args;
     _ = selection_cli;
     _ = Catalog;
     _ = Config;
@@ -586,7 +606,7 @@ test "a schema must be one JSON document" {
 
 const Verb = enum { sessions, inspect, models, roles };
 
-const Switch = enum { @"--json", @"--explain", @"--create-config" };
+const Switch = enum { @"--json", @"--explain", @"--create-config", @"--steer", @"--interrupt" };
 
 const ValueOption = enum {
     @"--provider",
@@ -607,6 +627,7 @@ const ValueOption = enum {
     @"--board",
     @"--as",
     @"--to",
+    @"--harness-args",
 };
 
 fn optionValue(arena: Allocator, argv: []const [:0]const u8, i: *usize, attached: ?[]const u8, name: []const u8, diagnostic: *?[]const u8) ![]const u8 {
@@ -786,6 +807,9 @@ const Options = struct {
     json: bool = false,
     explain: bool = false,
     create_config: bool = false,
+    steer: bool = false,
+    interrupt: bool = false,
+    harness_args: ?[]const u8 = null,
 
     /// Leaves `events` set even on failure, so errors follow the requested format.
     fn parse(self: *Options, arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !void {
@@ -850,6 +874,8 @@ const Options = struct {
                     .@"--json" => self.json = true,
                     .@"--explain" => self.explain = true,
                     .@"--create-config" => self.create_config = true,
+                    .@"--steer" => self.steer = true,
+                    .@"--interrupt" => self.interrupt = true,
                 }
                 continue;
             }
@@ -882,6 +908,7 @@ const Options = struct {
                 .@"--board" => self.board = try boardName(arena, name, value, diagnostic),
                 .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
                 .@"--to" => self.to = try peerName(arena, name, value, diagnostic),
+                .@"--harness-args" => self.harness_args = value,
             }
         }
 
@@ -891,8 +918,9 @@ const Options = struct {
                 return fail(arena, diagnostic, error.MissingSessionId, "inspect requires a session ID. Run agent sessions to list them.", .{});
             return;
         }
+        if (self.steer or self.interrupt) return self.checkControl(arena, diagnostic);
         const turn_options = self.prompt != null or self.idle_timeout != null or self.schema != null or
-            self.result_file != null or self.workdir != null;
+            self.result_file != null or self.workdir != null or self.harness_args != null;
         const selection_options = self.request.model != null or self.request.role != null or
             self.request.effort != null or self.request.access != null;
         const seated = self.as != null or self.to != null;
@@ -916,6 +944,42 @@ const Options = struct {
             if (turn_options or selection_options or self.json)
                 return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID. Omit the prompt and turn options.", .{});
         } else if (self.prompt == null) return error.MissingPrompt;
+    }
+
+    /// `--steer` and `--interrupt` act on a running turn, so they take a
+    /// target and nothing that would configure a turn.
+    fn checkControl(self: Options, arena: Allocator, diagnostic: *?[]const u8) !void {
+        if (self.steer and self.interrupt)
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Choose either --steer or --interrupt, not both.", .{});
+        const flag: []const u8 = if (self.steer) "--steer" else "--interrupt";
+        const action = if (self.saved) |saved| saved.action else null;
+        const conflict: ?[]const u8 = if (action == .fork) "--fork" else if (action == .close) "--close" else for ([_]struct { bool, []const u8 }{
+            .{ self.explain, "--explain" },
+            .{ self.create_config, "--create-config" },
+            .{ self.as != null, "--as" },
+            .{ self.post_answer != null, "--post-answer" },
+            .{ self.request.model != null, "--model" },
+            .{ self.request.role != null, "--role" },
+            .{ self.request.effort != null, "--effort" },
+            .{ self.request.access != null, "--access" },
+            .{ self.request.provider != null, "--provider" },
+            .{ self.workdir != null, "--workdir" },
+            .{ self.schema != null, "--output-schema" },
+            .{ self.result_file != null, "--result-file" },
+            .{ self.idle_timeout != null, "--idle-timeout" },
+            .{ self.harness_args != null, "--harness-args" },
+        }) |option| {
+            if (option[0]) break option[1];
+        } else null;
+        if (conflict) |other|
+            return fail(arena, diagnostic, error.UnexpectedArgument, "{s} acts on a running turn and does not take {s}.", .{ flag, other });
+        if ((self.saved != null) == (self.to != null))
+            return fail(arena, diagnostic, error.UnexpectedArgument, "{s} needs one target: --resume ID, or --to NAME with --board.", .{flag});
+        if (self.board != null and self.to == null)
+            return fail(arena, diagnostic, error.UnexpectedArgument, "--board requires --to NAME with {s}.", .{flag});
+        if (self.steer and self.prompt == null) return error.MissingPrompt;
+        if (self.interrupt and self.prompt != null)
+            return fail(arena, diagnostic, error.UnexpectedArgument, "--interrupt takes no prompt. Use --steer to send text.", .{});
     }
 
     /// A lone `-` means stdin.
@@ -1023,6 +1087,14 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.MissingThread, error.UnexpectedThread, error.UnexpectedTurn => "The provider sent an unexpected event sequence. Check that its CLI version is supported and read events.jsonl.",
         error.IdleTimeout => "The provider was silent for the whole --idle-timeout and was stopped. Its outcome is unknown. Retire this session with --close, and allow more time on the next one.",
         error.Canceled, error.Cancelled => "The turn was canceled and the local provider stopped. Its outcome is unknown, so retire this session with --close before starting another.",
+        error.TurnInterrupted => "The turn was interrupted. Continue with the resume command if one follows, and otherwise start a new session.",
+        error.UnsupportedToolFilter => "The role's tool filter cannot be applied. Check the tool names in tools.allow or tools.deny; filters work on Claude only.",
+        error.InvalidHarnessArgs => "--harness-args needs shell-quoted provider flags. It cannot contain --, or set what the harness controls, such as the model, access, output or session.",
+        error.UnsupportedHarnessArgs => "--harness-args needs a codex exec or agy session with --access full.",
+        error.HarnessArgsConflict => "--harness-args can only be set when starting a new session. Omit it to reuse the session's saved arguments.",
+        error.HarnessArgsAccessConflict => "This session has saved harness arguments, which require --access full.",
+        error.SessionIdle => "The session is idle. Use --resume ID or --board B --to NAME to start a turn.",
+        error.ControlFailed => "The running turn did not confirm the command.",
         error.WriteFailed, error.BrokenPipe => "Could not write output. The reader may have closed the pipe, or the disk may be full.",
         error.ReadFailed => "Could not read the input stream.",
         error.AccessDenied, error.PermissionDenied => "Permission denied. Check access to the state directory and provider home.",
@@ -1049,7 +1121,11 @@ pub fn main(init: std.process.Init) u8 {
     var output: Output = .{ .writer = &stderr.interface };
     var diagnostic: ?[]const u8 = null;
     run(init, &output, &diagnostic) catch |err| {
-        const status: u8 = if (err == error.WaitTimeout) 3 else 1;
+        const status: u8 = switch (err) {
+            error.SessionIdle => 2,
+            error.WaitTimeout => 3,
+            else => 1,
+        };
         if (output.reported) return status;
         const message = explainError(init.arena.allocator(), diagnostic, err);
         output.emit(.{ .diagnostic = .{ .message = message, .failure = true } }) catch {};
@@ -1598,6 +1674,8 @@ fn turnOutcome(err: anyerror, attempt: store.Attempt) agent.Board.TurnOutcome {
         error.AgyFailed,
         error.MissingStructuredOutput,
         error.MissingAnswer,
+        error.TurnInterrupted,
+        error.UnsupportedToolFilter,
         => .refused,
         else => .not_started,
     };
@@ -1668,6 +1746,58 @@ fn saveSchema(io: Io, arena: Allocator, dir: Io.Dir, json: []const u8) ![]const 
     return dir.realPathFileAlloc(io, "schema.json", arena);
 }
 
+/// Steers or interrupts another process's turn. It reads the session without
+/// its lock, which that process holds.
+fn control(init: std.process.Init, output: *Output, opts: Options, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const state = try stateRoot(init, opts.state_dir);
+    const id = if (opts.saved) |saved| saved.id else (try Seat.find(init, state, opts.to.?, opts, diagnostic)).session_id.?;
+    const snapshot = store.readSessionSnapshot(io, init.gpa, arena, state, id) catch |err| switch (err) {
+        error.FileNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} under '{f}'. Run agent sessions, and check --state-dir.", .{ id, escaped(state, .lower) }),
+        error.InvalidSessionId => return fail(arena, diagnostic, err, "Invalid session ID '{f}'. Use the session_... ID printed by agent.", .{escaped(id, .lower)}),
+        else => return err,
+    };
+    const session_dir = try std.fs.path.join(arena, &.{ state, "zig/sessions", id });
+    const action: agent.control.ControlAction = if (opts.steer)
+        .{ .steer = .{ .text = try readPrompt(io, arena, opts, diagnostic) } }
+    else
+        .{ .interrupt = .{} };
+    const receipt = try agent.control.send(io, init.gpa, arena, session_dir, snapshot.pending, action);
+
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const writer = &stdout.interface;
+    if (opts.json) {
+        try store.line(writer, receipt);
+    } else {
+        if (receipt.detail) |detail|
+            try writer.print("{t}: {s}\n", .{ receipt.status, detail })
+        else
+            try writer.print("{t}\n", .{receipt.status});
+        try writer.flush();
+    }
+    switch (receipt.status) {
+        .steered, .interrupted => {},
+        .idle => {
+            output.reported = true;
+            return error.SessionIdle;
+        },
+        .unsupported, .uncertain => {
+            output.reported = true;
+            return error.ControlFailed;
+        },
+    }
+}
+
+fn mapToolFilter(filter: ?selection_cli.ToolFilter) ?agent.ToolFilter {
+    const f = filter orelse return null;
+    return switch (f) {
+        .allow => |a| .{ .allow = a.names },
+        .deny => |d| .{ .deny = d.names },
+    };
+}
+
 fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -1691,6 +1821,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         try stdout.interface.print("{s} {s}\n", .{ if (created) "Created" else "Config already exists at", config_file.path });
         return stdout.interface.flush();
     }
+    if (opts.steer or opts.interrupt) return control(init, output, opts, diagnostic);
 
     const fork = opts.saved != null and opts.saved.?.action == .fork;
     const close = opts.saved != null and opts.saved.?.action == .close;
@@ -1742,9 +1873,15 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     const resolved_dir = canonicalDir(io, arena, dir) catch |err|
         return fail(arena, diagnostic, err, "Cannot open working directory '{f}' ({s}).", .{ escaped(dir, .lower), @errorName(err) });
     var turn: agent.Turn = .{ .access = .full, .idle_timeout = opts.idle_timeout orelse .fromSeconds(600), .prompt = "" };
+    // A role's tool filter applies to this invocation and is never saved.
+    var role_tools: ?selection_cli.ToolFilter = null;
     const selection: store.Selection = if (source) |owner| blk: {
         const saved = owner.session.selection;
+        if (opts.harness_args != null)
+            return fail(arena, diagnostic, error.HarnessArgsConflict, "--harness-args can only be set when starting a new session. Omit it to reuse the session's saved arguments.", .{});
         turn.access = try resolver.?.continued(opts.request, saved);
+        try store.validateHarnessArgsContinuation(saved, turn.access, opts.harness_args != null);
+        role_tools = try resolver.?.roleTools(opts.request.role, saved.provider, turn.access);
         if (!eql(u8, resolved_dir, saved.workdir))
             return fail(arena, diagnostic, error.WorkdirConflict, "Working directory '{f}' conflicts with the saved directory '{f}'. Omit -C to use the saved directory.", .{ escaped(resolved_dir, .lower), escaped(saved.workdir, .lower) });
         try checkProviderHome(init, saved, diagnostic);
@@ -1752,7 +1889,14 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     } else blk: {
         const chosen = decision.?;
         turn.access = chosen.access;
+        role_tools = chosen.tools;
+        const extra_args: ?[]const []const u8 = if (opts.harness_args) |raw| args: {
+            const args = try harness_args.split(arena, raw);
+            try harness_args.validate(chosen.transport, chosen.access, args);
+            break :args args;
+        } else null;
         break :blk .{
+            .harness_args = extra_args,
             .provider = chosen.provider,
             .transport = chosen.transport,
             .model = chosen.model,
@@ -1801,6 +1945,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .effort = selection.effort,
             .environ_map = &child_env,
             .thread_id = native,
+            .extra_args = selection.harness_args orelse &.{},
             .session_total = if (source) |o| o.session.session_total else null,
         } },
         .codex_app_server => .{ .codex_app_server = .{
@@ -1816,6 +1961,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .effort = selection.effort,
             .environ_map = &child_env,
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
+            .tools = mapToolFilter(role_tools),
         } },
         .agy => agy: {
             var provider: agent.Agy = .{
@@ -1823,6 +1969,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
                 .model = selection.model,
                 .effort = selection.effort,
                 .environ_map = &child_env,
+                .extra_args = selection.harness_args orelse &.{},
             };
             if (conversation) |bound| try provider.setConversationId(bound);
             break :agy .{ .agy = provider };
@@ -1877,7 +2024,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             diagnostic.* = try std.fmt.allocPrint(arena, "Cannot record the turn on board {s} ({s}). The provider was not started.", .{ s.board.name, @errorName(err) });
             break :launch err;
         };
-        break :launch execute(io, init.gpa, &harness, provider_turn, inline_schema, &sink);
+        const session_dir = try std.fs.path.join(arena, &.{ root, attempt.run.session_id });
+        break :launch execute(io, init.gpa, &harness, provider_turn, inline_schema, &sink, session_dir, init.environ_map);
     };
     const next: ?[]const u8 = if (resumable(owner.session)) resume_command else null;
     const result = outcome catch |err| {
@@ -1940,9 +2088,19 @@ fn resumable(session: store.Session) bool {
     return session.state == .open and session.nativeId() != null and session.pending == null;
 }
 
-/// Run an admitted turn with SIGINT and SIGTERM wired to cancel it, and record
-/// the outcome. The caller owns the result.
-fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent.Turn, inline_schema: ?[]const u8, sink: *Sink) !agent.Result {
+/// Run an admitted turn with SIGINT and SIGTERM wired to cancel it, serving
+/// `--steer` and `--interrupt` meanwhile, and record the outcome. The caller
+/// owns the result.
+fn execute(
+    io: Io,
+    gpa: Allocator,
+    harness: *agent.AgentHarness,
+    admitted: agent.Turn,
+    inline_schema: ?[]const u8,
+    sink: *Sink,
+    session_dir: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) !agent.Result {
     const attempt = sink.attempt;
     var turn = admitted;
     if (inline_schema) |json| {
@@ -1956,7 +2114,30 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
     try signals.install();
     defer signals.restore();
     turn.cancel = &signals.cancel;
-    const result = harness.runTurn(io, gpa, turn, sink) catch |err| {
+    var steering: ?agent.Steering = switch (harness.*) {
+        .claude, .codex_app_server => agent.Steering.init() catch |err| {
+            try attempt.fail(err, .not_started);
+            return err;
+        },
+        .codex_exec, .agy => null,
+    };
+    defer if (steering) |*st| st.deinit();
+    turn.steering = if (steering) |*st| st else null;
+    const server = agent.control.Server.init(io, gpa, .{
+        .session_dir = session_dir,
+        .transport = @tagName(harness.*),
+        .steering = turn.steering,
+        .cancel = &signals.cancel,
+        .environ_map = environ_map,
+    }) catch |err| {
+        try attempt.fail(err, .not_started);
+        return err;
+    };
+    defer server.deinit(io);
+    const outcome = harness.runTurn(io, gpa, turn, sink);
+    // Wake waiting callers with `idle` before the server stops.
+    if (turn.steering) |st| st.close(io);
+    const result = outcome catch |err| {
         attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
@@ -1969,6 +2150,11 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
             error.CodexFailed => .{ .refused = if (harness.* == .codex_exec) harness.codex_exec.session_total else null },
             // A successful Claude turn can also end without the requested structure.
             error.AppServerFailed, error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .{ .refused = null },
+            // The provider confirmed the interrupt, so nothing is left running.
+            error.TurnInterrupted => .{ .refused = null },
+            // Claude names its tools only after it has the prompt, and is then
+            // stopped. A bound session stays resumable.
+            error.UnsupportedToolFilter => .{ .refused = null },
             // The daemon confirmed that the turn completed, just without text.
             error.MissingAnswer => if (harness.* == .codex_app_server) .{ .refused = null } else .unknown,
             else => .unknown,
@@ -2152,4 +2338,65 @@ test "peer state combines the board, the checkpoint and log activity" {
         .{ .running, recent_peer, pending, null },
         .{ .stale, running_peer, pending, null },
     }) |case| try testing.expectEqual(case[0], derivePeerState(case[1], case[2], case[3], now_ms));
+}
+
+test "steer and interrupt take one target and no turn options" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+
+    const steer = try parseForTest(arena, &.{ "--state-dir", "/s", "--resume", "session_1", "--steer", "--json", "go left" }, &diagnostic);
+    try testing.expect(steer.steer and !steer.interrupt and steer.json);
+    try testing.expectEqualStrings("go left", steer.prompt.?.text);
+    // The flag takes no value, so the next word is the prompt.
+    const word = try parseForTest(arena, &.{ "--to", "amy", "--board", "b", "--steer", "sessions-are-text" }, &diagnostic);
+    try testing.expectEqualStrings("sessions-are-text", word.prompt.?.text);
+    try testing.expect((try parseForTest(arena, &.{ "--to", "amy", "--steer", "-" }, &diagnostic)).prompt.? == .stdin);
+    try testing.expect((try parseForTest(arena, &.{ "--to", "amy", "--steer", "--prompt-file", "p" }, &diagnostic)).prompt.? == .file);
+    try testing.expectEqualStrings("--x", (try parseForTest(arena, &.{ "--to", "amy", "--steer", "--", "--x" }, &diagnostic)).prompt.?.text);
+    try testing.expect((try parseForTest(arena, &.{ "--resume", "session_1", "--interrupt" }, &diagnostic)).interrupt);
+    try testing.expect((try parseForTest(arena, &.{ "--board", "b", "--to", "amy", "--interrupt", "--json" }, &diagnostic)).interrupt);
+    try testing.expectEqualStrings("--color never", (try parseForTest(arena, &.{ "--harness-args=--color never", "hi" }, &diagnostic)).harness_args.?);
+
+    try testing.expectError(error.MissingPrompt, parseForTest(arena, &.{ "--resume", "session_1", "--steer" }, &diagnostic));
+    try testing.expectError(error.MissingOptionValue, parseForTest(arena, &.{ "--harness-args", "--color", "hi" }, &diagnostic));
+
+    for ([_][]const [:0]const u8{
+        &.{ "--steer", "hi" },
+        &.{"--interrupt"},
+        &.{ "--resume", "session_1", "--steer", "--interrupt", "hi" },
+        &.{ "--resume", "session_1", "--to", "amy", "--interrupt" },
+        &.{ "--resume", "session_1", "--board", "b", "--interrupt" },
+        &.{ "--resume", "session_1", "--interrupt", "hi" },
+        &.{ "--resume", "session_1", "--interrupt", "--prompt-file", "p" },
+        &.{ "--resume", "session_1", "--steer=yes", "hi" },
+        &.{ "--resume", "session_1", "--interrupt=now" },
+        &.{ "--fork", "session_1", "--steer", "hi" },
+        &.{ "--close", "session_1", "--interrupt" },
+        &.{ "--as", "amy", "--steer", "hi" },
+        &.{ "--to", "amy", "--post-answer", "--steer", "hi" },
+        &.{ "--explain", "--interrupt" },
+        &.{ "--create-config", "--interrupt" },
+        &.{ "--steer", "sessions" },
+        &.{ "--interrupt", "board", "list" },
+        &.{ "--explain", "--harness-args=x" },
+        &.{ "--create-config", "--harness-args=x" },
+        &.{ "--close", "session_1", "--harness-args=x" },
+        &.{ "roles", "--harness-args=x" },
+    }) |argv| {
+        try testing.expectError(error.UnexpectedArgument, parseForTest(arena, argv, &diagnostic));
+        try testing.expect(diagnostic != null);
+    }
+    for ([_][:0]const u8{
+        "--model=m",         "--role=r",         "--effort=low",    "--access=full",
+        "--provider=agy",    "--workdir=/w",     "--result-file=r", "--output-schema={}",
+        "--idle-timeout=1m", "--harness-args=x",
+    }) |option| {
+        for ([_][]const [:0]const u8{
+            &.{ "--resume", "session_1", option, "--interrupt" },
+            &.{ "--to", "amy", option, "--steer", "hi" },
+        }) |argv| try testing.expectError(error.UnexpectedArgument, parseForTest(arena, argv, &diagnostic));
+    }
 }

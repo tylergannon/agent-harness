@@ -24,8 +24,8 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to either provider. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
 | Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state). Close archives Codex and retires Claude and Antigravity locally |
-| Fork sessions and steer active turns | Provider dependent | Provider dependent | `--fork` for Claude and [codex-app-server](zig/README.md#codex-app-server). No steering |
-| Control agent access | Run and plan modes | Access levels and role tool filters | Per-turn flag, role, or config. Codex supports full, workspace and read-only. Claude supports full and read-only via plan mode. Roles with tool filters are refused |
+| Fork sessions and steer active turns | Provider dependent | Provider dependent | `--fork` for Claude and [codex-app-server](zig/README.md#codex-app-server). [`--steer`](zig/README.md#steering-and-interrupting) on those two. `--interrupt` on every route, resumable on those two only |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per-turn flag, role, or config. Codex supports full, workspace and read-only. Claude supports full and read-only with read tools only. [Role tool filters](zig/README.md#role-tool-filters) on Claude. [`--harness-args`](zig/README.md#extra-provider-arguments) on new `codex exec` and `agy` sessions with full access |
 | Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | — |
 | Offline workflow rehearsal | — | — | — |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
