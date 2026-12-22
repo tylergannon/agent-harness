@@ -16,7 +16,7 @@ zig/zig-out/bin/agent --close SESSION_ID
 
 Replace `SESSION_ID` with the `session_…` ID from stderr. This replaces the old CLI's native UUID interface. Start a new session to use the retained CLI. It cannot import native UUIDs, run IDs or other implementations' sessions. The [library](#library) still accepts native continuations.
 
-**Access is chosen again on every turn.** With no restriction configured, plain resume or fork requests **full**, even after a read-only turn. Repeat the flag or set the default in your home configuration. See the [decision and native evidence](../docs/zig-resume.md).
+**Access is chosen again on every turn.** With no restriction configured, a resume or fork you write yourself requests **full**, even after a read-only turn. The printed `Resume with` command and every JSON `resume_command` repeat `--access` for a restricted turn, so use those or repeat the flag. See the [decision and native evidence](../docs/zig-resume.md).
 
 For Claude, start with a catalog family such as `fable`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
 
@@ -25,6 +25,19 @@ zig/zig-out/bin/agent --model fable --access read-only 'Read the main module.'
 zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
 zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
+
+### Discovery
+
+These commands read saved state without taking a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
+
+```sh
+zig/zig-out/bin/agent sessions
+zig/zig-out/bin/agent inspect SESSION_ID --json
+zig/zig-out/bin/agent models
+zig/zig-out/bin/agent roles
+```
+
+To send one of these words as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
 
 ## Configuration and selection
 
@@ -41,12 +54,12 @@ For a fresh turn, the first available model wins.
 1. `--model`
 2. The selected role's `model`
 3. `providers[NAME]` when you pass `--provider NAME`
-4. `callers[NAME]` for a detected Claude or Codex caller
+4. `callers[NAME]` for a detected Claude, Codex or Antigravity (`agy`) caller
 5. The global `default`
 
 An explicit provider without a model or configured provider default reports the missing entry. An empty home config works with explicit models such as `--model fable`. Without a selected model, pass `--model` or create the starter. A role must exist even when a flag overrides its model. Roles can supply just effort or access.
 
-A recognized `AGENT_CALLER` value (`claude`, `codex`, `agy`, `pi`, or `shell`) takes precedence over provider markers. Otherwise, a nonempty `CLAUDECODE` other than `0`, or a nonempty `CLAUDE_CODE_SESSION_ID`, indicates Claude. A nonempty `CODEX_THREAD_ID` indicates Codex. Both or neither use the global default when no earlier setting applies. The CLI sets `AGENT_CALLER` in the child environment. The inherited value identifies the last provider launched by Zig until overridden, even when a process outside the harness intervenes.
+A recognized `AGENT_CALLER` value (`claude`, `codex`, `agy`, `pi`, or `shell`) takes precedence over provider markers. Otherwise, a nonempty `CLAUDECODE` other than `0`, or a nonempty `CLAUDE_CODE_SESSION_ID`, indicates Claude. A nonempty `CODEX_THREAD_ID` indicates Codex. A nonempty `ANTIGRAVITY_AGENT` other than `0` indicates Antigravity. Conflicting markers or none use the global default when no earlier setting applies. The CLI sets `AGENT_CALLER` in the child environment. The inherited value identifies the last provider launched by Zig until overridden, even when a process outside the harness intervenes.
 
 The [shared catalog](../catalog/README.md) resolves built-in families such as `fable`, short Claude names such as `claude-fable`, and versions such as `fable-5.2`. A family pin such as `"aliases": {"fable": "claude-fable-5-1"}` applies to `fable` and `claude-fable`. Explicit versions bypass the pin. Pins require a same-provider native ID. To migrate a custom name such as `"solar": "gpt-6.3-astra"`, remove it from `aliases`, add `"solar": {"model": "gpt-6.3-astra"}` under `roles`, and run with `--role solar`.
 
@@ -56,13 +69,13 @@ Known native model IDs such as `gpt-6.3-astra` also select a route. Supply `--pr
 
 Zig launches Claude Code and Codex exec. The shared file can contain app-server, Antigravity, and Pi settings for other implementations. Selecting one of those routes or a role with an allow or deny list, including an empty list, fails before launch.
 
-Codex supports `full`, `workspace` and `read-only`. Claude maps `read-only` to native plan mode, which still permits writing a plan under `$CLAUDE_CONFIG_DIR/plans/` (by default `~/.claude/plans/`). On Claude, `full` bypasses permission prompts.
+Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
 
 ## Retained state
 
-To resume from another directory, copy the `Resume with` command from stderr once a bound session is ready for another turn. With `--events`, `run_started` includes `resume_command` at admission, and `session_bound` confirms a binding. The command includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, and `--resume` with the harness session ID. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
+To resume from another directory, copy the `Resume with` command from stderr once a bound session is ready for another turn. With `--events`, `run_started` includes `resume_command` at admission, and `run_finished` repeats it only when the session is resumable. The command includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, `--resume` with the harness session ID, and `--access` when the turn was restricted. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
 
-Repeat `--access read-only` or `--access workspace` (Codex only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and Claude fork resolve access from current settings and fall back to `full`.
+When writing the command yourself, repeat `--access read-only` or `--access workspace` (Codex only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and Claude fork resolve access from current settings and fall back to `full`.
 
 Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`) or `CLAUDE_CONFIG_DIR` (default `~/.claude`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
 
@@ -75,15 +88,19 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
 - `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
 - `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and [usage by model](#usage). On failure, `diagnostic` holds the harness error name and `diagnostic_details` holds any structured provider errors or launch explanation. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
-- `runs/RUN_ID/events.jsonl` streams progress in both output modes, including private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
+- `runs/RUN_ID/events.jsonl` streams the turn in every output mode, with full tool output, previews and private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
+- `runs/RUN_ID/schema.json` holds an inline `--output-schema` with mode 0600.
 - `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude locally. If Codex cannot be started, retry with explicit close. If Codex runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
 
 ### Turn options
 
-- The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is JSONL starting with `run_started` on admission. Public `session_bound` identifies the harness session. A `text` event may be an interim update. Native frames stay in the private log.
-- Pass a quoted prompt or `-` for stdin. Use `-C DIR` to choose the working directory.
-- `--output-schema PATH` forwards a file to Codex. For Claude the harness reads the file relative to the caller, passes its contents to `--json-schema` and returns the native `structured_output` as JSON. Missing structured output fails the turn.
-- Claude accepts `--effort` levels `low`, `medium`, `high`, `xhigh` and `max` subject to model support.
+- The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is [JSONL](#following-a-turn).
+- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1.
+- `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`.
+- Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
+- `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Missing structured output fails the turn.
+- Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
+- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Model support varies.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
 
 ## Library
@@ -108,13 +125,25 @@ Each successful result owns its answer and model rows. Call `result.deinit(gpa)`
 
 ### Following a turn
 
-`--events` shows complete actions on stderr. For Claude, watch for `tool_started` with the tool name, file path or description when supplied, then `tool_finished` with the matching ID and success flag. Full arguments, Claude tool output, fragments and child transcripts are available through the callback and private `events.jsonl`. Treat both as sensitive, including file contents and delegated prompts.
+Stderr and the private `events.jsonl` share one event format. Each line is an object with `type` first.
+
+| Mode | Stderr |
+| --- | --- |
+| no `--events` | Plain paths, diagnostics and the resume command |
+| `--events` or `--events=action` | `run_started`, `session_bound`, `step_started`, `text`, `reasoning`, `tool_started`, `tool_finished`, `file_change`, `diagnostic`, `step_ended`, `run_finished`, `session_closed` |
+| `--events=live` | The same, plus `part_started`, `part_delta` and `step_streamed` |
+
+Attach the mode with `=`. A separate word is the prompt. An admitted run ends with `run_finished`, which carries `ok`, `diagnostic` on failure, usage, access and `resumable`. A later `diagnostic` can only report a delivery failure, such as an unwritable result file.
+
+`tool_finished` has the same fields for Claude and Codex: `id`, `ok`, `output`, `output_bytes`, `truncated`, and `exit_code` or `parent` when known. Stderr keeps at most the last 2 KiB of `output`, cut on a UTF-8 boundary, and `output_bytes` gives the full size. `events.jsonl` keeps the full output with `truncated: false`, and adds `raw_native`. It records the turn itself. `run.json` records the lifecycle. Empty `reasoning` is left out of stderr.
+
+Treat stderr events as sensitive too. They include tool arguments, output excerpts and delegated work.
 
 For Claude, each `step_started` identifies one assistant message and model.
 
-- Group `part_started` and `part_delta` by `message_id` and `index`. Append deltas for a live preview. The completed `text`, `reasoning` or `tool_started.input_json` replaces that preview. Thinking text can be empty.
-- Read `tool_started.input_json` as a JSON string containing the complete arguments before the result. Match the call and result by `id`. For delegated work, `tool_progress.id` is the parent call, `role` is the sender and `child` contains a text block, reasoning, tool call or result. Pair child calls and results by `child.id`.
-- `step_streamed` marks the end of the message stream. Tool results can arrive on either side of it. `step_ended` follows both and includes the native `finish_reason` and message `tokens`. Use the returned result or finished `run.json` for the turn totals.
+- Append each `part_delta` by `step` and `index` for a live preview. The completed `text`, `reasoning` or `tool_started.input_json` replaces that preview. Thinking text can be empty.
+- `tool_started.input_json` is a JSON string containing the complete arguments. Match the call and result by `id`. Delegated work uses the same events with `parent` set to the ID of the call that started it.
+- `step_streamed` marks the end of the message stream. Tool results can arrive on either side of it. `step_ended` follows both and includes the native `finish_reason` and message `tokens`. Use `run_finished`, the returned result or `run.json` for the turn totals.
 
 Codex exec emits one step per turn. The callback and log include each original JSON line once in `raw_native.json` alongside Zig progress. Decode that string to match command items by `item.id` and inspect `command`, `status`, `aggregated_output` and numeric `exit_code`. For messages, inspect `item.phase` for `commentary` or `final_answer` when supplied.
 
