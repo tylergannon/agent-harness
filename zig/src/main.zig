@@ -15,6 +15,8 @@ const help =
     \\       agent [options] --prompt-file PATH
     \\       agent --resume ID | --fork ID [options] PROMPT
     \\       agent --close ID
+    \\       agent --as NAME | --to NAME --board BOARD [options] PROMPT
+    \\       agent board COMMAND
     \\       agent --explain [selection options]
     \\       agent --create-config
     \\
@@ -49,6 +51,13 @@ const help =
     \\  --close ID            Retire a session and exit
     \\  --state-dir DIR       State root (default AGENT_STATE_DIR, then ~/.agent)
     \\
+    \\Boards:
+    \\  board                 Post, read and wait for messages. See agent board --help
+    \\  --as NAME             Join a board as NAME, or continue NAME's active session
+    \\  --to NAME             Continue the session of a peer that is already active
+    \\  --board NAME          Board for --as or --to (default AGENT_BOARD)
+    \\  --post-answer[=PEER]  Post the answer to the whole board, or to PEER
+    \\
     \\Output:
     \\  --json                Print one JSON object on stdout. Its output field is
     \\                        always a string, even with --output-schema
@@ -62,7 +71,8 @@ const help =
     \\
     \\Every value option also accepts --flag=VALUE, which allows a leading -.
     \\Stdout carries only the result. Stderr carries progress, paths and errors.
-    \\The exit status is 0 on success and 1 on failure.
+    \\The exit status is 0 on success and 1 on failure. A board wait that times out
+    \\exits with 3.
     \\
     \\Model order: --model, role, --provider default, caller default, global default.
     \\AGENT_CALLER (claude, codex, agy, pi, shell) names the caller. Otherwise it is
@@ -73,6 +83,27 @@ const help =
     \\  agent --model sol --events --json 'Fix the failing test.' 2>events.jsonl
     \\  agent --resume session_... --access read-only 'What calls it?'
     \\  git diff | agent --model fable --access read-only -
+    \\  agent --as reviewer --board parser --model fable --post-answer 'Review it.'
+    \\
+;
+
+const board_help =
+    \\Usage: agent board COMMAND [options]    Exchange messages between agents
+    \\
+    \\  list                                 List boards
+    \\  post [--as NAME] [--to NAME|all] [--kind KIND] [--reply-to SEQ] TEXT|-
+    \\  read [--after SEQ] [--for NAME] [--from NAME] [--kind KIND] [--all-events] [--limit N]
+    \\  wait [--after SEQ] [--for NAME] [--from NAME] [--kind KIND] [--timeout TIME]
+    \\  status                               Show each peer and its state
+    \\  leave [--as NAME] [--reason TEXT]    Give up a seat
+    \\
+    \\Every command takes --state-dir DIR, all but list take --board NAME, and all but
+    \\leave take --json. KIND is brief, note (default), question, handoff or done.
+    \\--board defaults to AGENT_BOARD, --as to AGENT_PEER (post: then coordinator) and
+    \\--state-dir to AGENT_STATE_DIR. wait exits with 3 on timeout (units s, m, h).
+    \\
+    \\  agent board post --board parser --to reviewer --kind question 'Is it safe?'
+    \\  agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
     \\
 ;
 
@@ -116,6 +147,8 @@ pub const CliEvent = union(enum) {
         /// Present only when the session is resumable.
         resume_command: ?[]const u8 = null,
         access: agent.Access,
+        /// The board message that carries the answer, with `--post-answer`.
+        posted_seq: ?u64 = null,
     },
     session_closed: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
@@ -305,9 +338,25 @@ test "session handoff quotes paths and repeats restricted access" {
     }
 }
 
+const RunPaths = struct {
+    session: []const u8,
+    run: []const u8,
+    events: []const u8,
+
+    fn init(arena: Allocator, root: []const u8, r: store.Run) !RunPaths {
+        const base = try std.fs.path.join(arena, &.{ root, r.session_id });
+        const dir = try std.fs.path.join(arena, &.{ base, "runs", r.id });
+        return .{
+            .session = try std.fs.path.join(arena, &.{ base, "session.json" }),
+            .run = try std.fs.path.join(arena, &.{ dir, "run.json" }),
+            .events = try std.fs.path.join(arena, &.{ dir, "events.jsonl" }),
+        };
+    }
+};
+
 const Output = struct {
     events: EventMode = .none,
-    /// A `run_finished` event already carried the failure.
+    /// The failure needs no further message, such as after `run_finished`.
     reported: bool = false,
     writer: *Io.Writer,
 
@@ -335,28 +384,23 @@ const Output = struct {
         return store.line(self.writer, event);
     }
 
-    fn announce(self: Output, arena: Allocator, root: []const u8, r: store.Run, resume_command: []const u8) !void {
-        const base = try std.fs.path.join(arena, &.{ root, r.session_id });
-        const dir = try std.fs.path.join(arena, &.{ base, "runs", r.id });
-        const session_path = try std.fs.path.join(arena, &.{ base, "session.json" });
-        const run_path = try std.fs.path.join(arena, &.{ dir, "run.json" });
-        const events_path = try std.fs.path.join(arena, &.{ dir, "events.jsonl" });
+    fn announce(self: Output, paths: RunPaths, r: store.Run, resume_command: []const u8) !void {
         if (self.events != .none) return self.emit(.{ .run_started = .{
             .session_id = r.session_id,
             .run_id = r.id,
-            .session_path = session_path,
-            .run_path = run_path,
-            .events_path = events_path,
+            .session_path = paths.session,
+            .run_path = paths.run,
+            .events_path = paths.events,
             .access = r.access,
             .resume_command = resume_command,
         } });
-        try self.writer.print("Session {s}  {s}\nRun {s}  {s}\nEvents {s}\n", .{ r.session_id, session_path, r.id, run_path, events_path });
+        try self.writer.print("Session {s}  {s}\nRun {s}  {s}\nEvents {s}\n", .{ r.session_id, paths.session, r.id, paths.run, paths.events });
         try self.writer.flush();
     }
 
     /// `resume_command` is null when the session cannot take another turn, and
     /// `diagnostic` is null on success.
-    fn finished(self: Output, r: store.Run, resume_command: ?[]const u8, diagnostic: ?[]const u8) !void {
+    fn finished(self: Output, r: store.Run, resume_command: ?[]const u8, posted_seq: ?u64, diagnostic: ?[]const u8) !void {
         if (self.events != .none) return self.emit(.{ .run_finished = .{
             .ok = diagnostic == null,
             .diagnostic = diagnostic,
@@ -364,8 +408,10 @@ const Output = struct {
             .resumable = resume_command != null,
             .resume_command = resume_command,
             .access = r.access,
+            .posted_seq = posted_seq,
         } });
-        try self.writer.print("Resume with {s}\n", .{resume_command orelse return});
+        if (posted_seq) |seq| try self.writer.print("Posted seq {d}\n", .{seq});
+        if (resume_command) |resume_with| try self.writer.print("Resume with {s}\n", .{resume_with});
         try self.writer.flush();
     }
 
@@ -521,6 +567,155 @@ const ValueOption = enum {
     @"--result-file",
     @"--workdir",
     @"-C",
+    @"--board",
+    @"--as",
+    @"--to",
+};
+
+fn optionValue(arena: Allocator, argv: []const [:0]const u8, i: *usize, attached: ?[]const u8, name: []const u8, diagnostic: *?[]const u8) ![]const u8 {
+    if (attached) |value| return value;
+    if (i.* == argv.len or Options.looksLikeFlag(argv[i.*]))
+        return fail(arena, diagnostic, error.MissingOptionValue, "{s} requires a value. Use {s}=VALUE for a value that starts with a hyphen.", .{ name, name });
+    defer i.* += 1;
+    return argv[i.*];
+}
+
+/// `source` names the flag or variable that supplied the name.
+fn peerName(arena: Allocator, source: []const u8, raw: []const u8, diagnostic: *?[]const u8) ![]const u8 {
+    return agent.Board.normalizePeerName(raw) catch |err|
+        fail(arena, diagnostic, err, "Invalid peer name '{f}' from {s}. " ++ name_rule ++ " The name all is reserved.", .{ escaped(raw, .lower), source });
+}
+
+/// Null addresses the whole board.
+fn recipientName(arena: Allocator, source: []const u8, raw: []const u8, diagnostic: *?[]const u8) !?[]const u8 {
+    return agent.Board.normalizeRecipient(raw) catch |err|
+        fail(arena, diagnostic, err, "Invalid recipient '{f}' from {s}. Name a peer, or all. " ++ name_rule, .{ escaped(raw, .lower), source });
+}
+
+fn boardName(arena: Allocator, source: []const u8, name: []const u8, diagnostic: *?[]const u8) ![]const u8 {
+    agent.Board.validateBoardName(name) catch |err|
+        return fail(arena, diagnostic, err, "Invalid board name '{f}' from {s}. " ++ name_rule, .{ escaped(name, .lower), source });
+    return name;
+}
+
+const name_rule = "Use up to 48 lowercase letters, digits, _ or -, starting with a letter or digit.";
+
+const BoardVerb = enum { help, list, post, read, wait, status, leave };
+
+const BoardOption = enum {
+    @"--state-dir",
+    @"--json",
+    @"--board",
+    @"--as",
+    @"--to",
+    @"--kind",
+    @"--reply-to",
+    @"--after",
+    @"--for",
+    @"--from",
+    @"--all-events",
+    @"--limit",
+    @"--timeout",
+    @"--reason",
+
+    fn appliesTo(self: BoardOption, verb: BoardVerb) bool {
+        return switch (self) {
+            .@"--state-dir" => true,
+            .@"--json" => verb != .leave,
+            .@"--board" => verb != .list,
+            .@"--as" => verb == .post or verb == .leave,
+            .@"--to", .@"--reply-to" => verb == .post,
+            .@"--kind" => verb == .post or verb == .read or verb == .wait,
+            .@"--after", .@"--for", .@"--from" => verb == .read or verb == .wait,
+            .@"--all-events", .@"--limit" => verb == .read,
+            .@"--timeout" => verb == .wait,
+            .@"--reason" => verb == .leave,
+        };
+    }
+};
+
+/// A parsed `agent board` command. Strings borrow from argv.
+const BoardCommand = struct {
+    verb: BoardVerb = .help,
+    state_dir: ?[]const u8 = null,
+    json: bool = false,
+    board: ?[]const u8 = null,
+    as: ?[]const u8 = null,
+    to: ?[]const u8 = null,
+    reply_to: ?u64 = null,
+    text: ?union(enum) { literal: []const u8, stdin } = null,
+    /// `kind` also classifies a posted message.
+    filter: agent.Board.ReadFilter = .{},
+    timeout: ?Io.Duration = null,
+    reason: ?[]const u8 = null,
+
+    fn parse(arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !BoardCommand {
+        if (argv.len == 0 or isHelp(argv[0])) return .{};
+        const verb = std.meta.stringToEnum(BoardVerb, argv[0]) orelse
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Unknown board command '{f}'. Choose list, post, read, wait, status or leave, and put options after it. To send a prompt, use agent -- PROMPT.", .{escaped(argv[0], .lower)});
+        var self: BoardCommand = .{ .verb = verb };
+        var i: usize = 1;
+        while (i < argv.len) {
+            const arg = argv[i];
+            i += 1;
+            if (isHelp(arg)) return .{};
+            const separator = eql(u8, arg, "--");
+            if (separator or !Options.looksLikeFlag(arg)) {
+                if (verb != .post or self.text != null)
+                    return fail(arena, diagnostic, error.UnexpectedArgument, "Unexpected argument '{f}' after board {t}. Quote a multiword message.", .{ escaped(arg, .lower), verb });
+                if (separator) {
+                    if (i == argv.len) break;
+                    self.text = .{ .literal = argv[i] };
+                    i += 1;
+                } else self.text = if (eql(u8, arg, "-")) .stdin else .{ .literal = arg };
+                continue;
+            }
+            const name: []const u8, const attached: ?[]const u8 = if (std.mem.cutScalar(u8, arg, '=')) |pair| .{ pair[0], pair[1] } else .{ arg, null };
+            const option = std.meta.stringToEnum(BoardOption, name) orelse
+                return fail(arena, diagnostic, error.UnknownOption, "Unknown option '{f}'. See agent board --help.", .{escaped(name, .lower)});
+            if (!option.appliesTo(verb))
+                return fail(arena, diagnostic, error.UnexpectedArgument, "board {t} does not take {s}. See agent board --help.", .{ verb, name });
+            if (option == .@"--json" or option == .@"--all-events") {
+                if (attached != null) return fail(arena, diagnostic, error.UnexpectedArgument, "{s} does not take a value.", .{name});
+                if (option == .@"--json") self.json = true else self.filter.all_events = true;
+                continue;
+            }
+            const value = try optionValue(arena, argv, &i, attached, name, diagnostic);
+            switch (option) {
+                .@"--json", .@"--all-events" => unreachable,
+                .@"--state-dir" => self.state_dir = value,
+                .@"--board" => self.board = try boardName(arena, name, value, diagnostic),
+                .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
+                .@"--to" => self.to = try recipientName(arena, name, value, diagnostic),
+                .@"--for" => self.filter.for_peer = try peerName(arena, name, value, diagnostic),
+                .@"--from" => self.filter.from = try peerName(arena, name, value, diagnostic),
+                .@"--kind" => self.filter.kind = std.meta.stringToEnum(agent.Board.MessageKind, value) orelse
+                    return fail(arena, diagnostic, error.InvalidMessageKind, "Unknown message kind '{f}'. Choose brief, note, question, handoff or done.", .{escaped(value, .lower)}),
+                .@"--reply-to" => self.reply_to = try count(u64, arena, name, value, diagnostic),
+                .@"--after" => self.filter.after = try count(u64, arena, name, value, diagnostic),
+                .@"--limit" => self.filter.limit = try count(usize, arena, name, value, diagnostic),
+                .@"--timeout" => self.timeout = duration(value) catch |err|
+                    return fail(arena, diagnostic, err, "Invalid --timeout '{f}'. Use a positive whole number of seconds, minutes or hours, such as 10m.", .{escaped(value, .lower)}),
+                .@"--reason" => {
+                    if (!std.unicode.utf8ValidateSlice(value))
+                        return fail(arena, diagnostic, error.InvalidReason, "The --reason is not valid UTF-8 text.", .{});
+                    self.reason = value;
+                },
+            }
+        }
+        if (verb == .post and self.text == null)
+            return fail(arena, diagnostic, error.MissingMessage, "board post needs one quoted message, or - to read it from stdin.", .{});
+        return self;
+    }
+
+    fn isHelp(arg: []const u8) bool {
+        return eql(u8, arg, "-h") or eql(u8, arg, "--help");
+    }
+
+    fn count(comptime T: type, arena: Allocator, name: []const u8, value: []const u8, diagnostic: *?[]const u8) !T {
+        return std.fmt.parseInt(T, value, 10) catch |err|
+            fail(arena, diagnostic, err, "Invalid {s} '{f}'. Use a whole number.", .{ name, escaped(value, .lower) });
+    }
 };
 
 /// The parsed command line. Strings borrow from argv.
@@ -529,6 +724,7 @@ const Options = struct {
     events: EventMode = .none,
     info: ?enum { help, version } = null,
     verb: ?Verb = null,
+    board_command: ?BoardCommand = null,
     inspect_id: ?[]const u8 = null,
     saved: ?struct { action: enum { @"resume", fork, close }, id: []const u8 } = null,
     prompt: ?union(enum) { text: []const u8, stdin, file: []const u8 } = null,
@@ -537,6 +733,10 @@ const Options = struct {
     result_file: ?[]const u8 = null,
     workdir: ?[]const u8 = null,
     state_dir: ?[]const u8 = null,
+    board: ?[]const u8 = null,
+    as: ?[]const u8 = null,
+    to: ?[]const u8 = null,
+    post_answer: ?agent.Board.PostAnswer = null,
     json: bool = false,
     explain: bool = false,
     create_config: bool = false,
@@ -565,6 +765,11 @@ const Options = struct {
                     self.inspect_id = arg;
                     continue;
                 }
+                if (eql(u8, arg, "board")) {
+                    if (turn_flag) |flag| return fail(arena, diagnostic, error.UnexpectedArgument, "{s} cannot come before the board command. Put board options after it, as in agent board read --board NAME. To send board as a prompt, use -- board.", .{flag});
+                    self.board_command = try .parse(arena, argv[i..], diagnostic);
+                    return;
+                }
                 if (!separator) if (std.meta.stringToEnum(Verb, arg)) |verb| {
                     self.verb = verb;
                     continue;
@@ -588,6 +793,11 @@ const Options = struct {
                     return fail(arena, diagnostic, err, "Invalid --events mode '{f}'. Choose --events, --events=action, or --events=live.", .{escaped(attached orelse "", .lower)});
                 continue;
             }
+            if (eql(u8, name, "--post-answer")) {
+                const target = if (attached) |raw| try recipientName(arena, name, raw, diagnostic) else null;
+                self.post_answer = if (target) |peer| .{ .peer = peer } else .broadcast;
+                continue;
+            }
             if (std.meta.stringToEnum(Switch, name)) |flag| {
                 if (attached != null) return fail(arena, diagnostic, error.UnexpectedArgument, "{t} does not take a value.", .{flag});
                 switch (flag) {
@@ -599,12 +809,7 @@ const Options = struct {
             }
             const option = std.meta.stringToEnum(ValueOption, name) orelse
                 return fail(arena, diagnostic, error.UnknownOption, "Unknown option '{f}'. See --help, or put -- before a prompt that starts with a hyphen.", .{escaped(name, .lower)});
-            const value: []const u8 = attached orelse value: {
-                if (i == argv.len or looksLikeFlag(argv[i]))
-                    return fail(arena, diagnostic, error.MissingOptionValue, "{t} requires a value. Use {t}=VALUE for a value that starts with a hyphen.", .{ option, option });
-                i += 1;
-                break :value argv[i - 1];
-            };
+            const value = try optionValue(arena, argv, &i, attached, name, diagnostic);
             switch (option) {
                 .@"--provider" => self.request.provider = std.meta.stringToEnum(Catalog.Route, value) orelse
                     return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex or claude.", .{escaped(value, .lower)}),
@@ -628,6 +833,9 @@ const Options = struct {
                 .@"--prompt-file" => self.prompt = .{ .file = value },
                 .@"--result-file" => self.result_file = value,
                 .@"--workdir", .@"-C" => self.workdir = value,
+                .@"--board" => self.board = try boardName(arena, name, value, diagnostic),
+                .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
+                .@"--to" => self.to = try peerName(arena, name, value, diagnostic),
             }
         }
 
@@ -641,13 +849,23 @@ const Options = struct {
             self.result_file != null or self.workdir != null;
         const selection_options = self.request.model != null or self.request.role != null or
             self.request.effort != null or self.request.access != null;
+        const seated = self.as != null or self.to != null;
+        const board_options = seated or self.board != null or self.post_answer != null;
         if (self.create_config) {
-            if (self.explain or self.saved != null or turn_options or selection_options or self.request.provider != null or
+            if (self.explain or self.saved != null or board_options or turn_options or selection_options or self.request.provider != null or
                 self.state_dir != null or self.json or self.events != .none)
                 return fail(arena, diagnostic, error.UnexpectedArgument, "Run --create-config on its own.", .{});
         } else if (self.explain) {
-            if (self.saved != null or turn_options or self.state_dir != null)
+            if (self.saved != null or board_options or turn_options or self.state_dir != null)
                 return fail(arena, diagnostic, error.UnexpectedArgument, "--explain previews a fresh selection. Pass selection options only.", .{});
+        } else if (self.as != null and self.to != null) {
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Choose either --as NAME or --to NAME, not both.", .{});
+        } else if (seated and self.saved != null) {
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Use --board B --to NAME for named peers, or --resume ID directly — not both.", .{});
+        } else if (self.board != null and !seated) {
+            return fail(arena, diagnostic, error.UnexpectedArgument, "--board requires --as NAME or --to NAME on a turn.", .{});
+        } else if (self.post_answer != null and !seated) {
+            return fail(arena, diagnostic, error.UnexpectedArgument, "--post-answer requires a board turn (--as NAME or --to NAME).", .{});
         } else if (self.saved != null and self.saved.?.action == .close) {
             if (turn_options or selection_options or self.json)
                 return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID. Omit the prompt and turn options.", .{});
@@ -774,10 +992,11 @@ pub fn main(init: std.process.Init) u8 {
     var output: Output = .{ .writer = &stderr.interface };
     var diagnostic: ?[]const u8 = null;
     run(init, &output, &diagnostic) catch |err| {
-        if (output.reported) return 1;
+        const status: u8 = if (err == error.WaitTimeout) 3 else 1;
+        if (output.reported) return status;
         const message = explainError(init.arena.allocator(), diagnostic, err);
         output.emit(.{ .diagnostic = .{ .message = message, .failure = true } }) catch {};
-        return 1;
+        return status;
     };
     return 0;
 }
@@ -863,25 +1082,69 @@ fn checkProviderHome(init: std.process.Init, saved: store.Selection, diagnostic:
     return error.ProviderHomeConflict;
 }
 
+/// The variables that tell a provider's shell which seat it holds. The fields
+/// are the variable names.
+const SeatEnv = struct {
+    AGENT_BOARD: []const u8,
+    AGENT_BOARD_DIR: []const u8,
+    AGENT_PEER: []const u8,
+    AGENT_SESSION_ID: []const u8,
+    AGENT_STATE_DIR: []const u8,
+    AGENT_BIN: []const u8,
+};
+
 /// The process environment as providers should see it: an empty home override
-/// counts as unset. The caller owns the returned map.
-fn childEnv(gpa: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+/// counts as unset, and an inherited board seat belongs to the parent alone.
+/// The caller owns the returned map.
+fn childEnv(gpa: Allocator, source: *const std.process.Environ.Map, seat: ?SeatEnv) !std.process.Environ.Map {
     var env = try source.clone(gpa);
+    errdefer env.deinit();
     for (std.enums.values(Provider)) |provider| {
         const name = providerHomeVariable(provider);
         const value = env.get(name) orelse continue;
         if (value.len == 0) _ = env.swapRemove(name);
     }
+    for ([_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID" }) |name| _ = env.swapRemove(name);
+    if (seat) |values| {
+        inline for (comptime std.meta.fieldNames(SeatEnv)) |name| try env.put(name, @field(values, name));
+    }
     return env;
 }
 
-/// Published for `handleSignal` while a turn's signal handlers are installed.
+/// Published for `handleSignal` while `Signals` is installed.
 var active_cancel: std.atomic.Value(?*const agent.Cancel) = .init(null);
 
 /// Async-signal-safe: only an atomic load and `Cancel.trigger`.
 fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     if (active_cancel.load(.acquire)) |cancel| cancel.trigger();
 }
+
+/// Wires SIGINT and SIGTERM to a `Cancel`. Keep it in place while installed.
+const Signals = struct {
+    cancel: agent.Cancel = undefined,
+    old_int: std.posix.Sigaction = undefined,
+    old_term: std.posix.Sigaction = undefined,
+
+    fn install(self: *Signals) !void {
+        self.cancel = try .init();
+        active_cancel.store(&self.cancel, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handleSignal },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.INT, &action, &self.old_int);
+        std.posix.sigaction(.TERM, &action, &self.old_term);
+    }
+
+    /// Restores the handlers before closing what they signal.
+    fn restore(self: *Signals) void {
+        std.posix.sigaction(.TERM, &self.old_term, null);
+        std.posix.sigaction(.INT, &self.old_int, null);
+        active_cancel.store(null, .release);
+        self.cancel.deinit();
+    }
+};
 
 fn stateRoot(init: std.process.Init, state_dir: ?[]const u8) ![]const u8 {
     const arena = init.arena.allocator();
@@ -931,6 +1194,304 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
     }
 }
 
+fn openBoard(init: std.process.Init, state: []const u8, requested: ?[]const u8, diagnostic: *?[]const u8) !agent.Board.Board {
+    const arena = init.arena.allocator();
+    const name = requested orelse name: {
+        const inherited = Config.nonempty(init.environ_map.get("AGENT_BOARD")) orelse
+            return fail(arena, diagnostic, error.MissingBoard, "Name a board with --board NAME, or set AGENT_BOARD.", .{});
+        break :name try boardName(arena, "AGENT_BOARD", inherited, diagnostic);
+    };
+    return .init(try std.fs.path.join(arena, &.{ state, "zig/boards" }), name);
+}
+
+fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCommand, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const gpa = init.gpa;
+    if (cmd.verb == .help) return Io.File.stdout().writeStreamingAll(io, board_help);
+    const json = cmd.json or opts.json;
+    const state = try stateRoot(init, cmd.state_dir orelse opts.state_dir);
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const writer = &stdout.interface;
+    if (cmd.verb == .list) {
+        const boards = try agent.Board.listBoards(io, arena, gpa, try std.fs.path.join(arena, &.{ state, "zig/boards" }));
+        if (json) return store.line(writer, BoardList{ .boards = boards });
+        for (boards) |name| try writer.print("{s}\n", .{name});
+        if (boards.len == 0) try writer.writeAll("(no boards)\n");
+        return writer.flush();
+    }
+
+    const board = try openBoard(init, state, cmd.board, diagnostic);
+    const inherited_peer = Config.nonempty(init.environ_map.get("AGENT_PEER"));
+    const self_name: ?[]const u8 = cmd.as orelse if (inherited_peer) |raw| try peerName(arena, "AGENT_PEER", raw, diagnostic) else null;
+    switch (cmd.verb) {
+        .help, .list => unreachable,
+        .post => {
+            const text = switch (cmd.text.?) {
+                .literal => |text| text,
+                .stdin => try readStdin(io, arena),
+            };
+            if (text.len == 0) return fail(arena, diagnostic, error.MissingMessage, "The message is empty.", .{});
+            if (!std.unicode.utf8ValidateSlice(text)) return fail(arena, diagnostic, error.InvalidMessage, "The message is not valid UTF-8 text.", .{});
+            const from = self_name orelse "coordinator";
+            const message: agent.Board.Message = .{ .to = cmd.to, .kind = cmd.filter.kind orelse .note, .reply_to = cmd.reply_to, .text = text };
+            const seq = try board.post(io, gpa, from, message);
+            if (json) return store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
+                .seq = seq,
+                .ts_ms = store.now(io),
+                .from = from,
+                .body = .{ .message = message },
+            });
+            try writer.print("Posted seq {d} from {s}\n", .{ seq, from });
+        },
+        .read => return writeRecords(writer, try board.read(io, arena, gpa, cmd.filter), json),
+        .wait => {
+            var signals: Signals = .{};
+            try signals.install();
+            defer signals.restore();
+            const result = board.wait(io, arena, gpa, .{ .filter = cmd.filter, .timeout = cmd.timeout }, &signals.cancel) catch |err| switch (err) {
+                error.WaitTimeout => {
+                    output.reported = json;
+                    return fail(arena, diagnostic, err, "No matching message arrived before --timeout.", .{});
+                },
+                error.Cancelled => return fail(arena, diagnostic, err, "Stopped waiting.", .{}),
+                else => return err,
+            };
+            return writeRecords(writer, result, json);
+        },
+        .status => {
+            const status = try boardStatus(io, arena, gpa, state, board);
+            return if (json) store.line(writer, status) else formatStatus(writer, status);
+        },
+        .leave => {
+            const name = self_name orelse return fail(arena, diagnostic, error.MissingPeer, "Name the peer with --as NAME, or set AGENT_PEER.", .{});
+            const seq = try board.leave(io, gpa, name, cmd.reason);
+            try writer.print("Left board {s} as {s} (seq {d})\n", .{ board.name, name, seq });
+        },
+    }
+    try writer.flush();
+}
+
+const BoardList = struct { boards: []const []const u8 };
+
+/// The stored form of a message, with its exact timestamp.
+fn postedRecord(io: Io, arena: Allocator, gpa: Allocator, board: agent.Board.Board, seq: u64) ?agent.Board.BoardRecord {
+    const found = board.read(io, arena, gpa, .{ .after = seq - 1, .all_events = true, .limit = 1 }) catch return null;
+    return if (found.records.len == 1 and found.records[0].seq == seq) found.records[0] else null;
+}
+
+/// The cursor is the value to pass as the next `--after`.
+fn writeRecords(writer: *Io.Writer, result: agent.Board.ReadResult, json: bool) !void {
+    for (result.records) |record| try if (json) store.line(writer, record) else formatRecord(writer, record);
+    if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.head_seq } });
+    try writer.print("cursor: {d}\n", .{result.head_seq});
+    try writer.flush();
+}
+
+fn formatRecord(writer: *Io.Writer, record: agent.Board.BoardRecord) !void {
+    try writer.print("#{d} {s} ", .{ record.seq, record.from });
+    switch (record.body) {
+        .message => |m| try writer.print("-> {s} ({t}): {s}\n", .{ m.to orelse "@all", m.kind, m.text }),
+        .joined => |j| try writer.print("joined with {s} {s} ({s})\n", .{ j.provider, j.model orelse "default", j.session_id }),
+        .turn_started => |t| try writer.print("started {s}\n", .{t.run_id}),
+        .turn_finished => |t| try writer.print("finished {s} ({t})\n", .{ t.run_id, t.outcome }),
+        .left => |l| try writer.print("left{s}{s}\n", .{ if (l.reason == null) "" else ": ", l.reason orelse "" }),
+    }
+}
+
+const PeerState = enum { running, stale, idle, pending, closed, left };
+
+const PeerStatus = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    name: []const u8,
+    state: PeerState,
+    session_id: []const u8,
+    provider: []const u8,
+    model: ?[]const u8 = null,
+    role: ?[]const u8 = null,
+    committed_through: u64,
+    active_run_id: ?[]const u8 = null,
+    last_outcome: ?agent.Board.TurnOutcome = null,
+    last_activity_ms: i64,
+    events_mtime_ms: ?i64 = null,
+    left_reason: ?[]const u8 = null,
+};
+
+const BoardStatus = struct {
+    board: []const u8,
+    head_seq: u64,
+    peers: []const PeerStatus,
+};
+
+/// A running turn that has written nothing for this long may be dead.
+const stale_after_ms = 300_000;
+
+/// `session` is null when its checkpoint cannot be read.
+fn derivePeerState(peer: agent.Board.PeerSnapshot, session: ?store.Session, events_mtime_ms: ?i64, now_ms: i64) PeerState {
+    if (!peer.active) return .left;
+    const saved = session orelse return .closed;
+    if (saved.state != .open) return .closed;
+    if (saved.pending == null) return .idle;
+    if (peer.active_run_id == null) return .pending;
+    return if (now_ms - (events_mtime_ms orelse peer.last_activity_ms) > stale_after_ms) .stale else .running;
+}
+
+/// Reads checkpoints without their locks, so a running turn never blocks it.
+fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, board: agent.Board.Board) !BoardStatus {
+    const fold = try board.foldPeers(io, arena, gpa);
+    const now_ms = store.now(io);
+    const peers = try arena.alloc(PeerStatus, fold.peers.len);
+    for (peers, fold.peers) |*status, peer| {
+        const session: ?store.Session = store.readSessionSnapshot(io, gpa, arena, state, peer.session_id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        const mtime: ?i64 = if (peer.active_events_path) |path|
+            if (Io.Dir.cwd().statFile(io, path, .{})) |stat| stat.mtime.toMilliseconds() else |_| null
+        else
+            null;
+        status.* = .{
+            .name = peer.name,
+            .state = derivePeerState(peer, session, mtime, now_ms),
+            .session_id = peer.session_id,
+            .provider = peer.provider,
+            .model = peer.model,
+            .role = peer.role,
+            .committed_through = peer.committed_through,
+            .active_run_id = peer.active_run_id,
+            .last_outcome = peer.last_outcome,
+            .last_activity_ms = peer.last_activity_ms,
+            .events_mtime_ms = mtime,
+            .left_reason = peer.left_reason,
+        };
+    }
+    return .{ .board = board.name, .head_seq = fold.head_seq, .peers = peers };
+}
+
+fn formatStatus(writer: *Io.Writer, status: BoardStatus) !void {
+    try writer.print("Board {s}, head seq {d}\n", .{ status.board, status.head_seq });
+    if (status.peers.len == 0) try writer.writeAll("(no peers)\n") else {
+        const row = "{s:<16} {s:<8} {s:<12} {s:<7} {s:<24} {s}\n";
+        try writer.print(row, .{ "PEER", "STATE", "LAST", "PROV", "MODEL", "SESSION" });
+        for (status.peers) |peer| try writer.print(row, .{
+            peer.name,
+            @tagName(peer.state),
+            if (peer.last_outcome) |last| @tagName(last) else "-",
+            peer.provider,
+            peer.model orelse "default",
+            peer.session_id,
+        });
+    }
+    try writer.flush();
+}
+
+/// The named peer that a turn runs as.
+const Seat = struct {
+    io: Io,
+    gpa: Allocator,
+    board: agent.Board.Board,
+    name: []const u8,
+    /// The active peer's session. Null when this turn has to join.
+    session_id: ?[]const u8,
+    /// This turn joined, and its session has yet to prove usable.
+    joined: bool = false,
+
+    fn find(init: std.process.Init, state: []const u8, name: []const u8, opts: Options, diagnostic: *?[]const u8) !Seat {
+        const arena = init.arena.allocator();
+        const board = try openBoard(init, state, opts.board, diagnostic);
+        const fold = try board.foldPeers(init.io, arena, init.gpa);
+        var seat: Seat = .{ .io = init.io, .gpa = init.gpa, .board = board, .name = name, .session_id = null };
+        var active: Io.Writer.Allocating = .init(arena);
+        for (fold.peers) |peer| {
+            if (!peer.active) continue;
+            if (eql(u8, peer.name, name)) {
+                seat.session_id = peer.session_id;
+                return seat;
+            }
+            try active.writer.print("{s}@{s}", .{ if (active.written().len == 0) "" else ", ", peer.name });
+        }
+        if (opts.to == null) return seat;
+        return fail(arena, diagnostic, error.PeerNotFound, "No active peer @{s} on board {s}. Active peers: {s}. Use --as {s} to join as a new peer.", .{
+            name, board.name, if (active.written().len == 0) "none" else active.written(), name,
+        });
+    }
+
+    fn join(self: *Seat, arena: Allocator, owner: *store.Owner, role: ?[]const u8, diagnostic: *?[]const u8) !void {
+        // Peers can look the session up as soon as the board names it.
+        try owner.checkpoint();
+        const selection = owner.session.selection;
+        _ = self.board.join(self.io, self.gpa, self.name, .{
+            .session_id = owner.session.id,
+            .provider = @tagName(selection.provider),
+            .model = selection.model,
+            .workdir = selection.workdir,
+            .role = role,
+        }) catch |err| {
+            owner.session.state = .closed;
+            owner.session.release = .local;
+            owner.checkpoint() catch {};
+            if (err == error.PeerAlreadyJoined)
+                return fail(arena, diagnostic, err, "Another process just joined board {s} as @{s}. Retry to continue its session, or choose another name.", .{ self.board.name, self.name });
+            return fail(arena, diagnostic, err, "Cannot join board {s} as @{s} ({s}).", .{ self.board.name, self.name, @errorName(err) });
+        };
+        self.joined = true;
+    }
+
+    /// Frees the name when the turn that took it left nothing to continue.
+    fn abandon(self: *Seat) void {
+        if (!self.joined) return;
+        self.joined = false;
+        _ = self.board.leave(self.io, self.gpa, self.name, "unbound_launch_failure") catch {};
+    }
+
+    /// The error for a seat whose session can no longer take a turn.
+    fn unusable(self: Seat, arena: Allocator, err: anyerror, what: []const u8, diagnostic: *?[]const u8) anyerror {
+        return fail(arena, diagnostic, err, "The session of @{s} on board {s} is {s} ({s}). Run agent board leave --board {s} --as {s}, then use --as {s} to start a new one.", .{
+            self.name, self.board.name, what, self.session_id.?, self.board.name, self.name, self.name,
+        });
+    }
+
+    fn postAnswer(self: Seat, arena: Allocator, output: Output, target: agent.Board.PostAnswer, answer: []const u8, run_path: []const u8) ?u64 {
+        const text = agent.Board.truncateUtf8Prefix(answer, 16 * 1024);
+        return self.board.post(self.io, self.gpa, self.name, .{
+            .to = switch (target) {
+                .broadcast => null,
+                .peer => |peer| peer,
+            },
+            .kind = .done,
+            .text = text,
+            .run_path = run_path,
+            .truncated = if (text.len < answer.len) true else null,
+        }) catch |err| {
+            self.warn(arena, output, "post the answer to", err);
+            return null;
+        };
+    }
+
+    fn finish(self: Seat, arena: Allocator, output: Output, info: agent.Board.TurnFinished) void {
+        _ = self.board.recordTurnFinished(self.io, self.gpa, self.name, info) catch |err|
+            self.warn(arena, output, "record the end of the turn on", err);
+    }
+
+    /// The turn is over, so a board failure must not hide its result.
+    fn warn(self: Seat, arena: Allocator, output: Output, what: []const u8, err: anyerror) void {
+        const message = std.fmt.allocPrint(arena, "Could not {s} board {s} ({s}). See run.json for the outcome.", .{ what, self.board.name, @errorName(err) }) catch return;
+        output.emit(.{ .diagnostic = .{ .message = message } }) catch {};
+    }
+};
+
+/// How a failed turn ended. A run stays pending when the provider may have
+/// acted on it, and a saved answer whose checkpoint failed is just as uncertain.
+fn turnOutcome(err: anyerror, attempt: store.Attempt) agent.Board.TurnOutcome {
+    if (attempt.owner.session.pending != null or attempt.run.output != null) return .unknown;
+    return switch (err) {
+        error.CodexFailed, error.ClaudeFailed, error.MissingStructuredOutput => .refused,
+        else => .not_started,
+    };
+}
+
 fn writeAtomic(io: Io, dir: Io.Dir, path: []const u8, permissions: Io.File.Permissions, bytes: []const u8) !void {
     var file = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = permissions });
     defer file.deinit(io);
@@ -952,14 +1513,16 @@ fn resultPath(io: Io, arena: Allocator, path: []const u8, diagnostic: *?[]const 
     } else |_| return resolved;
 }
 
+fn readStdin(io: Io, arena: Allocator) ![]const u8 {
+    var buf: [4096]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buf);
+    return input.interface.allocRemaining(arena, .unlimited);
+}
+
 fn readPrompt(io: Io, arena: Allocator, opts: Options, diagnostic: *?[]const u8) ![]const u8 {
     const prompt = switch (opts.prompt.?) {
         .text => |text| text,
-        .stdin => blk: {
-            var buf: [4096]u8 = undefined;
-            var input = Io.File.stdin().readerStreaming(io, &buf);
-            break :blk try input.interface.allocRemaining(arena, .unlimited);
-        },
+        .stdin => try readStdin(io, arena),
         .file => |path| Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err|
             return fail(arena, diagnostic, err, "Cannot read --prompt-file '{f}' ({s}).", .{ escaped(path, .lower), @errorName(err) }),
     };
@@ -1007,6 +1570,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         .help => help,
         .version => version,
     });
+    if (opts.board_command) |cmd| return runBoard(init, output, opts, cmd, diagnostic);
     if (opts.verb) |verb| return discover(init, opts, verb, diagnostic);
     if (opts.create_config) {
         const config_file = try configFile(init, diagnostic);
@@ -1017,21 +1581,23 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         return stdout.interface.flush();
     }
 
-    const id: ?[]const u8 = if (opts.saved) |saved| saved.id else null;
     const fork = opts.saved != null and opts.saved.?.action == .fork;
     const close = opts.saved != null and opts.saved.?.action == .close;
     const resolver: ?selection_cli.Resolver = if (close) null else try .load(try configFile(init, diagnostic), io, init.gpa);
-    const decision = if (id == null) try resolver.?.fresh(opts.request, .detect(init.environ_map)) else null;
     if (opts.explain) {
         var buf: [4096]u8 = undefined;
         var stdout = Io.File.stdout().writerStreaming(io, &buf);
-        return store.line(&stdout.interface, decision.?);
+        return store.line(&stdout.interface, try resolver.?.fresh(opts.request, .detect(init.environ_map)));
     }
     const state = try stateRoot(init, opts.state_dir);
+    var seat: ?Seat = if (opts.as orelse opts.to) |name| try .find(init, state, name, opts, diagnostic) else null;
+    errdefer if (seat) |*s| s.abandon();
+    const id: ?[]const u8 = if (opts.saved) |saved| saved.id else if (seat) |s| s.session_id else null;
+    const decision = if (id == null) try resolver.?.fresh(opts.request, .detect(init.environ_map)) else null;
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
     const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
     var source: ?store.Owner = if (id) |key| store.Owner.open(io, arena, init.gpa, root, key) catch |err| switch (err) {
-        error.FileNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} or its checkpoint under '{f}'. Check the ID and use the session's original --state-dir.", .{ key, escaped(root, .lower) }),
+        error.FileNotFound => return if (seat) |s| s.unusable(arena, err, "missing", diagnostic) else fail(arena, diagnostic, err, "Cannot find session {s} or its checkpoint under '{f}'. Check the ID and use the session's original --state-dir.", .{ key, escaped(root, .lower) }),
         error.InvalidSessionId => return fail(arena, diagnostic, err, "Invalid session ID '{f}'. Use the session_... ID printed by agent.", .{escaped(key, .lower)}),
         else => return err,
     } else null;
@@ -1043,14 +1609,16 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             if (s.state != .closed and s.selection.provider == .codex and s.native_id != null) {
                 try checkProviderHome(init, s.selection, diagnostic);
             }
-            var retire_env = try childEnv(init.gpa, init.environ_map);
+            var retire_env = try childEnv(init.gpa, init.environ_map, null);
             defer retire_env.deinit();
             owner.retire(&retire_env) catch |err|
                 return fail(arena, diagnostic, err, "Native release unconfirmed ({s}). Run --close again to retry.", .{@errorName(err)});
             return output.closed(s.*);
         }
-        if (s.state == .closed) return error.SessionClosed;
-        if (s.state == .closing) return error.SessionClosing;
+        if (s.state != .open) {
+            const err = if (s.state == .closed) error.SessionClosed else error.SessionClosing;
+            return if (seat) |held| held.unusable(arena, err, "closed", diagnostic) else err;
+        }
         if (s.pending) |pending| {
             const path = try std.fs.path.join(arena, &.{ root, s.id, "runs", pending });
             const retire = try command(arena, executable, state, "close", s.id, null);
@@ -1088,7 +1656,17 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     turn.prompt = try readPrompt(io, arena, opts, diagnostic);
     const native = if (source) |o| try agent.nativeId(o.session.native_id orelse return error.MissingBinding) else null;
-    var child_env = try childEnv(init.gpa, init.environ_map);
+    var fresh = if (source == null or fork) try store.Owner.create(io, arena, root, selection) else null;
+    defer if (fresh) |o| o.deinit();
+    const owner = if (fresh) |*o| o else &source.?;
+    var child_env = try childEnv(init.gpa, init.environ_map, if (seat) |s| .{
+        .AGENT_BOARD = s.board.name,
+        .AGENT_BOARD_DIR = try s.board.dirPath(arena),
+        .AGENT_PEER = s.name,
+        .AGENT_SESSION_ID = owner.session.id,
+        .AGENT_STATE_DIR = state,
+        .AGENT_BIN = executable,
+    } else null);
     defer child_env.deinit();
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     var harness: agent.AgentHarness = switch (selection.transport) {
@@ -1108,11 +1686,18 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
         } },
     };
-    var fresh = if (source == null or fork) try store.Owner.create(io, arena, root, selection) else null;
-    defer if (fresh) |o| o.deinit();
-    const owner = if (fresh) |*o| o else &source.?;
     const resume_command = try command(arena, executable, state, "resume", owner.session.id, turn.access);
-    var attempt = try owner.begin(arena, turn, if (fork) id else null);
+    if (seat) |*s| if (s.session_id == null) try s.join(arena, owner, opts.request.role, diagnostic);
+    const preamble: ?agent.Board.PreambleResult = if (seat) |s| try s.board.buildPreamble(io, arena, init.gpa, .{
+        .peer_name = s.name,
+        .access = turn.access,
+        .post_answer = opts.post_answer,
+    }) else null;
+    var attempt = try owner.beginWithMeta(arena, turn, if (fork) id else null, if (seat) |s| .{
+        .preamble = preamble.?.text,
+        .board = s.board.name,
+        .peer = s.name,
+    } else .{});
     defer attempt.dir.close(io);
     const log = attempt.openLog() catch null;
     defer if (log) |file| file.close(io);
@@ -1126,21 +1711,54 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         source = null;
     }
     defer sink.releaseParent();
-    output.announce(arena, root, attempt.run, resume_command) catch |err| {
+    const paths: RunPaths = try .init(arena, root, attempt.run);
+    output.announce(paths, attempt.run, resume_command) catch |err| {
         try attempt.fail(err, .not_started);
         return err;
     };
     if (log == null) sink.warn();
 
     const inline_schema = if (schema) |s| (if (s == .inline_json) s.inline_json else null) else null;
-    const outcome = execute(io, init.gpa, &harness, turn, inline_schema, &sink);
+    // run.json keeps the user's prompt apart from the board's preamble.
+    var provider_turn = turn;
+    if (preamble) |p| provider_turn.prompt = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ p.text, turn.prompt });
+    const outcome = launch: {
+        if (seat) |s| _ = s.board.recordTurnStarted(io, init.gpa, s.name, .{
+            .run_id = attempt.run.id,
+            .offered_through = preamble.?.offered_through,
+            .events_path = paths.events,
+        }) catch |err| {
+            attempt.fail(err, .not_started) catch {};
+            diagnostic.* = try std.fmt.allocPrint(arena, "Cannot record the turn on board {s} ({s}). The provider was not started.", .{ s.board.name, @errorName(err) });
+            break :launch err;
+        };
+        break :launch execute(io, init.gpa, &harness, provider_turn, inline_schema, &sink);
+    };
     const next: ?[]const u8 = if (resumable(owner.session)) resume_command else null;
     const result = outcome catch |err| {
-        output.finished(attempt.run, next, explainError(arena, diagnostic.*, err)) catch {};
+        const message = explainError(arena, diagnostic.*, err);
+        if (seat) |*s| {
+            const ended = turnOutcome(err, attempt);
+            s.finish(arena, output.*, .{ .run_id = attempt.run.id, .outcome = ended, .run_path = paths.run, .diagnostic = message });
+            if (ended == .unknown or owner.session.native_id != null) s.joined = false;
+            s.abandon();
+        }
+        output.finished(attempt.run, next, null, message) catch {};
         output.reported = output.events != .none;
         return err;
     };
     defer result.deinit(init.gpa);
+    var posted_seq: ?u64 = null;
+    if (seat) |*s| {
+        s.joined = false;
+        if (opts.post_answer) |target| posted_seq = s.postAnswer(arena, output.*, target, result.output, paths.run);
+        s.finish(arena, output.*, .{
+            .run_id = attempt.run.id,
+            .outcome = .completed,
+            .committed_through = preamble.?.offered_through,
+            .run_path = paths.run,
+        });
+    }
 
     var delivery: Io.Writer.Allocating = .init(arena);
     if (opts.json) {
@@ -1159,12 +1777,18 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         });
     } else try delivery.writer.print("{s}\n", .{result.output});
     // A watcher can read the file once it sees run_finished. If the file fails,
-    // the answer still reaches stdout.
-    const saved = if (result_file) |path| writeAtomic(io, Io.Dir.cwd(), path, .default_file, delivery.written()) else {};
-    output.finished(attempt.run, next, null) catch {};
+    // run_finished says so and the answer still reaches stdout.
+    const unsaved: ?anyerror = if (result_file) |path|
+        if (writeAtomic(io, Io.Dir.cwd(), path, .default_file, delivery.written())) null else |err| err
+    else
+        null;
+    if (unsaved) |err| {
+        diagnostic.* = try std.fmt.allocPrint(arena, "Cannot write --result-file '{f}' ({s}). The answer is on stdout and in run.json.", .{ escaped(result_file.?, .lower), @errorName(err) });
+        output.reported = output.events != .none;
+    }
+    output.finished(attempt.run, next, posted_seq, if (unsaved != null) diagnostic.* else null) catch {};
     try Io.File.stdout().writeStreamingAll(io, delivery.written());
-    saved catch |err|
-        return fail(arena, diagnostic, err, "Cannot write --result-file '{f}' ({s}). The answer is on stdout and in run.json.", .{ escaped(result_file.?, .lower), @errorName(err) });
+    if (unsaved) |err| return err;
 }
 
 fn resumable(session: store.Session) bool {
@@ -1183,23 +1807,10 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
         };
         attempt.run.schema_path = turn.schema_path;
     }
-    // Defers run in reverse: restore the handlers, unpublish, then close.
-    var cancel = try agent.Cancel.init();
-    defer cancel.deinit();
-    active_cancel.store(&cancel, .release);
-    defer active_cancel.store(null, .release);
-    const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    var old_int: std.posix.Sigaction = undefined;
-    var old_term: std.posix.Sigaction = undefined;
-    std.posix.sigaction(.INT, &action, &old_int);
-    defer std.posix.sigaction(.INT, &old_int, null);
-    std.posix.sigaction(.TERM, &action, &old_term);
-    defer std.posix.sigaction(.TERM, &old_term, null);
-    turn.cancel = &cancel;
+    var signals: Signals = .{};
+    try signals.install();
+    defer signals.restore();
+    turn.cancel = &signals.cancel;
     const result = harness.runTurn(io, gpa, turn, sink) catch |err| {
         attempt.run.diagnostic_details = sink.failures.items;
         try attempt.fail(err, switch (err) {
@@ -1216,4 +1827,172 @@ fn execute(io: Io, gpa: Allocator, harness: *agent.AgentHarness, admitted: agent
     errdefer result.deinit(gpa);
     try attempt.finish(result);
     return result;
+}
+
+fn parseForTest(arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !Options {
+    diagnostic.* = null;
+    var opts: Options = .{};
+    try opts.parse(arena, argv, diagnostic);
+    return opts;
+}
+
+test "board commands parse and reject options that do not apply" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+
+    for ([_][]const [:0]const u8{ &.{"board"}, &.{ "board", "--help" }, &.{ "board", "-h" }, &.{ "board", "wait", "--help" } }) |argv| {
+        try testing.expectEqual(BoardVerb.help, (try parseForTest(arena, argv, &diagnostic)).board_command.?.verb);
+    }
+    for ([_][]const [:0]const u8{ &.{ "--state-dir", "/s", "board", "list" }, &.{ "--state-dir=/s", "board", "list", "--json" } }) |argv| {
+        const opts = try parseForTest(arena, argv, &diagnostic);
+        try testing.expectEqual(BoardVerb.list, opts.board_command.?.verb);
+        try testing.expectEqualStrings("/s", opts.state_dir.?);
+    }
+    const prompt = try parseForTest(arena, &.{ "--", "board" }, &diagnostic);
+    try testing.expect(prompt.board_command == null);
+    try testing.expectEqualStrings("board", prompt.prompt.?.text);
+
+    const post = (try parseForTest(arena, &.{ "board", "post", "--board=b", "--as", "@amy", "--to", "bob", "--kind=done", "--reply-to", "4", "--json", "hi" }, &diagnostic)).board_command.?;
+    try testing.expectEqualStrings("b", post.board.?);
+    try testing.expectEqualStrings("amy", post.as.?);
+    try testing.expectEqualStrings("bob", post.to.?);
+    try testing.expectEqual(agent.Board.MessageKind.done, post.filter.kind.?);
+    try testing.expectEqual(4, post.reply_to.?);
+    try testing.expectEqualStrings("hi", post.text.?.literal);
+    const broadcast = (try parseForTest(arena, &.{ "board", "post", "--to", "@all", "-" }, &diagnostic)).board_command.?;
+    try testing.expect(broadcast.to == null and broadcast.text.? == .stdin);
+    const hyphen = (try parseForTest(arena, &.{ "board", "post", "--", "--help" }, &diagnostic)).board_command.?;
+    try testing.expectEqualStrings("--help", hyphen.text.?.literal);
+
+    const read = (try parseForTest(arena, &.{ "board", "read", "--after", "3", "--for", "amy", "--from=bob", "--all-events", "--limit", "2" }, &diagnostic)).board_command.?;
+    try testing.expectEqualDeep(agent.Board.ReadFilter{ .after = 3, .for_peer = "amy", .from = "bob", .all_events = true, .limit = 2 }, read.filter);
+    const wait = (try parseForTest(arena, &.{ "board", "wait", "--timeout", "2m" }, &diagnostic)).board_command.?;
+    try testing.expectEqual(120, wait.timeout.?.toSeconds());
+    try testing.expectEqual(BoardVerb.status, (try parseForTest(arena, &.{ "board", "status" }, &diagnostic)).board_command.?.verb);
+    const leave = (try parseForTest(arena, &.{ "board", "leave", "--as", "amy", "--reason", "done" }, &diagnostic)).board_command.?;
+    try testing.expectEqualStrings("done", leave.reason.?);
+
+    for ([_]struct { anyerror, []const [:0]const u8 }{
+        .{ error.UnexpectedArgument, &.{ "board", "shout" } },
+        .{ error.UnexpectedArgument, &.{ "--model", "fable", "board", "list" } },
+        .{ error.UnexpectedArgument, &.{ "board", "list", "extra" } },
+        .{ error.UnexpectedArgument, &.{ "board", "post", "two", "words" } },
+        .{ error.UnexpectedArgument, &.{ "board", "status", "--limit", "2" } },
+        .{ error.UnexpectedArgument, &.{ "board", "read", "--json=yes" } },
+        .{ error.UnknownOption, &.{ "board", "read", "--nope" } },
+        .{ error.MissingOptionValue, &.{ "board", "read", "--board", "--json" } },
+        .{ error.MissingMessage, &.{ "board", "post" } },
+        .{ error.InvalidMessageKind, &.{ "board", "read", "--kind", "loud" } },
+        .{ error.InvalidCharacter, &.{ "board", "read", "--after", "x" } },
+        .{ error.InvalidDuration, &.{ "board", "wait", "--timeout", "0s" } },
+        .{ error.InvalidBoardName, &.{ "board", "read", "--board", "../x" } },
+        .{ error.InvalidPeerName, &.{ "board", "read", "--for", "all" } },
+    }) |case| {
+        try testing.expectError(case[0], parseForTest(arena, case[1], &diagnostic));
+        try testing.expect(diagnostic != null);
+    }
+}
+
+test "board turns take one seat and explain conflicts" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+
+    const joined = try parseForTest(arena, &.{ "--as", "@amy", "--board=b", "--post-answer", "bob" }, &diagnostic);
+    try testing.expectEqualStrings("amy", joined.as.?);
+    try testing.expect(joined.post_answer.? == .broadcast);
+    try testing.expectEqualStrings("bob", joined.prompt.?.text);
+    for ([_][:0]const u8{ "--post-answer=all", "--post-answer=@all" }) |flag| {
+        try testing.expect((try parseForTest(arena, &.{ "--to", "amy", flag, "hi" }, &diagnostic)).post_answer.? == .broadcast);
+    }
+    const direct = try parseForTest(arena, &.{ "--to", "amy", "--post-answer=@bob", "hi" }, &diagnostic);
+    try testing.expectEqualStrings("bob", direct.post_answer.?.peer);
+    try testing.expectError(error.InvalidPeerName, parseForTest(arena, &.{ "--to", "amy", "--post-answer=", "hi" }, &diagnostic));
+
+    const saved = "Use --board B --to NAME for named peers, or --resume ID directly — not both.";
+    const explain = "--explain previews a fresh selection. Pass selection options only.";
+    const create = "Run --create-config on its own.";
+    for ([_]struct { []const u8, []const [:0]const u8 }{
+        .{ saved, &.{ "--as", "amy", "--resume", "session_1", "hi" } },
+        .{ saved, &.{ "--to", "amy", "--fork", "session_1", "hi" } },
+        .{ saved, &.{ "--to", "amy", "--close", "session_1" } },
+        .{ "Choose either --as NAME or --to NAME, not both.", &.{ "--as", "amy", "--to", "bob", "hi" } },
+        .{ "--board requires --as NAME or --to NAME on a turn.", &.{ "--board", "b", "hi" } },
+        .{ "--post-answer requires a board turn (--as NAME or --to NAME).", &.{ "--post-answer", "hi" } },
+        .{ explain, &.{ "--explain", "--board", "b" } },
+        .{ explain, &.{ "--explain", "--as", "amy" } },
+        .{ explain, &.{ "--explain", "--post-answer" } },
+        .{ create, &.{ "--create-config", "--to", "amy" } },
+    }) |case| {
+        try testing.expectError(error.UnexpectedArgument, parseForTest(arena, case[1], &diagnostic));
+        try testing.expectEqualStrings(case[0], diagnostic.?);
+    }
+}
+
+test "a provider sees only its own board seat" {
+    const testing = std.testing;
+    var source: std.process.Environ.Map = .init(testing.allocator);
+    defer source.deinit();
+    const seat_only = [_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID" };
+    for (seat_only) |name| try source.put(name, "parent");
+    try source.put("AGENT_STATE_DIR", "/state");
+
+    var plain = try childEnv(testing.allocator, &source, null);
+    defer plain.deinit();
+    for (seat_only) |name| try testing.expect(plain.get(name) == null);
+    try testing.expectEqualStrings("/state", plain.get("AGENT_STATE_DIR").?);
+
+    const values: SeatEnv = .{
+        .AGENT_BOARD = "b",
+        .AGENT_BOARD_DIR = "/s/zig/boards/b",
+        .AGENT_PEER = "amy",
+        .AGENT_SESSION_ID = "session_1",
+        .AGENT_STATE_DIR = "/s",
+        .AGENT_BIN = "/bin/agent",
+    };
+    var seated = try childEnv(testing.allocator, &source, values);
+    defer seated.deinit();
+    inline for (comptime std.meta.fieldNames(SeatEnv)) |name| {
+        try testing.expectEqualStrings(@field(values, name), seated.get(name).?);
+    }
+}
+
+test "peer state combines the board, the checkpoint and log activity" {
+    const testing = std.testing;
+    const now_ms = 10 * stale_after_ms;
+    const fresh = now_ms - stale_after_ms;
+    const old = fresh - 1;
+    const idle_peer: agent.Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .session_id = "s", .provider = "codex", .workdir = "/w", .last_activity_ms = old };
+    var running_peer = idle_peer;
+    running_peer.active_run_id = "run_1";
+    var recent_peer = running_peer;
+    recent_peer.last_activity_ms = fresh;
+    var left_peer = idle_peer;
+    left_peer.active = false;
+
+    const open: store.Session = .{ .id = "s", .selection = .{ .provider = .codex, .transport = .codex_exec, .provider_home = "/h", .workdir = "/w", .model = null, .effort = null } };
+    var pending = open;
+    pending.pending = "run_1";
+    var closing = pending;
+    closing.state = .closing;
+    var closed = open;
+    closed.state = .closed;
+
+    for ([_]struct { PeerState, agent.Board.PeerSnapshot, ?store.Session, ?i64 }{
+        .{ .left, left_peer, open, null },
+        .{ .closed, idle_peer, null, null },
+        .{ .closed, idle_peer, closed, null },
+        .{ .closed, running_peer, closing, fresh },
+        .{ .idle, idle_peer, open, null },
+        .{ .pending, idle_peer, pending, null },
+        .{ .running, running_peer, pending, fresh },
+        .{ .stale, recent_peer, pending, old },
+        .{ .running, recent_peer, pending, null },
+        .{ .stale, running_peer, pending, null },
+    }) |case| try testing.expectEqual(case[0], derivePeerState(case[1], case[2], case[3], now_ms));
 }

@@ -37,7 +37,38 @@ zig/zig-out/bin/agent models
 zig/zig-out/bin/agent roles
 ```
 
-To send one of these words as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
+To send one of these words, or `board`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
+
+### Boards and named peers
+
+A board is an append-only message log that agents share, stored at `<root>/zig/boards/NAME/log.jsonl`. The first post or join creates it.
+
+```sh
+agent=zig/zig-out/bin/agent
+$agent --as reviewer --board parser --model fable --access read-only --post-answer 'Review the parser.'
+$agent board post --board parser --to reviewer --kind question 'Is the lexer safe?'
+$agent --to reviewer --board parser --access read-only --post-answer=coordinator 'Answer your messages.'
+$agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
+```
+
+| Command | Purpose |
+| --- | --- |
+| `board list` | List boards |
+| `board post TEXT` or `board post -` | Post a message, optionally `--to` a peer, with a `--kind` and `--reply-to` |
+| `board read` | Print matching messages. `--all-events` adds joins, turns and departures |
+| `board wait` | Block until a message matches. Exits with **3** when `--timeout` expires |
+| `board status` | Show each peer as `running`, `stale`, `idle`, `pending`, `closed` or `left` |
+| `board leave` | Give up a seat so that its name can be used again |
+
+`agent board --help` lists every option. Only `post` and `leave` take the board's append lock, and none of these commands takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A peer is `stale` when its turn has logged nothing for five minutes.
+
+- `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. Access is chosen again on every turn here too.
+- The provider receives a preamble with its teammates and unread messages, followed by your prompt. `run.json` keeps the two apart as `preamble` and `prompt`. Messages count as read only after a completed turn. A failed turn offers them again.
+- `--post-answer` posts the answer, up to 16 KiB, to the whole board. `--post-answer=PEER` addresses one peer. Attach the name with `=`. The message links to `run.json`, and `run_finished` carries its `posted_seq`.
+- If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.
+- After the provider has answered, a failed board write is a warning on stderr. The answer still reaches stdout.
+
+Board turns set `AGENT_BOARD`, `AGENT_BOARD_DIR`, `AGENT_PEER`, `AGENT_SESSION_ID`, `AGENT_STATE_DIR` and `AGENT_BIN` in the provider's environment, so an agent can run `$AGENT_BIN board post TEXT` as itself. Every turn sets `AGENT_CALLER`. Other turns and `--close` remove the first four, so a nested agent does not inherit its parent's seat.
 
 ## Configuration and selection
 
@@ -96,7 +127,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 
 - The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is [JSONL](#following-a-turn).
 - `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1.
-- `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`.
+- `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
 - Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
 - `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Missing structured output fails the turn.
 - Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
@@ -133,7 +164,7 @@ Stderr and the private `events.jsonl` share one event format. Each line is an ob
 | `--events` or `--events=action` | `run_started`, `session_bound`, `step_started`, `text`, `reasoning`, `tool_started`, `tool_finished`, `file_change`, `diagnostic`, `step_ended`, `run_finished`, `session_closed` |
 | `--events=live` | The same, plus `part_started`, `part_delta` and `step_streamed` |
 
-Attach the mode with `=`. A separate word is the prompt. An admitted run ends with `run_finished`, which carries `ok`, `diagnostic` on failure, usage, access and `resumable`. A later `diagnostic` can only report a delivery failure, such as an unwritable result file.
+Attach the mode with `=`. A separate word is the prompt. An admitted run ends with `run_finished`, which carries `ok`, `diagnostic` on failure, usage, access, `resumable` and, after `--post-answer`, `posted_seq`. A later `diagnostic` can only report a delivery failure, such as a closed stdout.
 
 `tool_finished` has the same fields for Claude and Codex: `id`, `ok`, `output`, `output_bytes`, `truncated`, and `exit_code` or `parent` when known. Stderr keeps at most the last 2 KiB of `output`, cut on a UTF-8 boundary, and `output_bytes` gives the full size. `events.jsonl` keeps the full output with `truncated: false`, and adds `raw_native`. It records the turn itself. `run.json` records the lifecycle. Empty `reasoning` is left out of stderr.
 
