@@ -9,7 +9,7 @@ Agent Harness is a headless library and CLI for running coding agents from a ter
 
 ## Implementations and features
 
-Go and Rust build offline tables from the [shared catalog](catalog/README.md). The Zig CLI embeds the same snapshot for Codex, Claude and Antigravity model selection.
+Go and Rust build offline tables from the [shared catalog](catalog/README.md). The Zig CLI embeds the same snapshot for model selection on every route.
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
@@ -17,15 +17,15 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Yes |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
-| Embedded Pi with configurable model routing | Yes | Yes | — |
+| Embedded Pi with configurable model routing | Yes | Yes | [`--router` and `--api-key-env`](zig/README.md#embedded-pi). No `--effort` or compaction |
 | Shared home configuration and offline selection preview | Provider and caller defaults, roles, family pins | Provider and caller defaults, roles, family pins | Provider and caller defaults, roles, family pins, [private setup and `--explain`](zig/README.md#configuration-and-selection) |
-| Stream turn events and cancel a turn | Yes | Yes | [Claude message steps, tool inputs and delegated work, native Codex exec records, live app-server text](zig/README.md#following-a-turn). Sink errors stop the local provider child |
-| Token counts by model | Yes | Yes | [Claude model counts and reported USD costs](zig/README.md#usage). Codex needs a known model and turn counts, with no reported price |
-| Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to either provider. No local schema validator |
+| Stream turn events and cancel a turn | Yes | Yes | [Claude and Pi message steps and tool inputs, Claude delegated work, native Codex exec records, live app-server text](zig/README.md#following-a-turn). Sink errors stop the local provider child |
+| Token counts by model | Yes | Yes | [Claude model counts and reported USD costs](zig/README.md#usage). Pi counts as reported by its router. Codex needs a known model and turn counts. Neither has a reported price |
+| Validate answers against JSON Schema | Yes | Yes | Forwards `--output-schema` to the provider. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Codec(T)](zig/README.md#library) |
-| Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state). Close archives Codex and retires Claude and Antigravity locally |
-| Fork sessions and steer active turns | Provider dependent | Provider dependent | `--fork` for Claude and [codex-app-server](zig/README.md#codex-app-server). [`--steer`](zig/README.md#steering-and-interrupting) on those two. `--interrupt` on every route, resumable on those two only |
-| Control agent access | Run and plan modes | Access levels and role tool filters | Per-turn flag, role, or config. Codex supports full, workspace and read-only. Claude supports full and read-only with read tools only. [Role tool filters](zig/README.md#role-tool-filters) on Claude. [`--harness-args`](zig/README.md#extra-provider-arguments) on new `codex exec` and `agy` sessions with full access |
+| Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state). Close archives Codex and retires Claude, Antigravity and Pi locally |
+| Fork sessions and steer active turns | Provider dependent | Provider dependent | `--fork` for Claude, [codex-app-server](zig/README.md#codex-app-server) and Pi. [`--steer`](zig/README.md#steering-and-interrupting) on those three. `--interrupt` on every route, resumable on those three only |
+| Control agent access | Run and plan modes | Access levels and role tool filters | Per-turn flag, role, or config. Codex supports full, workspace and read-only. Claude supports full and read-only with read tools only. Pi supports all three, but does not sandbox `bash`. [Role tool filters](zig/README.md#role-tool-filters) on Claude and Pi. [`--harness-args`](zig/README.md#extra-provider-arguments) on new `codex exec` and `agy` sessions with full access |
 | Sequential workflows | — | [`Scope`](crates/agent-harness/src/workflow.rs) | — |
 | Offline workflow rehearsal | — | — | — |
 | Cancellable parallel workflow branches | — | [`Scope::fan_out`](crates/agent-harness/src/workflow/fan_out.rs) | — |
@@ -38,7 +38,7 @@ The [Go implementation](go/README.md) provides the `github.com/tylergannon/agent
 
 ## Zig
 
-The [Zig harness](zig/README.md) selects Codex exec, the Codex app-server, Claude Code or Antigravity from a model, a role, or `~/.agent/config.json`. Build with Zig 0.17.1. Previews run offline. Live turns use the chosen authenticated CLI on your path.
+The [Zig harness](zig/README.md) selects Codex exec, the Codex app-server, Claude Code, Antigravity or embedded Pi from a model, a role, or `~/.agent/config.json`. Build with Zig 0.17.1. Previews run offline. Live turns use the chosen authenticated CLI on your path, or for Pi a router and its API key.
 
 ```sh
 (cd zig && zig build)

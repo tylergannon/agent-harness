@@ -194,7 +194,7 @@ pub fn listModels(gpa: Allocator, arena: Allocator, cfg: *const Config) !ModelLi
                 },
                 .id = entry.id,
                 .historical = entry.historical orelse false,
-                .available = entry.provider != .pi,
+                .available = true,
             };
         }
         family.* = .{
@@ -1007,8 +1007,6 @@ test "models report the alias pin and availability, and roles sort by name" {
 
     const models = try listModels(testing.allocator, arena, &cfg);
     var pinned: usize = 0;
-    var available: usize = 0;
-    var unavailable: usize = 0;
     for (models.families) |family| {
         if (family.active_pin) |pin| {
             try testing.expectEqualStrings("fable", family.name);
@@ -1016,13 +1014,12 @@ test "models report the alias pin and availability, and roles sort by name" {
             pinned += 1;
         }
         for (family.members) |member| {
-            try testing.expectEqual(member.provider != .pi, member.available);
+            try testing.expect(member.available);
             if (member.provider == .codex) try testing.expectEqualStrings("codex_exec", member.transport);
-            if (member.available) available += 1 else unavailable += 1;
+            if (member.provider == .pi) try testing.expectEqualStrings("pi", member.transport);
         }
     }
     try testing.expectEqual(1, pinned);
-    try testing.expect(available != 0 and unavailable != 0);
 
     const roles = (try listRoles(arena, &cfg)).roles;
     try testing.expectEqual(2, roles.len);

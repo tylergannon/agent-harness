@@ -6,6 +6,7 @@
 const std = @import("std");
 const agent = @import("root.zig");
 const process = @import("process.zig");
+const pi_http = @import("pi_http.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Codec = agent.codec.Codec;
@@ -106,6 +107,24 @@ pub const ToolSet = struct {
         };
     }
 
+    /// The enabled tools for a completion request. Everything allocated belongs
+    /// to `arena`.
+    pub fn toolDefs(self: ToolSet, arena: Allocator) ![]const pi_http.ToolDef {
+        var defs: std.ArrayList(pi_http.ToolDef) = .empty;
+        for (std.enums.values(Tool)) |tool| {
+            if (!self.isEnabled(tool)) continue;
+            const function = definition(tool).function;
+            var parameters: Io.Writer.Allocating = .init(arena);
+            try Codec(Parameters).encode(&parameters.writer, function.parameters);
+            try defs.append(arena, .{
+                .name = function.name,
+                .description = function.description,
+                .parameters_json = parameters.written(),
+            });
+        }
+        return defs.items;
+    }
+
     /// The enabled tools as an OpenAI Chat Completions `tools` array.
     pub fn definitionsJson(self: ToolSet, gpa: Allocator) ![]u8 {
         var out: Io.Writer.Allocating = .init(gpa);
@@ -177,6 +196,7 @@ const Context = struct {
     access: agent.Access,
     idle_timeout: ?Io.Duration,
     cancel: ?*const process.Cancel,
+    environ_map: ?*const std.process.Environ.Map,
 
     /// Joins without collapsing `..`, so the kernel resolves symlinks first.
     fn locate(self: Context, path: []const u8) ![]const u8 {
@@ -186,6 +206,7 @@ const Context = struct {
     }
 };
 
+/// `environ_map` is what `bash` commands see. Null inherits this process's.
 pub fn execute(
     io: Io,
     gpa: Allocator,
@@ -197,6 +218,7 @@ pub fn execute(
     args_json: []const u8,
     idle_timeout: ?Io.Duration,
     cancel: ?*const process.Cancel,
+    environ_map: ?*const std.process.Environ.Map,
     sink: anytype,
 ) !ExecutionResult {
     try process.checkCancelled(cancel);
@@ -210,6 +232,7 @@ pub fn execute(
         .access = access,
         .idle_timeout = idle_timeout,
         .cancel = cancel,
+        .environ_map = environ_map,
     };
     const outcome = try dispatch(context, tool_set, name, args_json);
     if (outcome.change) |change| {
@@ -621,6 +644,7 @@ fn bashTool(context: Context, args: BashArgs) !Outcome {
     var child = try std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", args.command },
         .cwd = .{ .path = context.workdir },
+        .environ_map = context.environ_map,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -707,6 +731,7 @@ const Fixture = struct {
     access: agent.Access = .workspace,
     idle_timeout: ?Io.Duration = .fromSeconds(30),
     cancel: ?*const process.Cancel = null,
+    environ_map: ?*const std.process.Environ.Map = null,
     sink: TestSink = .{},
 
     fn init() !Fixture {
@@ -751,7 +776,7 @@ const Fixture = struct {
 
     fn run(self: *Fixture, name: []const u8, args_json: []const u8) !ExecutionResult {
         const set = try resolveTools(self.access, null);
-        const result = try execute(testing.io, testing.allocator, self.work, self.access, set, "call-1", name, args_json, self.idle_timeout, self.cancel, &self.sink);
+        const result = try execute(testing.io, testing.allocator, self.work, self.access, set, "call-1", name, args_json, self.idle_timeout, self.cancel, self.environ_map, &self.sink);
         defer result.deinit(testing.allocator);
         try testing.expect(result.output.len <= max_output_bytes);
         try testing.expect(std.unicode.utf8ValidateSlice(result.output));
@@ -817,6 +842,15 @@ test "pi_tools: definitions list only enabled tools" {
             try testing.expect(set.isEnabled(ToolSet.parseName(item.function.name).?));
             for (item.function.parameters.required) |key| try testing.expect(item.function.parameters.properties.get(key) != null);
         }
+
+        const defs = try set.toolDefs(arena.allocator());
+        try testing.expectEqual(parsed.len, defs.len);
+        for (parsed, defs) |item, def| {
+            try testing.expectEqualStrings(item.function.name, def.name);
+            try testing.expectEqualStrings(item.function.description, def.description);
+            try testing.expect(try std.json.validate(testing.allocator, def.parameters_json));
+            try testing.expect(std.mem.find(u8, json, def.parameters_json) != null);
+        }
     }
 }
 
@@ -831,7 +865,7 @@ test "pi_tools: bad calls are diagnostics" {
     try f.refused("read", "{\"path\":\".\"}");
     try f.refused("read", "{\"path\":\"\"}");
     const set: ToolSet = .{};
-    const result = try execute(testing.io, testing.allocator, f.work, .full, set, "call-1", "ls", "{}", null, null, &f.sink);
+    const result = try execute(testing.io, testing.allocator, f.work, .full, set, "call-1", "ls", "{}", null, null, null, &f.sink);
     defer result.deinit(testing.allocator);
     try testing.expect(!result.ok);
 }
@@ -927,7 +961,7 @@ test "pi_tools: read-only refuses mutation" {
     try f.refused("edit", "{\"path\":\"a\",\"old_text\":\"x\",\"new_text\":\"y\"}");
     try f.refused("bash", "{\"command\":\"touch made\"}");
     // Even a mismatched tool set cannot widen read-only.
-    const result = try execute(testing.io, testing.allocator, f.work, .@"read-only", try resolveTools(.full, null), "call-1", "write", "{\"path\":\"a\",\"content\":\"y\"}", null, null, &f.sink);
+    const result = try execute(testing.io, testing.allocator, f.work, .@"read-only", try resolveTools(.full, null), "call-1", "write", "{\"path\":\"a\",\"content\":\"y\"}", null, null, null, &f.sink);
     defer result.deinit(testing.allocator);
     try testing.expect(!result.ok);
     try testing.expectEqualStrings("x", try f.get("work/a"));
@@ -1004,6 +1038,16 @@ test "pi_tools: bash status, cap and sanitizing" {
 
     const invalid = try f.run("bash", "{\"command\":\"printf 'a\\\\377b'\"}");
     try testing.expectEqualStrings("a�b", invalid.output);
+}
+
+test "pi_tools: bash sees the supplied environment" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("AGENT_PEER", "amy");
+    f.environ_map = &env;
+    try f.expect("bash", "{\"command\":\"printf %s \\\"$AGENT_PEER:$HOME\\\"\"}", "amy:");
 }
 
 fn triggerLater(cancel: *const process.Cancel) void {

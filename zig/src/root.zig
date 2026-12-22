@@ -5,6 +5,11 @@ pub const Codex = @import("codex.zig").Codex;
 pub const CodexAppServer = @import("codex_app_server.zig").CodexAppServer;
 pub const Claude = @import("claude.zig").Claude;
 pub const Agy = @import("agy.zig").Agy;
+pub const Pi = @import("pi.zig").Pi;
+pub const PiRouter = pi_http.Router;
+pub const pi_http = @import("pi_http.zig");
+pub const pi_tools = @import("pi_tools.zig");
+pub const pi_history = @import("pi_history.zig");
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 pub const ws = @import("ws.zig");
@@ -168,6 +173,10 @@ test {
     _ = @import("board.zig");
     _ = @import("ws.zig");
     _ = @import("control.zig");
+    _ = @import("pi_http.zig");
+    _ = @import("pi_tools.zig");
+    _ = @import("pi_history.zig");
+    _ = @import("pi.zig");
 }
 
 pub const AgentHarness = union(enum) {
@@ -175,6 +184,7 @@ pub const AgentHarness = union(enum) {
     codex_app_server: CodexAppServer,
     claude: Claude,
     agy: Agy,
+    pi: Pi,
 
     /// A sink implements onEvent(Event) !void. Returning an error stops the turn.
     pub fn runTurn(self: *AgentHarness, io: std.Io, gpa: std.mem.Allocator, turn: Turn, sink: anytype) !Result {

@@ -8,7 +8,7 @@ const escaped = std.ascii.hexEscape;
 
 const version = "agent 0.1.0-dev (zig)\n";
 const help =
-    \\Run one Codex, Claude Code or Antigravity (agy) turn and keep the session
+    \\Run one Codex, Claude Code, Antigravity (agy) or Pi turn and keep the session
     \\for later.
     \\
     \\Usage: agent [options] PROMPT        PROMPT, or - to read stdin
@@ -38,13 +38,20 @@ const help =
     \\                        codex-app-server  Shared Codex daemon. Adds live text to
     \\                                          --events=live, and --fork
     \\                        claude, agy
+    \\                        pi                Embedded agent on a model router
     \\  --role NAME           Role from ~/.agent/config.json
     \\  --effort LEVEL        codex:  none minimal low medium high xhigh max
     \\                        claude: low medium high xhigh max
     \\                        agy:    none low medium high xhigh max
+    \\                        pi:     unsupported
     \\                        An agy model with an effort suffix fixes the effort
     \\                        "" uses the provider default
-    \\  --access LEVEL        full (default), read-only, or workspace (Codex only)
+    \\  --router NAME|URL     Pi router: a name under routers in the config file, or
+    \\                        a base URL. Default: the configured router, then
+    \\                        diffusion. Selects --provider pi
+    \\  --api-key-env VAR     Variable holding the router's API key. The session
+    \\                        saves its name, never the key. Selects --provider pi
+    \\  --access LEVEL        full (default), read-only, or workspace (Codex and Pi)
     \\                        Chosen again on every turn, including --resume
     \\  --harness-args ARGS   Extra provider flags, shell-quoted and saved with the
     \\                        session. New codex exec and agy sessions with full
@@ -61,14 +68,14 @@ const help =
     \\
     \\Sessions:
     \\  --resume ID           Continue a session, keeping its model and effort
-    \\  --fork ID             Branch a session (Claude and codex-app-server)
+    \\  --fork ID             Branch a session (Claude, codex-app-server, and pi)
     \\  --close ID            Retire a session and exit
     \\  --state-dir DIR       State root (default AGENT_STATE_DIR, then ~/.agent)
     \\
     \\Running turns (target --resume ID or --to NAME, from another process):
-    \\  --steer               Send more text to the turn (Claude and
-    \\                        codex-app-server)
-    \\  --interrupt           Stop the turn. On Claude and codex-app-server a
+    \\  --steer               Send more text to the turn (Claude, codex-app-server
+    \\                        and pi)
+    \\  --interrupt           Stop the turn. On Claude, codex-app-server and pi a
     \\                        confirmed interrupt leaves the session resumable.
     \\                        On codex exec and agy it cancels the turn, and the
     \\                        session has to be retired with --close
@@ -628,6 +635,8 @@ const ValueOption = enum {
     @"--as",
     @"--to",
     @"--harness-args",
+    @"--router",
+    @"--api-key-env",
 };
 
 fn optionValue(arena: Allocator, argv: []const [:0]const u8, i: *usize, attached: ?[]const u8, name: []const u8, diagnostic: *?[]const u8) ![]const u8 {
@@ -884,7 +893,7 @@ const Options = struct {
             const value = try optionValue(arena, argv, &i, attached, name, diagnostic);
             switch (option) {
                 .@"--provider" => self.request.provider = std.meta.stringToEnum(Catalog.Route, value) orelse
-                    return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex, codex-app-server, claude or agy.", .{escaped(value, .lower)}),
+                    return fail(arena, diagnostic, error.UnknownProvider, "Unknown provider '{f}'. Choose codex, codex-app-server, claude, agy or pi.", .{escaped(value, .lower)}),
                 .@"--resume", .@"--fork", .@"--close" => {
                     if (self.saved != null) return fail(arena, diagnostic, error.UnexpectedArgument, "Choose one of --resume, --fork or --close.", .{});
                     self.saved = .{ .id = value, .action = switch (option) {
@@ -898,7 +907,7 @@ const Options = struct {
                 .@"--role" => self.request.role = value,
                 .@"--effort" => self.request.effort = value,
                 .@"--access" => self.request.access = std.meta.stringToEnum(agent.Access, value) orelse
-                    return fail(arena, diagnostic, error.InvalidAccess, "Unknown access level '{f}'. Choose full, workspace (Codex only) or read-only.", .{escaped(value, .lower)}),
+                    return fail(arena, diagnostic, error.InvalidAccess, "Unknown access level '{f}'. Choose full, workspace (Codex and Pi only) or read-only.", .{escaped(value, .lower)}),
                 .@"--idle-timeout" => self.idle_timeout = duration(value) catch |err|
                     return fail(arena, diagnostic, err, "Invalid --idle-timeout '{f}'. Use a positive whole number of seconds, minutes or hours, such as 10m.", .{escaped(value, .lower)}),
                 .@"--output-schema" => self.schema = value,
@@ -909,6 +918,8 @@ const Options = struct {
                 .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
                 .@"--to" => self.to = try peerName(arena, name, value, diagnostic),
                 .@"--harness-args" => self.harness_args = value,
+                .@"--router" => self.request.router = value,
+                .@"--api-key-env" => self.request.api_key_env = value,
             }
         }
 
@@ -922,7 +933,8 @@ const Options = struct {
         const turn_options = self.prompt != null or self.idle_timeout != null or self.schema != null or
             self.result_file != null or self.workdir != null or self.harness_args != null;
         const selection_options = self.request.model != null or self.request.role != null or
-            self.request.effort != null or self.request.access != null;
+            self.request.effort != null or self.request.access != null or
+            self.request.router != null or self.request.api_key_env != null;
         const seated = self.as != null or self.to != null;
         const board_options = seated or self.board != null or self.post_answer != null;
         if (self.create_config) {
@@ -963,6 +975,8 @@ const Options = struct {
             .{ self.request.effort != null, "--effort" },
             .{ self.request.access != null, "--access" },
             .{ self.request.provider != null, "--provider" },
+            .{ self.request.router != null, "--router" },
+            .{ self.request.api_key_env != null, "--api-key-env" },
             .{ self.workdir != null, "--workdir" },
             .{ self.schema != null, "--output-schema" },
             .{ self.result_file != null, "--result-file" },
@@ -1040,7 +1054,7 @@ fn fail(arena: Allocator, diagnostic: *?[]const u8, err: anytype, comptime fmt: 
 /// the available choices added where it lacks them.
 fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []const u8 {
     const hint: ?[]const u8 = switch (err) {
-        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max. agy: none, low, medium, high, xhigh or max; a model with an effort suffix fixes the effort.",
+        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max. agy: none, low, medium, high, xhigh or max; a model with an effort suffix fixes the effort. Pi accepts none of them.",
         error.UnknownModel => "Run agent models to list families and versions.",
         error.MissingRole => "Run agent roles to list configured roles.",
         else => null,
@@ -1054,11 +1068,11 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.MissingHome => "Set HOME to locate ~/.agent/config.json and the default state directory.",
         error.InvalidStateDir => "Supply a nonempty --state-dir or AGENT_STATE_DIR.",
         error.InvalidDuration => "Use a positive whole number of seconds, minutes or hours, such as 10m.",
-        error.InvalidAccess => "Choose --access full, workspace (Codex only) or read-only.",
-        error.UnknownProvider => "Choose --provider codex, codex-app-server, claude or agy.",
-        error.CodexForkUnsupported => "--fork is available for Claude and codex-app-server sessions (not direct codex exec). Start with --provider codex-app-server to fork a Codex thread.",
-        error.AgyForkUnsupported => "--fork is available for Claude and codex-app-server sessions (not Antigravity/agy).",
-        error.AgyWorkspaceUnsupported => "agy supports --access full and read-only. workspace is available on Codex only.",
+        error.InvalidAccess => "Choose --access full, workspace (Codex and Pi only) or read-only.",
+        error.UnknownProvider => "Choose --provider codex, codex-app-server, claude, agy or pi.",
+        error.CodexForkUnsupported => "--fork is available for Claude, codex-app-server and pi sessions (not direct codex exec). Start with --provider codex-app-server to fork a Codex thread.",
+        error.AgyForkUnsupported => "--fork is available for Claude, codex-app-server and pi sessions (not Antigravity/agy).",
+        error.AgyWorkspaceUnsupported => "agy supports --access full and read-only. workspace is available on Codex and Pi only.",
         error.EffortConflict => "The model already includes a conflicting effort suffix (e.g. gemini-helium-low). Use the matching native ID (e.g. gemini-helium-high) or omit --effort.",
         error.PromptTooLarge => "agy takes the prompt as a command argument, limited to 120 KiB. Save long content to a file and name its path in the prompt.",
         error.SessionClosed => "This session is closed. Start a new one.",
@@ -1080,6 +1094,11 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.CodexFailed => "Codex ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.ClaudeFailed => "Claude ended the turn with an error. Its messages precede this one and are saved in run.json.",
         error.AgyFailed => "Antigravity (agy) ended the turn with an error. Its messages precede this one and are saved in run.json.",
+        error.PiFailed => "Pi ended the turn with an error. Its messages precede this one and are saved in run.json.",
+        error.MissingApiKey, error.InvalidApiKey => "The Pi router's API key is missing or malformed. Set its environment variable, or pass --router URL --api-key-env VAR.",
+        error.InvalidBaseUrl => "The Pi router needs an https URL, or http on localhost, without credentials, query or fragment.",
+        error.InvalidApiKeyEnv => "--api-key-env takes the name of an environment variable, and never the key itself.",
+        error.InvalidTokenLimits => "The Pi router's maxTokens and contextWindow must be positive, with maxTokens no larger than contextWindow.",
         error.MissingStructuredOutput => "The provider finished without the structured output that --output-schema requires. Simplify the schema or restate the request, then retry.",
         error.ProviderTerminated => "The provider stopped before finishing the turn. Its outcome is unknown, so retire this session with --close and start another.",
         error.MissingAnswer => "The provider finished without an answer. Read events.jsonl. If no resume command follows, retire this session with --close and start another.",
@@ -1088,7 +1107,7 @@ fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []cons
         error.IdleTimeout => "The provider was silent for the whole --idle-timeout and was stopped. Its outcome is unknown. Retire this session with --close, and allow more time on the next one.",
         error.Canceled, error.Cancelled => "The turn was canceled and the local provider stopped. Its outcome is unknown, so retire this session with --close before starting another.",
         error.TurnInterrupted => "The turn was interrupted. Continue with the resume command if one follows, and otherwise start a new session.",
-        error.UnsupportedToolFilter => "The role's tool filter cannot be applied. Check the tool names in tools.allow or tools.deny; filters work on Claude only.",
+        error.UnsupportedToolFilter => "The role's tool filter cannot be applied. Check the tool names in tools.allow or tools.deny; filters work on Claude and Pi only.",
         error.InvalidHarnessArgs => "--harness-args needs shell-quoted provider flags. It cannot contain --, or set what the harness controls, such as the model, access, output or session.",
         error.UnsupportedHarnessArgs => "--harness-args needs a codex exec or agy session with --access full.",
         error.HarnessArgsConflict => "--harness-args can only be set when starting a new session. Omit it to reuse the session's saved arguments.",
@@ -1186,22 +1205,27 @@ test "state paths follow symlinks before resolving missing components" {
     try testing.expectEqualStrings(expected, try resolvePath(io, arena, missing));
 }
 
-fn providerHomeVariable(provider: Provider) []const u8 {
+/// Null for Pi, which runs inside this process and has no home of its own.
+fn providerHomeVariable(provider: Provider) ?[]const u8 {
     return switch (provider) {
         .codex => "CODEX_HOME",
         .claude => "CLAUDE_CONFIG_DIR",
         .agy => "ANTIGRAVITY_HOME",
+        .pi => null,
     };
 }
 
-fn providerHome(init: std.process.Init, provider: Provider) ![]const u8 {
+/// `state` stands in as Pi's home, because its transcripts are kept there.
+fn providerHome(init: std.process.Init, provider: Provider, state: []const u8) ![]const u8 {
     const arena = init.arena.allocator();
-    const path = Config.nonempty(init.environ_map.get(providerHomeVariable(provider))) orelse blk: {
+    const variable = providerHomeVariable(provider) orelse return state;
+    const path = Config.nonempty(init.environ_map.get(variable)) orelse blk: {
         const home = Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome;
         const default_dir = switch (provider) {
             .codex => ".codex",
             .claude => ".claude",
             .agy => ".gemini/antigravity",
+            .pi => unreachable,
         };
         break :blk try std.fs.path.join(arena, &.{ home, default_dir });
     };
@@ -1212,8 +1236,10 @@ fn providerHome(init: std.process.Init, provider: Provider) ![]const u8 {
 }
 
 fn checkProviderHome(init: std.process.Init, saved: store.Selection, diagnostic: *?[]const u8) !void {
-    if (eql(u8, try providerHome(init, saved.provider), saved.provider_home)) return;
-    diagnostic.* = try std.fmt.allocPrint(init.arena.allocator(), "This session belongs to provider home {s}. Set {s} to that directory and retry.", .{ saved.provider_home, providerHomeVariable(saved.provider) });
+    // A Pi session carries its transcript's path, so any home will do.
+    const variable = providerHomeVariable(saved.provider) orelse return;
+    if (eql(u8, try providerHome(init, saved.provider, saved.provider_home), saved.provider_home)) return;
+    diagnostic.* = try std.fmt.allocPrint(init.arena.allocator(), "This session belongs to provider home {s}. Set {s} to that directory and retry.", .{ saved.provider_home, variable });
     return error.ProviderHomeConflict;
 }
 
@@ -1251,7 +1277,7 @@ fn childEnv(gpa: Allocator, source: *const std.process.Environ.Map, seat: ?SeatE
     var env = try source.clone(gpa);
     errdefer env.deinit();
     for (std.enums.values(Provider)) |provider| {
-        const name = providerHomeVariable(provider);
+        const name = providerHomeVariable(provider) orelse continue;
         const value = env.get(name) orelse continue;
         if (value.len == 0) _ = env.swapRemove(name);
     }
@@ -1672,6 +1698,7 @@ fn turnOutcome(err: anyerror, attempt: store.Attempt) agent.Board.TurnOutcome {
         error.AppServerFailed,
         error.ClaudeFailed,
         error.AgyFailed,
+        error.PiFailed,
         error.MissingStructuredOutput,
         error.MissingAnswer,
         error.TurnInterrupted,
@@ -1853,6 +1880,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
                     .codex_app_server => p == .@"codex-app-server",
                     .claude => p == .claude,
                     .agy => p == .agy,
+                    .pi => p == .pi,
                 };
                 if (!same) return error.ProviderConflict;
             }
@@ -1902,7 +1930,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .model = chosen.model,
             .effort = chosen.effort,
             .workdir = resolved_dir,
-            .provider_home = try providerHome(init, chosen.provider),
+            .provider_home = try providerHome(init, chosen.provider, state),
         };
     };
     if (selection.transport == .codex_exec and fork) return error.CodexForkUnsupported;
@@ -1914,15 +1942,22 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     turn.prompt = try readPrompt(io, arena, opts, diagnostic);
     // A missing binding fails here, before a fork creates its session. Codex and
-    // Claude IDs are UUIDs. An agy conversation ID is opaque.
+    // Claude IDs are UUIDs. An agy conversation ID is opaque. A Pi session also
+    // needs its transcript and router.
     var native: ?[36]u8 = null;
     var conversation: ?[]const u8 = null;
+    var saved_pi: ?struct { session_id: []const u8, history_path: []const u8, router: agent.PiRouter } = null;
     if (source) |o| {
         const c = o.session.continuation;
         const bound = c.nativeId() orelse return error.MissingBinding;
         switch (c) {
             .codex_exec, .codex_app_server, .claude => native = try agent.nativeId(bound),
             .agy => conversation = bound,
+            .pi => |pi| saved_pi = .{
+                .session_id = bound,
+                .history_path = pi.history_path orelse return error.InvalidSession,
+                .router = (pi.router orelse return error.InvalidSession).toRouter(),
+            },
         }
     }
     var fresh = if (source == null or fork) try store.Owner.create(io, arena, root, selection) else null;
@@ -1973,6 +2008,27 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             };
             if (conversation) |bound| try provider.setConversationId(bound);
             break :agy .{ .agy = provider };
+        },
+        .pi => pi: {
+            const router = if (saved_pi) |saved| saved.router else try resolver.?.router(opts.request);
+            var provider: agent.Pi = .{
+                .workdir = selection.workdir,
+                .model = selection.model orelse return error.InvalidSession,
+                .router = router,
+                .effort = selection.effort,
+                .tools = mapToolFilter(role_tools),
+                .environ_map = &child_env,
+            };
+            if (saved_pi != null and !fork) {
+                try provider.setSessionId(saved_pi.?.session_id);
+                provider.history_path = saved_pi.?.history_path;
+            } else {
+                provider.history_path = try std.fs.path.join(arena, &.{ root, owner.session.id, "pi", "history.jsonl" });
+                if (saved_pi) |parent| provider.fork_from = parent.history_path;
+                // Saved with the first checkpoint. The turn then adds the ID.
+                owner.session.continuation = .{ .pi = .{ .history_path = provider.history_path, .router = .from(router) } };
+            }
+            break :pi .{ .pi = provider };
         },
     };
     const resume_command = if (seat) |s|
@@ -2029,6 +2085,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     const next: ?[]const u8 = if (resumable(owner.session)) resume_command else null;
     const result = outcome catch |err| {
+        // Pi has already printed which variable its router needs.
+        const explained = (err == error.MissingApiKey or err == error.InvalidApiKey) and sink.failures.items.len > 0;
+        if (explained) diagnostic.* = sink.failures.items[sink.failures.items.len - 1];
         const message = explainError(arena, diagnostic.*, err);
         if (seat) |*s| {
             const ended = turnOutcome(err, attempt);
@@ -2037,7 +2096,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             s.abandon();
         }
         output.finished(attempt.run, next, null, message) catch {};
-        output.reported = output.events != .none;
+        output.reported = output.events != .none or explained;
         return err;
     };
     defer result.deinit(init.gpa);
@@ -2115,7 +2174,7 @@ fn execute(
     defer signals.restore();
     turn.cancel = &signals.cancel;
     var steering: ?agent.Steering = switch (harness.*) {
-        .claude, .codex_app_server => agent.Steering.init() catch |err| {
+        .claude, .codex_app_server, .pi => agent.Steering.init() catch |err| {
             try attempt.fail(err, .not_started);
             return err;
         },
@@ -2142,6 +2201,7 @@ fn execute(
         try attempt.fail(err, switch (err) {
             error.ProviderLaunchFailed, error.PromptTooLarge, error.AgyWorkspaceUnsupported, error.EffortConflict => .not_started,
             error.ThreadBusy, error.ThreadArchived, error.DaemonNotRunning => .not_started,
+            error.MissingApiKey, error.InvalidApiKey, error.InvalidBaseUrl, error.InvalidApiKeyEnv, error.InvalidTokenLimits => .not_started,
             // The app-server checks the thread before it submits the prompt. The
             // other providers have the prompt by the time they name their thread.
             error.UnexpectedThread => if (harness.* == .codex_app_server) .not_started else .unknown,
@@ -2149,14 +2209,15 @@ fn execute(
             // harness stopped itself can still be running remotely.
             error.CodexFailed => .{ .refused = if (harness.* == .codex_exec) harness.codex_exec.session_total else null },
             // A successful Claude turn can also end without the requested structure.
-            error.AppServerFailed, error.ClaudeFailed, error.AgyFailed, error.MissingStructuredOutput => .{ .refused = null },
+            error.AppServerFailed, error.ClaudeFailed, error.AgyFailed, error.PiFailed, error.MissingStructuredOutput => .{ .refused = null },
             // The provider confirmed the interrupt, so nothing is left running.
             error.TurnInterrupted => .{ .refused = null },
             // Claude names its tools only after it has the prompt, and is then
             // stopped. A bound session stays resumable.
             error.UnsupportedToolFilter => .{ .refused = null },
-            // The daemon confirmed that the turn completed, just without text.
-            error.MissingAnswer => if (harness.* == .codex_app_server) .{ .refused = null } else .unknown,
+            // The daemon or router confirmed that the turn completed, just
+            // without text.
+            error.MissingAnswer => if (harness.* == .codex_app_server or harness.* == .pi) .{ .refused = null } else .unknown,
             else => .unknown,
         });
         return err;
@@ -2385,6 +2446,9 @@ test "steer and interrupt take one target and no turn options" {
         &.{ "--create-config", "--harness-args=x" },
         &.{ "--close", "session_1", "--harness-args=x" },
         &.{ "roles", "--harness-args=x" },
+        &.{ "--close", "session_1", "--router=r" },
+        &.{ "--create-config", "--api-key-env=K" },
+        &.{ "models", "--router=r" },
     }) |argv| {
         try testing.expectError(error.UnexpectedArgument, parseForTest(arena, argv, &diagnostic));
         try testing.expect(diagnostic != null);
@@ -2392,7 +2456,7 @@ test "steer and interrupt take one target and no turn options" {
     for ([_][:0]const u8{
         "--model=m",         "--role=r",         "--effort=low",    "--access=full",
         "--provider=agy",    "--workdir=/w",     "--result-file=r", "--output-schema={}",
-        "--idle-timeout=1m", "--harness-args=x",
+        "--idle-timeout=1m", "--harness-args=x", "--router=r",      "--api-key-env=K",
     }) |option| {
         for ([_][]const [:0]const u8{
             &.{ "--resume", "session_1", option, "--interrupt" },

@@ -7,16 +7,17 @@ const Codec = agent.codec.Codec;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 
-pub const Provider = enum { codex, claude, agy };
+pub const Provider = enum { codex, claude, agy, pi };
 
 /// Saved in session.json and run.json, so these names stay stable.
-pub const Transport = enum { codex_exec, codex_app_server, claude, agy };
+pub const Transport = enum { codex_exec, codex_app_server, claude, agy, pi };
 
 pub fn providerTransport(provider: Provider) Transport {
     return switch (provider) {
         .codex => .codex_exec,
         .claude => .claude,
         .agy => .agy,
+        .pi => .pi,
     };
 }
 
@@ -26,6 +27,7 @@ pub fn validProviderTransport(provider: Provider, transport: Transport) bool {
         .codex => transport == .codex_exec or transport == .codex_app_server,
         .claude => transport == .claude,
         .agy => transport == .agy,
+        .pi => transport == .pi,
     };
 }
 
@@ -54,6 +56,38 @@ pub fn validateHarnessArgsContinuation(saved: Selection, access: agent.Access, h
 
 pub const Release = enum { none, archived, local, unconfirmed };
 
+/// The router a Pi session keeps. It names the variable holding the API key,
+/// and never the key itself.
+pub const SavedRouter = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    name: ?[]const u8 = null,
+    base_url: []const u8,
+    api_key_env: []const u8,
+    context_window: ?u32 = null,
+    max_tokens: ?u32 = null,
+
+    pub fn from(router: agent.PiRouter) SavedRouter {
+        return .{
+            .name = router.name,
+            .base_url = router.base_url,
+            .api_key_env = router.api_key_env,
+            .context_window = router.context_window,
+            .max_tokens = router.max_tokens,
+        };
+    }
+
+    pub fn toRouter(self: SavedRouter) agent.PiRouter {
+        return .{
+            .name = self.name,
+            .base_url = self.base_url,
+            .api_key_env = self.api_key_env,
+            .context_window = self.context_window,
+            .max_tokens = self.max_tokens,
+        };
+    }
+};
+
 /// What a transport needs to resume its conversation. The ID is null until a
 /// turn binds.
 pub const Continuation = union(enum) {
@@ -77,6 +111,13 @@ pub const Continuation = union(enum) {
 
         pub const json_schema = .{ .require_nullable_fields = false };
     },
+    pi: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        session_id: ?[]const u8 = null,
+        history_path: ?[]const u8 = null,
+        router: ?SavedRouter = null,
+    },
 
     pub fn init(t: Transport, id: ?[]const u8) Continuation {
         return switch (t) {
@@ -84,7 +125,16 @@ pub const Continuation = union(enum) {
             .codex_app_server => .{ .codex_app_server = .{ .thread_id = id } },
             .claude => .{ .claude = .{ .session_id = id } },
             .agy => .{ .agy = .{ .conversation_id = id } },
+            .pi => .{ .pi = .{ .session_id = id } },
         };
+    }
+
+    /// Records the ID and keeps whatever else the transport saved.
+    fn bind(self: *Continuation, id: []const u8) void {
+        switch (self.*) {
+            .pi => |*c| c.session_id = id,
+            else => self.* = .init(self.transport(), id),
+        }
     }
 
     pub fn transport(self: Continuation) Transport {
@@ -93,6 +143,7 @@ pub const Continuation = union(enum) {
             .codex_app_server => .codex_app_server,
             .claude => .claude,
             .agy => .agy,
+            .pi => .pi,
         };
     }
 
@@ -102,11 +153,16 @@ pub const Continuation = union(enum) {
             .codex_app_server => |c| c.thread_id,
             .claude => |c| c.session_id,
             .agy => |c| c.conversation_id,
+            .pi => |c| c.session_id,
         };
     }
 };
 
 const max_binding = 128;
+
+pub fn isPiSessionId(value: []const u8) bool {
+    return agent.Pi.isSessionId(value);
+}
 
 /// Codex and Claude IDs are UUIDs. An agy conversation ID is opaque.
 pub fn validateBinding(transport: Transport, native: []const u8) !void {
@@ -116,6 +172,7 @@ pub fn validateBinding(transport: Transport, native: []const u8) !void {
             if (native.len == 0 or native.len > max_binding) return error.InvalidThreadId;
             for (native) |c| if (std.ascii.isWhitespace(c)) return error.InvalidThreadId;
         },
+        .pi => if (!isPiSessionId(native)) return error.InvalidThreadId,
     }
 }
 
@@ -366,7 +423,7 @@ pub const Owner = struct {
                 }
                 s.release = .archived;
             },
-            .claude, .agy => s.release = .local,
+            .claude, .agy, .pi => s.release = .local,
         }
         if (uncertain) s.release = .unconfirmed;
         s.state = .closed;
@@ -423,12 +480,11 @@ pub const Attempt = struct {
 
     pub fn bind(self: *Attempt, native: []const u8) !void {
         const owner = self.owner;
-        const transport = owner.session.transport();
-        try validateBinding(transport, native);
+        try validateBinding(owner.session.transport(), native);
         // A resumed provider can report the ID it was given from this buffer.
         @memmove(owner.binding[0..native.len], native);
         owner.binding_len = @intCast(native.len);
-        owner.session.continuation = .init(transport, owner.binding[0..owner.binding_len]);
+        owner.session.continuation.bind(owner.binding[0..owner.binding_len]);
         try owner.checkpoint();
     }
 
@@ -497,6 +553,8 @@ test "a session round-trips for every transport, bound and unbound" {
         .{ .provider = .claude, .id = test_uuid, .json = "\"continuation\":{\"type\":\"claude\",\"session_id\":\"" ++ test_uuid ++ "\"}" },
         .{ .provider = .agy, .id = null, .json = "\"continuation\":{\"type\":\"agy\"}" },
         .{ .provider = .agy, .id = "conv/opaque:7", .json = "\"continuation\":{\"type\":\"agy\",\"conversation_id\":\"conv/opaque:7\"}" },
+        .{ .provider = .pi, .id = null, .json = "\"continuation\":{\"type\":\"pi\"}" },
+        .{ .provider = .pi, .id = "pi_0a", .json = "\"continuation\":{\"type\":\"pi\",\"session_id\":\"pi_0a\"}" },
     }) |case| {
         const transport = case.transport orelse providerTransport(case.provider);
         var selection = testSelection(case.provider);
@@ -658,6 +716,39 @@ test "an opaque agy conversation ID survives reopening, and retiring it is local
         try testing.expectEqual(Release.local, closed.release);
         try testing.expectEqualStrings(native, closed.nativeId().?);
     }
+}
+
+test "a Pi session keeps its router and history through binding, reopening and an offline close" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+    const router: agent.PiRouter = .{ .name = "local", .base_url = "http://127.0.0.1:8000/v1", .api_key_env = "LOCAL_KEY", .context_window = 8192, .max_tokens = 1024 };
+
+    const id = id: {
+        var owner = try Owner.create(io, arena, root, testSelection(.pi));
+        defer owner.deinit();
+        owner.session.continuation = .{ .pi = .{ .history_path = "/s/pi/history.jsonl", .router = .from(router) } };
+        var attempt = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+        defer attempt.dir.close(io);
+        for ([_][]const u8{ "", "pi_", "pi_xyz", test_uuid }) |invalid| try testing.expectError(error.InvalidThreadId, attempt.bind(invalid));
+        try attempt.bind("pi_0123456789abcdef0123456789abcdef");
+        try attempt.finish(.{ .output = "done", .usage = .{} });
+        break :id owner.session.id;
+    };
+    var owner = try Owner.open(io, arena, gpa, root, id);
+    defer owner.deinit();
+    const saved = owner.session.continuation.pi;
+    try testing.expectEqualStrings("pi_0123456789abcdef0123456789abcdef", saved.session_id.?);
+    try testing.expectEqualStrings("/s/pi/history.jsonl", saved.history_path.?);
+    try testing.expectEqualDeep(router, saved.router.?.toRouter());
+    try owner.retire(gpa, null);
+    try testing.expect(owner.session.state == .closed);
+    try testing.expectEqual(Release.local, owner.session.release);
 }
 
 test "retiring an app-server session keeps it closing until the daemon answers" {

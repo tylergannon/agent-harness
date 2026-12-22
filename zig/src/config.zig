@@ -20,7 +20,7 @@ pub const Role = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-const Router = struct {
+pub const Router = struct {
     baseURL: []const u8,
     apiKeyEnv: []const u8,
     contextWindow: ?u64 = null,
@@ -58,7 +58,7 @@ pub const json_schema = .{ .require_nullable_fields = false };
 
 const Codec = codec.Codec(Config);
 
-// Shared Go and Rust starter, including entries for routes Zig does not launch.
+// The starter shared with Go and Rust.
 const starter =
     \\{
     \\  "default": "sol",

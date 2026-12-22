@@ -11,6 +11,15 @@ pub const Request = struct {
     role: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     access: ?agent.Access = null,
+    /// A configured router's name, or a base URL.
+    router: ?[]const u8 = null,
+    api_key_env: ?[]const u8 = null,
+
+    /// The flag that asks for a Pi router, which only a fresh Pi session takes.
+    fn routerFlag(self: Request) ?[]const u8 {
+        if (self.router != null) return "--router";
+        return if (self.api_key_env != null) "--api-key-env" else null;
+    }
 };
 
 pub const Caller = enum {
@@ -54,6 +63,8 @@ pub const ToolFilter = union(enum) {
 pub const Decision = struct {
     provider: store.Provider,
     transport: store.Transport,
+    /// Pi only. The router's name, or its URL when it has none.
+    router: ?[]const u8 = null,
     model: []const u8,
     effort: ?agent.Effort,
     access: agent.Access,
@@ -125,8 +136,13 @@ pub const Resolver = struct {
         const names = tools.allow orelse tools.deny orelse return null;
         const allow = tools.allow != null;
         const suffix = if (allow) ".tools.allow" else ".tools.deny";
-        if (provider != .claude) {
-            return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "role tool filters are supported only on claude", .{});
+        switch (provider) {
+            .claude => {},
+            .pi => {
+                try self.checkPiTools(try self.file.key("roles", name, suffix), names, allow, access);
+                return if (allow) .{ .allow = .{ .names = names } } else .{ .deny = .{ .names = names } };
+            },
+            .codex, .agy => return self.file.fail(error.UnsupportedToolFilter, try self.file.key("roles", name, suffix), "role tool filters are supported only on claude and pi", .{}),
         }
         for (names) |tool| {
             if (std.mem.startsWith(u8, tool, "mcp__")) {
@@ -139,6 +155,53 @@ pub const Resolver = struct {
             }
         }
         return if (allow) .{ .allow = .{ .names = names } } else .{ .deny = .{ .names = names } };
+    }
+
+    /// Checks one name at a time so that the diagnostic can say which is wrong.
+    fn checkPiTools(self: Resolver, field: []const u8, names: []const []const u8, allow: bool, access: agent.Access) !void {
+        for (names) |*name| {
+            const one = name[0..1];
+            _ = agent.pi_tools.resolveTools(access, if (allow) .{ .allow = one } else .{ .deny = one }) catch |err| {
+                if (agent.pi_tools.ToolSet.parseName(name.*) == null)
+                    return self.file.fail(err, field, "unknown Pi tool {s}; choose read, grep, find, ls, bash, edit or write", .{name.*});
+                return self.file.fail(err, field, "cannot allow {s} with read-only access; choose read, grep, find or ls", .{name.*});
+            };
+        }
+    }
+
+    /// The router for a fresh Pi session. The API key is only looked up when a
+    /// turn starts.
+    pub fn router(self: Resolver, req: Request) !agent.PiRouter {
+        const name = req.router orelse Config.nonempty(self.config.router) orelse "diffusion";
+        const source: []const u8 = if (req.router != null) "--router" else "router";
+        const is_url = std.ascii.startsWithIgnoreCase(name, "http://") or std.ascii.startsWithIgnoreCase(name, "https://");
+        var chosen: agent.PiRouter = if (req.router != null and is_url)
+            .{ .base_url = name }
+        else if (Config.map(self.config.routers).get(name)) |entry| .{
+            .name = name,
+            .base_url = entry.baseURL,
+            .api_key_env = entry.apiKeyEnv,
+            .context_window = try self.tokenLimit(name, ".contextWindow", entry.contextWindow),
+            .max_tokens = try self.tokenLimit(name, ".maxTokens", entry.maxTokens),
+        } else if (std.mem.eql(u8, name, "diffusion"))
+            .diffusion
+        else
+            return self.file.fail(error.UnknownRouter, source, "unknown router '{f}'; name an entry under routers in {s}, or pass an http(s) URL", .{ std.ascii.hexEscape(name, .lower), self.file.path });
+        if (req.api_key_env) |variable| chosen.api_key_env = variable;
+        chosen.validate() catch |err| return switch (err) {
+            error.InvalidBaseUrl => self.file.fail(err, source, "expected an https router URL, or http on localhost, without credentials, query or fragment", .{}),
+            error.InvalidApiKeyEnv => self.file.fail(err, if (req.api_key_env != null) "--api-key-env" else source, "expected the name of an environment variable, and never the key itself", .{}),
+            error.InvalidTokenLimits => self.file.fail(err, source, "router '{s}' has a maxTokens above its contextWindow", .{name}),
+        };
+        return chosen;
+    }
+
+    /// Zero leaves a limit unset, as it does in the shared configuration.
+    fn tokenLimit(self: Resolver, name: []const u8, suffix: []const u8, value: ?u64) !?u32 {
+        const limit = value orelse return null;
+        if (limit == 0) return null;
+        return std.math.cast(u32, limit) orelse
+            self.file.fail(error.InvalidTokenLimits, try self.file.key("routers", name, suffix), "{d} is too large", .{limit});
     }
 
     fn requestedModel(self: Resolver, req: Request, selected: Config.Role) !?Text {
@@ -166,7 +229,8 @@ pub const Resolver = struct {
         return self.file.fail(error.MissingDefaultModel, "default", "no configured default model; pass --model or run agent --create-config", .{});
     }
 
-    fn model(self: Resolver, setting: Text, explicit: ?Catalog.Route) !Model {
+    /// `explicit_source` is the flag that chose the explicit route.
+    fn model(self: Resolver, setting: Text, explicit: ?Catalog.Route, explicit_source: []const u8) !Model {
         const name = setting.value;
         if (!Config.validName(name)) {
             return self.file.fail(error.InvalidModel, setting.source, "expected a model name without whitespace", .{});
@@ -174,12 +238,12 @@ pub const Resolver = struct {
         var route = explicit;
         var id = name;
         var pin_source: ?[]const u8 = null;
-        var provider_source: []const u8 = if (explicit != null) "--provider" else "native ID";
+        var provider_source: []const u8 = if (explicit != null) explicit_source else "native ID";
         if (self.catalog.shorthand(name)) |short| {
             const inferred = short.member.provider;
             if (explicit) |p| {
                 if (p != inferred and !(p == .@"codex-app-server" and inferred == .codex)) {
-                    return self.file.fail(error.ModelProviderMismatch, setting.source, "model shorthand {s} selects {t}, conflicting with --provider {t}", .{ name, inferred, p });
+                    return self.file.fail(error.ModelProviderMismatch, setting.source, "model shorthand {s} selects {t}, conflicting with {s}, which selects {t}", .{ name, inferred, explicit_source, p });
                 }
             } else provider_source = "catalog";
             route = explicit orelse inferred;
@@ -197,7 +261,7 @@ pub const Resolver = struct {
             .codex, .@"codex-app-server" => .codex,
             .claude => .claude,
             .agy => .agy,
-            .pi => return self.file.fail(error.UnsupportedRoute, if (explicit != null) "--provider" else setting.source, "route {t} is unavailable in Zig; choose codex, codex-app-server, claude, or agy", .{chosen}),
+            .pi => .pi,
         };
         const transport: store.Transport = if (chosen == .@"codex-app-server") .codex_app_server else store.providerTransport(provider);
         return .{ .provider = provider, .transport = transport, .id = id, .provider_source = provider_source, .pin_source = pin_source };
@@ -233,16 +297,22 @@ pub const Resolver = struct {
         switch (provider) {
             .codex => {},
             .claude => agent.Claude.validate(access.value, effort.value) catch |err| switch (err) {
-                error.ClaudeWorkspaceUnsupported => return self.file.fail(err, access.source, "workspace access is available only on Codex", .{}),
+                error.ClaudeWorkspaceUnsupported => return self.file.fail(err, access.source, "workspace access is available only on Codex and Pi", .{}),
                 error.InvalidEffort => return self.file.fail(err, effort.source, "Claude does not support {t} effort", .{effort.value.?}),
             },
             .agy => {
                 if (access.value == .workspace) {
-                    return self.file.fail(error.AgyWorkspaceUnsupported, access.source, "workspace access is available only on Codex", .{});
+                    return self.file.fail(error.AgyWorkspaceUnsupported, access.source, "workspace access is available only on Codex and Pi", .{});
                 }
                 try self.validateAgyEffort(model_id, effort);
             },
+            .pi => try self.validatePiEffort(effort),
         }
+    }
+
+    fn validatePiEffort(self: Resolver, effort: Effort) !void {
+        const value = effort.value orelse return;
+        return self.file.fail(error.InvalidEffort, effort.source, "pi does not support effort levels (requested {t})", .{value});
     }
 
     fn validateAgyEffort(self: Resolver, model_id: ?[]const u8, effort: Effort) !void {
@@ -258,17 +328,27 @@ pub const Resolver = struct {
         return self.file.fail(error.EffortConflict, effort.source, "Model '{s}' already includes effort '{t}' (conflicts with --effort {t}). Use the matching native ID (e.g. '{s}-{t}') or omit --effort.", .{ id, suffix, value, base, value });
     }
 
-    pub fn fresh(self: Resolver, req: Request, caller: Caller) !Decision {
+    pub fn fresh(self: Resolver, request: Request, caller: Caller) !Decision {
+        var req = request;
+        var provider_flag: []const u8 = "--provider";
+        if (request.routerFlag()) |flag| {
+            if (request.provider) |provider| {
+                if (provider != .pi) return self.file.fail(error.ProviderConflict, flag, "only pi uses a router, but --provider selects {t}", .{provider});
+            } else provider_flag = flag;
+            req.provider = .pi;
+        }
         const selected = try self.role(req.role);
         const setting = try self.modelSetting(req, selected, caller);
-        const chosen = try self.model(setting, req.provider);
+        const chosen = try self.model(setting, req.provider, provider_flag);
         const access = try self.accessSetting(req, selected);
         const effort = try self.requestedEffort(req, selected) orelse Effort{ .value = null, .source = "provider" };
         try self.validateTurn(chosen.provider, chosen.id, access, effort);
         const tools = try self.roleTools(req.role, chosen.provider, access.value);
+        const chosen_router: ?agent.PiRouter = if (chosen.provider == .pi) try self.router(req) else null;
         return .{
             .provider = chosen.provider,
             .transport = chosen.transport,
+            .router = if (chosen_router) |r| r.name orelse r.base_url else null,
             .model = chosen.id,
             .effort = effort.value,
             .access = access.value,
@@ -286,12 +366,16 @@ pub const Resolver = struct {
     /// Resolve this turn's access and check only the identity settings supplied
     /// for this turn. The caller continues to use the saved selection.
     pub fn continued(self: Resolver, req: Request, saved: store.Selection) !agent.Access {
+        if (req.routerFlag()) |flag| {
+            return self.file.fail(error.RouterConflict, flag, "resumed and forked Pi sessions keep their saved router. Omit --router and --api-key-env, or start a new session", .{});
+        }
         const selected = try self.role(req.role);
         const saved_route: Catalog.Route = switch (saved.transport) {
             .codex_exec => .codex,
             .codex_app_server => .@"codex-app-server",
             .claude => .claude,
             .agy => .agy,
+            .pi => .pi,
         };
         if (req.provider) |requested| {
             if (requested != saved_route) {
@@ -299,7 +383,7 @@ pub const Resolver = struct {
             }
         }
         if (try self.requestedModel(req, selected)) |setting| {
-            const requested = self.model(setting, saved_route) catch |err| switch (err) {
+            const requested = self.model(setting, saved_route, "the saved route") catch |err| switch (err) {
                 error.ModelProviderMismatch => return self.file.fail(error.ModelConflict, setting.source, "{s} conflicts with the saved {t} route", .{ setting.value, saved_route }),
                 else => return err,
             };
@@ -310,6 +394,7 @@ pub const Resolver = struct {
         if (try self.requestedEffort(req, selected)) |effort| {
             // Naming the model's own effort helps more than naming the saved one.
             if (saved.provider == .agy) try self.validateAgyEffort(saved.model, effort);
+            if (saved.provider == .pi) try self.validatePiEffort(effort);
             if (effort.value != saved.effort) {
                 const requested = if (effort.value) |value| @tagName(value) else "(provider default)";
                 const previous = if (saved.effort) |value| @tagName(value) else "(provider default)";
@@ -542,7 +627,7 @@ test "fresh and continued role tool filters reject unsupported providers and too
         saved.transport = case.transport;
         try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .provider = case.route, .model = "native-model", .role = "read" }, .shell));
         try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "read" }, saved));
-        try expectDiagnostic(diagnostic, &.{ "roles[\"read\"].tools.allow", "role tool filters are supported only on claude" });
+        try expectDiagnostic(diagnostic, &.{ "roles[\"read\"].tools.allow", "role tool filters are supported only on claude and pi" });
     }
 }
 
@@ -591,7 +676,7 @@ test "agy routes resolve and reject settings agy cannot honour" {
         .{
             .req = .{ .model = "gemini-helium-low", .access = .workspace },
             .err = error.AgyWorkspaceUnsupported,
-            .message = &.{"--access: workspace access is available only on Codex"},
+            .message = &.{"--access: workspace access is available only on Codex and Pi"},
         },
         .{
             .req = .{ .model = "gemini-helium-low", .effort = "minimal" },
@@ -612,11 +697,6 @@ test "agy routes resolve and reject settings agy cannot honour" {
             .req = .{ .model = "flash-3.8", .effort = "high" },
             .err = error.EffortConflict,
             .message = &.{ "'gemini-3.8-flash-medium'", "'gemini-3.8-flash-high'" },
-        },
-        .{
-            .req = .{ .model = "gemini-helium-low", .provider = .pi },
-            .err = error.UnsupportedRoute,
-            .message = &.{"choose codex, codex-app-server, claude, or agy"},
         },
     }) |case| {
         diagnostic = null;
@@ -730,4 +810,100 @@ test "a codex-app-server continuation keeps its transport" {
 
     saved.transport = .codex_exec;
     try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .@"codex-app-server" }, saved));
+}
+
+test "Pi resolves its model and router offline" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    var resolver = try testResolver(arena, &diagnostic);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try agent.codec.Codec(Decision).encode(&out.writer, try resolver.fresh(.{ .model = "deepseek-flash", .effort = "" }, .shell));
+    try testing.expectEqualStrings(
+        \\{"provider":"pi","transport":"pi","router":"diffusion","model":"diffusion/deepseek-4.1-flash","effort":null,"access":"full","caller":"shell","source":"--model","provider_source":"catalog","effort_source":"--effort","access_source":"built-in"}
+    , out.written());
+    try testing.expectEqualDeep(agent.PiRouter.diffusion, try resolver.router(.{}));
+
+    resolver.config.providers = .{ .entries = &.{.{ .key = "pi", .value = "deepseek-flash" }} };
+    resolver.config.routers = .{ .entries = &.{
+        .{ .key = "local", .value = .{ .baseURL = "http://127.0.0.1:8000/v1", .apiKeyEnv = "LOCAL_KEY", .contextWindow = 8192, .maxTokens = 0 } },
+        .{ .key = "huge", .value = .{ .baseURL = "https://example.com/v1", .apiKeyEnv = "HUGE_KEY", .contextWindow = 1 << 32 } },
+    } };
+    const Case = struct { req: Request, router: agent.PiRouter, provider_source: []const u8 };
+    for ([_]Case{
+        .{ .req = .{ .provider = .pi }, .router = .diffusion, .provider_source = "--provider" },
+        .{
+            .req = .{ .router = "local" },
+            .router = .{ .name = "local", .base_url = "http://127.0.0.1:8000/v1", .api_key_env = "LOCAL_KEY", .context_window = 8192 },
+            .provider_source = "--router",
+        },
+        .{
+            .req = .{ .router = "https://example.com/v1", .api_key_env = "MY_KEY", .model = "gpt-native" },
+            .router = .{ .base_url = "https://example.com/v1", .api_key_env = "MY_KEY" },
+            .provider_source = "--router",
+        },
+        .{
+            .req = .{ .api_key_env = "MY_KEY" },
+            .router = .{ .name = "diffusion", .api_key_env = "MY_KEY" },
+            .provider_source = "--api-key-env",
+        },
+    }) |case| {
+        const decision = try resolver.fresh(case.req, .shell);
+        try testing.expectEqual(store.Transport.pi, decision.transport);
+        try testing.expectEqualStrings(case.provider_source, decision.provider_source);
+        try testing.expectEqualStrings(case.router.name orelse case.router.base_url, decision.router.?);
+        try testing.expectEqualDeep(case.router, try resolver.router(case.req));
+    }
+
+    const Rejected = struct { req: Request, err: anyerror, message: []const []const u8 };
+    for ([_]Rejected{
+        .{ .req = .{ .provider = .claude, .router = "local" }, .err = error.ProviderConflict, .message = &.{ "--router:", "only pi", "claude" } },
+        .{ .req = .{ .provider = .codex, .api_key_env = "MY_KEY" }, .err = error.ProviderConflict, .message = &.{"--api-key-env:"} },
+        .{ .req = .{ .router = "local", .model = "fable" }, .err = error.ModelProviderMismatch, .message = &.{ "fable selects claude", "--router, which selects pi" } },
+        .{ .req = .{ .router = "nope" }, .err = error.UnknownRouter, .message = &.{ "--router:", "'nope'" } },
+        .{ .req = .{ .router = "http://example.com/v1" }, .err = error.InvalidBaseUrl, .message = &.{"--router:"} },
+        .{ .req = .{ .router = "huge" }, .err = error.InvalidTokenLimits, .message = &.{"routers[\"huge\"].contextWindow"} },
+        .{ .req = .{ .api_key_env = "sk-secret" }, .err = error.InvalidApiKeyEnv, .message = &.{"--api-key-env:"} },
+        .{ .req = .{ .provider = .pi, .effort = "low" }, .err = error.InvalidEffort, .message = &.{"--effort: pi does not support"} },
+    }) |case| {
+        diagnostic = null;
+        try testing.expectError(case.err, resolver.fresh(case.req, .shell));
+        try expectDiagnostic(diagnostic, case.message);
+        try testing.expect(std.mem.find(u8, diagnostic.?, "sk-secret") == null);
+    }
+
+    resolver.config.router = "local";
+    try testing.expectEqualStrings("local", (try resolver.fresh(.{ .provider = .pi }, .shell)).router.?);
+}
+
+test "Pi roles filter its own tools, and a continuation keeps its router" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var diagnostic: ?[]const u8 = null;
+    var resolver = try testResolver(scratch.allocator(), &diagnostic);
+    resolver.config.roles = .{ .entries = &.{
+        .{ .key = "reader", .value = .{ .access = "read-only", .tools = .{ .allow = &.{ "read", "grep" } } } },
+        .{ .key = "quiet", .value = .{ .tools = .{ .deny = &.{"bash"} } } },
+        .{ .key = "claude", .value = .{ .tools = .{ .allow = &.{ "read", "Grep" } } } },
+        .{ .key = "shell", .value = .{ .tools = .{ .allow = &.{ "read", "bash" } } } },
+    } };
+    const saved: store.Selection = .{ .provider = .pi, .transport = .pi, .provider_home = "/state", .workdir = "/project", .model = "diffusion/deepseek-4.1-flash", .effort = null };
+
+    try testing.expectEqual(2, (try resolver.fresh(.{ .model = "deepseek-flash", .role = "reader" }, .shell)).tools.?.allow.names.len);
+    try testing.expectEqualStrings("bash", (try resolver.fresh(.{ .model = "deepseek-flash", .role = "quiet" }, .shell)).tools.?.deny.names[0]);
+    try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .model = "deepseek-flash", .role = "claude" }, .shell));
+    try expectDiagnostic(diagnostic, &.{ "roles[\"claude\"].tools.allow", "unknown Pi tool Grep" });
+    try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "shell", .access = .@"read-only" }, saved));
+    try expectDiagnostic(diagnostic, &.{"cannot allow bash with read-only access"});
+
+    try testing.expectEqual(agent.Access.workspace, try resolver.continued(.{ .provider = .pi, .model = "deepseek-flash", .access = .workspace }, saved));
+    try testing.expectError(error.InvalidEffort, resolver.continued(.{ .effort = "high" }, saved));
+    for ([_]Request{ .{ .router = "diffusion" }, .{ .api_key_env = "MY_KEY" } }) |req| {
+        try testing.expectError(error.RouterConflict, resolver.continued(req, saved));
+        try expectDiagnostic(diagnostic, &.{"keep their saved router"});
+    }
 }

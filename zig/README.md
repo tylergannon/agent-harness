@@ -1,6 +1,6 @@
 # Zig Agent Harness
 
-Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and an authenticated `codex`, `claude` or Antigravity `agy` on PATH. Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
+Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and either an authenticated `codex`, `claude` or Antigravity `agy` on PATH, or an API key for a [Pi router](#embedded-pi). Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
 
 ## CLI
 
@@ -44,6 +44,24 @@ A turn starts the daemon if needed. The harness never stops or restarts it, beca
 | `DaemonNotRunning` | `--close` found the daemon stopped, and does not start it. Run `codex app-server daemon start` and retry |
 | `ProviderTerminated` | The outcome is unknown. The daemon stayed unreachable, or the thread was archived during the turn |
 
+### Embedded Pi
+
+`--provider pi` runs the agent loop inside the harness, against any router that speaks streaming Chat Completions with tool calls. It needs no provider CLI. Catalog families such as `deepseek-flash` select it too.
+
+```sh
+export DIFFUSION_API_KEY=...
+zig/zig-out/bin/agent --model deepseek-flash --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --router http://localhost:8000/v1 --api-key-env LOCAL_KEY --model my-model 'Fix the failing test.'
+```
+
+- `--router` takes a name under `routers` in `~/.agent/config.json`, or a base URL. URLs need HTTPS, or HTTP on localhost. Without it, Pi uses the configured `router`, then the built-in `diffusion`.
+- `--api-key-env` names the environment variable that holds the key, and overrides the router's own. **A URL without it is sent `DIFFUSION_API_KEY`.** The key itself is never saved, but `bash` commands inherit your environment, so a command that prints it puts it in the transcript.
+- Either flag selects Pi. A session keeps its router, so neither works with `--resume` or `--fork`. `--explain` shows the router and needs no key.
+- The tools are `read`, `grep`, `find`, `ls`, `bash`, `edit` and `write`. `read-only` leaves the first four. `workspace` confines `edit` and `write` to the working directory, but `bash` is not sandboxed.
+- Pi has no `--effort` and takes no `--harness-args`. A turn stops after 64 steps. The oldest messages are left out of requests once they exceed a router's `contextWindow`.
+- `--output-schema` puts the schema in the instructions. The harness checks that the answer is JSON, and not that it matches.
+- The transcript is `pi/history.jsonl` in the session directory. A fork copies it. An interrupted turn drops a tool batch it had not finished, though files the tools changed stay changed.
+
 ### Steering and interrupting
 
 From another process, target a running turn by session ID or by peer name. `--board` defaults to `AGENT_BOARD`, and both forms take the session's `--state-dir`.
@@ -59,7 +77,7 @@ $agent --resume SESSION_ID --interrupt
 
 | Route | `--steer` | `--interrupt` |
 | --- | --- | --- |
-| Claude, codex-app-server | Sends text to the running turn | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable |
+| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable |
 | Codex exec, Antigravity | `unsupported` | Cancels the turn. Its outcome is unknown, so retire the session with `--close` |
 
 | Exit status | Meaning |
@@ -151,7 +169,7 @@ Known native model IDs such as `gpt-6.3-astra` also select a route. Supply `--pr
 
 `--effort` overrides the role and `--effort ""` requests the provider default. Access follows `--access`, the selected role's `access`, the home `access`, then built-in `full`. `--explain` emits one JSON object with the effective provider, transport, model, effort, access, caller, optional role, and the sources of those choices. `effort: null` delegates effort to the provider. A `pin_source` identifies the applied family pin. The preview is limited to selection and skips checks for the working directory, output schema, and provider availability. It creates no session or event log.
 
-Zig runs Claude Code, Codex exec, the Codex app-server and Antigravity (`agy`). The shared file can contain Pi settings for other implementations. Selecting Pi fails before launch.
+Zig runs Claude Code, Codex exec, the Codex app-server, Antigravity (`agy`) and embedded Pi. It accepts the shared file's `compaction` settings but does not use them.
 
 Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
 
@@ -159,12 +177,13 @@ Antigravity supports `full` and `read-only`. `full` skips permission prompts. `r
 
 ### Role tool filters
 
-On Claude, a role can narrow the built-in tools with `tools.allow` or `tools.deny`, but not both.
+On Claude and Pi, a role can narrow the built-in tools with `tools.allow` or `tools.deny`, but not both.
 
 ```json
 { "roles": { "reader": { "model": "sonnet", "tools": { "allow": ["Read", "Grep"] } } } }
 ```
 
+- On Pi, use [its tool names](#embedded-pi). An unknown name, or a writing tool allowed under `read-only`, fails before launch. The next four points are about Claude.
 - Use Claude's exact tool names. A name Claude does not list stops the turn with `UnsupportedToolFilter`. The prompt has been sent by then. A bound session stays resumable.
 - An `allow` list also drops your MCP servers, and an empty one allows no tools. MCP tool names are refused in either list.
 - With `--output-schema`, `StructuredOutput` is added to an `allow` list.
@@ -186,7 +205,7 @@ It needs a new session with `--access full`. The arguments are saved and reused 
 
 To resume from another directory, copy the `Resume with` command from stderr once a bound session is ready for another turn. With `--events`, `run_started` includes `resume_command` at admission, and `run_finished` repeats it only when the session is resumable. The command includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, `--resume` with the harness session ID (or `--board` and `--to` on a board turn), and `--access` when the turn was restricted. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
 
-When writing the command yourself, repeat `--access read-only` or `--access workspace` (Codex only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and fork resolve access from current settings and fall back to `full`.
+When writing the command yourself, repeat `--access read-only` or `--access workspace` (Codex and Pi only) on every turn that needs it, or set a restricted default in `~/.agent/config.json`. A role's access applies when you pass `--role` again. Resume and fork resolve access from current settings and fall back to `full`.
 
 Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`), `CLAUDE_CONFIG_DIR` (default `~/.claude`) or `ANTIGRAVITY_HOME` (default `~/.gemini/antigravity`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
 
@@ -201,7 +220,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and [usage by model](#usage). On failure, `diagnostic` holds the harness error name and `diagnostic_details` holds any structured provider errors or launch explanation. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
 - `runs/RUN_ID/events.jsonl` streams the turn in every output mode, with full tool output, previews and private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
 - `runs/RUN_ID/schema.json` holds an inline `--output-schema` with mode 0600.
-- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude and agy locally. If Codex cannot be started, retry with explicit close. If Codex exec runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. An app-server thread that is already archived closes as archived. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
+- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude, agy and Pi locally, without a network or key. If Codex cannot be started, retry with explicit close. If Codex exec runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. An app-server thread that is already archived closes as archived. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
 
 ### Turn options
 
@@ -209,14 +228,14 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1, including an interrupted one.
 - `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
 - Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
-- `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Missing structured output fails the turn.
+- `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Pi receives them as instructions. Missing structured output fails the turn.
 - Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
-- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `none` and `low` through `max`; a model ID ending in `-low` through `-max` fixes its effort, and a different `--effort` fails with `EffortConflict`. Model support varies.
+- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `none` and `low` through `max`; a model ID ending in `-low` through `-max` fixes its effort, and a different `--effort` fails with `EffortConflict`. Pi accepts none. Model support varies.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
 
 ## Library
 
-[The interactive example](examples/chat.zig) runs a read-only conversation with one `AgentHarness`. Build it with `(cd zig && zig build chat)`, then run `zig/zig-out/bin/chat claude`, `zig/zig-out/bin/chat agy`, `zig/zig-out/bin/chat codex-app-server`, or `zig/zig-out/bin/chat` for Codex exec. Enter a prompt per line and a blank line to exit. The example uses the provider's own model default.
+[The interactive example](examples/chat.zig) runs a read-only conversation with one `AgentHarness`. Build it with `(cd zig && zig build chat)`, then run `zig/zig-out/bin/chat claude`, `zig/zig-out/bin/chat agy`, `zig/zig-out/bin/chat codex-app-server`, `zig/zig-out/bin/chat pi [MODEL]`, or `zig/zig-out/bin/chat` for Codex exec. Enter a prompt per line and a blank line to exit. The example uses the provider's own model default. For Pi, that is `AGENT_PI_MODEL` or `diffusion/deepseek-4.1-flash`.
 
 ```zig
 var harness: agent.AgentHarness = .{ .claude = .{} };
@@ -228,9 +247,9 @@ const result = try harness.runTurn(io, gpa, .{
 defer result.deinit(gpa);
 ```
 
-[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment. Keep it alive for the turn. Reuse the harness for automatic resume. To continue a known Claude or app-server session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Both bind the new ID before the turn runs.
+[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment. Pi requires one, and reads its API key from it. Keep it alive for the turn. Reuse the harness for automatic resume. To continue a known Claude or app-server session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Both bind the new ID before the turn runs. Pi keeps its conversation in `history_path`, and starts afresh every turn without one. To continue a Pi session, set the same path and call `setSessionId`. To branch, set `fork_from` to the parent's path and `history_path` to a new one.
 
-Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
+Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Pi calls `onEvent` from worker threads, one call at a time. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
 
 Each successful result owns its answer and model rows. Call `result.deinit(gpa)` when finished. For typed answers, use `agent.codec.Codec(T).decode(arena, result.output, null)`. The same codec provides `encode` and `writeSchema`. The caller owns typed decoding and the lifetime of the decoded data.
 
@@ -261,6 +280,8 @@ Codex exec emits one step per turn. The callback and log include each original J
 When the Codex read-only sandbox rejects a patch, Codex exec can report the rejection on stderr without emitting a tool item. Watch for a `diagnostic` event with the rejection message in `--events`.
 
 ### Usage
+
+Pi adds up what the router reports for each step, and gives one model row without a price.
 
 `result.usage.models` and `run.json`’s `usage.models` contain rows with `model`, `tokens` and optional `cost_usd`. Claude supplies these through `modelUsage`. This breakdown can include delegated work beyond the parent turn. Do not add step, turn and model counts together. Codex exec gives no price and does not identify its own default model. A Codex row requires a model selected by the caller or CLI and a known turn count.
 
