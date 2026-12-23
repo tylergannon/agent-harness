@@ -860,6 +860,7 @@ fn argvHasJson(argv: []const [:0]const u8) bool {
 
 fn parseSeqList(arena: Allocator, raw: []const u8) error{ InvalidCharacter, Overflow, OutOfMemory }![]const u64 {
     if (raw.len == 0) return error.InvalidCharacter;
+    const max_seqs: usize = 1000;
     var seqs: std.ArrayList(u64) = .empty;
     var parts = std.mem.splitScalar(u8, raw, ',');
     while (parts.next()) |token| {
@@ -869,14 +870,15 @@ fn parseSeqList(arena: Allocator, raw: []const u8) error{ InvalidCharacter, Over
             const start = try std.fmt.parseInt(u64, range[0], 10);
             const end = try std.fmt.parseInt(u64, range[1], 10);
             if (start == 0 or end == 0 or end < start) return error.InvalidCharacter;
-            if (end - start >= 1000) return error.Overflow;
-            var s = start;
-            while (s <= end) : (s += 1) {
-                try seqs.append(arena, s);
+            const diff = end - start;
+            if (diff >= max_seqs or seqs.items.len + @as(usize, @intCast(diff)) + 1 > max_seqs) return error.Overflow;
+            for (0..@as(usize, @intCast(diff)) + 1) |off| {
+                try seqs.append(arena, start + @as(u64, @intCast(off)));
             }
         } else {
             const s = try std.fmt.parseInt(u64, token, 10);
             if (s == 0) return error.InvalidCharacter;
+            if (seqs.items.len >= max_seqs) return error.Overflow;
             try seqs.append(arena, s);
         }
     }
@@ -1903,6 +1905,46 @@ fn formatInlinePreview(arena: Allocator, text: []const u8, max_bytes: usize) ![]
     return std.fmt.allocPrint(arena, "{s}...", .{agent.Board.truncateUtf8Prefix(collapsed, max_bytes)});
 }
 
+fn writeBoardHome(
+    init: std.process.Init,
+    arena: Allocator,
+    writer: *Io.Writer,
+    state: []const u8,
+    boards_root: []const u8,
+) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
+    const bin_display = try collapseHome(arena, executable, Config.nonempty(init.environ_map.get("HOME")));
+    try writer.print("bin: {s}\ndescription: Coordinate multiple agents through append-only message boards\n", .{bin_display});
+    if (Config.nonempty(init.environ_map.get("AGENT_BOARD"))) |env_board| {
+        if (agent.Board.Board.init(boards_root, env_board)) |board| {
+            const status = try boardStatus(io, arena, gpa, state, board);
+            try formatStatus(writer, status);
+            try writer.print("help[3]:\n  Run `agent board read --board {s}` to read messages\n  Run `agent board post --board {s} --to <peer|all> '<message>'` to post\n  Run `agent board --help` for all commands\n", .{ board.name, board.name });
+            return writer.flush();
+        } else |_| {}
+    }
+    return writeBoardList(io, arena, gpa, writer, state, boards_root, false);
+}
+
+fn writeBoardWaitTimeout(
+    arena: Allocator,
+    writer: *Io.Writer,
+    board_name: []const u8,
+    filter: agent.Board.ReadFilter,
+    wake_for: ?[]const u8,
+    head_seq: u64,
+    json: bool,
+) !void {
+    if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = head_seq } });
+    const flags = try formatFilterFlags(arena, filter, wake_for, false);
+    try writer.print("wait: timed out on board '{s}' (0 matching messages arrived)\ncursor: {d}\nhelp: run `agent board wait --board {s}{s} --after {d} --timeout <duration>` to keep waiting\n", .{
+        board_name, head_seq, board_name, flags, head_seq,
+    });
+    return writer.flush();
+}
+
 fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCommand, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -1941,21 +1983,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             };
             return;
         }
-        const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
-        const bin_display = try collapseHome(arena, executable, Config.nonempty(init.environ_map.get("HOME")));
-        const home_res = blk: {
-            try writer.print("bin: {s}\ndescription: Coordinate multiple agents through append-only message boards\n", .{bin_display});
-            if (Config.nonempty(init.environ_map.get("AGENT_BOARD"))) |env_board| {
-                if (agent.Board.Board.init(boards_root, env_board)) |board| {
-                    const status = try boardStatus(io, arena, gpa, state, board);
-                    try formatStatus(writer, status);
-                    try writer.print("help[3]:\n  Run `agent board read --board {s}` to read messages\n  Run `agent board post --board {s} --to <peer|all> '<message>'` to post\n  Run `agent board --help` for all commands\n", .{ board.name, board.name });
-                    break :blk writer.flush();
-                } else |_| {}
-            }
-            break :blk writeBoardList(io, arena, gpa, writer, state, boards_root, false);
-        };
-        home_res catch |err| {
+        writeBoardHome(init, arena, writer, state, boards_root) catch |err| {
             if (isBrokenPipe(&stdout, err)) return;
             return err;
         };
@@ -2049,16 +2077,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 else => return err,
             };
             if (result.timed_out) {
-                const write_res = if (json)
-                    store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.head_seq } })
-                else blk: {
-                    const flags = try formatFilterFlags(arena, cmd.filter, cmd.wake_for, false);
-                    try writer.print("wait: timed out on board '{s}' (0 matching messages arrived)\ncursor: {d}\nhelp: run `agent board wait --board {s}{s} --after {d} --timeout <duration>` to keep waiting\n", .{
-                        board.name, result.head_seq, board.name, flags, result.head_seq,
-                    });
-                    break :blk writer.flush();
-                };
-                write_res catch |err| {
+                writeBoardWaitTimeout(arena, writer, board.name, cmd.filter, cmd.wake_for, result.head_seq, json) catch |err| {
                     if (!isBrokenPipe(&stdout, err)) return err;
                 };
                 output.reported = true;
@@ -3188,6 +3207,8 @@ test "board commands parse and reject options that do not apply" {
     try testing.expect(read.full);
     const seqs_cmd = (try parseForTest(arena, &.{ "board", "read", "--seqs", "6,2-4,4" }, &diagnostic)).board_command.?;
     try testing.expectEqualSlices(u64, &.{ 2, 3, 4, 6 }, seqs_cmd.filter.seqs.?);
+    const max_seq_cmd = (try parseForTest(arena, &.{ "board", "read", "--seqs", "18446744073709551615-18446744073709551615" }, &diagnostic)).board_command.?;
+    try testing.expectEqualSlices(u64, &.{std.math.maxInt(u64)}, max_seq_cmd.filter.seqs.?);
     const last_cmd = (try parseForTest(arena, &.{ "board", "read", "--last", "10" }, &diagnostic)).board_command.?;
     try testing.expectEqual(@as(usize, 10), last_cmd.filter.last.?);
     const wait = (try parseForTest(arena, &.{ "board", "wait", "--timeout", "2m", "--full", "--wake-for", "@amy" }, &diagnostic)).board_command.?;

@@ -403,9 +403,10 @@ pub const Board = struct {
             .permissions = private_file,
         });
         defer lock.close(io);
-        const log = (try openLog(io, log_path)) orelse return .{ .not_seated = .board_missing };
-        log.close(io);
-        const rw_log = try dir.createFile(io, log_name, .{ .truncate = false, .read = true, .permissions = private_file });
+        const rw_log = dir.openFile(io, log_name, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => return .{ .not_seated = .board_missing },
+            else => return err,
+        };
         defer rw_log.close(io);
 
         const bytes = try readBytes(rw_log, io, gpa, try rw_log.length(io));
