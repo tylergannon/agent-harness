@@ -111,6 +111,35 @@ pub fn normalizeRecipient(raw: []const u8) error{InvalidPeerName}!?[]const u8 {
     return name;
 }
 
+fn isMentionBoundaryBefore(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r', '(', '[', '{', '"', '\'', ',', ':', ';' => true,
+        else => false,
+    };
+}
+
+fn isPeerNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Returns true if `text` contains `@<peer_name>` at a clean token boundary
+/// (never matching emails like `a@b.com` or prefixes like `@alice2`).
+pub fn mentionsPeer(text: []const u8, peer_name: []const u8) bool {
+    if (peer_name.len == 0) return false;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, pos, '@')) |at| {
+        pos = at + 1;
+        if (at > 0 and !isMentionBoundaryBefore(text[at - 1])) continue;
+        const start = at + 1;
+        if (start + peer_name.len > text.len) continue;
+        if (!std.mem.eql(u8, text[start .. start + peer_name.len], peer_name)) continue;
+        const end = start + peer_name.len;
+        if (end < text.len and isPeerNameChar(text[end])) continue;
+        return true;
+    }
+    return false;
+}
+
 pub const ReadFilter = struct {
     after: u64 = 0,
     for_peer: ?[]const u8 = null,
@@ -118,6 +147,8 @@ pub const ReadFilter = struct {
     kind: ?MessageKind = null,
     all_events: bool = false,
     limit: ?usize = null,
+    last: ?usize = null,
+    seqs: ?[]const u64 = null,
 
     fn normalized(self: ReadFilter) !ReadFilter {
         var result = self;
@@ -127,6 +158,10 @@ pub const ReadFilter = struct {
     }
 
     fn matches(self: ReadFilter, record: BoardRecord) bool {
+        if (self.seqs) |wanted| {
+            for (wanted) |seq| if (seq == record.seq) return true;
+            return false;
+        }
         if (record.seq <= self.after) return false;
         if (self.from) |from| if (!std.mem.eql(u8, record.from, from)) return false;
         if (record.body != .message) return self.all_events and self.kind == null and self.for_peer == null;
@@ -135,16 +170,46 @@ pub const ReadFilter = struct {
         if (self.kind) |kind| if (message.kind != kind) return false;
         if (self.for_peer) |peer| {
             if (std.mem.eql(u8, record.from, peer)) return false;
-            if (message.to) |to| return std.mem.eql(u8, to, peer);
+            if (message.to) |to| {
+                return std.mem.eql(u8, to, peer) or mentionsPeer(message.text, peer) or mentionsPeer(message.text, "all");
+            }
         }
         return true;
     }
 };
 
-pub const ReadResult = struct { records: []const BoardRecord, head_seq: u64 };
+pub const ReadResult = struct {
+    records: []const BoardRecord,
+    head_seq: u64,
+    cursor: u64,
+    total_matches: usize = 0,
+    board_exists: bool = true,
+    timed_out: bool = false,
+};
+
+pub const LeaveResult = union(enum) {
+    /// Appended a new `left` record at this sequence number.
+    left: u64,
+    /// Peer already left at this sequence number; no new record appended.
+    already_left: u64,
+    /// Board does not exist or peer never joined or posted; no write performed.
+    not_seated: enum { board_missing, never_participated },
+};
+
+pub const BoardSummary = struct {
+    name: []const u8,
+    head_seq: u64,
+    message_count: usize,
+    active_peers: usize,
+    last_post_seq: u64 = 0,
+    last_post_from: ?[]const u8 = null,
+};
 
 pub const WaitOptions = struct {
     filter: ReadFilter,
+    /// When set, wake only when a message addressed to or mentioning this peer arrives,
+    /// then return all records matching `filter` (so surrounding context is preserved).
+    wake_for: ?[]const u8 = null,
     timeout: ?Io.Duration = null,
     poll_interval: Io.Duration = .fromMilliseconds(100),
 };
@@ -171,6 +236,8 @@ pub const PeerSnapshot = struct {
     left_seq: ?u64 = null,
     left_reason: ?[]const u8 = null,
     last_activity_ms: i64 = 0,
+    last_post_seq: ?u64 = null,
+    last_post_text: ?[]const u8 = null,
 
     fn clearActiveRun(self: *PeerSnapshot) void {
         self.active_run_id = null;
@@ -181,7 +248,10 @@ pub const PeerSnapshot = struct {
     fn apply(self: *PeerSnapshot, record: BoardRecord) void {
         switch (record.body) {
             .joined => unreachable,
-            .message => {},
+            .message => |m| {
+                self.last_post_seq = record.seq;
+                self.last_post_text = m.text;
+            },
             .turn_started => |info| {
                 if (!self.active) return;
                 self.active_run_id = info.run_id;
@@ -220,10 +290,33 @@ pub const PeerSnapshot = struct {
     }
 };
 
+pub const UnseatedPoster = struct {
+    name: []const u8,
+    last_post_seq: u64,
+    last_post_text: []const u8,
+
+    fn lessThan(_: void, a: UnseatedPoster, b: UnseatedPoster) bool {
+        return nameLessThan({}, a.name, b.name);
+    }
+};
+
 pub const FoldResult = struct {
     peers: []const PeerSnapshot,
     messages: []const BoardRecord,
     head_seq: u64,
+    board_exists: bool = true,
+    /// Sorted participants that posted messages on this board without ever joining as a seat.
+    unseated_posters: []const UnseatedPoster = &.{},
+
+    pub fn hasParticipant(self: FoldResult, name: []const u8) bool {
+        for (self.peers) |peer| {
+            if (std.mem.eql(u8, peer.name, name)) return true;
+        }
+        for (self.messages) |record| {
+            if (std.mem.eql(u8, record.from, name)) return true;
+        }
+        return false;
+    }
 };
 
 pub const PostAnswer = union(enum) {
@@ -231,11 +324,18 @@ pub const PostAnswer = union(enum) {
     peer: []const u8,
 };
 
+pub const LiteralCommand = struct {
+    executable: []const u8,
+    state_dir: []const u8,
+};
+
 pub const PreambleOptions = struct {
     peer_name: []const u8,
     access: agent.Access = .full,
     post_answer: ?PostAnswer = null,
     max_bytes: usize = 8 * 1024,
+    /// When set (e.g. codex-app-server), emit literal commands with no env vars.
+    literal_command: ?LiteralCommand = null,
 };
 
 pub const PreambleResult = struct { text: []const u8, offered_through: u64 };
@@ -279,6 +379,82 @@ pub const Board = struct {
 
     pub fn leave(self: Board, io: Io, gpa: Allocator, peer: []const u8, reason: ?[]const u8) !u64 {
         return self.appendRecord(io, gpa, peer, .{ .left = .{ .reason = reason } });
+    }
+
+    /// Idempotent leave: never creates a nonexistent board or appends duplicate `left` records.
+    pub fn leaveIdempotent(self: Board, io: Io, gpa: Allocator, peer: []const u8, reason: ?[]const u8) !LeaveResult {
+        try validatePeerName(peer);
+        const log_path = try self.logPath(gpa);
+        defer gpa.free(log_path);
+        const existing = (try openLog(io, log_path)) orelse return .{ .not_seated = .board_missing };
+        existing.close(io);
+
+        const path = try self.dirPath(gpa);
+        defer gpa.free(path);
+        const dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .{ .not_seated = .board_missing },
+            else => return err,
+        };
+        defer dir.close(io);
+        const lock = try dir.createFile(io, "append.lock", .{
+            .truncate = false,
+            .read = true,
+            .lock = .exclusive,
+            .permissions = private_file,
+        });
+        defer lock.close(io);
+        const log = (try openLog(io, log_path)) orelse return .{ .not_seated = .board_missing };
+        log.close(io);
+        const rw_log = try dir.createFile(io, log_name, .{ .truncate = false, .read = true, .permissions = private_file });
+        defer rw_log.close(io);
+
+        const bytes = try readBytes(rw_log, io, gpa, try rw_log.length(io));
+        defer gpa.free(bytes);
+        const needs_leading_newline = bytes.len != 0 and bytes[bytes.len - 1] != '\n';
+
+        var max_seq: u64 = 0;
+        var state: enum { none, active_or_posted, left } = .none;
+        var last_left_seq: u64 = 0;
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            _ = scratch.reset(.{ .retain_with_limit = scratch_limit });
+            if (try decodeRecord(scratch.allocator(), line)) |record| {
+                max_seq = @max(max_seq, record.seq);
+                if (std.mem.eql(u8, record.from, peer)) switch (record.body) {
+                    .joined, .message => state = .active_or_posted,
+                    .left => {
+                        state = .left;
+                        last_left_seq = record.seq;
+                    },
+                    else => {},
+                };
+            } else {
+                max_seq = @max(max_seq, fallbackSequence(line));
+            }
+        }
+        switch (state) {
+            .none => return .{ .not_seated = .never_participated },
+            .left => return .{ .already_left = last_left_seq },
+            .active_or_posted => {},
+        }
+
+        const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        if (needs_leading_newline) try out.writer.writeByte('\n');
+        try Codec(BoardRecord).encode(&out.writer, .{
+            .seq = seq,
+            .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
+            .from = peer,
+            .body = .{ .left = .{ .reason = reason } },
+        });
+        try out.writer.writeByte('\n');
+        try rw_log.writePositionalAll(io, out.written(), try rw_log.length(io));
+        try rw_log.sync(io);
+        return .{ .left = seq };
     }
 
     fn appendRecord(self: Board, io: Io, gpa: Allocator, from: []const u8, body: Body) !u64 {
@@ -342,22 +518,30 @@ pub const Board = struct {
 
     pub fn read(self: Board, io: Io, arena: Allocator, gpa: Allocator, filter: ReadFilter) !ReadResult {
         const normalized = try filter.normalized();
-        const bytes = try self.loadLog(io, gpa);
+        const loaded = try self.loadLogOptional(io, gpa);
+        const bytes = loaded orelse return .{
+            .records = &.{},
+            .head_seq = 0,
+            .cursor = if (normalized.limit != null and normalized.limit.? == 0) normalized.after else 0,
+            .total_matches = 0,
+            .board_exists = false,
+        };
         defer gpa.free(bytes);
         return scanRead(arena, gpa, bytes, normalized);
     }
 
-    fn loadLog(self: Board, io: Io, gpa: Allocator) ![]u8 {
+    fn loadLogOptional(self: Board, io: Io, gpa: Allocator) !?[]u8 {
         const path = try self.logPath(gpa);
         defer gpa.free(path);
-        const file = (try openLog(io, path)) orelse return &.{};
+        const file = (try openLog(io, path)) orelse return null;
         defer file.close(io);
-        return readBytes(file, io, gpa, try file.length(io));
+        return try readBytes(file, io, gpa, try file.length(io));
     }
 
     pub fn wait(self: Board, io: Io, arena: Allocator, gpa: Allocator, opts: WaitOptions, cancel: ?*const Cancel) !ReadResult {
         if (opts.poll_interval.nanoseconds <= 0) @panic("poll_interval must be positive");
         const filter = try opts.filter.normalized();
+        const wake_peer: ?[]const u8 = if (opts.wake_for) |peer| try normalizePeerName(peer) else null;
         const path = try self.logPath(gpa);
         defer gpa.free(path);
         const deadline: ?Io.Clock.Timestamp = if (opts.timeout) |timeout|
@@ -365,6 +549,8 @@ pub const Board = struct {
         else
             null;
         var last_size: ?u64 = null;
+        var last_head: u64 = 0;
+        var board_exists = false;
 
         while (true) {
             if (cancel) |handle| try checkCancel(handle);
@@ -372,24 +558,45 @@ pub const Board = struct {
 
             if (try openLog(io, path)) |file| {
                 defer file.close(io);
+                board_exists = true;
                 const size = try file.length(io);
                 if (size != last_size) {
                     last_size = size;
                     if (size != 0) {
                         const bytes = try readBytes(file, io, gpa, size);
                         defer gpa.free(bytes);
-                        const result = try scanRead(arena, gpa, bytes, filter);
-                        if (result.records.len != 0) return result;
+                        if (wake_peer) |peer| {
+                            var trigger = filter;
+                            trigger.for_peer = peer;
+                            const probe = try scanProbe(gpa, bytes, trigger);
+                            last_head = probe.head_seq;
+                            if (probe.matched) return try scanRead(arena, gpa, bytes, filter);
+                        } else {
+                            const result = try scanRead(arena, gpa, bytes, filter);
+                            last_head = result.head_seq;
+                            if (result.records.len != 0) return result;
+                        }
+                    } else {
+                        last_head = 0;
                     }
                 }
             } else {
+                board_exists = false;
                 last_size = 0;
+                last_head = 0;
             }
 
             var delay = opts.poll_interval;
             if (deadline) |at| {
                 const remaining = at.durationFromNow(io).raw;
-                if (remaining.nanoseconds <= 0) return error.WaitTimeout;
+                if (remaining.nanoseconds <= 0) return .{
+                    .records = &.{},
+                    .head_seq = last_head,
+                    .cursor = last_head,
+                    .total_matches = 0,
+                    .board_exists = board_exists,
+                    .timed_out = true,
+                };
                 delay.nanoseconds = @min(delay.nanoseconds, remaining.nanoseconds);
             }
             try io.sleep(delay, .awake);
@@ -397,10 +604,19 @@ pub const Board = struct {
     }
 
     pub fn foldPeers(self: Board, io: Io, arena: Allocator, gpa: Allocator) !FoldResult {
-        const bytes = try self.loadLog(io, gpa);
+        const loaded = try self.loadLogOptional(io, gpa);
+        const bytes = loaded orelse return .{
+            .peers = &.{},
+            .messages = &.{},
+            .head_seq = 0,
+            .board_exists = false,
+            .unseated_posters = &.{},
+        };
         defer gpa.free(bytes);
         var peers: std.StringArrayHashMapUnmanaged(PeerSnapshot) = .empty;
         defer peers.deinit(gpa);
+        var posters: std.StringArrayHashMapUnmanaged(UnseatedPoster) = .empty;
+        defer posters.deinit(gpa);
         var messages: std.ArrayList(BoardRecord) = .empty;
         defer messages.deinit(gpa);
 
@@ -423,13 +639,51 @@ pub const Board = struct {
                     .last_activity_ms = record.ts_ms,
                 });
             } else {
-                if (record.body == .message) try messages.append(gpa, record);
+                if (record.body == .message) {
+                    try messages.append(gpa, record);
+                    try posters.put(gpa, record.from, .{
+                        .name = record.from,
+                        .last_post_seq = record.seq,
+                        .last_post_text = record.body.message.text,
+                    });
+                }
                 if (peers.getPtr(record.from)) |peer| peer.apply(record);
             }
         }
         const sorted = try arena.dupe(PeerSnapshot, peers.values());
         std.mem.sort(PeerSnapshot, sorted, {}, PeerSnapshot.lessThan);
-        return .{ .peers = sorted, .messages = try arena.dupe(BoardRecord, messages.items), .head_seq = head };
+        var unseated: std.ArrayList(UnseatedPoster) = .empty;
+        defer unseated.deinit(gpa);
+        for (posters.values()) |poster| {
+            if (!peers.contains(poster.name)) try unseated.append(gpa, poster);
+        }
+        std.mem.sort(UnseatedPoster, unseated.items, {}, UnseatedPoster.lessThan);
+        return .{
+            .peers = sorted,
+            .messages = try arena.dupe(BoardRecord, messages.items),
+            .head_seq = head,
+            .board_exists = true,
+            .unseated_posters = try arena.dupe(UnseatedPoster, unseated.items),
+        };
+    }
+
+    pub fn summarize(self: Board, io: Io, arena: Allocator, gpa: Allocator) !BoardSummary {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const fold = try self.foldPeers(io, scratch.allocator(), gpa);
+        var active: usize = 0;
+        for (fold.peers) |peer| {
+            if (peer.active) active += 1;
+        }
+        const last_msg = if (fold.messages.len > 0) fold.messages[fold.messages.len - 1] else null;
+        return .{
+            .name = self.name,
+            .head_seq = fold.head_seq,
+            .message_count = fold.messages.len,
+            .active_peers = active,
+            .last_post_seq = if (last_msg) |m| m.seq else 0,
+            .last_post_from = if (last_msg) |m| try arena.dupe(u8, m.from) else null,
+        };
     }
 
     pub fn buildPreamble(self: Board, io: Io, arena: Allocator, gpa: Allocator, opts: PreambleOptions) !PreambleResult {
@@ -485,23 +739,85 @@ fn fallbackSequence(line: []const u8) u64 {
     return max_seq;
 }
 
-fn scanRead(arena: Allocator, gpa: Allocator, bytes: []const u8, filter: ReadFilter) !ReadResult {
+fn scanProbe(gpa: Allocator, bytes: []const u8, filter: ReadFilter) !struct { matched: bool, head_seq: u64 } {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
-    var records: std.ArrayList(BoardRecord) = .empty;
-    defer records.deinit(gpa);
     var head: u64 = 0;
+    var matched = false;
     var lines = completeLines(bytes);
     while (lines.next()) |line| {
         _ = scratch.reset(.{ .retain_with_limit = scratch_limit });
         const record = (try decodeRecord(scratch.allocator(), line)) orelse continue;
         head = @max(head, record.seq);
-        if (records.items.len >= (filter.limit orelse std.math.maxInt(usize))) continue;
+        if (!matched and filter.matches(record)) matched = true;
+    }
+    return .{ .matched = matched, .head_seq = head };
+}
+
+fn scanRead(arena: Allocator, gpa: Allocator, bytes: []const u8, filter: ReadFilter) !ReadResult {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var head: u64 = 0;
+    var total_matches: usize = 0;
+    var lines = completeLines(bytes);
+
+    if (filter.last) |last_n| {
+        const ring: [][]const u8 = if (last_n > 0) try gpa.alloc([]const u8, last_n) else &.{};
+        defer if (last_n > 0) gpa.free(ring);
+        var ring_count: usize = 0;
+        var ring_pos: usize = 0;
+        while (lines.next()) |line| {
+            _ = scratch.reset(.{ .retain_with_limit = scratch_limit });
+            const record = (try decodeRecord(scratch.allocator(), line)) orelse continue;
+            head = @max(head, record.seq);
+            if (filter.matches(record)) {
+                total_matches += 1;
+                if (last_n > 0) {
+                    ring[ring_pos] = line;
+                    ring_pos = (ring_pos + 1) % last_n;
+                    if (ring_count < last_n) ring_count += 1;
+                }
+            }
+        }
+        const out = try arena.alloc(BoardRecord, ring_count);
+        const start = if (ring_count == last_n and last_n > 0) ring_pos else 0;
+        for (0..ring_count) |idx| {
+            out[idx] = try Codec(BoardRecord).decode(arena, ring[(start + idx) % last_n], null);
+        }
+        return .{
+            .records = out,
+            .head_seq = head,
+            .cursor = head,
+            .total_matches = total_matches,
+            .board_exists = true,
+        };
+    }
+
+    var records: std.ArrayList(BoardRecord) = .empty;
+    defer records.deinit(gpa);
+    while (lines.next()) |line| {
+        _ = scratch.reset(.{ .retain_with_limit = scratch_limit });
+        const record = (try decodeRecord(scratch.allocator(), line)) orelse continue;
+        head = @max(head, record.seq);
         if (filter.matches(record)) {
-            try records.append(gpa, try Codec(BoardRecord).decode(arena, line, null));
+            total_matches += 1;
+            if (records.items.len < (filter.limit orelse std.math.maxInt(usize))) {
+                try records.append(gpa, try Codec(BoardRecord).decode(arena, line, null));
+            }
         }
     }
-    return .{ .records = try arena.dupe(BoardRecord, records.items), .head_seq = head };
+    const cursor: u64 = if (filter.seqs != null) head else if (filter.limit) |limit| blk: {
+        if (limit == 0) break :blk filter.after;
+        if (records.items.len == limit) break :blk records.items[records.items.len - 1].seq;
+        break :blk head;
+    } else head;
+    return .{
+        .records = try arena.dupe(BoardRecord, records.items),
+        .head_seq = head,
+        .cursor = cursor,
+        .total_matches = total_matches,
+        .board_exists = true,
+    };
 }
 
 fn checkCancel(handle: *const Cancel) !void {
@@ -555,12 +871,59 @@ const PreambleLine = struct {
     }
 };
 
+const other_peer_max_bytes = 512;
+
+fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "'\\''")});
+}
+
+fn formatAgentCmd(arena: Allocator, literal: ?LiteralCommand) ![]const u8 {
+    const cmd = literal orelse return "$AGENT_BIN";
+    return std.fmt.allocPrint(arena, "{s} --state-dir {s}", .{
+        try shellQuote(arena, cmd.executable),
+        try shellQuote(arena, cmd.state_dir),
+    });
+}
+
+fn formatClosingLine(
+    arena: Allocator,
+    omitted_count: usize,
+    first_seq: u64,
+    last_seq: u64,
+    after_seq: u64,
+    board_name: []const u8,
+    peer_name: []const u8,
+    access: agent.Access,
+    agent_cmd: []const u8,
+) ![]const u8 {
+    const noun = if (omitted_count == 1) "message" else "messages";
+    const range = if (first_seq == last_seq)
+        try std.fmt.allocPrint(arena, "seq {d}", .{first_seq})
+    else
+        try std.fmt.allocPrint(arena, "seq {d}-{d}", .{ first_seq, last_seq });
+    if (access == .@"read-only") {
+        return std.fmt.allocPrint(arena, "\n[{d} more unread {s} ({s}) did not fit. They will also be offered on your next turn.]", .{
+            omitted_count, noun, range,
+        });
+    }
+    return std.fmt.allocPrint(arena, "\n[{d} more unread {s} ({s}) did not fit. Read them now with: {s} board read --board {s} --for {s} --after {d}. They will also be offered on your next turn.]", .{
+        omitted_count, noun, range, agent_cmd, board_name, peer_name, after_seq,
+    });
+}
+
 /// Formats an existing snapshot without reading the board.
 pub fn formatPreamble(arena: Allocator, board_name: []const u8, log_path: []const u8, fold: FoldResult, opts: PreambleOptions) !PreambleResult {
+    _ = log_path;
     const peer_name = try normalizePeerName(opts.peer_name);
-    var out: Io.Writer.Allocating = .init(arena);
-    defer out.deinit();
-    const peer = try writePreambleIntro(&out.writer, board_name, log_path, fold.peers, peer_name, opts);
+    const agent_cmd = try formatAgentCmd(arena, opts.literal_command);
+
+    var peer: ?PeerSnapshot = null;
+    for (fold.peers) |candidate| {
+        if (std.mem.eql(u8, candidate.name, peer_name)) {
+            peer = candidate;
+            break;
+        }
+    }
     const committed = if (peer) |p| p.committed_through else 0;
 
     var lines: std.ArrayList(PreambleLine) = .empty;
@@ -569,46 +932,213 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, log_path: []cons
         if (record.body != .message or record.seq <= committed or std.mem.eql(u8, record.from, peer_name)) continue;
         const message = record.body.message;
         const direct = if (message.to) |to| std.mem.eql(u8, to, peer_name) else false;
+        const mentioned = mentionsPeer(message.text, peer_name) or mentionsPeer(message.text, "all");
+        const preferred = direct or message.to == null or mentioned;
         const label = if (direct) "you" else message.to orelse "all";
         const mark = if (direct) "" else "@";
         const failed_run = if (peer) |p|
             if (record.seq <= (p.last_failed_offer orelse 0)) p.last_failed_run_id else null
         else
             null;
-        const prefix = if (failed_run) |run|
-            try std.fmt.allocPrint(arena, "\nseq {d} @{s} [to {s}{s}] [re-offered from run {s}] ", .{ record.seq, record.from, mark, label, run })
+
+        var prefix_buf: Io.Writer.Allocating = .init(arena);
+        try prefix_buf.writer.print("\nseq {d} @{s} [to {s}{s}", .{ record.seq, record.from, mark, label });
+        if (message.kind != .note) try prefix_buf.writer.print(", {t}", .{message.kind});
+        if (message.reply_to) |reply| try prefix_buf.writer.print(", reply #{d}", .{reply});
+        try prefix_buf.writer.writeByte(']');
+        if (failed_run) |run| try prefix_buf.writer.print(" [re-offered from run {s}]", .{run});
+        try prefix_buf.writer.writeByte(' ');
+
+        const text = if (!preferred and message.text.len > other_peer_max_bytes)
+            try std.fmt.allocPrint(arena, "{s} [truncated — see seq {d}]", .{
+                truncateUtf8Prefix(message.text, other_peer_max_bytes),
+                record.seq,
+            })
         else
-            try std.fmt.allocPrint(arena, "\nseq {d} @{s} [to {s}{s}] ", .{ record.seq, record.from, mark, label });
+            message.text;
+
         try lines.append(arena, .{
             .seq = record.seq,
-            .prefix = prefix,
-            .text = message.text,
-            .preferred = direct or message.to == null,
+            .prefix = try prefix_buf.toOwnedSlice(),
+            .text = text,
+            .preferred = preferred,
         });
     }
     std.mem.sort(PreambleLine, lines.items, {}, PreambleLine.lessThan);
 
+    var intro_buf: Io.Writer.Allocating = .init(arena);
+    defer intro_buf.deinit();
+    try writePreambleIntro(&intro_buf.writer, board_name, fold, peer_name, opts, agent_cmd, fold.head_seq);
+
     if (lines.items.len == 0) {
-        out.writer.end = truncateUtf8Prefix(out.written(), opts.max_bytes).len;
-        return .{ .text = try out.toOwnedSlice(), .offered_through = committed };
+        if (fold.head_seq > 0) {
+            try intro_buf.writer.print("\nUnread messages: none (caught up through seq {d}).", .{fold.head_seq});
+        }
+        intro_buf.writer.end = truncateUtf8Prefix(intro_buf.written(), opts.max_bytes).len;
+        return .{ .text = try intro_buf.toOwnedSlice(), .offered_through = committed };
     }
 
-    try out.writer.writeAll("\nUnread board messages:");
-    var remaining = opts.max_bytes -| out.written().len;
-    const first = lines.items[0];
-    if (first.len() > remaining) {
-        const included = try writeTruncatedFirst(arena, &out, first, log_path, opts.max_bytes);
-        return .{ .text = try out.toOwnedSlice(), .offered_through = if (included) first.seq else committed };
-    }
-
-    for ([_]bool{ true, false }) |preferred| {
-        for (lines.items) |*line| {
-            if (line.preferred != preferred or line.len() > remaining) continue;
-            line.selected = true;
-            remaining -= line.len();
+    var pref_indices: std.ArrayList(usize) = .empty;
+    defer pref_indices.deinit(arena);
+    var total_lines_bytes: usize = 0;
+    var total_pref_bytes: usize = 0;
+    for (lines.items, 0..) |line, idx| {
+        total_lines_bytes += line.len();
+        if (line.preferred) {
+            try pref_indices.append(arena, idx);
+            total_pref_bytes += line.len();
         }
     }
 
+    // Fast path: all unread lines fit with an explicit completeness header.
+    const all_header = try std.fmt.allocPrint(arena, "\nUnread board messages (all {d} unread through seq {d} shown):", .{
+        lines.items.len,
+        lines.items[lines.items.len - 1].seq,
+    });
+    if (intro_buf.written().len + all_header.len + total_lines_bytes <= opts.max_bytes) {
+        try intro_buf.writer.writeAll(all_header);
+        for (lines.items) |line| {
+            try intro_buf.writer.writeAll(line.prefix);
+            try intro_buf.writer.writeAll(line.text);
+        }
+        return .{ .text = try intro_buf.toOwnedSlice(), .offered_through = lines.items[lines.items.len - 1].seq };
+    }
+
+    const plain_header = "\nUnread board messages:";
+
+    // Case 2: all preferred (direct + broadcast) lines fit; greedily add non-preferred lines without a closing line.
+    if (pref_indices.items.len > 0 and intro_buf.written().len + plain_header.len + total_pref_bytes <= opts.max_bytes) {
+        for (pref_indices.items) |idx| lines.items[idx].selected = true;
+        var remaining = opts.max_bytes - intro_buf.written().len - plain_header.len - total_pref_bytes;
+        for (lines.items) |*line| {
+            if (line.preferred) continue;
+            if (line.len() > remaining) break;
+            line.selected = true;
+            remaining -= line.len();
+        }
+        try intro_buf.writer.writeAll(plain_header);
+        var offered = committed;
+        var contiguous = true;
+        for (lines.items) |line| {
+            if (!line.selected) {
+                contiguous = false;
+                continue;
+            }
+            try intro_buf.writer.writeAll(line.prefix);
+            try intro_buf.writer.writeAll(line.text);
+            if (contiguous) offered = line.seq;
+        }
+        return .{ .text = try intro_buf.toOwnedSlice(), .offered_through = offered };
+    }
+
+    // Case 3: not all preferred lines fit (V-07). Reserve space for the closing line and break on first miss.
+    if (pref_indices.items.len > 0) {
+        var selected_pref: usize = 0;
+        var selected_pref_bytes: usize = 0;
+        const last_pref_seq = lines.items[pref_indices.items[pref_indices.items.len - 1]].seq;
+        for (pref_indices.items, 0..) |idx, k| {
+            const candidate_bytes = selected_pref_bytes + lines.items[idx].len();
+            const closing = if (k + 1 < pref_indices.items.len)
+                try formatClosingLine(
+                    arena,
+                    pref_indices.items.len - (k + 1),
+                    lines.items[pref_indices.items[k + 1]].seq,
+                    last_pref_seq,
+                    lines.items[idx].seq,
+                    board_name,
+                    peer_name,
+                    opts.access,
+                    agent_cmd,
+                )
+            else
+                "";
+            if (intro_buf.written().len + plain_header.len + candidate_bytes + closing.len > opts.max_bytes) break;
+            lines.items[idx].selected = true;
+            selected_pref = k + 1;
+            selected_pref_bytes = candidate_bytes;
+        }
+
+        if (selected_pref == 0) {
+            const first_idx = pref_indices.items[0];
+            const first = lines.items[first_idx];
+            const closing = if (pref_indices.items.len > 1)
+                try formatClosingLine(
+                    arena,
+                    pref_indices.items.len - 1,
+                    lines.items[pref_indices.items[1]].seq,
+                    last_pref_seq,
+                    first.seq,
+                    board_name,
+                    peer_name,
+                    opts.access,
+                    agent_cmd,
+                )
+            else
+                "";
+            var out: Io.Writer.Allocating = .init(arena);
+            defer out.deinit();
+            try writePreambleIntro(&out.writer, board_name, fold, peer_name, opts, agent_cmd, first.seq);
+            try out.writer.writeAll(plain_header);
+            const included = try writeTruncatedFirst(arena, &out, first, board_name, opts.access, agent_cmd, closing, opts.max_bytes);
+            return .{ .text = try out.toOwnedSlice(), .offered_through = if (included and first_idx == 0) first.seq else committed };
+        }
+
+        const last_shown_pref = lines.items[pref_indices.items[selected_pref - 1]].seq;
+        const first_omitted_pref = lines.items[pref_indices.items[selected_pref]].seq;
+        const closing = try formatClosingLine(
+            arena,
+            pref_indices.items.len - selected_pref,
+            first_omitted_pref,
+            last_pref_seq,
+            last_shown_pref,
+            board_name,
+            peer_name,
+            opts.access,
+            agent_cmd,
+        );
+
+        var out: Io.Writer.Allocating = .init(arena);
+        defer out.deinit();
+        try writePreambleIntro(&out.writer, board_name, fold, peer_name, opts, agent_cmd, last_shown_pref);
+        try out.writer.writeAll(plain_header);
+        var remaining = opts.max_bytes -| (out.written().len + selected_pref_bytes + closing.len);
+        for (lines.items) |*line| {
+            if (line.preferred) continue;
+            if (line.seq >= first_omitted_pref) break;
+            if (line.len() > remaining) break;
+            line.selected = true;
+            remaining -= line.len();
+        }
+
+        var offered = committed;
+        var contiguous = true;
+        for (lines.items) |line| {
+            if (!line.selected) {
+                contiguous = false;
+                continue;
+            }
+            try out.writer.writeAll(line.prefix);
+            try out.writer.writeAll(line.text);
+            if (contiguous) offered = line.seq;
+        }
+        try out.writer.writeAll(closing);
+        return .{ .text = try out.toOwnedSlice(), .offered_through = offered };
+    }
+
+    // Case 4: only non-preferred lines exist and they exceed the budget.
+    var remaining = opts.max_bytes -| (intro_buf.written().len + plain_header.len);
+    var selected_any = false;
+    for (lines.items) |*line| {
+        if (line.len() > remaining) break;
+        line.selected = true;
+        remaining -= line.len();
+        selected_any = true;
+    }
+    try intro_buf.writer.writeAll(plain_header);
+    if (!selected_any) {
+        const included = try writeTruncatedFirst(arena, &intro_buf, lines.items[0], board_name, opts.access, agent_cmd, "", opts.max_bytes);
+        return .{ .text = try intro_buf.toOwnedSlice(), .offered_through = if (included) lines.items[0].seq else committed };
+    }
     var offered = committed;
     var contiguous = true;
     for (lines.items) |line| {
@@ -616,30 +1146,27 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, log_path: []cons
             contiguous = false;
             continue;
         }
-        try out.writer.writeAll(line.prefix);
-        try out.writer.writeAll(line.text);
+        try intro_buf.writer.writeAll(line.prefix);
+        try intro_buf.writer.writeAll(line.text);
         if (contiguous) offered = line.seq;
     }
-    return .{ .text = try out.toOwnedSlice(), .offered_through = offered };
+    return .{ .text = try intro_buf.toOwnedSlice(), .offered_through = offered };
 }
 
 fn writePreambleIntro(
     writer: *Io.Writer,
     board_name: []const u8,
-    log_path: []const u8,
-    peers: []const PeerSnapshot,
+    fold: FoldResult,
     peer_name: []const u8,
     opts: PreambleOptions,
-) !?PeerSnapshot {
-    try writer.print("Swarm board \"{s}\" — you are @{s} (access: {s}). Log: {s}", .{ board_name, peer_name, @tagName(opts.access), log_path });
+    agent_cmd: []const u8,
+    after_hint: u64,
+) !void {
+    try writer.print("Swarm board \"{s}\" — you are @{s} (access: {s}).", .{ board_name, peer_name, @tagName(opts.access) });
     try writer.writeAll("\nActive teammates:");
-    var self: ?PeerSnapshot = null;
     var teammates = false;
-    for (peers) |peer| {
-        if (std.mem.eql(u8, peer.name, peer_name)) {
-            self = peer;
-            continue;
-        }
+    for (fold.peers) |peer| {
+        if (std.mem.eql(u8, peer.name, peer_name)) continue;
         if (!peer.active) continue;
         try writer.writeAll(if (teammates) ", " else " ");
         try writer.print("@{s} ({s}", .{ peer.name, peer.provider });
@@ -649,33 +1176,69 @@ fn writePreambleIntro(
         teammates = true;
     }
     if (!teammates) try writer.writeAll(" none");
+    var other_posters = false;
+    for (fold.unseated_posters) |poster| {
+        if (std.mem.eql(u8, poster.name, peer_name)) continue;
+        try writer.writeAll(if (other_posters) ", " else " | Other posters: ");
+        try writer.print("@{s}", .{poster.name});
+        other_posters = true;
+    }
     if (opts.post_answer) |answer| {
         const target = switch (answer) {
             .broadcast => "all",
             .peer => |peer| try normalizePeerName(peer),
         };
         if (opts.access != .@"read-only") {
-            try writer.print("\nYour final output will be auto-posted to @{s}; avoid duplicate board post calls.", .{target});
+            try writer.print("\nYour final output will be auto-posted to @{s} (kind: done); avoid duplicate board post calls.", .{target});
         } else switch (answer) {
             .peer => try writer.print("\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to @{s} by the harness.", .{target}),
             .broadcast => try writer.writeAll("\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to the board (@all) by the harness."),
         }
     }
     if (opts.access != .@"read-only") {
-        try writer.print("\nRead/post: $AGENT_BIN board read --board {s} | $AGENT_BIN board post --board {s} --to <peer|all> \"...\"", .{ board_name, board_name });
+        if (after_hint > 0) {
+            try writer.print("\nRead/post: {s} board read --board {s} --for {s} --after {d} | {s} board post --board {s}", .{
+                agent_cmd, board_name, peer_name, after_hint, agent_cmd, board_name,
+            });
+        } else {
+            try writer.print("\nRead/post: {s} board read --board {s} --for {s} | {s} board post --board {s}", .{
+                agent_cmd, board_name, peer_name, agent_cmd, board_name,
+            });
+        }
+        if (opts.literal_command != null) try writer.print(" --as {s}", .{peer_name});
+        try writer.writeAll(" --to <peer|all> '...' (or - for stdin)");
     }
-    return self;
 }
 
-fn writeTruncatedFirst(arena: Allocator, out: *Io.Writer.Allocating, first: PreambleLine, log_path: []const u8, max_bytes: usize) !bool {
-    const full_suffix = try std.fmt.allocPrint(arena, "\n[truncated — see seq {d} in {s}]", .{ first.seq, log_path });
-    const suffix = if (full_suffix.len <= max_bytes) full_suffix else try std.fmt.allocPrint(arena, "\n[truncated — see seq {d} in log.jsonl]", .{first.seq});
-    if (suffix.len > max_bytes) {
+fn writeTruncatedFirst(
+    arena: Allocator,
+    out: *Io.Writer.Allocating,
+    first: PreambleLine,
+    board_name: []const u8,
+    access: agent.Access,
+    agent_cmd: []const u8,
+    closing: []const u8,
+    max_bytes: usize,
+) !bool {
+    const full_suffix = if (access == .@"read-only")
+        try std.fmt.allocPrint(arena, "\n[truncated — seq {d} exceeded preamble budget]", .{first.seq})
+    else
+        try std.fmt.allocPrint(arena, "\n[truncated — read full seq {d} with: {s} board read --board {s} --seqs {d}]", .{
+            first.seq, agent_cmd, board_name, first.seq,
+        });
+    const short_suffix = try std.fmt.allocPrint(arena, "\n[truncated — see seq {d}]", .{first.seq});
+    const tail = if (full_suffix.len + closing.len <= max_bytes)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ full_suffix, closing })
+    else if (short_suffix.len + closing.len <= max_bytes)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ short_suffix, closing })
+    else if (short_suffix.len <= max_bytes)
+        short_suffix
+    else {
         out.writer.end = truncateUtf8Prefix(out.written(), max_bytes).len;
         return false;
-    }
+    };
 
-    const available = max_bytes - suffix.len;
+    const available = max_bytes - tail.len;
     const prefix = if (first.prefix.len <= available) first.prefix else "";
     // Keep space for the first codepoint even when metadata fills the budget.
     const first_codepoint = if (first.text.len == 0) 0 else std.unicode.utf8ByteSequenceLength(first.text[0]) catch 0;
@@ -683,7 +1246,7 @@ fn writeTruncatedFirst(arena: Allocator, out: *Io.Writer.Allocating, first: Prea
     out.writer.end = truncateUtf8Prefix(out.written(), header_limit).len;
     if (prefix.len != 0) try out.writer.writeAll(prefix);
     try out.writer.writeAll(truncateUtf8Prefix(first.text, available - out.written().len));
-    try out.writer.writeAll(suffix);
+    try out.writer.writeAll(tail);
     return true;
 }
 
@@ -964,7 +1527,7 @@ test "refused turns re-offer messages and completed turns commit them" {
     try testing.expectEqual(big_seq, big.offered_through);
     try testing.expect(big.text.len <= opts.max_bytes);
     try testing.expect(std.unicode.utf8ValidateSlice(big.text));
-    const pointer = try std.fmt.allocPrint(a, "[truncated — see seq {d} in {s}]", .{ big_seq, try board.logPath(a) });
+    const pointer = try std.fmt.allocPrint(a, "[truncated — seq {d} exceeded preamble budget]", .{big_seq});
     try testing.expect(std.mem.endsWith(u8, big.text, pointer));
     try testing.expect(std.mem.count(u8, big.text, "😀") > 1000);
 }
@@ -981,12 +1544,9 @@ test "preamble prioritizes direct and broadcast messages without acknowledging g
         .{ .seq = 7, .ts_ms = 1, .from = "alice", .body = .{ .message = .{ .text = "my own text" } } },
     };
     const fold: FoldResult = .{ .peers = &.{}, .messages = &records, .head_seq = 7 };
-    const header = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", .{
-        .peers = &.{},
-        .messages = &.{},
-        .head_seq = 0,
-    }, .{ .peer_name = "alice", .post_answer = .broadcast });
-    const max = header.text.len + "\nUnread board messages:".len +
+    var intro_only: Io.Writer.Allocating = .init(a);
+    try writePreambleIntro(&intro_only.writer, "swarm", fold, "alice", .{ .peer_name = "alice", .post_answer = .broadcast }, "$AGENT_BIN", 7);
+    const max = intro_only.written().len + "\nUnread board messages:".len +
         "\nseq 3 @bob [to @all] before\nseq 5 @bob [to you] direct\nseq 6 @bob [to @all] broadcast".len;
     const brief = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", fold, .{
         .peer_name = "alice",
@@ -998,6 +1558,7 @@ test "preamble prioritizes direct and broadcast messages without acknowledging g
     try testing.expect(std.mem.endsWith(u8, brief.text, "\nseq 3 @bob [to @all] before\nseq 5 @bob [to you] direct\nseq 6 @bob [to @all] broadcast"));
     try testing.expect(std.mem.indexOf(u8, brief.text, "auto-posted to @all") != null);
     try testing.expect(std.mem.indexOf(u8, brief.text, "$AGENT_BIN") != null);
+    try testing.expect(std.mem.indexOf(u8, brief.text, "Log:") == null);
 
     const read_only = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", fold, .{
         .peer_name = "alice",
@@ -1010,6 +1571,76 @@ test "preamble prioritizes direct and broadcast messages without acknowledging g
     const full = try formatPreamble(a, "swarm", "/boards/swarm/log.jsonl", fold, .{ .peer_name = "alice" });
     try testing.expectEqual(@as(u64, 6), full.offered_through);
     try testing.expect(std.mem.indexOf(u8, full.text, "[to @charlie] other-only") != null);
+}
+
+test "V-07, T-03 and P2-28: preamble caps foreign messages, appends overflow footer and uses literal commands" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // T-03: 12 KiB message to another peer is truncated to <= 512 bytes + suffix, leaving room for direct message.
+    const foreign_blob = try a.alloc(u8, 12_000);
+    @memset(foreign_blob, 'z');
+    const t3_records = [_]BoardRecord{
+        .{ .seq = 2, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "charlie", .text = foreign_blob } } },
+        .{ .seq = 3, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "alice", .text = "Direct task for alice." } } },
+    };
+    const t3_res = try formatPreamble(a, "t3", "/unused", .{
+        .peers = &.{},
+        .messages = &t3_records,
+        .head_seq = 3,
+        .unseated_posters = &.{.{ .name = "bob", .last_post_seq = 3, .last_post_text = "Direct task for alice." }},
+    }, .{ .peer_name = "alice" });
+    try testing.expect(t3_res.text.len <= 8 * 1024);
+    try testing.expect(std.mem.indexOf(u8, t3_res.text, "Direct task for alice.") != null);
+    try testing.expect(std.mem.indexOf(u8, t3_res.text, "[truncated — see seq 2]") != null);
+    try testing.expectEqual(@as(usize, 512), std.mem.count(u8, t3_res.text, "z"));
+    try testing.expect(std.mem.indexOf(u8, t3_res.text, "Other posters: @bob") != null);
+
+    // V-07 + P2-28: 30 messages overflow 8 KiB, closing line gives exact omitted count and literal command.
+    var many = try a.alloc(BoardRecord, 30);
+    const pad = try a.alloc(u8, 600);
+    @memset(pad, 'x');
+    for (0..30) |idx| {
+        many[idx] = .{
+            .seq = idx + 1,
+            .ts_ms = 1,
+            .from = "coord",
+            .body = .{ .message = .{
+                .to = "rev",
+                .text = try std.fmt.allocPrint(a, "finding {d}: {s}", .{ idx + 1, pad }),
+            } },
+        };
+    }
+    const overflow = try formatPreamble(a, "pre1", "/unused", .{
+        .peers = &.{},
+        .messages = many,
+        .head_seq = 30,
+    }, .{
+        .peer_name = "rev",
+        .literal_command = .{ .executable = "/opt/bin/agent", .state_dir = "/tmp/st" },
+    });
+    try testing.expect(overflow.text.len <= 8 * 1024);
+    try testing.expect(std.mem.indexOf(u8, overflow.text, "$AGENT_BIN") == null);
+    try testing.expect(std.mem.indexOf(u8, overflow.text, "'/opt/bin/agent' --state-dir '/tmp/st' board post --board pre1 --as rev") != null);
+    const shown = overflow.offered_through;
+    try testing.expect(shown > 0 and shown < 30);
+    const expected_tail = try std.fmt.allocPrint(
+        a,
+        "[{d} more unread messages (seq {d}-30) did not fit. Read them now with: '/opt/bin/agent' --state-dir '/tmp/st' board read --board pre1 --for rev --after {d}. They will also be offered on your next turn.]",
+        .{ 30 - shown, shown + 1, shown },
+    );
+    try testing.expect(std.mem.endsWith(u8, overflow.text, expected_tail));
+
+    // V-07 read-only: no command in closing line.
+    const ro_overflow = try formatPreamble(a, "pre1", "/unused", .{
+        .peers = &.{},
+        .messages = many,
+        .head_seq = 30,
+    }, .{ .peer_name = "rev", .access = .@"read-only" });
+    try testing.expect(ro_overflow.text.len <= 8 * 1024);
+    try testing.expect(std.mem.indexOf(u8, ro_overflow.text, "Read them now with:") == null);
+    try testing.expect(std.mem.endsWith(u8, ro_overflow.text, "They will also be offered on your next turn.]"));
 }
 
 test "read filters messages without hiding the head and never needs the append lock" {
@@ -1054,6 +1685,11 @@ test "read filters messages without hiding the head and never needs the append l
     try testing.expectEqual(@as(usize, 1), limited.records.len);
     try testing.expectEqual(direct, limited.records[0].seq);
     try testing.expectEqual(head, limited.head_seq);
+    try testing.expectEqual(direct, limited.cursor);
+    const zero_limit = try board.read(io, a, gpa, .{ .after = broadcast, .limit = 0 });
+    try testing.expectEqual(@as(usize, 0), zero_limit.records.len);
+    try testing.expectEqual(broadcast, zero_limit.cursor);
+    try testing.expectEqual(head, zero_limit.head_seq);
     const lifecycle = try board.read(io, a, gpa, .{ .from = "@alice", .all_events = true });
     try testing.expectEqual(@as(usize, 4), lifecycle.records.len);
     try testing.expectEqual(joined, lifecycle.records[0].seq);
@@ -1088,18 +1724,27 @@ test "wait times out, wakes for an appended match and honors cancellation" {
     const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "swarm");
 
     var reject_alloc: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
-    try testing.expectError(error.WaitTimeout, board.wait(io, reject_alloc.allocator(), gpa, .{
+    const empty_timeout = try board.wait(io, reject_alloc.allocator(), gpa, .{
         .filter = .{ .for_peer = "alice" },
         .timeout = .fromMilliseconds(8),
         .poll_interval = .fromMilliseconds(2),
-    }, null));
+    }, null);
+    try testing.expect(empty_timeout.timed_out);
+    try testing.expectEqual(@as(usize, 0), empty_timeout.records.len);
+    try testing.expectEqual(@as(u64, 0), empty_timeout.head_seq);
+    try testing.expect(!empty_timeout.board_exists);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "swarm", .{}));
     _ = try board.post(io, gpa, "alice", .{ .text = "do not wake" });
-    try testing.expectError(error.WaitTimeout, board.wait(io, reject_alloc.allocator(), gpa, .{
+    const nonmatch_timeout = try board.wait(io, reject_alloc.allocator(), gpa, .{
         .filter = .{ .for_peer = "alice" },
         .timeout = .fromMilliseconds(8),
         .poll_interval = .fromMilliseconds(2),
-    }, null));
+    }, null);
+    try testing.expect(nonmatch_timeout.timed_out);
+    try testing.expectEqual(@as(usize, 0), nonmatch_timeout.records.len);
+    try testing.expectEqual(@as(u64, 1), nonmatch_timeout.head_seq);
+    try testing.expectEqual(@as(u64, 1), nonmatch_timeout.cursor);
+    try testing.expect(nonmatch_timeout.board_exists);
 
     var writer: DelayedPost = .{ .board = board };
     const ready = blk: {
@@ -1144,4 +1789,98 @@ test "listBoards is read-only, sorts valid directories and ignores files" {
     try testing.expectEqual(@as(u64, 0), (try board.read(io, a, gpa, .{})).head_seq);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "alpha/log.jsonl", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "alpha/append.lock", .{}));
+}
+
+test "leaveIdempotent avoids phantom boards and duplicate leave records" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "idem");
+
+    try testing.expectEqual(LeaveResult{ .not_seated = .board_missing }, try board.leaveIdempotent(io, gpa, "ghost", null));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "idem", .{}));
+
+    _ = try board.post(io, gpa, "x", .{ .text = "hi" });
+    try testing.expectEqual(LeaveResult{ .not_seated = .never_participated }, try board.leaveIdempotent(io, gpa, "ghost", null));
+    try testing.expectEqual(LeaveResult{ .left = 2 }, try board.leaveIdempotent(io, gpa, "x", "done"));
+    try testing.expectEqual(LeaveResult{ .already_left = 2 }, try board.leaveIdempotent(io, gpa, "x", "again"));
+    const all = try board.read(io, a, gpa, .{ .all_events = true });
+    try testing.expectEqual(@as(usize, 2), all.records.len);
+}
+
+test "mentionsPeer respects token boundaries, --seqs/--last read accurately and wake_for returns context" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // Mention boundary checks (no email or prefix false positives).
+    try testing.expect(mentionsPeer("@alice check this", "alice"));
+    try testing.expect(mentionsPeer("hi @alice, please review", "alice"));
+    try testing.expect(mentionsPeer("(@alice)", "alice"));
+    try testing.expect(!mentionsPeer("user@alice.com", "alice"));
+    try testing.expect(!mentionsPeer("@alice2 hi", "alice"));
+    try testing.expect(!mentionsPeer("@alice-bot hi", "alice"));
+    try testing.expect(!mentionsPeer("@alice_1 hi", "alice"));
+    try testing.expect(!mentionsPeer("@Alice hi", "alice"));
+
+    const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "rich");
+    _ = try board.post(io, gpa, "coord", .{ .to = "bob", .text = "msg 1 for bob" });
+    _ = try board.post(io, gpa, "bob", .{ .to = "charlie", .text = "msg 2 chatter" });
+    _ = try board.post(io, gpa, "bob", .{ .to = "charlie", .text = "msg 3 cc @alice please look" });
+    _ = try board.post(io, gpa, "coord", .{ .to = "bob", .text = "msg 4 email test@alice.com" });
+    _ = try board.post(io, gpa, "coord", .{ .text = "msg 5 broadcast" });
+
+    // --for alice catches inline @alice mention (seq 3) and broadcast (seq 5), ignores email (seq 4).
+    const inbox = try board.read(io, a, gpa, .{ .for_peer = "alice" });
+    try testing.expectEqual(@as(usize, 2), inbox.records.len);
+    try testing.expectEqual(@as(u64, 3), inbox.records[0].seq);
+    try testing.expectEqual(@as(u64, 5), inbox.records[1].seq);
+
+    // --seqs random access returns exact requested seqs in order with head cursor.
+    const targeted = try board.read(io, a, gpa, .{ .seqs = &.{ 2, 5 } });
+    try testing.expectEqual(@as(usize, 2), targeted.records.len);
+    try testing.expectEqual(@as(u64, 2), targeted.records[0].seq);
+    try testing.expectEqual(@as(u64, 5), targeted.records[1].seq);
+    try testing.expectEqual(@as(u64, 5), targeted.cursor);
+
+    // --last 2 returns last 2 matching in oldest-first order with total_matches and head cursor.
+    const tail = try board.read(io, a, gpa, .{ .last = 2 });
+    try testing.expectEqual(@as(usize, 2), tail.records.len);
+    try testing.expectEqual(@as(usize, 5), tail.total_matches);
+    try testing.expectEqual(@as(u64, 4), tail.records[0].seq);
+    try testing.expectEqual(@as(u64, 5), tail.records[1].seq);
+    try testing.expectEqual(@as(u64, 5), tail.cursor);
+
+    // wake_for wakes on @alice (seq 3) and returns ALL messages after seq 1 (seqs 2..5) for context!
+    const woken = try board.wait(io, a, gpa, .{
+        .filter = .{ .after = 1 },
+        .wake_for = "alice",
+        .timeout = .fromMilliseconds(10),
+        .poll_interval = .fromMilliseconds(2),
+    }, null);
+    try testing.expect(!woken.timed_out);
+    try testing.expectEqual(@as(usize, 4), woken.records.len);
+    try testing.expectEqual(@as(u64, 2), woken.records[0].seq);
+    try testing.expectEqual(@as(u64, 5), woken.records[3].seq);
+
+    // wake_for does NOT wake after seq 3 for alice when only non-mention seq 4 exists -> wait on seq 3..4 with bob.
+    const board2 = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "quiet");
+    _ = try board2.post(io, gpa, "bob", .{ .to = "charlie", .text = "not for alice test@alice.com" });
+    var reject_alloc: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    const slept = try board2.wait(io, reject_alloc.allocator(), gpa, .{
+        .filter = .{},
+        .wake_for = "alice",
+        .timeout = .fromMilliseconds(8),
+        .poll_interval = .fromMilliseconds(2),
+    }, null);
+    try testing.expect(slept.timed_out);
+    try testing.expectEqual(@as(u64, 1), slept.head_seq);
 }
