@@ -512,7 +512,6 @@ const Control = struct {
     }
 
     fn steer(self: *Control, text: []const u8) !void {
-        errdefer self.respond(.uncertain, "The steer could not be sent.");
         if (self.stream.hasEnded()) return self.respond(.idle, "Turn already finished.");
         if (!self.stream.live) {
             self.state = .{ .waiting_live = .{ .text = text, .deadline = within(self.io, early_steer_grace) } };
