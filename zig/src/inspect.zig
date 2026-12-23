@@ -904,7 +904,7 @@ test "runs preserve optional board metadata and harness args with other nulls ex
         }
     }
 
-    // A v1 record as written before the board fields existed.
+    // A v1 record as written before the board fields existed and while usage.models existed.
     const v1 =
         \\{"version":1,"id":"run_1","session_id":"s","forked_from":null,
         \\"selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":null,"effort":null},
@@ -914,12 +914,14 @@ test "runs preserve optional board metadata and harness args with other nulls ex
     const v1_with_args = try std.mem.replaceOwned(u8, arena, v1, "\"effort\":null", "\"effort\":null,\"harness_args\":[\"--color\",\"never\"]");
     for ([_][]const u8{ v1, v1_with_args }, [_]bool{ false, true }) |json, with_args| {
         const expected = if (with_args) run.selection.harness_args else null;
-        const old = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
-        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
-        try testing.expectEqualDeep(expected, old.selection.harness_args);
         const old_saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
         try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
         try testing.expectEqualDeep(expected, old_saved.selection.harness_args);
+
+        const without_models = try std.mem.replaceOwned(u8, arena, json, "\"models\":[],", "");
+        const old = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, without_models, null);
+        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
+        try testing.expectEqualDeep(expected, old.selection.harness_args);
     }
 }
 

@@ -83,15 +83,7 @@ pub const Tokens = struct {
     cache: struct { read: u64, write: u64 },
 };
 
-pub const ModelUsage = struct {
-    model: []const u8,
-    tokens: Tokens,
-    cost_usd: ?f64 = null,
-};
-
 pub const Usage = struct {
-    /// The provider's breakdown can include work outside the parent messages.
-    models: []const ModelUsage = &.{},
     /// Null when resuming with only an ID and no previous counters.
     turn: ?Tokens = null,
     /// Null for providers reporting only per-turn usage.
@@ -257,8 +249,6 @@ pub const Result = struct {
 
     pub fn deinit(self: Result, gpa: std.mem.Allocator) void {
         gpa.free(self.output);
-        for (self.usage.models) |row| gpa.free(row.model);
-        gpa.free(self.usage.models);
     }
 };
 

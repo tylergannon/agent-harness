@@ -2952,7 +2952,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             if (opts.json) {
                 var buf: [4096]u8 = undefined;
                 var stdout = Io.File.stdout().writerStreaming(io, &buf);
-                return store.line(&stdout.interface, closedEvent(s.*));
+                var event = closedEvent(s.*);
+                stampEvent(&event, io);
+                return store.line(&stdout.interface, event);
             }
             return output.closed(s.*);
         }
@@ -3263,19 +3265,6 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     if (!sink.stderr_lost) output.finished(attempt.run, resumable_next, posted_seq, if (final_error != null) diagnostic.* else null) catch {};
     try Io.File.stdout().writeStreamingAll(io, delivery.written());
     if (final_error) |err| return err;
-}
-
-fn fallbackAccessSource(resolver: selection_cli.Resolver, req: selection_cli.Request) ![]const u8 {
-    if (req.access != null) return "--access";
-    if (req.role) |role_name| {
-        if (Config.map(resolver.config.roles).get(role_name)) |role| {
-            if (Config.nonempty(role.access) != null) {
-                return resolver.file.key("roles", role_name, ".access");
-            }
-        }
-    }
-    if (Config.nonempty(resolver.config.access) != null) return "access";
-    return "built-in";
 }
 
 fn resumable(session: store.Session) bool {

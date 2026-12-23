@@ -114,7 +114,7 @@ pub const Agy = struct {
 
     pub fn runTurn(self: *Agy, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
         if (turn.steering) |st| {
-            if (@hasDecl(@TypeOf(st.*), "decline")) st.decline(io);
+            st.decline(io);
         }
         if (turn.prompt.len > 120 * 1024) return error.PromptTooLarge;
         try validate(turn.access, self.model, self.effort);

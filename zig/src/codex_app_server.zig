@@ -1791,21 +1791,21 @@ test "a delta opens its step and part before the item starts" {
         .{ "rawResponseItem/completed", "\"item\":{\"type\":\"message\"}" },
     }) |frame| try testing.expect(try testAdvance(&stream, arena, &sink, frame[0], frame[1]) == .running);
     const expected = [_][]const u8{
-        \\{"type":"step_started","step":1,"model":"m"}
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
         ,
-        \\{"type":"part_started","step":1,"index":0,"kind":"text","id":"a"}
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":0,"kind":"text","id":"a"}
         ,
-        \\{"type":"part_delta","step":1,"index":0,"kind":"text","delta":"He"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":0,"kind":"text","delta":"He"}
         ,
-        \\{"type":"part_started","step":1,"index":1,"kind":"reasoning","id":"r"}
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":1,"kind":"reasoning","id":"r"}
         ,
-        \\{"type":"part_delta","step":1,"index":1,"kind":"reasoning","delta":"one"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":1,"kind":"reasoning","delta":"one"}
         ,
-        \\{"type":"part_delta","step":1,"index":1,"kind":"reasoning","delta":"\n\n"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":1,"kind":"reasoning","delta":"\n\n"}
         ,
-        \\{"type":"reasoning","text":"one\n\ntwo","index":1}
+        \\{"type":"reasoning","ts_ms":0,"text":"one\n\ntwo","index":1}
         ,
-        \\{"type":"text","text":"Hello","index":0,"final":false}
+        \\{"type":"text","ts_ms":0,"text":"Hello","index":0,"final":false}
         ,
     };
     try testing.expectEqual(expected.len, sink.events.items.len);
@@ -1830,19 +1830,19 @@ test "private reasoning leaves no dangling part and close finishes open tools" {
     }) |frame| _ = try testAdvance(&stream, arena, &sink, frame[0], frame[1]);
     try stream.close("interrupted", &sink);
     const expected = [_][]const u8{
-        \\{"type":"step_started","step":1,"model":"m"}
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
         ,
-        \\{"type":"part_started","step":1,"index":0,"kind":"reasoning","id":"r-text"}
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":0,"kind":"reasoning","id":"r-text"}
         ,
-        \\{"type":"reasoning","text":"thought","index":0}
+        \\{"type":"reasoning","ts_ms":0,"text":"thought","index":0}
         ,
-        \\{"type":"tool_started","id":"cmd-open","name":"command","description":"sleep 12"}
+        \\{"type":"tool_started","ts_ms":0,"id":"cmd-open","name":"command","description":"sleep 12"}
         ,
-        \\{"type":"tool_finished","id":"cmd-open","ok":false,"output":""}
+        \\{"type":"tool_finished","ts_ms":0,"id":"cmd-open","ok":false,"output":""}
         ,
-        \\{"type":"step_streamed","step":1}
+        \\{"type":"step_streamed","ts_ms":0,"step":1}
         ,
-        \\{"type":"step_ended","step":1,"finish_reason":"interrupted"}
+        \\{"type":"step_ended","ts_ms":0,"step":1,"finish_reason":"interrupted"}
         ,
     };
     try testing.expectEqual(expected.len, sink.events.items.len);
@@ -1865,21 +1865,21 @@ test "tools report their call, result and file changes" {
         .{ "item/completed", "\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"status\":\"completed\",\"changes\":[{\"path\":\"/a\",\"kind\":{\"type\":\"update\",\"move_path\":null},\"diff\":\"\"}]}" },
     }) |frame| _ = try testAdvance(&stream, arena, &sink, frame[0], frame[1]);
     const expected = [_][]const u8{
-        \\{"type":"step_started","step":1,"model":"m"}
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
         ,
-        \\{"type":"tool_started","id":"c","name":"command","description":"ls"}
+        \\{"type":"tool_started","ts_ms":0,"id":"c","name":"command","description":"ls"}
         ,
-        \\{"type":"tool_finished","id":"c","ok":false,"exit_code":2,"output":"no"}
+        \\{"type":"tool_finished","ts_ms":0,"id":"c","ok":false,"exit_code":2,"output":"no"}
         ,
-        \\{"type":"tool_started","id":"m","name":"find","description":"files","input_json":"{\"q\":[1]}"}
+        \\{"type":"tool_started","ts_ms":0,"id":"m","name":"find","description":"files","input_json":"{\"q\":[1]}"}
         ,
-        \\{"type":"tool_finished","id":"m","ok":false,"output":"gone"}
+        \\{"type":"tool_finished","ts_ms":0,"id":"m","ok":false,"output":"gone"}
         ,
-        \\{"type":"tool_started","id":"f","name":"file_change","path":"/a"}
+        \\{"type":"tool_started","ts_ms":0,"id":"f","name":"file_change","path":"/a"}
         ,
-        \\{"type":"file_change","id":"f","status":"completed","changes":[{"path":"/a","kind":"update"}]}
+        \\{"type":"file_change","ts_ms":0,"id":"f","status":"completed","changes":[{"path":"/a","kind":"update"}]}
         ,
-        \\{"type":"tool_finished","id":"f","ok":true,"output":""}
+        \\{"type":"tool_finished","ts_ms":0,"id":"f","ok":true,"output":""}
         ,
     };
     try testing.expectEqual(expected.len, sink.events.items.len);

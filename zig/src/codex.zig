@@ -63,7 +63,7 @@ pub const Codex = struct {
     }
 
     pub fn runTurn(self: *Codex, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
-        if (turn.steering) |st| if (@hasDecl(@TypeOf(st.*), "decline")) st.decline(io);
+        if (turn.steering) |st| st.decline(io);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         var effort_buf: [64]u8 = undefined;
