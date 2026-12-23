@@ -9,7 +9,7 @@ const builtin = @import("builtin");
 const codec = @import("root.zig").codec;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = codec.Codec;
+const Json = codec.Json;
 
 pub const service = "agent-harness";
 pub const account = "vault";
@@ -404,7 +404,7 @@ fn encodeVault(gpa: Allocator, vault: Vault) ![]u8 {
         scrub(json_out.writer.buffer);
         json_out.deinit();
     }
-    try Codec(Vault).encode(&json_out.writer, vault);
+    try Json(Vault).encode(&json_out.writer, vault);
     const json_bytes = json_out.written();
     const b64_len = std.base64.standard.Encoder.calcSize(json_bytes.len);
     const b64 = try gpa.alloc(u8, b64_len);
@@ -420,10 +420,10 @@ fn decodeVault(gpa: Allocator, arena: Allocator, raw_b64: []const u8) !Vault {
     defer scrubAndFree(gpa, json_bytes);
     std.base64.standard.Decoder.decode(json_bytes, trimmed) catch return error.InvalidVault;
 
-    const Workspace = Codec(Vault).Workspace;
+    const Workspace = Json(Vault).Workspace;
     var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{};
     defer ws.deinit();
-    const vault = Codec(Vault).decodeWithWorkspace(arena, &ws, json_bytes, null) catch |err| switch (err) {
+    const vault = Json(Vault).decodeWithWorkspace(arena, &ws, json_bytes, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVault,
     };

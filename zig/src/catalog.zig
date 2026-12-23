@@ -49,10 +49,10 @@ models: codec.Map(codec.Map(ModelInfo)),
 
 /// The catalog's strings live in `arena`. `gpa` holds decoding scratch only.
 pub fn load(arena: std.mem.Allocator, gpa: std.mem.Allocator) !Catalog {
-    const Codec = codec.Codec(Catalog);
-    var ws: Codec.Workspace = .init(gpa);
+    const Json = codec.Json(Catalog);
+    var ws: Json.Workspace = .init(gpa);
     defer ws.deinit();
-    return Codec.decodeWithWorkspace(arena, &ws, @embedFile("catalog"), null);
+    return Json.decodeWithWorkspace(arena, &ws, @embedFile("catalog"), null);
 }
 
 pub const Shorthand = struct {

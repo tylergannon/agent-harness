@@ -9,7 +9,7 @@ const process = @import("process.zig");
 const ws = @import("ws.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const Deadline = Io.Clock.Timestamp;
 const posix = std.posix;
 
@@ -339,7 +339,7 @@ pub const Server = struct {
         defer arena.deinit();
         const line = try readLine(io, arena.allocator(), fd, within(io, client_io_timeout), &self.stop);
         var detail: [Steering.max_detail]u8 = undefined;
-        const receipt: ControlReceipt = if (Codec(ControlAction).decode(arena.allocator(), line, null)) |action|
+        const receipt: ControlReceipt = if (Json(ControlAction).decode(arena.allocator(), line, null)) |action|
             try self.dispatch(io, action, &detail)
         else |err| switch (err) {
             error.OutOfMemory => return err,
@@ -392,7 +392,7 @@ pub fn send(
         error.Timeout => return .{ .status = .uncertain, .detail = "The running turn did not answer in time, so the outcome of the command is unknown." },
         else => return .{ .status = .uncertain, .detail = "The running turn closed the connection without a receipt, so the outcome of the command is unknown." },
     };
-    return Codec(ControlReceipt).decode(arena, reply, null) catch |err| switch (err) {
+    return Json(ControlReceipt).decode(arena, reply, null) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return .{ .status = .uncertain, .detail = "The running turn sent a receipt that this version cannot read." },
     };
@@ -413,7 +413,7 @@ pub fn sweep(io: Io, gpa: Allocator, session_dir: []const u8) void {
             return;
         },
     };
-    if (Codec(ControlEndpoint).decode(scratch, bytes, null)) |endpoint| {
+    if (Json(ControlEndpoint).decode(scratch, bytes, null)) |endpoint| {
         if (std.fs.path.isAbsolute(endpoint.socket_path) and
             std.mem.eql(u8, std.fs.path.basename(endpoint.socket_path), "s"))
         {
@@ -432,7 +432,7 @@ fn connect(io: Io, scratch: Allocator, session_dir: []const u8) !Io.net.Stream {
     const dir = try Io.Dir.cwd().openDir(io, session_dir, .{});
     defer dir.close(io);
     const bytes = try dir.readFileAlloc(io, endpoint_name, scratch, .limited(64 * 1024));
-    const endpoint = try Codec(ControlEndpoint).decode(scratch, bytes, null);
+    const endpoint = try Json(ControlEndpoint).decode(scratch, bytes, null);
     return (try Io.net.UnixAddress.init(endpoint.socket_path)).connect(io);
 }
 
@@ -457,7 +457,7 @@ fn readLine(io: Io, arena: Allocator, fd: posix.fd_t, end: Deadline, cancel: ?*c
 }
 
 fn writeLine(writer: *Io.Writer, value: anytype) !void {
-    try Codec(@TypeOf(value)).encode(writer, value);
+    try Json(@TypeOf(value)).encode(writer, value);
     try writer.writeByte('\n');
     try writer.flush();
 }
@@ -488,19 +488,19 @@ test "control messages have stable JSON" {
     for (actions) |case| {
         const json = try encodeLine(arena, case[0]);
         try testing.expectEqualStrings(case[1], json);
-        try testing.expectEqualDeep(case[0], try Codec(ControlAction).decode(arena, json, null));
+        try testing.expectEqualDeep(case[0], try Json(ControlAction).decode(arena, json, null));
     }
     for (std.enums.values(ReceiptStatus)) |status| for ([_]?[]const u8{ null, "why" }) |detail| {
         const receipt: ControlReceipt = .{ .status = status, .detail = detail };
         const json = try encodeLine(arena, receipt);
         const tail = if (detail == null) "\"}\n" else "\",\"detail\":\"why\"}\n";
         try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"status\":\"", @tagName(status), tail }), json);
-        try testing.expectEqualDeep(receipt, try Codec(ControlReceipt).decode(arena, json, null));
+        try testing.expectEqualDeep(receipt, try Json(ControlReceipt).decode(arena, json, null));
     };
     const endpoint: ControlEndpoint = .{ .socket_path = "/tmp/agent-ctl-0/s", .transport = "claude" };
     const json = try encodeLine(arena, endpoint);
     try testing.expectEqualStrings("{\"socket_path\":\"/tmp/agent-ctl-0/s\",\"transport\":\"claude\"}\n", json);
-    try testing.expectEqualDeep(endpoint, try Codec(ControlEndpoint).decode(arena, json, null));
+    try testing.expectEqualDeep(endpoint, try Json(ControlEndpoint).decode(arena, json, null));
 }
 
 /// Stands in for a provider: answers `count` commands, then returns.

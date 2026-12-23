@@ -4,7 +4,7 @@ const agent = @import("root.zig");
 const pi_http = @import("pi_http.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
@@ -38,13 +38,13 @@ pub fn loadRequired(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) 
     };
     defer gpa.free(bytes);
 
-    const Workspace = Codec(HistoryEntry).Workspace;
+    const Workspace = Json(HistoryEntry).Workspace;
     var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{};
     defer ws.deinit();
     var entries: std.ArrayList(HistoryEntry) = .empty;
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        try entries.append(arena, try Codec(HistoryEntry).decodeWithWorkspace(arena, &ws, line, null));
+        try entries.append(arena, try Json(HistoryEntry).decodeWithWorkspace(arena, &ws, line, null));
     }
     return entries.items;
 }
@@ -78,7 +78,7 @@ pub fn forkHistory(io: Io, gpa: Allocator, src_path: []const u8, dst_path: []con
 }
 
 fn encodeLine(writer: *Io.Writer, entry: HistoryEntry) !void {
-    try Codec(HistoryEntry).encode(writer, entry);
+    try Json(HistoryEntry).encode(writer, entry);
     try writer.writeByte('\n');
 }
 

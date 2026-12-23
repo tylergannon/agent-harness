@@ -5,7 +5,7 @@ const agent = @import("root.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Cancel = agent.Cancel;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
@@ -446,7 +446,7 @@ pub const Board = struct {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         if (needs_leading_newline) try out.writer.writeByte('\n');
-        try Codec(BoardRecord).encode(&out.writer, .{
+        try Json(BoardRecord).encode(&out.writer, .{
             .seq = seq,
             .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
             .from = peer,
@@ -505,7 +505,7 @@ pub const Board = struct {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         if (needs_leading_newline) try out.writer.writeByte('\n');
-        try Codec(BoardRecord).encode(&out.writer, .{
+        try Json(BoardRecord).encode(&out.writer, .{
             .seq = seq,
             .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
             .from = from,
@@ -719,7 +719,7 @@ fn completeLines(bytes: []const u8) std.mem.SplitIterator(u8, .scalar) {
 
 fn decodeRecord(allocator: Allocator, line: []const u8) !?BoardRecord {
     if (line.len == 0) return null;
-    return Codec(BoardRecord).decode(allocator, line, null) catch |err| switch (err) {
+    return Json(BoardRecord).decode(allocator, line, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -783,7 +783,7 @@ fn scanRead(arena: Allocator, gpa: Allocator, bytes: []const u8, filter: ReadFil
         const out = try arena.alloc(BoardRecord, ring_count);
         const start = if (ring_count == last_n and last_n > 0) ring_pos else 0;
         for (0..ring_count) |idx| {
-            out[idx] = try Codec(BoardRecord).decode(arena, ring[(start + idx) % last_n], null);
+            out[idx] = try Json(BoardRecord).decode(arena, ring[(start + idx) % last_n], null);
         }
         return .{
             .records = out,
@@ -803,7 +803,7 @@ fn scanRead(arena: Allocator, gpa: Allocator, bytes: []const u8, filter: ReadFil
         if (filter.matches(record)) {
             total_matches += 1;
             if (records.items.len < (filter.limit orelse std.math.maxInt(usize))) {
-                try records.append(gpa, try Codec(BoardRecord).decode(arena, line, null));
+                try records.append(gpa, try Json(BoardRecord).decode(arena, line, null));
             }
         }
     }
@@ -1281,8 +1281,8 @@ test "board and peer names validate ASCII and normalize mentions" {
 const test_join: Joined = .{ .session_id = "session-a", .provider = "pi", .workdir = "/work" };
 
 test "board record and cursor codecs round trip in wire order" {
-    const RecordCodec = comptime Codec(BoardRecord);
-    const NoticeCodec = comptime Codec(CursorNotice);
+    const RecordCodec = comptime Json(BoardRecord);
+    const NoticeCodec = comptime Json(CursorNotice);
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();

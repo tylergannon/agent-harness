@@ -639,17 +639,17 @@ test "Claude role tool lists resolve and encode in an explain decision" {
     try testing.expectEqual(null, try resolver.roleTools("no-lists", .codex, .full));
     try testing.expectEqual(null, try resolver.roleTools("no-tools", .agy, .full));
 
-    const Codec = agent.codec.Codec(Decision);
+    const Json = agent.codec.Json(Decision);
     var out: std.Io.Writer.Allocating = .init(arena);
     const decision = try resolver.fresh(.{ .provider = .claude, .model = "claude-native", .role = "reader" }, .shell);
-    try Codec.encode(&out.writer, decision);
+    try Json.encode(&out.writer, decision);
     try testing.expectEqualStrings(
         \\{"provider":"claude","transport":"claude","model":"claude-native","effort":null,"access":"read-only","caller":"shell","role":"reader","source":"--model","provider_source":"--provider","effort_source":"provider","access_source":"roles[\"reader\"].access","tools":{"type":"allow","names":["Read","Glob","Grep"]}}
     , out.written());
 
     out.clearRetainingCapacity();
     const unfiltered = try resolver.fresh(.{ .provider = .claude, .model = "claude-native" }, .shell);
-    try Codec.encode(&out.writer, unfiltered);
+    try Json.encode(&out.writer, unfiltered);
     try testing.expectEqualStrings(
         \\{"provider":"claude","transport":"claude","model":"claude-native","effort":null,"access":"full","caller":"shell","source":"--model","provider_source":"--provider","effort_source":"provider","access_source":"built-in"}
     , out.written());
@@ -903,7 +903,7 @@ test "Pi resolves its model and router offline" {
     var resolver = try testResolver(arena, &diagnostic);
 
     var out: std.Io.Writer.Allocating = .init(arena);
-    try agent.codec.Codec(Decision).encode(&out.writer, try resolver.fresh(.{ .model = "deepseek-flash", .effort = "" }, .shell));
+    try agent.codec.Json(Decision).encode(&out.writer, try resolver.fresh(.{ .model = "deepseek-flash", .effort = "" }, .shell));
     try testing.expectEqualStrings(
         \\{"provider":"pi","transport":"pi","router":"diffusion","model":"diffusion/deepseek-4.1-flash","effort":null,"access":"full","caller":"shell","source":"--model","provider_source":"catalog","effort_source":"--effort","access_source":"built-in"}
     , out.written());

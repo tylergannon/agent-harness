@@ -10,7 +10,7 @@ const Config = @import("config.zig");
 const Catalog = @import("catalog.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 
 pub const SessionState = enum { open, closing, closed };
 
@@ -470,10 +470,10 @@ const Reader = struct {
     io: Io,
     gpa: Allocator,
     scratch: std.heap.ArenaAllocator,
-    run_workspace: Codec(SavedRun).Workspace,
+    run_workspace: Json(SavedRun).Workspace,
 
     fn init(io: Io, gpa: Allocator) Reader {
-        const Workspace = Codec(SavedRun).Workspace;
+        const Workspace = Json(SavedRun).Workspace;
         return .{
             .io = io,
             .gpa = gpa,
@@ -523,7 +523,7 @@ const Reader = struct {
     fn run(self: *Reader, dir: Io.Dir) !?SavedRun {
         const bytes = try self.readFile(dir, "run.json") orelse return null;
         defer self.gpa.free(bytes);
-        return try Codec(SavedRun).decodeWithWorkspace(self.scratch.allocator(), &self.run_workspace, bytes, null);
+        return try Json(SavedRun).decodeWithWorkspace(self.scratch.allocator(), &self.run_workspace, bytes, null);
     }
 
     fn openRun(self: *Reader, runs_dir: Io.Dir, name: []const u8) !?SavedRun {
@@ -576,7 +576,7 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
 /// Encodes through the codec and checks the result is one JSON document.
 fn encoded(arena: Allocator, value: anytype) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
-    try Codec(@TypeOf(value)).encode(&out.writer, value);
+    try Json(@TypeOf(value)).encode(&out.writer, value);
     try testing.expect(try std.json.validate(arena, out.written()));
     return out.written();
 }
@@ -882,14 +882,14 @@ test "runs preserve optional board metadata and harness args with other nulls ex
     run.selection.harness_args = &.{ "--color", "never" };
     const full = try encoded(arena, run);
 
-    var workspace: Codec(store.Run).Workspace = if (@hasDecl(Codec(store.Run).Workspace, "init")) .init(testing.allocator) else .{};
+    var workspace: Json(store.Run).Workspace = if (@hasDecl(Json(store.Run).Workspace, "init")) .init(testing.allocator) else .{};
     defer workspace.deinit();
-    var saved_workspace: Codec(SavedRun).Workspace = if (@hasDecl(Codec(SavedRun).Workspace, "init")) .init(testing.allocator) else .{};
+    var saved_workspace: Json(SavedRun).Workspace = if (@hasDecl(Json(SavedRun).Workspace, "init")) .init(testing.allocator) else .{};
     defer saved_workspace.deinit();
     for ([_][]const u8{ bare, full }, [_]bool{ false, true }) |json, with_args| {
-        const decoded = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
+        const decoded = try Json(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
         try testing.expectEqualStrings(json, try encoded(arena, decoded));
-        const saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
+        const saved = try Json(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
         const expected = if (with_args) run.selection.harness_args else null;
         try testing.expectEqualDeep(expected, decoded.selection.harness_args);
         try testing.expectEqualDeep(expected, saved.selection.harness_args);
@@ -914,12 +914,12 @@ test "runs preserve optional board metadata and harness args with other nulls ex
     const v1_with_args = try std.mem.replaceOwned(u8, arena, v1, "\"effort\":null", "\"effort\":null,\"harness_args\":[\"--color\",\"never\"]");
     for ([_][]const u8{ v1, v1_with_args }, [_]bool{ false, true }) |json, with_args| {
         const expected = if (with_args) run.selection.harness_args else null;
-        const old_saved = try Codec(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
+        const old_saved = try Json(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
         try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
         try testing.expectEqualDeep(expected, old_saved.selection.harness_args);
 
         const without_models = try std.mem.replaceOwned(u8, arena, json, "\"models\":[],", "");
-        const old = try Codec(store.Run).decodeWithWorkspace(arena, &workspace, without_models, null);
+        const old = try Json(store.Run).decodeWithWorkspace(arena, &workspace, without_models, null);
         try testing.expect(old.preamble == null and old.board == null and old.peer == null);
         try testing.expectEqualDeep(expected, old.selection.harness_args);
     }
@@ -1089,9 +1089,9 @@ test "discovery results encode and decode through the codec" {
         const json = try encoded(arena, case[0]);
         try expectContains(json, case[1]);
         // Types without unbounded arrays have an inline workspace.
-        var ws: Codec(T).Workspace = if (@hasDecl(Codec(T).Workspace, "init")) .init(testing.allocator) else .{};
+        var ws: Json(T).Workspace = if (@hasDecl(Json(T).Workspace, "init")) .init(testing.allocator) else .{};
         defer ws.deinit();
-        const decoded = try Codec(T).decodeWithWorkspace(arena, &ws, json, null);
+        const decoded = try Json(T).decodeWithWorkspace(arena, &ws, json, null);
         try testing.expectEqualStrings(json, try encoded(arena, decoded));
     }
 }

@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Deadline = Io.Clock.Timestamp;
 const Steering = agent.Steering;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const posix = std.posix;
 const eql = std.mem.eql;
 
@@ -199,7 +199,7 @@ const Outbound = union(enum) {
     fn encode(self: Outbound, gpa: Allocator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        Codec(Outbound).encode(&out.writer, self) catch |err| switch (err) {
+        Json(Outbound).encode(&out.writer, self) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => |e| return e,
         };

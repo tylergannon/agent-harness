@@ -2,7 +2,7 @@ const std = @import("std");
 const agent = @import("agent");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const eql = std.mem.eql;
 const escaped = std.ascii.hexEscape;
 
@@ -336,8 +336,8 @@ pub fn tier(tag: std.meta.Tag(agent.Event)) Tier {
     };
 }
 
-test "every event encodes via Codec(agent.Event) and has a tier" {
-    _ = Codec(agent.Event);
+test "every event encodes via Json(agent.Event) and has a tier" {
+    _ = Json(agent.Event);
     for (std.enums.values(std.meta.Tag(agent.Event))) |tag| {
         const expected: Tier = switch (tag) {
             .part_started, .part_delta, .step_streamed => .live,
@@ -368,7 +368,7 @@ const RunResult = struct {
 test "a run result omits absent fields and keeps structured output a string" {
     var out: Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try Codec(RunResult).encode(&out.writer, .{
+    try Json(RunResult).encode(&out.writer, .{
         .session_id = "session_1",
         .run_id = "run_1",
         .provider = .codex,
@@ -417,7 +417,7 @@ test "the output tail never splits a codepoint" {
             try testing.expectEqualStrings(text[codepoint.len..], tail.slice);
             try testing.expect(std.unicode.utf8ValidateSlice(tail.slice));
             out.clearRetainingCapacity();
-            try Codec(agent.Event).encode(&out.writer, .{ .tool_finished = .{
+            try Json(agent.Event).encode(&out.writer, .{ .tool_finished = .{
                 .id = "tool",
                 .ok = true,
                 .output = tail.slice,
@@ -4067,7 +4067,7 @@ test "Output.announce prints access with source and stamps monotonic ts_ms in ev
     while (lines.next()) |raw| {
         var scratch = std.heap.ArenaAllocator.init(testing.allocator);
         defer scratch.deinit();
-        const ev = try Codec(agent.Event).decode(scratch.allocator(), raw, null);
+        const ev = try Json(agent.Event).decode(scratch.allocator(), raw, null);
         const ts: i64 = switch (ev) {
             inline else => |p| p.ts_ms,
         };
