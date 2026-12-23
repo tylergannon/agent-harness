@@ -63,6 +63,7 @@ pub const Codex = struct {
     }
 
     pub fn runTurn(self: *Codex, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
+        if (turn.steering) |st| st.decline(io);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         var effort_buf: [64]u8 = undefined;
@@ -98,15 +99,6 @@ pub const Codex = struct {
         }
         if (stream.phase != .completed) return error.IncompleteTurn;
         const answer = stream.answer orelse return error.MissingAnswer;
-        // Exec gives us counters but no price or provider-selected model.
-        if (stream.usage.turn) |tokens| {
-            if (self.model) |model| {
-                const rows = try gpa.alloc(agent.ModelUsage, 1);
-                errdefer gpa.free(rows);
-                rows[0] = .{ .model = try gpa.dupe(u8, model), .tokens = tokens };
-                stream.usage.models = rows;
-            }
-        }
         return .{ .output = answer, .usage = stream.usage };
     }
 };
@@ -179,6 +171,15 @@ const Stream = struct {
     saw_work: bool = false,
     saw_failure: bool = false,
     schema_rejected: bool = false,
+    open_tools: usize = 0,
+
+    pub fn isComplete(self: *const Stream) bool {
+        return self.phase == .completed;
+    }
+
+    pub fn hasPendingTools(self: *const Stream) bool {
+        return self.open_tools > 0;
+    }
 
     fn terminationError(self: *const Stream, term: std.process.Child.Term) ?error{ CodexFailed, ProviderTerminated } {
         if (term == .exited and (self.saw_failure or (term.exited != 0 and self.phase == .fresh))) return error.CodexFailed;
@@ -213,6 +214,7 @@ const Stream = struct {
         if (eql(u8, msg.type, "turn.completed")) {
             if (self.phase != .running) return error.UnexpectedTurn;
             self.phase = .completed;
+            self.open_tools = 0;
             // Codex exec 0.177.3 includes all prior turns on resume.
             if (msg.usage) |u| self.usage.session_total = .{
                 .input = u.input_tokens -| u.cached_input_tokens,
@@ -267,6 +269,7 @@ const Stream = struct {
             const mcp = eql(u8, item.type, "mcp_tool_call");
             if (command or mcp or eql(u8, item.type, "tool_call")) {
                 if (eql(u8, msg.type, "item.started")) {
+                    self.open_tools += 1;
                     const name = if (command)
                         "command"
                     else if (mcp)
@@ -282,7 +285,9 @@ const Stream = struct {
                         .input_json = if (arguments) |args| try std.json.Stringify.valueAlloc(scratch, args, .{}) else null,
                     } };
                 }
-                if (done) return .{ .tool_finished = .{
+                if (done) {
+                    self.open_tools -|= 1;
+                    return .{ .tool_finished = .{
                     .id = item.id,
                     .ok = if (item.exit_code) |code| code == 0 else eql(u8, item.status, "completed"),
                     .exit_code = item.exit_code,
@@ -295,6 +300,7 @@ const Stream = struct {
                     else
                         "",
                 } };
+                }
             }
         }
         return .{ .raw_native = .{ .json = line } };
@@ -465,4 +471,32 @@ test "the last completed answer and native ID survive reuse of the line buffer" 
     }
     try std.testing.expectEqualStrings("01234567-89ab-cdef-0123-456789abcdef", &session.thread_id.?);
     try std.testing.expectEqualStrings("Answer\n42", stream.answer.?);
+    try std.testing.expect(stream.isComplete());
+}
+
+test "Codex tracks open tools and completion for idle timeout suppression and early exit" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const alloc = scratch.allocator();
+    var session: Codex = .{};
+    var stream: Stream = .{ .session = &session, .resuming = false, .phase = .bound };
+
+    try std.testing.expect(!stream.isComplete());
+    try std.testing.expect(!stream.hasPendingTools());
+    _ = try stream.parse(gpa, alloc,
+        \\{"type":"turn.started"}
+    );
+    _ = try stream.parse(gpa, alloc,
+        \\{"type":"item.started","item":{"type":"command_execution","id":"c1","command":"sleep 20"}}
+    );
+    try std.testing.expect(stream.hasPendingTools());
+    _ = try stream.parse(gpa, alloc,
+        \\{"type":"item.completed","item":{"type":"command_execution","id":"c1","status":"completed","exit_code":0}}
+    );
+    try std.testing.expect(!stream.hasPendingTools());
+    _ = try stream.parse(gpa, alloc,
+        \\{"type":"turn.completed"}
+    );
+    try std.testing.expect(stream.isComplete());
 }

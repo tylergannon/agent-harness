@@ -36,6 +36,7 @@ pub const ControlEndpoint = struct {
 };
 
 const idle_receipt: ControlReceipt = .{ .status = .idle, .detail = "Session is idle; use --resume ID or --board B --to NAME to start a turn." };
+const unsupported_receipt: ControlReceipt = .{ .status = .unsupported, .detail = "Mid-turn steering and interrupts are not supported on this provider." };
 const unreachable_receipt: ControlReceipt = .{ .status = .uncertain, .detail = "Session has a pending run but no reachable control socket." };
 
 /// The commands for one turn. Keep it in place while anything can use it, and
@@ -46,7 +47,7 @@ pub const Steering = struct {
     /// Guards the fields below it.
     mutex: Io.Mutex = .init,
     slot: Slot = .empty,
-    closed: bool = false,
+    state: enum { open, closed, declined } = .open,
     detail: [max_detail]u8 = undefined,
     replied: Io.Event = .unset,
     wake: process.Wake,
@@ -80,7 +81,11 @@ pub const Steering = struct {
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            if (self.closed) return idle_receipt;
+            switch (self.state) {
+                .open => {},
+                .closed => return idle_receipt,
+                .declined => return unsupported_receipt,
+            }
             self.replied.reset();
             self.slot = .{ .posted = action };
         }
@@ -145,9 +150,21 @@ pub const Steering = struct {
     pub fn close(self: *Steering, io: Io) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.closed = true;
+        if (self.state == .open) self.state = .closed;
         switch (self.slot) {
-            .posted, .claimed => self.settle(io, idle_receipt),
+            .posted, .claimed => self.settle(io, if (self.state == .declined) unsupported_receipt else idle_receipt),
+            .empty, .receipt => {},
+        }
+    }
+
+    /// Refuses mid-turn control on providers that do not support steering or
+    /// interrupts. Any waiting or subsequent caller receives `unsupported` at once.
+    pub fn decline(self: *Steering, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.state == .open) self.state = .declined;
+        switch (self.slot) {
+            .posted, .claimed => self.settle(io, unsupported_receipt),
             .empty, .receipt => {},
         }
     }
@@ -379,6 +396,36 @@ pub fn send(
         error.OutOfMemory => |e| return e,
         else => return .{ .status = .uncertain, .detail = "The running turn sent a receipt that this version cannot read." },
     };
+}
+
+/// Removes a stale `control.json` and its private socket directory left behind
+/// by a crashed turn. Call only while holding the session's exclusive lock.
+pub fn sweep(io: Io, gpa: Allocator, session_dir: []const u8) void {
+    const dir = Io.Dir.cwd().openDir(io, session_dir, .{ .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const bytes = dir.readFileAlloc(io, endpoint_name, scratch, .limited(64 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            dir.deleteFile(io, endpoint_name) catch {};
+            return;
+        },
+    };
+    if (Json(ControlEndpoint).decode(scratch, bytes, null)) |endpoint| {
+        if (std.fs.path.isAbsolute(endpoint.socket_path) and
+            std.mem.eql(u8, std.fs.path.basename(endpoint.socket_path), "s"))
+        {
+            if (std.fs.path.dirname(endpoint.socket_path)) |parent| {
+                if (std.mem.startsWith(u8, std.fs.path.basename(parent), "agent-ctl-")) {
+                    Io.Dir.deleteFileAbsolute(io, endpoint.socket_path) catch {};
+                    Io.Dir.deleteDirAbsolute(io, parent) catch {};
+                }
+            }
+        }
+    } else |_| {}
+    dir.deleteFile(io, endpoint_name) catch {};
 }
 
 fn connect(io: Io, scratch: Allocator, session_dir: []const u8) !Io.net.Stream {
@@ -654,4 +701,73 @@ test "neither a silent client nor an unanswered one holds up deinit" {
         try testing.expect(start.durationTo(Io.Clock.awake.now(io)).nanoseconds < std.time.ns_per_s);
         try testing.expect(steering.take(io) == null);
     }
+}
+
+test "declining settles a waiting caller and every later one as unsupported" {
+    const io = testing.io;
+    var steering: Steering = try .init();
+    defer steering.deinit();
+    const Waiter = struct {
+        fn run(s: *Steering, buffer: *[Steering.max_detail]u8, receipt: *ControlReceipt) void {
+            receipt.* = s.request(testing.io, .{ .steer = .{ .text = "hi" } }, buffer) catch unreachable;
+        }
+    };
+    var buffer: [Steering.max_detail]u8 = undefined;
+    var receipt: ControlReceipt = undefined;
+    const waiter = try std.Thread.spawn(.{}, Waiter.run, .{ &steering, &buffer, &receipt });
+    try ws.Posix.waitReady(steeringFd(&steering), io, posix.POLL.IN, within(io, .fromSeconds(5)), null);
+    steering.decline(io);
+    waiter.join();
+    try testing.expectEqualDeep(unsupported_receipt, receipt);
+    try testing.expectEqualDeep(unsupported_receipt, try steering.request(io, .{ .interrupt = .{} }, &buffer));
+    // Closing afterwards keeps the declined status rather than flipping to idle.
+    steering.close(io);
+    try testing.expectEqualDeep(unsupported_receipt, try steering.request(io, .{ .steer = .{ .text = "late" } }, &buffer));
+}
+
+test "sweep removes stale control.json and matching socket dir while sparing unrelated paths" {
+    const io = testing.io;
+    var session: TestSession = undefined;
+    try session.init();
+    defer session.deinit();
+    const arena = session.arena.allocator();
+
+    // No-op when no control.json exists.
+    sweep(io, testing.allocator, session.path);
+
+    // Matching agent-ctl-* dir and socket `s` are both removed.
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const sock_dir = try std.fmt.allocPrint(arena, "/tmp/agent-ctl-sweep-{x}", .{&nonce});
+    const sock_path = try std.fmt.allocPrint(arena, "{s}/s", .{sock_dir});
+    try Io.Dir.createDirAbsolute(io, sock_dir, .fromMode(0o700));
+    defer Io.Dir.deleteDirAbsolute(io, sock_dir) catch {};
+    {
+        var listener = try (try Io.net.UnixAddress.init(sock_path)).listen(io, .{});
+        listener.deinit(io);
+    }
+    try session.tmp.dir.writeFile(io, .{
+        .sub_path = endpoint_name,
+        .data = try encodeLine(arena, ControlEndpoint{ .socket_path = sock_path, .transport = "claude" }),
+    });
+    sweep(io, testing.allocator, session.path);
+    try testing.expectError(error.FileNotFound, session.tmp.dir.statFile(io, endpoint_name, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, sock_path, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, sock_dir, .{}));
+
+    // Unrelated path: control.json is deleted, target file stays untouched.
+    const keeper = try std.fs.path.join(arena, &.{ session.path, "keep.txt" });
+    try session.tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "keep" });
+    try session.tmp.dir.writeFile(io, .{
+        .sub_path = endpoint_name,
+        .data = try encodeLine(arena, ControlEndpoint{ .socket_path = keeper, .transport = "claude" }),
+    });
+    sweep(io, testing.allocator, session.path);
+    try testing.expectError(error.FileNotFound, session.tmp.dir.statFile(io, endpoint_name, .{}));
+    _ = try session.tmp.dir.statFile(io, "keep.txt", .{});
+
+    // Corrupt control.json is removed cleanly.
+    try session.tmp.dir.writeFile(io, .{ .sub_path = endpoint_name, .data = "{" });
+    sweep(io, testing.allocator, session.path);
+    try testing.expectError(error.FileNotFound, session.tmp.dir.statFile(io, endpoint_name, .{}));
 }

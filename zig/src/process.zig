@@ -178,15 +178,18 @@ pub fn runWithOptions(
     var idle = idleDeadline(io, turn.idle_timeout);
     while (true) {
         try checkCancelled(turn.cancel);
+        const tool_open = @hasDecl(@TypeOf(stream.*), "hasPendingTools") and stream.hasPendingTools();
+        if (tool_open) idle = idleDeadline(io, turn.idle_timeout);
+        const active_idle = if (tool_open) null else idle;
         // Keep the cancellation byte in the pipe so subsequent turns can
         // observe it too. Bound each fill when a cancellation handle is present.
-        const timeout = if (turn.cancel != null) pollingDeadline(io, idle) else idle;
+        const timeout = if (turn.cancel != null) pollingDeadline(io, active_idle) else active_idle;
         const buffered = out.bufferedLen() + err.bufferedLen();
         pipes.fill(4096, if (timeout) |d| .{ .deadline = d } else .none) catch |e| switch (e) {
             error.EndOfStream => break,
             error.Timeout => {
                 try checkCancelled(turn.cancel);
-                if (idle) |d| if (d.durationFromNow(io).raw.nanoseconds <= 0) return error.IdleTimeout;
+                if (!tool_open) if (idle) |d| if (d.durationFromNow(io).raw.nanoseconds <= 0) return error.IdleTimeout;
                 continue;
             },
             else => return e,
@@ -394,4 +397,36 @@ test "runWithOptions stops a lingering child after its terminal line with stdin 
         try std.testing.expect(stream.isComplete());
         try std.testing.expect(start.durationTo(Io.Clock.awake.now(io)).nanoseconds < Io.Duration.fromSeconds(4).nanoseconds);
     }
+}
+
+test "runWithOptions suppresses idle timeout while stream reports pending tools" {
+    const Stream = struct {
+        open_tools: usize = 0,
+        complete: bool = false,
+
+        pub fn onLine(self: *@This(), _: std.mem.Allocator, _: std.mem.Allocator, line: []const u8, _: anytype) !void {
+            if (std.mem.eql(u8, line, "start")) self.open_tools += 1;
+            if (std.mem.eql(u8, line, "end")) self.open_tools -|= 1;
+            if (std.mem.eql(u8, line, "done")) self.complete = true;
+        }
+
+        pub fn hasPendingTools(self: *const @This()) bool {
+            return self.open_tools > 0;
+        }
+
+        pub fn isComplete(self: *const @This()) bool {
+            return self.complete;
+        }
+    };
+    const Sink = struct {
+        pub fn onEvent(_: @This(), _: agent.Event) !void {}
+    };
+    const io = std.testing.io;
+    var stream: Stream = .{};
+    const term = try runWithOptions(io, std.testing.allocator, .{
+        .argv = &.{ "/bin/sh", "-c", "printf 'start\\n'; sleep 1; printf 'end\\ndone\\n'" },
+    }, .{ .send_stdin = false }, .{ .prompt = "", .access = .full, .idle_timeout = .fromMilliseconds(300) }, &stream, Sink{});
+    try std.testing.expectEqual(Child.Term{ .exited = 0 }, term);
+    try std.testing.expect(stream.isComplete());
+    try std.testing.expect(!stream.hasPendingTools());
 }

@@ -39,6 +39,9 @@ pub const CodexAppServer = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     /// Becomes `existing` once a turn binds, so reusing the harness resumes.
     session: union(enum) { fresh, existing: [36]u8, fork: [36]u8 } = .fresh,
+    /// Saved cumulative usage for a resumed thread, used when the daemon sends
+    /// no earlier baseline (such as after a fork).
+    session_total: ?agent.Tokens = null,
 
     pub fn runTurn(self: *CodexAppServer, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
         var arena_state: ArenaAllocator = .init(gpa);
@@ -55,6 +58,7 @@ pub const CodexAppServer = struct {
         const socket_path = ws.discoverDaemon(io, gpa, arena, self.environ_map, true, turn.cancel) catch |err|
             return launchFailure(arena, sink, err, "");
 
+        const saved_total = if (self.session == .existing) self.session_total else null;
         var run: Run = .{
             .io = io,
             .gpa = gpa,
@@ -66,16 +70,20 @@ pub const CodexAppServer = struct {
             .socket_path = socket_path,
             .conn = Conn.open(io, gpa, socket_path, within(io, request_timeout), turn.cancel) catch |err|
                 return launchFailure(arena, sink, err, ""),
-            .stream = .{ .gpa = gpa, .arena = arena, .model = self.model, .usage = .init(self.session == .fresh) },
+            .stream = .{ .gpa = gpa, .arena = arena, .model = self.model, .usage = .init(self.session == .fresh, saved_total) },
         };
         defer run.deinit();
         run.bind(self) catch |err| return launchFailure(arena, sink, err, run.conn.refusal.items);
         defer run.conn.unsubscribeBestEffort(&run.thread_id);
 
         const fresh = self.session == .fresh;
+        if (self.session == .fork) self.session_total = null;
         self.session = .{ .existing = run.thread_id };
         try sink.onEvent(agent.Event{ .session_bound = .{ .native_id = &run.thread_id } });
         if (!fresh) run.snapshot() catch |err| return launchFailure(arena, sink, err, run.conn.refusal.items);
+        defer if (run.stream.usage.sessionTotal()) |total| {
+            self.session_total = total;
+        };
         return run.execute(schema, sink);
     }
 
@@ -99,6 +107,7 @@ pub const CodexAppServer = struct {
             else => |e| e,
         };
         self.session = .fresh;
+        self.session_total = null;
     }
 
     fn archiveThread(conn: *Conn, arena: Allocator, id: []const u8, end: Deadline) !void {
@@ -608,19 +617,30 @@ const Conn = struct {
 
     fn read(self: *Conn, end: ?Deadline, cancel: ?*const Cancel, steering: ?*const Steering) !Message {
         if (self.broken) return error.Closed;
-        // Give up between frames where possible, which keeps the connection usable.
-        if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
-        if (self.socket.bufferedLen() == 0) try Posix.waitReadable(self.socket.stream, self.io, end, cancel, steering);
-        errdefer self.broken = true;
-        const timeout = if (end) |d| d.durationFromNow(self.io).raw else null;
-        try self.socket.readText(self.io, self.gpa, &self.frame, timeout, cancel);
-        const message = try self.parse(self.frame.items);
-        if (message.id != null) if (message.method) |method| {
-            const scratch = self.scratch.allocator();
-            const id = try rawField(scratch, message.json, "id") orelse return error.InvalidResponse;
-            try self.write(try refusalReply(scratch, id, method));
-        };
-        return message;
+        while (true) {
+            // Give up between frames where possible, which keeps the connection usable.
+            if (cancel) |handle| if (try handle.isTriggered()) return error.Cancelled;
+            if (end) |d| if (d.durationFromNow(self.io).raw.nanoseconds <= 0) return error.Timeout;
+            if (steering) |handle| {
+                var fds: [1]posix.pollfd = .{.{ .fd = steeringFd(handle), .events = posix.POLL.IN, .revents = 0 }};
+                if (try posix.poll(&fds, 0) != 0 and fds[0].revents != 0) return error.Steered;
+            }
+            if (self.socket.bufferedLen() == 0) try Posix.waitReadable(self.socket.stream, self.io, end, cancel, steering);
+            const got_text = read: {
+                errdefer self.broken = true;
+                const timeout = if (end) |d| d.durationFromNow(self.io).raw else null;
+                break :read try self.socket.readText(self.io, self.gpa, &self.frame, timeout, cancel);
+            };
+            if (!got_text) continue;
+            errdefer self.broken = true;
+            const message = try self.parse(self.frame.items);
+            if (message.id != null) if (message.method) |method| {
+                const scratch = self.scratch.allocator();
+                const id = try rawField(scratch, message.json, "id") orelse return error.InvalidResponse;
+                try self.write(try refusalReply(scratch, id, method));
+            };
+            return message;
+        }
     }
 
     fn parse(self: *Conn, json: []const u8) !Message {
@@ -973,7 +993,12 @@ const Run = struct {
         const ending = self.stop(sink) orelse return error.ProviderTerminated;
         if (ending != .interrupted) return self.conclude(ending, sink);
         self.stream.close("interrupted", sink) catch {};
-        return cause;
+        const message = switch (cause) {
+            error.Cancelled => "Stopped by a signal",
+            error.IdleTimeout => "Stopped after --idle-timeout",
+        };
+        sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } }) catch {};
+        return error.TurnInterrupted;
     }
 
     /// Interrupts the turn and returns how it ended, or null if that stays
@@ -1103,7 +1128,6 @@ const Note = union(enum) {
     token_usage: Counters,
     /// The thread's total as of an earlier turn.
     earlier_usage: Counters,
-    rerouted,
     failure: struct { @"error": struct { message: []const u8 }, willRetry: bool = false },
     completed: struct { status: []const u8, @"error": ?struct { message: []const u8 } = null },
     /// The connection already declined this request.
@@ -1249,7 +1273,6 @@ const Note = union(enum) {
         // is no reason to give up on the turn.
         return switch (methods.get(method) orelse return .other) {
             .started => .started,
-            .rerouted => .rerouted,
             inline .text_delta, .reasoning_delta, .reasoning_part, .failure => |tag| if (try params(@FieldType(Note, @tagName(tag)), scratch, message.json)) |value|
                 @unionInit(Note, @tagName(tag), value)
             else
@@ -1280,7 +1303,6 @@ const Note = union(enum) {
         .{ "item/completed", .item_completed },
         .{ "rawResponse/completed", .response },
         .{ "thread/tokenUsage/updated", .token_usage },
-        .{ "model/rerouted", .rerouted },
         .{ "error", .failure },
         .{ "turn/completed", .completed },
     });
@@ -1330,6 +1352,16 @@ const Counters = struct {
             .cache = .{ .read = self.cachedInputTokens, .write = self.cacheWriteInputTokens },
         };
     }
+
+    fn fromTokens(t: agent.Tokens) Counters {
+        return .{
+            .inputTokens = t.input +| t.cache.read +| t.cache.write,
+            .cachedInputTokens = t.cache.read,
+            .cacheWriteInputTokens = t.cache.write,
+            .outputTokens = t.output +| t.reasoning,
+            .reasoningOutputTokens = t.reasoning,
+        };
+    }
 };
 
 /// A turn's usage, as far as Codex reported all of it. Totals with a model call
@@ -1339,6 +1371,9 @@ const Usage = struct {
     /// The thread's counters before this turn. A resumed thread's arrive with
     /// the subscription. A fork's never do.
     baseline: ?Counters,
+    /// The last saved thread total from a prior turn, used when `baseline` is
+    /// absent (for example, resuming a forked thread).
+    saved: ?Counters = null,
     /// The thread's counters since, from thread/tokenUsage/updated. Codex
     /// repeats an unchanged total, even when a turn made no model call.
     total: ?Counters = null,
@@ -1348,8 +1383,12 @@ const Usage = struct {
     responses_complete: bool = true,
     reconnected: bool = false,
 
-    fn init(fresh: bool) Usage {
-        return .{ .fresh = fresh, .baseline = if (fresh) .{} else null };
+    fn init(fresh: bool, saved: ?agent.Tokens) Usage {
+        return .{
+            .fresh = fresh,
+            .baseline = if (fresh) .{} else null,
+            .saved = if (!fresh) (if (saved) |t| Counters.fromTokens(t) else null) else null,
+        };
     }
 
     fn response(self: *Usage, usage: ?Counters) void {
@@ -1368,7 +1407,8 @@ const Usage = struct {
     fn turn(self: Usage) ?agent.Tokens {
         if (self.responses_complete) if (self.responses) |counters| return counters.tokens();
         const total = self.total orelse return null;
-        const used = total.since(self.baseline orelse return null) orelse return null;
+        const earlier = self.baseline orelse self.saved orelse return null;
+        const used = total.since(earlier) orelse return null;
         return used.tokens();
     }
 
@@ -1376,7 +1416,7 @@ const Usage = struct {
         if (self.total) |total| return total.tokens();
         if (self.reconnected) return null;
         if (self.fresh) return self.turn();
-        return if (self.baseline) |total| total.tokens() else null;
+        return if (self.baseline orelse self.saved) |total| total.tokens() else null;
     }
 };
 
@@ -1409,9 +1449,8 @@ const Stream = struct {
     arena: Allocator,
     /// The model Codex reported, or the one requested.
     model: ?[]const u8,
-    rerouted: bool = false,
     step: enum { pending, open, closed } = .pending,
-    items: std.StringHashMapUnmanaged(ItemState) = .empty,
+    items: std.StringArrayHashMapUnmanaged(ItemState) = .empty,
     parts: usize = 0,
     answer: Answer = .{},
     usage: Usage,
@@ -1425,6 +1464,7 @@ const Stream = struct {
         index: usize = 0,
         started: bool = false,
         done: bool = false,
+        tool: bool = false,
     };
 
     fn deinit(self: *Stream) void {
@@ -1458,7 +1498,7 @@ const Stream = struct {
             .failure => |failure| if (failure.willRetry) null else try .fail(self.arena, failure.@"error".message),
             else => null,
         };
-        try self.display(scratch, note, message.json, sink);
+        try self.display(scratch, note, message.method.?, message.json, sink);
         return if (ending) |e| .{ .ended = e } else .running;
     }
 
@@ -1477,7 +1517,6 @@ const Stream = struct {
             .earlier_usage => |total| if (self.usage.baseline == null) {
                 self.usage.baseline = total;
             },
-            .rerouted => self.rerouted = true,
             else => {},
         }
     }
@@ -1492,7 +1531,7 @@ const Stream = struct {
         }
     }
 
-    fn display(self: *Stream, scratch: Allocator, note: Note, json: []const u8, sink: anytype) !void {
+    fn display(self: *Stream, scratch: Allocator, note: Note, method: []const u8, json: []const u8, sink: anytype) !void {
         switch (note) {
             .started => try self.openStep(sink),
             .text_delta => |delta| try self.showDelta(.text, delta.itemId, delta.delta, sink),
@@ -1501,7 +1540,7 @@ const Stream = struct {
             .reasoning_part => |added| if (added.summaryIndex > 0) try self.showDelta(.reasoning, added.itemId, "\n\n", sink),
             .item_started => |item| switch (item.kind()) {
                 .text => _ = try self.openPart(.text, item.id, sink),
-                .reasoning => _ = try self.openPart(.reasoning, item.id, sink),
+                .reasoning => {},
                 .tool, .file_change => try self.startTool(scratch, item, sink),
                 .other => {},
             },
@@ -1509,13 +1548,17 @@ const Stream = struct {
             .failure => |failure| if (failure.willRetry) {
                 try sink.onEvent(agent.Event{ .diagnostic = .{ .message = failure.@"error".message } });
             },
-            .refused => |method| {
-                const text = try std.fmt.allocPrint(scratch, "Declined a request from Codex ({s}). Turns run without approvals.", .{method});
+            .refused => |refused_method| {
+                const text = try std.fmt.allocPrint(scratch, "Declined a request from Codex ({s}). Turns run without approvals.", .{refused_method});
                 try sink.onEvent(agent.Event{ .diagnostic = .{ .message = text } });
             },
-            .response, .token_usage, .earlier_usage, .rerouted, .completed, .other => {},
+            .response, .token_usage, .earlier_usage, .completed, .other => {},
         }
-        try sink.onEvent(agent.Event{ .raw_native = .{ .json = json } });
+        const suppress_raw = switch (note) {
+            .text_delta, .reasoning_delta, .reasoning_part => true,
+            else => std.mem.startsWith(u8, method, "rawResponseItem/"),
+        };
+        if (!suppress_raw) try sink.onEvent(agent.Event{ .raw_native = .{ .json = json } });
     }
 
     fn openStep(self: *Stream, sink: anytype) !void {
@@ -1546,6 +1589,7 @@ const Stream = struct {
         const state = try self.tool(item.id);
         if (state.started) return;
         state.started = true;
+        state.tool = true;
         try sink.onEvent(agent.Event{ .tool_started = try item.toolCall(scratch) });
     }
 
@@ -1595,6 +1639,18 @@ const Stream = struct {
     fn close(self: *Stream, reason: []const u8, sink: anytype) !void {
         if (self.step != .open) return;
         self.step = .closed;
+        var it = self.items.iterator();
+        while (it.next()) |entry| {
+            const state = entry.value_ptr;
+            if (state.tool and state.started and !state.done) {
+                state.done = true;
+                try sink.onEvent(agent.Event{ .tool_finished = .{
+                    .id = entry.key_ptr.*,
+                    .ok = false,
+                    .output = "",
+                } });
+            }
+        }
         // The model call that failed or was cut short went uncounted.
         const turn = if (eql(u8, reason, "completed")) self.usage.turn() else null;
         try sink.onEvent(agent.Event{ .step_streamed = .{ .step = step_number } });
@@ -1610,14 +1666,7 @@ const Stream = struct {
     /// The caller owns the result, including the answer.
     fn result(self: *Stream) !agent.Result {
         if (self.answer.isBlank()) return error.MissingAnswer;
-        var usage: agent.Usage = .{ .turn = self.usage.turn(), .session_total = self.usage.sessionTotal() };
-        // After a reroute the counters no longer belong to one model.
-        if (usage.turn) |tokens| if (self.model) |model| if (!self.rerouted) {
-            const rows = try self.gpa.alloc(agent.ModelUsage, 1);
-            errdefer self.gpa.free(rows);
-            rows[0] = .{ .model = try self.gpa.dupe(u8, model), .tokens = tokens };
-            usage.models = rows;
-        };
+        const usage: agent.Usage = .{ .turn = self.usage.turn(), .session_total = self.usage.sessionTotal() };
         defer self.answer.text = null;
         return .{ .output = self.answer.text.?, .usage = usage };
     }
@@ -1639,7 +1688,7 @@ const TestSink = struct {
 };
 
 fn testStream(gpa: Allocator, arena: Allocator, fresh: bool) Stream {
-    return .{ .gpa = gpa, .arena = arena, .model = "m", .usage = .init(fresh) };
+    return .{ .gpa = gpa, .arena = arena, .model = "m", .usage = .init(fresh, null) };
 }
 
 /// Adds the address every notification of the turn carries.
@@ -1738,28 +1787,66 @@ test "a delta opens its step and part before the item starts" {
         .{ "item/completed", "\"item\":{\"type\":\"agentMessage\",\"id\":\"a\",\"text\":\"Hello\"}" },
         // An item in a shape this client does not know is still passed on raw.
         .{ "item/completed", "\"item\":{\"type\":7}" },
+        // Raw response item frames are not logged as raw_native.
+        .{ "rawResponseItem/completed", "\"item\":{\"type\":\"message\"}" },
     }) |frame| try testing.expect(try testAdvance(&stream, arena, &sink, frame[0], frame[1]) == .running);
     const expected = [_][]const u8{
-        \\{"type":"step_started","step":1,"model":"m"}
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
         ,
-        \\{"type":"part_started","step":1,"index":0,"kind":"text","id":"a"}
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":0,"kind":"text","id":"a"}
         ,
-        \\{"type":"part_delta","step":1,"index":0,"kind":"text","delta":"He"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":0,"kind":"text","delta":"He"}
         ,
-        \\{"type":"part_started","step":1,"index":1,"kind":"reasoning","id":"r"}
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":1,"kind":"reasoning","id":"r"}
         ,
-        \\{"type":"part_delta","step":1,"index":1,"kind":"reasoning","delta":"one"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":1,"kind":"reasoning","delta":"one"}
         ,
-        \\{"type":"part_delta","step":1,"index":1,"kind":"reasoning","delta":"\n\n"}
+        \\{"type":"part_delta","ts_ms":0,"step":1,"index":1,"kind":"reasoning","delta":"\n\n"}
         ,
-        \\{"type":"reasoning","text":"one\n\ntwo","index":1}
+        \\{"type":"reasoning","ts_ms":0,"text":"one\n\ntwo","index":1}
         ,
-        \\{"type":"text","text":"Hello","index":0,"final":false}
+        \\{"type":"text","ts_ms":0,"text":"Hello","index":0,"final":false}
         ,
     };
     try testing.expectEqual(expected.len, sink.events.items.len);
     for (expected, sink.events.items) |want, got| try testing.expectEqualStrings(want, got);
-    try testing.expectEqual(9, sink.raw);
+    try testing.expectEqual(5, sink.raw);
+}
+
+test "private reasoning leaves no dangling part and close finishes open tools" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sink: TestSink = .{ .arena = arena };
+    var stream = testStream(testing.allocator, arena, true);
+    defer stream.deinit();
+    for ([_][2][]const u8{
+        .{ "turn/started", "\"turn\":{\"id\":\"turn\"}" },
+        .{ "item/started", "\"item\":{\"type\":\"reasoning\",\"id\":\"r-private\"}" },
+        .{ "item/completed", "\"item\":{\"type\":\"reasoning\",\"id\":\"r-private\",\"summary\":[],\"content\":[]}" },
+        .{ "item/started", "\"item\":{\"type\":\"reasoning\",\"id\":\"r-text\"}" },
+        .{ "item/completed", "\"item\":{\"type\":\"reasoning\",\"id\":\"r-text\",\"summary\":[\"thought\"],\"content\":[]}" },
+        .{ "item/started", "\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd-open\",\"command\":\"sleep 12\",\"status\":\"inProgress\"}" },
+    }) |frame| _ = try testAdvance(&stream, arena, &sink, frame[0], frame[1]);
+    try stream.close("interrupted", &sink);
+    const expected = [_][]const u8{
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
+        ,
+        \\{"type":"part_started","ts_ms":0,"step":1,"index":0,"kind":"reasoning","id":"r-text"}
+        ,
+        \\{"type":"reasoning","ts_ms":0,"text":"thought","index":0}
+        ,
+        \\{"type":"tool_started","ts_ms":0,"id":"cmd-open","name":"command","description":"sleep 12"}
+        ,
+        \\{"type":"tool_finished","ts_ms":0,"id":"cmd-open","ok":false,"output":""}
+        ,
+        \\{"type":"step_streamed","ts_ms":0,"step":1}
+        ,
+        \\{"type":"step_ended","ts_ms":0,"step":1,"finish_reason":"interrupted"}
+        ,
+    };
+    try testing.expectEqual(expected.len, sink.events.items.len);
+    for (expected, sink.events.items) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "tools report their call, result and file changes" {
@@ -1778,21 +1865,21 @@ test "tools report their call, result and file changes" {
         .{ "item/completed", "\"item\":{\"type\":\"fileChange\",\"id\":\"f\",\"status\":\"completed\",\"changes\":[{\"path\":\"/a\",\"kind\":{\"type\":\"update\",\"move_path\":null},\"diff\":\"\"}]}" },
     }) |frame| _ = try testAdvance(&stream, arena, &sink, frame[0], frame[1]);
     const expected = [_][]const u8{
-        \\{"type":"step_started","step":1,"model":"m"}
+        \\{"type":"step_started","ts_ms":0,"step":1,"model":"m"}
         ,
-        \\{"type":"tool_started","id":"c","name":"command","description":"ls"}
+        \\{"type":"tool_started","ts_ms":0,"id":"c","name":"command","description":"ls"}
         ,
-        \\{"type":"tool_finished","id":"c","ok":false,"exit_code":2,"output":"no"}
+        \\{"type":"tool_finished","ts_ms":0,"id":"c","ok":false,"exit_code":2,"output":"no"}
         ,
-        \\{"type":"tool_started","id":"m","name":"find","description":"files","input_json":"{\"q\":[1]}"}
+        \\{"type":"tool_started","ts_ms":0,"id":"m","name":"find","description":"files","input_json":"{\"q\":[1]}"}
         ,
-        \\{"type":"tool_finished","id":"m","ok":false,"output":"gone"}
+        \\{"type":"tool_finished","ts_ms":0,"id":"m","ok":false,"output":"gone"}
         ,
-        \\{"type":"tool_started","id":"f","name":"file_change","path":"/a"}
+        \\{"type":"tool_started","ts_ms":0,"id":"f","name":"file_change","path":"/a"}
         ,
-        \\{"type":"file_change","id":"f","status":"completed","changes":[{"path":"/a","kind":"update"}]}
+        \\{"type":"file_change","ts_ms":0,"id":"f","status":"completed","changes":[{"path":"/a","kind":"update"}]}
         ,
-        \\{"type":"tool_finished","id":"f","ok":true,"output":""}
+        \\{"type":"tool_finished","ts_ms":0,"id":"f","ok":true,"output":""}
         ,
     };
     try testing.expectEqual(expected.len, sink.events.items.len);
@@ -1839,7 +1926,7 @@ test "the declared final answer wins, then the message that appeared last" {
         const result = try stream.result();
         defer result.deinit(testing.allocator);
         try testing.expectEqualStrings(case.want, result.output);
-        try testing.expect(result.usage.turn == null and result.usage.models.len == 0);
+        try testing.expect(result.usage.turn == null);
     }
 }
 
@@ -1892,6 +1979,14 @@ test "usage comes from complete reports only, measured from the thread's baselin
         // Cached reads and writes together exceed the input here.
         try testing.expectEqual(0, stream.usage.sessionTotal().?.input);
         try testing.expectEqual(0, stream.usage.sessionTotal().?.output);
+    }
+    {
+        // A resumed forked thread uses its saved session_total when no baseline arrives.
+        const saved: agent.Tokens = .{ .input = 190, .output = 45, .reasoning = 5, .cache = .{ .read = 800, .write = 10 } };
+        var stream: Stream = .{ .gpa = testing.allocator, .arena = arena, .model = "m", .usage = .init(false, saved) };
+        _ = try stream.advance(arena, try testUsage(arena, "turn", 1300, 1000, 80), test_thread, "turn", quiet);
+        try testing.expectEqualDeep(agent.Tokens{ .input = 100, .output = 30, .reasoning = 0, .cache = .{ .read = 200, .write = 0 } }, stream.usage.turn());
+        try testing.expectEqualDeep(agent.Tokens{ .input = 290, .output = 75, .reasoning = 5, .cache = .{ .read = 1000, .write = 10 } }, stream.usage.sessionTotal());
     }
 }
 
@@ -1981,7 +2076,6 @@ fn testRecoveredTurn(gpa: Allocator) !void {
     defer result.deinit(gpa);
     try testing.expectEqualStrings("the answer", result.output);
     try testing.expectEqual(25, result.usage.turn.?.output);
-    try testing.expectEqualStrings("m", result.usage.models[0].model);
 }
 
 test "projection and recovery release everything when memory runs out" {
@@ -1994,13 +2088,14 @@ const TestDaemon = struct {
     script: Script,
     failure: ?anyerror = null,
 
-    const Script = enum { steered, steer_refused, steer_too_late, interrupted, completed_first, unsettled };
+    const Script = enum { steered, ping_then_steered, steer_refused, steer_too_late, interrupted, completed_first, unsettled };
     const answer = "\"item\":{\"type\":\"agentMessage\",\"id\":\"a\",\"text\":\"done\"}";
 
     fn run(self: *TestDaemon) void {
         defer self.stream.close(testing.io);
-        while (self.serve()) |_| {} else |err| if (err != error.Closed) {
-            self.failure = err;
+        while (self.serve()) |_| {} else |err| switch (err) {
+            error.Closed, error.ConnectionResetByPeer => {},
+            else => self.failure = err,
         }
     }
 
@@ -2013,7 +2108,14 @@ const TestDaemon = struct {
         const params = call.params.object;
         if (eql(u8, call.method, "turn/start")) {
             try self.reply(arena, call.id, "\"result\":{\"turn\":{\"id\":\"turn\"}}");
-            return self.notify(arena, "turn/started", "\"turn\":{\"id\":\"turn\"}");
+            try self.notify(arena, "turn/started", "\"turn\":{\"id\":\"turn\"}");
+            if (self.script == .ping_then_steered) {
+                try ws.Posix.writeAll(self.stream.socket.handle, testing.io, "\x89\x04ping", null, null);
+                const pong = try self.receiveFrame(arena);
+                try testing.expectEqual(@as(u8, 0x8a), pong.opcode);
+                try testing.expectEqualStrings("ping", pong.payload);
+            }
+            return;
         }
         if (eql(u8, call.method, "thread/turns/list"))
             return self.reply(arena, call.id, "\"result\":{\"data\":[{\"id\":\"turn\",\"status\":\"inProgress\"}]}");
@@ -2024,7 +2126,7 @@ const TestDaemon = struct {
             try testing.expectEqualStrings("turn", params.get("expectedTurnId").?.string);
             try testing.expectEqualStrings("turn left", params.get("input").?.array.items[0].object.get("text").?.string);
             try self.reply(arena, call.id, switch (self.script) {
-                .steered => "\"result\":{\"turnId\":\"turn\"}",
+                .steered, .ping_then_steered => "\"result\":{\"turnId\":\"turn\"}",
                 .steer_refused => "\"error\":{\"code\":-32600,\"message\":\"cannot steer a review turn\"}",
                 else => "\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}",
             });
@@ -2062,6 +2164,10 @@ const TestDaemon = struct {
     }
 
     fn receive(self: *TestDaemon, arena: Allocator) ![]const u8 {
+        return (try self.receiveFrame(arena)).payload;
+    }
+
+    fn receiveFrame(self: *TestDaemon, arena: Allocator) !struct { opcode: u8, payload: []const u8 } {
         var small: [2]u8 = undefined;
         try self.readExact(&small);
         const len: usize = switch (small[1] & 0x7f) {
@@ -2078,7 +2184,7 @@ const TestDaemon = struct {
         const text = try arena.alloc(u8, len);
         try self.readExact(text);
         for (text, 0..) |*byte, i| byte.* ^= mask[i % mask.len];
-        return text;
+        return .{ .opcode = small[0], .payload = text };
     }
 
     fn readExact(self: *TestDaemon, out: []u8) !void {
@@ -2108,6 +2214,7 @@ test "a running turn answers steers and interrupts" {
     const Case = struct { TestDaemon.Script, agent.control.ReceiptStatus, []const u8, ?anyerror };
     for ([_]Case{
         .{ .steered, .steered, "Sent to active codex app-server turn.", null },
+        .{ .ping_then_steered, .steered, "Sent to active codex app-server turn.", null },
         .{ .steer_refused, .uncertain, "cannot steer a review turn", null },
         .{ .steer_too_late, .idle, "Turn already finished.", null },
         .{ .interrupted, .interrupted, "Turn interrupted gracefully.", error.TurnInterrupted },
@@ -2131,10 +2238,15 @@ test "a running turn answers steers and interrupts" {
         var daemon: TestDaemon = .{ .stream = streams[1], .script = script };
         const daemon_thread = try std.Thread.spawn(.{}, TestDaemon.run, .{&daemon});
         var caller: TestCaller = .{ .steering = &steering, .action = switch (script) {
-            .steered, .steer_refused, .steer_too_late => .{ .steer = .{ .text = "turn left" } },
+            .steered, .ping_then_steered, .steer_refused, .steer_too_late => .{ .steer = .{ .text = "turn left" } },
             else => .{ .interrupt = .{} },
         } };
-        const caller_thread = try std.Thread.spawn(.{}, TestCaller.run, .{&caller});
+        const caller_thread = try std.Thread.spawn(.{}, struct {
+            fn delayed(c: *TestCaller, wait_ms: bool) void {
+                if (wait_ms) testing.io.sleep(.fromMilliseconds(30), .awake) catch {};
+                c.run();
+            }
+        }.delayed, .{ &caller, script == .ping_then_steered });
 
         var sink: TestSink = .{ .arena = arena };
         const outcome = outcome: {
@@ -2172,6 +2284,71 @@ test "a running turn answers steers and interrupts" {
         const noted = for (sink.events.items) |event| {
             if (std.mem.find(u8, event, "Steer sent to active turn.") != null) break true;
         } else false;
-        try testing.expectEqual(script == .steered, noted);
+        try testing.expectEqual(script == .steered or script == .ping_then_steered, noted);
+    }
+}
+
+test "a signal or idle timeout confirms interrupt as TurnInterrupted with diagnostic" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for ([_]struct { signal: bool, want_msg: []const u8 }{
+        .{ .signal = true, .want_msg = "Stopped by a signal" },
+        .{ .signal = false, .want_msg = "Stopped after --idle-timeout" },
+    }) |case| {
+        var arena_state: ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var fds: [2]posix.fd_t = undefined;
+        try testing.expectEqual(.SUCCESS, posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)));
+        var streams: [2]Io.net.Stream = undefined;
+        for (&streams, fds) |*stream, fd| {
+            stream.* = .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
+            try ws.Posix.setNonblocking(fd);
+        }
+        var daemon: TestDaemon = .{ .stream = streams[1], .script = .interrupted };
+        const daemon_thread = try std.Thread.spawn(.{}, TestDaemon.run, .{&daemon});
+        var cancel: Cancel = try .init();
+        defer cancel.deinit();
+        const trigger_thread = if (case.signal) try std.Thread.spawn(.{}, struct {
+            fn fire(c: *const Cancel) void {
+                testing.io.sleep(.fromMilliseconds(30), .awake) catch {};
+                c.trigger();
+            }
+        }.fire, .{&cancel}) else null;
+
+        var sink: TestSink = .{ .arena = arena };
+        const outcome = outcome: {
+            var run: Run = .{
+                .io = io,
+                .gpa = gpa,
+                .arena = arena,
+                .workdir = "/w",
+                .effort = null,
+                .environ_map = null,
+                .turn = .{
+                    .prompt = "go",
+                    .access = .@"read-only",
+                    .idle_timeout = if (case.signal) .fromSeconds(10) else .fromMilliseconds(40),
+                    .cancel = &cancel,
+                },
+                .socket_path = "/nonexistent",
+                .conn = .{ .io = io, .gpa = gpa, .socket = .{ .stream = streams[0], .gpa = gpa }, .scratch = .init(gpa) },
+                .subscribed = true,
+                .thread_id = test_thread.*,
+                .stream = testStream(gpa, arena, true),
+            };
+            defer run.deinit();
+            break :outcome run.execute(null, &sink);
+        };
+        if (trigger_thread) |t| t.join();
+        daemon_thread.join();
+        if (daemon.failure) |err| return err;
+
+        try testing.expectError(error.TurnInterrupted, outcome);
+        const saw_diag = for (sink.events.items) |event| {
+            if (std.mem.find(u8, event, case.want_msg) != null and std.mem.find(u8, event, "\"failure\":true") != null) break true;
+        } else false;
+        try testing.expect(saw_diag);
     }
 }

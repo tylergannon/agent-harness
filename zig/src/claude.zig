@@ -20,6 +20,8 @@ const structured_output = "StructuredOutput";
 const init_timeout: Io.Duration = .fromSeconds(60);
 const write_timeout: Io.Duration = .fromSeconds(5);
 const interrupt_grace: Io.Duration = .fromSeconds(3);
+/// How long an early steer waits for Claude to reach `status: requesting`.
+const early_steer_grace: Io.Duration = .fromSeconds(6);
 /// What Claude gets at least to exit once an interrupt has settled the turn.
 const exit_grace: Io.Duration = .fromSeconds(1);
 /// How often a wait looks for Io cancellation, which has no descriptor.
@@ -73,6 +75,7 @@ pub const Claude = struct {
         // Binding changes the session, and this must not change with it.
         const resumed: ?[36]u8 = if (self.session == .existing) self.session.existing else null;
         var stream: Stream = .{
+            .io = io,
             .claude = self,
             .structured = schema != null,
             .prompt = turn.prompt,
@@ -155,14 +158,25 @@ const Outbound = union(enum) {
     control_request: struct { request_id: []const u8, request: Request },
     control_response: struct { response: Response },
     user: struct {
+        pub const json_schema = .{
+            .fields = .{
+                .priority = .{ .required = false },
+                .origin = .{ .required = false },
+            },
+        };
+
+        uuid: []const u8,
         session_id: []const u8,
         parent_tool_use_id: ?[]const u8 = null,
+        priority: ?[]const u8 = null,
+        origin: ?Origin = null,
         message: struct {
             role: enum { user } = .user,
             content: []const Content,
         },
     },
 
+    const Origin = struct { kind: []const u8 };
     const Content = union(enum) { text: struct { text: []const u8 } };
 
     const Request = union(enum) {
@@ -358,10 +372,14 @@ const Control = struct {
     stream: *Stream,
     state: union(enum) {
         ready,
-        /// A claimed steer, as the number of its frame.
-        steering: usize,
-        /// A claimed interrupt, and when to stop waiting for its result.
-        interrupting: Deadline,
+        /// A claimed steer waiting for Claude to reach `status: requesting`.
+        waiting_live: struct { text: []const u8, deadline: Deadline },
+        /// Legacy Claude (< 2.1.286): waiting for interrupt to settle before sending steer.
+        interrupting_steer: struct { text: []const u8, deadline: Deadline },
+        /// A claimed steer whose frame is queued on stdin.
+        steering: struct { frame: usize, text: []const u8, prev_uuid: ?[36]u8 },
+        /// An interrupt waiting for Claude's result. `caller` is false for signal/idle stops.
+        interrupting: struct { deadline: Deadline, caller: bool, fallback_err: anyerror },
         /// The interrupt was answered. Claude has until then to exit.
         settled: Deadline,
     } = .ready,
@@ -369,7 +387,14 @@ const Control = struct {
     /// No claimed command goes unanswered, whatever ended the turn.
     fn deinit(self: *Control) void {
         switch (self.state) {
-            .steering, .interrupting => self.respond(.uncertain, "Claude stopped before it confirmed the command."),
+            .waiting_live, .interrupting_steer => self.respond(.uncertain, "Claude stopped before it confirmed the command."),
+            .steering => |s| {
+                self.gpa.free(s.text);
+                self.respond(.uncertain, "Claude stopped before it confirmed the command.");
+            },
+            .interrupting => |i| {
+                if (i.caller) self.respond(.uncertain, "Claude stopped before it confirmed the command.") else self.state = .ready;
+            },
             .ready, .settled => {},
         }
     }
@@ -379,11 +404,60 @@ const Control = struct {
         self.state = .ready;
     }
 
+    fn isStopping(self: *const Control) bool {
+        return self.state == .interrupting or self.state == .settled;
+    }
+
+    fn hasCaller(self: *const Control) bool {
+        return switch (self.state) {
+            .interrupting => |i| i.caller,
+            else => true,
+        };
+    }
+
+    fn fallbackError(self: *const Control) anyerror {
+        return switch (self.state) {
+            .interrupting => |i| i.fallback_err,
+            else => error.Cancelled,
+        };
+    }
+
     fn deadline(self: *const Control) ?Deadline {
         return switch (self.state) {
-            .interrupting, .settled => |end| end,
+            .waiting_live => |w| w.deadline,
+            .interrupting_steer => |w| w.deadline,
+            .interrupting => |i| i.deadline,
+            .settled => |end| end,
             .ready, .steering => null,
         };
+    }
+
+    /// Initiates a graceful interrupt on behalf of a signal or idle timeout (no steering caller).
+    fn stopFor(self: *Control, fallback_err: anyerror) !void {
+        const sent = try self.input.send(.interrupt) != null;
+        self.stream.interrupt = .requested;
+        self.state = .{ .interrupting = .{
+            .deadline = within(self.io, if (sent) interrupt_grace else .zero),
+            .caller = false,
+            .fallback_err = fallback_err,
+        } };
+    }
+
+    /// Settles any in-flight or waiting steer when a matching result has already arrived.
+    fn settleCompleted(self: *Control, sink: anytype) !void {
+        switch (self.state) {
+            .steering => |s| {
+                const text = s.text;
+                defer self.gpa.free(text);
+                self.respond(.steered, "Sent to active Claude stream (model consumption is asynchronous).");
+                try emitSteerSent(self.gpa, text, sink);
+            },
+            .waiting_live, .interrupting_steer => self.respond(.idle, "Turn already finished."),
+            .ready => if (self.steering) |steering| if (steering.take(self.io) != null) {
+                self.respond(.idle, "Turn already finished.");
+            },
+            .interrupting, .settled => {},
+        }
     }
 
     /// InterruptIgnored leaves the interrupt claimed until Claude is stopped.
@@ -393,33 +467,87 @@ const Control = struct {
                 .steer => |command| try self.steer(command.text),
                 .interrupt => try self.interrupt(),
             },
-            .steering => |frame| switch (self.input.delivery(frame)) {
+            .waiting_live => |w| {
+                if (self.stream.hasEnded()) {
+                    self.respond(.idle, "Turn already finished.");
+                } else if (self.stream.live) {
+                    try self.deliverSteer(w.text);
+                } else if (expired(self.io, w.deadline)) {
+                    self.respond(.uncertain, "Turn is not yet accepting steers.");
+                }
+            },
+            .interrupting_steer => |w| {
+                if (self.stream.hasEnded()) {
+                    self.stream.interrupt = .none;
+                    self.respond(.idle, "Turn already finished.");
+                } else if (self.stream.interrupt == .steer_interrupted) {
+                    self.stream.interrupt = .none;
+                    try self.sendSteerFrame(w.text, false);
+                } else if (expired(self.io, w.deadline)) {
+                    self.stream.interrupt = .none;
+                    self.respond(.uncertain, "Claude did not settle interrupt before steer.");
+                }
+            },
+            .steering => |s| switch (self.input.delivery(s.frame)) {
                 .pending => {},
-                .failed => self.respond(.uncertain, "Claude stopped reading its input before the steer was sent."),
+                .failed => {
+                    self.stream.last_uuid = s.prev_uuid;
+                    self.gpa.free(s.text);
+                    self.respond(.uncertain, "Claude stopped reading its input before the steer was sent.");
+                },
                 .written => {
+                    const text = s.text;
+                    defer self.gpa.free(text);
                     self.respond(.steered, "Sent to active Claude stream (model consumption is asynchronous).");
-                    try sink.onEvent(agent.Event{ .diagnostic = .{ .message = "Steer sent to active turn." } });
+                    try emitSteerSent(self.gpa, text, sink);
                 },
             },
-            .interrupting => |end| if (self.stream.interrupt == .settled) {
-                self.respond(.interrupted, "Turn interrupted gracefully.");
+            .interrupting => |i| if (self.stream.interrupt == .settled) {
+                if (i.caller) self.respond(.interrupted, "Turn interrupted gracefully.");
                 const soonest = within(self.io, exit_grace);
-                self.state = .{ .settled = if (end.compare(.lt, soonest)) soonest else end };
-            } else if (expired(self.io, end)) return error.InterruptIgnored,
+                self.state = .{ .settled = if (i.deadline.compare(.lt, soonest)) soonest else i.deadline };
+            } else if (expired(self.io, i.deadline)) return error.InterruptIgnored,
             .settled => |end| if (expired(self.io, end)) return error.TurnInterrupted,
         }
     }
 
     fn steer(self: *Control, text: []const u8) !void {
-        errdefer self.respond(.uncertain, "The steer could not be sent.");
         if (self.stream.hasEnded()) return self.respond(.idle, "Turn already finished.");
-        if (!self.stream.live) return self.respond(.uncertain, "Turn is not yet accepting steers.");
+        if (!self.stream.live) {
+            self.state = .{ .waiting_live = .{ .text = text, .deadline = within(self.io, early_steer_grace) } };
+            return;
+        }
+        try self.deliverSteer(text);
+    }
+
+    fn deliverSteer(self: *Control, text: []const u8) !void {
+        if (self.stream.legacy_claude) {
+            errdefer self.respond(.uncertain, "The steer could not be sent.");
+            const sent = try self.input.send(.interrupt) != null;
+            if (!sent) return self.respond(.uncertain, "Claude has stopped reading its input.");
+            self.stream.interrupt = .steer_interrupt;
+            self.state = .{ .interrupting_steer = .{ .text = text, .deadline = within(self.io, interrupt_grace) } };
+            return;
+        }
+        try self.sendSteerFrame(text, true);
+    }
+
+    fn sendSteerFrame(self: *Control, text: []const u8, with_priority: bool) !void {
+        errdefer self.respond(.uncertain, "The steer could not be sent.");
         var arena: ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const clean = try process.sanitizeUtf8(arena.allocator(), text);
-        const frame = try self.input.send(self.stream.userFrame(&.{.{ .text = .{ .text = clean } }})) orelse
+        const owned = try self.gpa.dupe(u8, clean);
+        errdefer self.gpa.free(owned);
+        const prev_uuid = self.stream.last_uuid;
+        const uuid = newUuid(self.stream.io);
+        const frame = try self.input.send(self.stream.steerFrame(&uuid, &.{.{ .text = .{ .text = owned } }}, with_priority)) orelse {
+            self.gpa.free(owned);
             return self.respond(.uncertain, "Claude has stopped reading its input.");
-        self.state = .{ .steering = frame };
+        };
+        self.stream.last_uuid = uuid;
+        self.stream.saw_requesting = false;
+        self.state = .{ .steering = .{ .frame = frame, .text = owned, .prev_uuid = prev_uuid } };
     }
 
     fn interrupt(self: *Control) !void {
@@ -432,9 +560,23 @@ const Control = struct {
         }
         const sent = try self.input.send(.interrupt) != null;
         self.stream.interrupt = .requested;
-        self.state = .{ .interrupting = within(self.io, if (sent) interrupt_grace else .zero) };
+        self.state = .{ .interrupting = .{
+            .deadline = within(self.io, if (sent) interrupt_grace else .zero),
+            .caller = true,
+            .fallback_err = error.Cancelled,
+        } };
     }
 };
+
+fn emitSteerSent(gpa: Allocator, text: []const u8, sink: anytype) !void {
+    const message = try std.fmt.allocPrint(gpa, "Steer sent: {s}", .{text});
+    defer gpa.free(message);
+    try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message } });
+}
+
+fn ignoredStderr(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "[claude-code:unrecognized_model]");
+}
 
 fn within(io: Io, duration: Io.Duration) Deadline {
     return .fromNow(io, .{ .clock = .awake, .raw = duration });
@@ -479,22 +621,49 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
     var idle = process.idleDeadline(io, turn.idle_timeout);
     while (true) {
         try io.checkCancel();
-        process.checkCancelled(turn.cancel) catch |e| return if (control.state == .settled) error.TurnInterrupted else e;
+        if (stream.result != null) {
+            try control.settleCompleted(sink);
+            return .{ .exited = 0 };
+        }
+        if (!control.isStopping()) {
+            if (process.checkCancelled(turn.cancel)) {} else |e| {
+                if (stream.submitted and !stream.hasEnded() and control.state == .ready) {
+                    try control.stopFor(e);
+                } else {
+                    return e;
+                }
+            }
+        } else if (control.state == .settled) {
+            process.checkCancelled(turn.cancel) catch return error.TurnInterrupted;
+        }
         control.advance(sink) catch |e| {
             if (e != error.InterruptIgnored) return e;
+            const fallback = control.fallbackError();
             process.Posix.terminate(io, &child, pgid);
             finished = true;
-            control.respond(.uncertain, "Interrupt sent; child required forced termination.");
-            return error.Cancelled;
+            if (control.hasCaller()) {
+                control.respond(.uncertain, "Interrupt sent; child required forced termination.");
+            } else {
+                control.state = .ready;
+            }
+            return fallback;
         };
         if (out.ended and err.ended) break;
 
+        const stopping = control.isStopping();
         var end = within(io, poll_interval);
-        if (control.deadline()) |d| {
-            end = earlier(end, d);
-        } else {
-            if (idle) |d| {
-                if (expired(io, d)) return error.IdleTimeout;
+        if (control.deadline()) |d| end = earlier(end, d);
+        if (!stopping) {
+            if (stream.hasOpenTool()) {
+                idle = process.idleDeadline(io, turn.idle_timeout);
+            } else if (idle) |d| {
+                if (expired(io, d)) {
+                    if (stream.submitted and !stream.hasEnded() and control.state == .ready) {
+                        try control.stopFor(error.IdleTimeout);
+                        continue;
+                    }
+                    return error.IdleTimeout;
+                }
                 end = earlier(end, d);
             }
             if (!stream.submitted) {
@@ -509,7 +678,7 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
             out.poll(),
             err.poll(),
             .{ .fd = input.progress.pollFd(), .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (turn.cancel) |cancel| process.cancelFd(cancel) else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!stopping) if (turn.cancel) |cancel| process.cancelFd(cancel) else -1 else -1, .events = posix.POLL.IN, .revents = 0 },
             // A command that arrives behind a claimed one waits its turn.
             .{ .fd = if (control.state == .ready) if (turn.steering) |steering| steeringFd(steering) else -1 else -1, .events = posix.POLL.IN, .revents = 0 },
         };
@@ -519,14 +688,19 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
         if (fds[0].revents != 0 or fds[1].revents != 0) idle = process.idleDeadline(io, turn.idle_timeout);
         if (fds[1].revents != 0) {
             try err.fill(gpa);
-            while (err.next()) |line| try process.emitDiagnostic(&scratch, line, sink);
-            if (err.ended and err.rest().len > 0) try process.emitDiagnostic(&scratch, err.rest(), sink);
+            while (err.next()) |line| {
+                if (!ignoredStderr(line)) try process.emitDiagnostic(&scratch, line, sink);
+            }
+            if (err.ended and err.rest().len > 0 and !ignoredStderr(err.rest())) {
+                try process.emitDiagnostic(&scratch, err.rest(), sink);
+            }
         }
         if (fds[0].revents != 0) {
             try out.fill(gpa);
             while (out.next()) |line| {
                 try stream.onLine(gpa, scratch.allocator(), line, sink);
                 _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+                if (stream.result != null) break;
             }
         }
     }
@@ -654,12 +828,12 @@ const Message = struct {
     message: struct { content: []const Block },
     tool_use_result: FileResult = .{},
 
-    fn emit(self: Message, scratch: Allocator, step: ?*Step, parent: ?[]const u8, raw: agent.Event, sink: anytype) !void {
+    fn emit(self: Message, scratch: Allocator, step: ?*Step, parent: ?[]const u8, from_user: bool, raw: agent.Event, sink: anytype) !void {
         for (self.message.content, 0..) |block, i| {
             const index = if (self.message.content.len > 1) i else if (step) |s| s.index else null;
-            const event: agent.Event = if (eql(u8, block.type, "text"))
+            const event: agent.Event = if (eql(u8, block.type, "text") and !from_user)
                 .{ .text = .{ .text = block.text, .index = index, .parent = parent } }
-            else if (eql(u8, block.type, "thinking"))
+            else if (eql(u8, block.type, "thinking") and !from_user)
                 .{ .reasoning = .{ .text = block.thinking, .index = index, .parent = parent } }
             else if (eql(u8, block.type, "tool_use"))
                 .{ .tool_started = .{
@@ -738,48 +912,57 @@ const Completion = struct {
     structured_output: ?std.json.Value = null,
     errors: []const []const u8 = &.{},
     startup_failure_reason: ?[]const u8 = null,
+    terminal_reason: ?[]const u8 = null,
+    user_message_uuids: ?[]const []const u8 = null,
     usage: ?Counters = null,
-    modelUsage: std.json.ArrayHashMap(struct {
-        inputTokens: u64,
-        outputTokens: u64,
-        thinkingTokens: u64 = 0,
-        cacheReadInputTokens: u64 = 0,
-        cacheCreationInputTokens: u64 = 0,
-        costUSD: ?f64 = null,
-    }) = .{},
 
-    fn report(self: Completion, gpa: Allocator) !agent.Usage {
-        const map = self.modelUsage.map;
-        const rows = try gpa.alloc(agent.ModelUsage, map.count());
-        var filled: usize = 0;
-        errdefer {
-            for (rows[0..filled]) |row| gpa.free(row.model);
-            gpa.free(rows);
-        }
-        for (rows, map.keys(), map.values()) |*row, name, u| {
-            row.* = .{
-                .model = try gpa.dupe(u8, name),
-                .tokens = .{
-                    .input = u.inputTokens,
-                    .output = u.outputTokens -| u.thinkingTokens,
-                    .reasoning = u.thinkingTokens,
-                    .cache = .{ .read = u.cacheReadInputTokens, .write = u.cacheCreationInputTokens },
-                },
-                .cost_usd = u.costUSD,
-            };
-            filled += 1;
-        }
-        return .{ .turn = if (self.usage) |u| u.tokens() else null, .models = rows };
+    fn report(self: Completion) agent.Usage {
+        return .{ .turn = if (self.usage) |u| u.tokens() else null };
     }
 };
 
+fn newUuid(io: ?Io) [36]u8 {
+    var bytes: [16]u8 = undefined;
+    if (io) |handle| {
+        handle.random(&bytes);
+    } else {
+        @memset(&bytes, 0);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    var buf: [36]u8 = undefined;
+    _ = std.fmt.bufPrint(&buf, "{x}-{x}-{x}-{x}-{x}", .{
+        bytes[0..4], bytes[4..6], bytes[6..8], bytes[8..10], bytes[10..16],
+    }) catch unreachable;
+    return buf;
+}
+
+fn parseLeadingUint(text: []const u8) ?u32 {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    if (end == 0) return null;
+    return std.fmt.parseInt(u32, text[0..end], 10) catch null;
+}
+
+fn isLegacyClaudeVersion(version: ?[]const u8) bool {
+    const raw = version orelse return false;
+    var parts = std.mem.splitScalar(u8, raw, '.');
+    const major = parseLeadingUint(parts.next() orelse return false) orelse return false;
+    const minor = parseLeadingUint(parts.next() orelse return false) orelse return false;
+    const patch = parseLeadingUint(parts.next() orelse return false) orelse return false;
+    if (major != 2) return major < 2;
+    if (minor != 1) return minor < 1;
+    return patch < 286;
+}
+
 const Stream = struct {
+    io: ?Io = null,
     claude: *Claude,
     structured: bool,
     bound: bool = false,
     next_step: u32 = 0,
     step: ?Step = null,
-    /// The last successful answer.
+    /// The matched final answer.
     result: ?agent.Result = null,
     saw_refusal: bool = false,
     /// Null when Claude is not there to be answered.
@@ -788,20 +971,55 @@ const Stream = struct {
     /// Goes with every message of the turn: the resumed ID, or empty when
     /// Claude is to choose one.
     conversation: []const u8 = "",
+    /// UUID of the latest user message (initial prompt or steer) sent to Claude.
+    last_uuid: ?[36]u8 = null,
     /// Claude is ready and the prompt is on its way.
     submitted: bool = false,
     /// Claude is working on the prompt and takes further messages.
     live: bool = false,
-    interrupt: enum { none, requested, settled } = .none,
-    /// Claude read a steer after finishing its answer and is working on it.
-    continued: bool = false,
+    /// Saw `status: requesting` for the latest submitted message (fallback for Claude < 2.1.286).
+    saw_requesting: bool = false,
+    /// True when `system/init` reported Claude Code older than 2.1.286.
+    legacy_claude: bool = false,
+    interrupt: enum { none, requested, settled, steer_interrupt, steer_interrupted } = .none,
+    /// Accumulated turn tokens from skipped cut-off results before a steer's answer.
+    prior_usage: ?agent.Tokens = null,
 
     fn hasEnded(self: *const Stream) bool {
         return self.result != null or self.saw_refusal;
     }
 
-    fn userFrame(self: *const Stream, content: []const Outbound.Content) Outbound {
-        return .{ .user = .{ .session_id = self.conversation, .message = .{ .content = content } } };
+    fn hasOpenTool(self: *const Stream) bool {
+        return if (self.step) |*s| s.pending.count() > 0 else false;
+    }
+
+    fn clearStep(self: *Stream) void {
+        if (self.step) |s| s.arena.deinit();
+        self.step = null;
+    }
+
+    fn addPriorUsage(self: *Stream, usage: ?Counters) void {
+        const counters = usage orelse return;
+        const tokens = counters.tokens();
+        self.prior_usage = if (self.prior_usage) |before| plus(before, tokens) else tokens;
+    }
+
+    fn userFrame(self: *const Stream, uuid: []const u8, content: []const Outbound.Content) Outbound {
+        return .{ .user = .{
+            .uuid = uuid,
+            .session_id = self.conversation,
+            .message = .{ .content = content },
+        } };
+    }
+
+    fn steerFrame(self: *const Stream, uuid: []const u8, content: []const Outbound.Content, with_priority: bool) Outbound {
+        return .{ .user = .{
+            .uuid = uuid,
+            .session_id = self.conversation,
+            .priority = if (with_priority) "now" else null,
+            .origin = if (with_priority) .{ .kind = "human" } else null,
+            .message = .{ .content = content },
+        } };
     }
 
     fn send(self: *Stream, frame: Outbound) !void {
@@ -819,12 +1037,11 @@ const Stream = struct {
         if (term != .exited) return error.ProviderTerminated;
         if (self.saw_refusal) return error.ClaudeFailed;
         if (term.exited != 0) return if (!self.bound) error.ClaudeFailed else error.ProviderTerminated;
-        if (self.continued) return error.ProviderTerminated;
         return null;
     }
 
     pub fn onLine(self: *Stream, gpa: Allocator, scratch: Allocator, line: []const u8, sink: anytype) !void {
-        if (self.saw_refusal or self.interrupt == .settled) return;
+        if (self.hasEnded() or self.interrupt == .settled) return;
         const Header = struct {
             type: []const u8,
             subtype: []const u8 = "",
@@ -833,7 +1050,13 @@ const Stream = struct {
             event: ?Partial = null,
         };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .parse_numbers = false };
-        const msg = try std.json.parseFromSliceLeaky(Header, scratch, line, opts);
+        const msg = std.json.parseFromSliceLeaky(Header, scratch, line, opts) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const clean = try process.sanitizeUtf8(scratch, line);
+                return sink.onEvent(agent.Event{ .diagnostic = .{ .message = clean } });
+            },
+        };
         const raw: agent.Event = .{ .raw_native = .{ .json = line } };
         if (eql(u8, msg.type, "control_response")) return self.onResponse(scratch, line, sink);
         if (eql(u8, msg.type, "control_request")) {
@@ -845,21 +1068,22 @@ const Stream = struct {
             } } } });
             return sink.onEvent(raw);
         }
-        const is_message = eql(u8, msg.type, "assistant") or eql(u8, msg.type, "user");
+        const from_user = eql(u8, msg.type, "user");
+        const is_message = eql(u8, msg.type, "assistant") or from_user;
         if (msg.parent_tool_use_id) |parent| {
             if (!is_message) return sink.onEvent(raw);
             const frame = try std.json.parseFromSliceLeaky(Message, scratch, line, opts);
-            return frame.emit(scratch, null, parent, raw, sink);
+            return frame.emit(scratch, null, parent, from_user, raw, sink);
         }
         if (eql(u8, msg.type, "system") and eql(u8, msg.subtype, "init")) {
             const id = try agent.nativeId(msg.session_id orelse return error.MissingThread);
             if (self.bound) {
-                // Claude starts over for a steer it reads between answers.
                 if (!eql(u8, &id, &self.claude.session.existing)) return error.UnexpectedThread;
-                if (self.result != null) self.continued = true;
                 return sink.onEvent(raw);
             }
             try self.checkTools(scratch, line, opts, sink);
+            const init = try std.json.parseFromSliceLeaky(struct { claude_code_version: ?[]const u8 = null }, scratch, line, opts);
+            self.legacy_claude = isLegacyClaudeVersion(init.claude_code_version);
             switch (self.claude.session) {
                 .fresh => {},
                 .existing => |expected| if (!eql(u8, &expected, &id)) return error.UnexpectedThread,
@@ -874,15 +1098,30 @@ const Stream = struct {
         }
         if (self.bound and eql(u8, msg.type, "system") and eql(u8, msg.subtype, "status")) {
             const status = try std.json.parseFromSliceLeaky(struct { status: ?[]const u8 = null }, scratch, line, opts);
-            if (self.result == null and eql(u8, status.status orelse "", "requesting")) self.live = true;
+            if (!self.hasEnded() and eql(u8, status.status orelse "", "requesting")) {
+                self.live = true;
+                self.saw_requesting = true;
+            }
         }
         if (eql(u8, msg.type, "result") and self.interrupt == .requested) {
             // Whatever it says, the turn is over and Claude has recorded it.
             self.interrupt = .settled;
             return self.finish();
         }
+        if (eql(u8, msg.type, "result") and self.interrupt == .steer_interrupt) {
+            const end = std.json.parseFromSliceLeaky(Completion, scratch, line, opts) catch null;
+            if (end) |e| self.addPriorUsage(e.usage);
+            self.clearStep();
+            self.interrupt = .steer_interrupted;
+            return sink.onEvent(raw);
+        }
         if (eql(u8, msg.type, "result")) {
             const end = try std.json.parseFromSliceLeaky(Completion, scratch, line, opts);
+            if (end.terminal_reason) |reason| if (std.mem.startsWith(u8, reason, "aborted_")) {
+                self.addPriorUsage(end.usage);
+                self.clearStep();
+                return sink.onEvent(raw);
+            };
             if (end.is_error or !eql(u8, msg.subtype, "success")) {
                 if (end.startup_failure_reason) |reason| {
                     try sink.onEvent(agent.Event{ .diagnostic = .{ .message = reason, .failure = true } });
@@ -892,6 +1131,23 @@ const Stream = struct {
                 self.saw_refusal = true;
                 return self.finish();
             }
+            if (end.user_message_uuids) |uuids| {
+                if (uuids.len == 0) {
+                    // Background task follow-up; ignore.
+                    self.clearStep();
+                    return sink.onEvent(raw);
+                }
+                if (self.last_uuid) |*wanted| {
+                    if (!contains(uuids, wanted)) {
+                        self.addPriorUsage(end.usage);
+                        self.clearStep();
+                        return sink.onEvent(raw);
+                    }
+                }
+            } else if (self.submitted and !self.saw_requesting) {
+                self.clearStep();
+                return sink.onEvent(raw);
+            }
             if (!self.bound) return error.UnexpectedTurn;
             if (msg.session_id == null) return error.MissingThread;
             const output = if (self.structured)
@@ -899,24 +1155,16 @@ const Stream = struct {
             else
                 try gpa.dupe(u8, end.result orelse return error.MissingAnswer);
             errdefer gpa.free(output);
-            // Build the rows first. Assigning in place would publish the answer
-            // before a failed allocation frees it.
-            var usage = try end.report(gpa);
-            if (self.result) |previous| {
-                // Each answer counts its own tokens, while the models' totals
-                // already include the earlier ones.
-                usage.turn = if (usage.turn) |now| if (previous.usage.turn) |before| plus(now, before) else null else null;
-                previous.deinit(gpa);
+            var usage = end.report();
+            if (usage.turn) |now| {
+                if (self.prior_usage) |before| usage.turn = plus(now, before);
             }
             self.result = .{ .output = output, .usage = usage };
-            self.continued = false;
-            if (self.step) |step| step.arena.deinit();
-            self.step = null;
+            self.clearStep();
             return self.finish();
         }
         if (!is_message and msg.event == null) return sink.onEvent(raw);
         if (!self.bound) return error.UnexpectedTurn;
-        if (self.result != null) self.continued = true;
         if (msg.event) |part| {
             if (eql(u8, part.type, "message_start")) {
                 const message = part.message orelse return error.UnexpectedTurn;
@@ -933,7 +1181,7 @@ const Stream = struct {
             if (self.step) |*step| try step.accept(part, sink);
         } else {
             const frame = try std.json.parseFromSliceLeaky(Message, scratch, line, opts);
-            try frame.emit(scratch, if (self.step) |*s| s else null, null, raw, sink);
+            try frame.emit(scratch, if (self.step) |*s| s else null, null, from_user, raw, sink);
         }
         // The last tool result can precede or follow message_stop.
         if (self.step) |*step| {
@@ -959,7 +1207,10 @@ const Stream = struct {
             try sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } });
             return error.ClaudeFailed;
         }
-        try self.send(self.userFrame(&.{.{ .text = .{ .text = self.prompt } }}));
+        const uuid = newUuid(self.io);
+        self.last_uuid = uuid;
+        self.saw_requesting = false;
+        try self.send(self.userFrame(&uuid, &.{.{ .text = .{ .text = self.prompt } }}));
         self.submitted = true;
     }
 
@@ -1037,12 +1288,6 @@ test "a fork retains its new ID and only the terminal structured answer and turn
     try std.testing.expectEqual(105, result.usage.turn.?.output);
     try std.testing.expectEqual(166, result.usage.turn.?.reasoning);
     try std.testing.expectEqual(30633, result.usage.turn.?.cache.write);
-    try std.testing.expectEqual(2, result.usage.models.len);
-    try std.testing.expectEqualStrings("first", result.usage.models[0].model);
-    try std.testing.expectEqual(105, result.usage.models[0].tokens.output);
-    try std.testing.expectEqual(0.25, result.usage.models[0].cost_usd.?);
-    try std.testing.expectEqualStrings("second", result.usage.models[1].model);
-    try std.testing.expect(result.usage.models[1].cost_usd == null);
 }
 
 test "a multi-block assistant frame emits each content index" {
@@ -1329,6 +1574,7 @@ test "outbound frames match the stream-json protocol" {
     var claude: Claude = .{};
     const fresh: Stream = .{ .claude = &claude, .structured = false };
     const resumed: Stream = .{ .claude = &claude, .structured = false, .conversation = test_session };
+    const uuid = "33333333-3333-4333-8333-333333333333";
     const cases = [_]struct { Outbound, []const u8 }{
         .{
             .initialize,
@@ -1343,12 +1589,16 @@ test "outbound frames match the stream-json protocol" {
             \\{"type":"control_response","response":{"subtype":"error","request_id":"r\"1","error":"unsupported control request"}}
         },
         .{
-            fresh.userFrame(&.{.{ .text = .{ .text = "a\nb" } }}),
-            \\{"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"a\nb"}]}}
+            fresh.userFrame(uuid, &.{.{ .text = .{ .text = "a\nb" } }}),
+            \\{"type":"user","uuid":"33333333-3333-4333-8333-333333333333","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"a\nb"}]}}
         },
         .{
-            resumed.userFrame(&.{.{ .text = .{ .text = "go" } }}),
-            \\{"type":"user","session_id":"22222222-2222-4222-8222-222222222222","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"go"}]}}
+            resumed.userFrame(uuid, &.{.{ .text = .{ .text = "go" } }}),
+            \\{"type":"user","uuid":"33333333-3333-4333-8333-333333333333","session_id":"22222222-2222-4222-8222-222222222222","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"go"}]}}
+        },
+        .{
+            resumed.steerFrame(uuid, &.{.{ .text = .{ .text = "pivot" } }}, true),
+            \\{"type":"user","uuid":"33333333-3333-4333-8333-333333333333","session_id":"22222222-2222-4222-8222-222222222222","parent_tool_use_id":null,"priority":"now","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"pivot"}]}}
         },
     };
     for (cases) |case| {
@@ -1357,6 +1607,70 @@ test "outbound frames match the stream-json protocol" {
         try testing.expect(std.mem.endsWith(u8, frame, "\n"));
         try testing.expectEqualStrings(case[1], frame[0 .. frame.len - 1]);
     }
+}
+
+test "user-role text frames emit raw_native instead of assistant text" {
+    const gpa = testing.allocator;
+    var scratch: ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var claude: Claude = .{};
+    var stream: Stream = .{ .claude = &claude, .structured = false, .bound = true };
+    var sink = struct {
+        texts: usize = 0,
+        raws: usize = 0,
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            switch (event) {
+                .text => self.texts += 1,
+                .raw_native => self.raws += 1,
+                else => return error.UnexpectedEvent,
+            }
+        }
+    }{};
+    const lines = [_][]const u8{
+        \\{"type":"user","message":{"role":"user","content":[{"type":"text","text":"subagent prompt"}]}}
+        ,
+        \\{"type":"user","parent_tool_use_id":"tool_1","message":{"role":"user","content":[{"type":"text","text":"delegated prompt"}]}}
+        ,
+        \\{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"assistant reply"}]}}
+        ,
+    };
+    for (lines) |line| try stream.onLine(gpa, scratch.allocator(), line, &sink);
+    try testing.expectEqual(1, sink.texts);
+    try testing.expectEqual(2, sink.raws);
+}
+
+test "non-JSON stdout line emits a non-failure diagnostic without failing the turn" {
+    const gpa = testing.allocator;
+    var scratch: ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var claude: Claude = .{};
+    var stream: Stream = .{ .claude = &claude, .structured = false, .bound = true };
+    var sink = struct {
+        saw_warning: bool = false,
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            switch (event) {
+                .diagnostic => |d| {
+                    try testing.expect(!d.failure);
+                    if (std.mem.find(u8, d.message, "ExperimentalWarning") != null) self.saw_warning = true;
+                },
+                else => {},
+            }
+        }
+    }{};
+    try stream.onLine(gpa, scratch.allocator(), "(node:1234) ExperimentalWarning: noise", &sink);
+    try testing.expect(sink.saw_warning);
+}
+
+test "Claude version comparison identifies legacy releases before 2.1.286" {
+    try testing.expect(!isLegacyClaudeVersion(null));
+    try testing.expect(!isLegacyClaudeVersion("2.1.346"));
+    try testing.expect(!isLegacyClaudeVersion("2.1.286"));
+    try testing.expect(!isLegacyClaudeVersion("2.2.0"));
+    try testing.expect(!isLegacyClaudeVersion("3.0.0"));
+    try testing.expect(isLegacyClaudeVersion("2.1.285"));
+    try testing.expect(isLegacyClaudeVersion("2.1.285-beta.1"));
+    try testing.expect(isLegacyClaudeVersion("2.0.99"));
+    try testing.expect(isLegacyClaudeVersion("1.9.999"));
 }
 
 /// Runs a shell script in Claude's place and sends it one command.
@@ -1369,18 +1683,23 @@ const TestTurn = struct {
     buffer: [Steering.max_detail]u8 = undefined,
     receipt: ?agent.control.ControlReceipt = null,
     texts: usize = 0,
+    steer_diag: [128]u8 = undefined,
+    steer_diag_len: usize = 0,
+    unrecognized_model_seen: bool = false,
+    other_stderr_seen: bool = false,
 
     /// Replies and frames shared by the scripts.
     const prelude =
         \\fail() { echo "$1" >&2; exit 9; }
         \\want() { IFS= read -r line || fail "no $1"; case "$line" in *"$1"*) ;; *) fail "expected $1, got $line";; esac; }
+        \\extract_uuid() { printf '%s\n' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p'; }
+        \\want_user() { IFS= read -r line || fail "no $1"; case "$line" in *"$1"*) ;; *) fail "expected $1, got $line";; esac; LAST_UUID=$(extract_uuid "$line"); }
         \\ready() { want '"subtype":"initialize"'; echo '{"type":"control_response","response":{"subtype":"success","request_id":"agent-initialize","response":{"commands":[]}}}'; }
-        \\init() { echo '{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222222","tools":["Read"]}'; }
+        \\init() { echo '{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222222","tools":["Read"],"claude_code_version":"2.1.346"}'; }
         \\live() { echo '{"type":"system","subtype":"status","status":"requesting","session_id":"22222222-2222-4222-8222-222222222222"}'; }
         \\text() { echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'; }
-        \\result() { echo '{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"'$1'","usage":{"input_tokens":1,"output_tokens":2}}'; }
+        \\result() { echo '{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"'$1'","user_message_uuids":["'"$LAST_UUID"'"],"usage":{"input_tokens":1,"output_tokens":2}}'; }
         \\eof() { if IFS= read -r line; then fail "unexpected $line"; fi; }
-        \\trap 'fail terminated' TERM
         \\
     ;
 
@@ -1394,7 +1713,15 @@ const TestTurn = struct {
             .raw_native => |raw| if (self.when_live and self.action != null and self.caller == null and std.mem.find(u8, raw.json, "requesting") != null) {
                 self.caller = try std.Thread.spawn(.{}, call, .{self});
             },
-            .diagnostic => |d| if (std.mem.startsWith(u8, d.message, "expected") or std.mem.startsWith(u8, d.message, "unexpected") or std.mem.startsWith(u8, d.message, "no ")) std.debug.print("script: {s}\n", .{d.message}),
+            .diagnostic => |d| {
+                if (std.mem.startsWith(u8, d.message, "Steer sent:")) {
+                    self.steer_diag_len = @min(d.message.len, self.steer_diag.len);
+                    @memcpy(self.steer_diag[0..self.steer_diag_len], d.message[0..self.steer_diag_len]);
+                }
+                if (std.mem.find(u8, d.message, "unrecognized_model") != null) self.unrecognized_model_seen = true;
+                if (eql(u8, d.message, "real stderr note")) self.other_stderr_seen = true;
+                if (std.mem.startsWith(u8, d.message, "expected") or std.mem.startsWith(u8, d.message, "unexpected") or std.mem.startsWith(u8, d.message, "no ")) std.debug.print("script: {s}\n", .{d.message});
+            },
             else => {},
         }
     }
@@ -1405,10 +1732,10 @@ const TestTurn = struct {
         var arena: ArenaAllocator = .init(gpa);
         defer arena.deinit();
         var claude: Claude = .{};
-        var stream: Stream = .{ .claude = &claude, .structured = false, .prompt = turn.prompt };
+        var stream: Stream = .{ .io = testing.io, .claude = &claude, .structured = false, .prompt = turn.prompt };
         defer if (stream.step) |s| s.arena.deinit();
         errdefer if (stream.result) |result| result.deinit(gpa);
-        if (!self.when_live) self.caller = try std.Thread.spawn(.{}, call, .{self});
+        if (!self.when_live and self.action != null) self.caller = try std.Thread.spawn(.{}, call, .{self});
         defer {
             self.steering.close(testing.io);
             if (self.caller) |thread| thread.join();
@@ -1425,40 +1752,81 @@ const TestTurn = struct {
 
 const test_turn: agent.Turn = .{ .prompt = "go", .access = .full, .idle_timeout = .fromSeconds(20) };
 
-test "a steer read after the first answer replaces it, and Claude is left to exit" {
+test "steer sends priority now, skips aborted_streaming and earlier uuid, and records Steer sent diagnostic" {
     var turn: TestTurn = .{ .steering = try .init(), .action = .{ .steer = .{ .text = "turn left" } } };
     defer turn.steering.deinit();
     const result = try turn.run(
         \\ready
-        \\want '"session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"go"}]}'
+        \\want_user '"session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"go"}]}'
+        \\FIRST_UUID="$LAST_UUID"
         \\init
         \\echo '{"type":"control_request","request_id":"ask-1","request":{"subtype":"can_use_tool"}}'
         \\want '"subtype":"error","request_id":"ask-1","error":"unsupported control request"'
         \\live
-        \\want '"session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"turn left"}]}'
-        \\text; result first
-        \\eof
-        \\init; live; text; sleep 0.2; result second
+        \\want_user '"priority":"now","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"turn left"}]}'
+        \\STEER_UUID="$LAST_UUID"
+        \\text
+        \\echo '{"type":"result","subtype":"success","terminal_reason":"aborted_streaming","session_id":"22222222-2222-4222-8222-222222222222","result":"cut","user_message_uuids":["'"$FIRST_UUID"'"],"usage":{"input_tokens":1,"output_tokens":2}}'
+        \\echo '{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"bg","user_message_uuids":[],"usage":{"input_tokens":1,"output_tokens":99}}'
+        \\text
+        \\LAST_UUID="$STEER_UUID"; result second
+        \\sleep 30
     , test_turn);
     defer result.deinit(testing.allocator);
     try testing.expectEqualStrings("second", result.output);
     try testing.expectEqual(4, result.usage.turn.?.output);
     try testing.expectEqual(2, turn.texts);
     try testing.expectEqual(.steered, turn.receipt.?.status);
-    try testing.expectEqualStrings("Sent to active Claude stream (model consumption is asynchronous).", turn.receipt.?.detail.?);
+    try testing.expectEqualStrings("Steer sent: turn left", turn.steer_diag[0..turn.steer_diag_len]);
 }
 
-test "work after the answer that never finishes leaves the outcome unknown" {
+test "matching result ends turn immediately even with lingering child and drops unrecognized_model stderr" {
     var turn: TestTurn = .{ .steering = try .init() };
     defer turn.steering.deinit();
-    try testing.expectError(error.ProviderTerminated, turn.run("ready; want go; init; live; result first; init; live; text", test_turn));
+    const start = Io.Clock.awake.now(testing.io);
+    const result = try turn.run(
+        \\echo '[claude-code:unrecognized_model] noisy line' >&2
+        \\echo 'real stderr note' >&2
+        \\ready
+        \\want_user 'go'
+        \\init; live
+        \\sleep 30 &
+        \\echo '{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"bg","user_message_uuids":[],"usage":{"input_tokens":1,"output_tokens":1}}'
+        \\result ok
+        \\sleep 30
+    , test_turn);
+    defer result.deinit(testing.allocator);
+    const elapsed = start.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
+    try testing.expect(elapsed < 4 * std.time.ns_per_s);
+    try testing.expectEqualStrings("ok", result.output);
+    try testing.expect(!turn.unrecognized_model_seen);
+    try testing.expect(turn.other_stderr_seen);
+}
+
+test "legacy Claude (< 2.1.286) steers via interrupt first and ends at result after requesting" {
+    var turn: TestTurn = .{ .steering = try .init(), .action = .{ .steer = .{ .text = "pivot" } } };
+    defer turn.steering.deinit();
+    const result = try turn.run(
+        \\ready
+        \\want_user 'go'
+        \\echo '{"type":"system","subtype":"init","session_id":"22222222-2222-4222-8222-222222222222","tools":["Read"],"claude_code_version":"2.1.200"}'
+        \\live
+        \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
+        \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
+        \\want_user '"message":{"role":"user","content":[{"type":"text","text":"pivot"}]}'
+        \\live
+        \\echo '{"type":"result","subtype":"success","session_id":"22222222-2222-4222-8222-222222222222","result":"pivoted","usage":{"input_tokens":1,"output_tokens":3}}'
+    , test_turn);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualStrings("pivoted", result.output);
+    try testing.expectEqual(.steered, turn.receipt.?.status);
 }
 
 test "an interrupt that Claude settles keeps the session" {
     var turn: TestTurn = .{ .steering = try .init(), .action = .{ .interrupt = .{} } };
     defer turn.steering.deinit();
     try testing.expectError(error.TurnInterrupted, turn.run(
-        \\ready; want go; init; live
+        \\ready; want_user go; init; live
         \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
         \\echo '{"type":"control_response","response":{"subtype":"success","request_id":"agent-interrupt"}}'
         \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
@@ -1473,23 +1841,88 @@ test "an interrupt that Claude ignores ends in termination" {
     var turn: TestTurn = .{ .steering = try .init(), .action = .{ .interrupt = .{} } };
     defer turn.steering.deinit();
     const start = Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Cancelled, turn.run("ready; want go; init; live; exec sleep 30", test_turn));
+    try testing.expectError(error.Cancelled, turn.run("ready; want_user go; init; live; exec sleep 30", test_turn));
     const elapsed = start.durationTo(Io.Clock.awake.now(testing.io)).nanoseconds;
     try testing.expect(elapsed >= interrupt_grace.nanoseconds and elapsed < 6 * std.time.ns_per_s);
     try testing.expectEqual(.uncertain, turn.receipt.?.status);
     try testing.expectEqualStrings("Interrupt sent; child required forced termination.", turn.receipt.?.detail.?);
 }
 
-test "commands before Claude has the prompt" {
-    for ([_]struct { agent.control.ControlAction, agent.control.ReceiptStatus, ?anyerror }{
-        .{ .{ .interrupt = .{} }, .interrupted, error.TurnInterrupted },
-        .{ .{ .steer = .{ .text = "early" } }, .uncertain, null },
-    }) |case| {
-        var turn: TestTurn = .{ .steering = try .init(), .action = case[0], .when_live = false };
+test "commands before Claude has the prompt wait for live on steer and interrupt immediately" {
+    {
+        var turn: TestTurn = .{ .steering = try .init(), .action = .{ .interrupt = .{} }, .when_live = false };
         defer turn.steering.deinit();
-        const outcome = turn.run("sleep 0.5; ready; want go; init; live; result done; eof", test_turn);
-        if (case[2]) |err| try testing.expectError(err, outcome) else (try outcome).deinit(testing.allocator);
-        try testing.expectEqual(case[1], turn.receipt.?.status);
+        try testing.expectError(error.TurnInterrupted, turn.run("sleep 0.5; ready; want_user go; init; live; result done; eof", test_turn));
+        try testing.expectEqual(.interrupted, turn.receipt.?.status);
+    }
+    {
+        var turn: TestTurn = .{ .steering = try .init(), .action = .{ .steer = .{ .text = "early" } }, .when_live = false };
+        defer turn.steering.deinit();
+        const result = try turn.run(
+            \\sleep 0.3; ready; want_user go; FIRST_UUID="$LAST_UUID"; init; live
+            \\want_user '"priority":"now","origin":{"kind":"human"},"message":{"role":"user","content":[{"type":"text","text":"early"}]}'
+            \\STEER_UUID="$LAST_UUID"
+            \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"22222222-2222-4222-8222-222222222222","user_message_uuids":["'"$FIRST_UUID"'"],"errors":["[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=null"]}'
+            \\LAST_UUID="$STEER_UUID"; result steered_early
+        , test_turn);
+        defer result.deinit(testing.allocator);
+        try testing.expectEqualStrings("steered_early", result.output);
+        try testing.expectEqual(.steered, turn.receipt.?.status);
+        try testing.expectEqualStrings("Steer sent: early", turn.steer_diag[0..turn.steer_diag_len]);
+    }
+}
+
+test "silent open tool call does not trigger idle timeout on Claude" {
+    var turn: TestTurn = .{ .steering = try .init() };
+    defer turn.steering.deinit();
+    var short = test_turn;
+    short.idle_timeout = .fromMilliseconds(400);
+    const result = try turn.run(
+        \\ready; want_user go; init; live
+        \\echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","model":"test"}}}'
+        \\echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 1"}}]}}'
+        \\echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+        \\sleep 1.2
+        \\echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}'
+        \\result after_tool
+    , short);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualStrings("after_tool", result.output);
+}
+
+test "signal cancel and idle timeout send interrupt and settle to TurnInterrupted" {
+    {
+        var cancel: agent.Cancel = try .init();
+        defer cancel.deinit();
+        var turn: TestTurn = .{ .steering = try .init() };
+        defer turn.steering.deinit();
+        var t = test_turn;
+        t.cancel = &cancel;
+        const trigger = try std.Thread.spawn(.{}, struct {
+            fn f(c: *const agent.Cancel) void {
+                testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+                c.trigger();
+            }
+        }.f, .{&cancel});
+        defer trigger.join();
+        try testing.expectError(error.TurnInterrupted, turn.run(
+            \\ready; want_user go; init; live
+            \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
+            \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
+            \\eof
+        , t));
+    }
+    {
+        var turn: TestTurn = .{ .steering = try .init() };
+        defer turn.steering.deinit();
+        var t = test_turn;
+        t.idle_timeout = .fromMilliseconds(300);
+        try testing.expectError(error.TurnInterrupted, turn.run(
+            \\ready; want_user go; init; live
+            \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
+            \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
+            \\eof
+        , t));
     }
 }
 
@@ -1515,7 +1948,8 @@ test "a large prompt and a large output do not block each other" {
         \\ready
         \\i=0; while [ $i -lt 5000 ]; do echo '{"type":"system","subtype":"noise","padding":"0123456789012345678901234567890123456789"}'; i=$((i+1)); done
         \\IFS= read -r line; [ ${#line} -gt 200000 ] || fail "expected all of the prompt"
-        \\init; live; result done; eof
+        \\LAST_UUID=$(extract_uuid "$line")
+        \\init; live; result done
     , large);
     defer result.deinit(testing.allocator);
     try testing.expectEqualStrings("done", result.output);

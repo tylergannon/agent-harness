@@ -67,7 +67,6 @@ pub const ModelMember = struct {
     transport: []const u8,
     id: []const u8,
     historical: bool = false,
-    available: bool,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
@@ -194,7 +193,6 @@ pub fn listModels(gpa: Allocator, arena: Allocator, cfg: *const Config) !ModelLi
                 },
                 .id = entry.id,
                 .historical = entry.historical orelse false,
-                .available = true,
             };
         }
         family.* = .{
@@ -300,13 +298,16 @@ pub fn formatInspection(writer: *Io.Writer, info: SessionInspection) !void {
 
 pub fn formatModels(writer: *Io.Writer, list: ModelList) !void {
     for (list.families) |family| {
+        const is_historical = for (family.members) |member| {
+            if (std.mem.eql(u8, member.version, family.latest)) break member.historical;
+        } else false;
         try writer.print("{s} (latest {s})", .{ family.name, family.latest });
+        if (is_historical) try writer.writeAll("  [historical — name a version]");
         if (family.active_pin) |pin| try writer.print("  pinned to {s}", .{pin});
         try writer.writeByte('\n');
         for (family.members) |member| {
             try writer.print("  {s}  {s}  {t} via {s}", .{ member.version, member.id, member.provider, member.transport });
             if (member.historical) try writer.writeAll("  [historical]");
-            if (!member.available) try writer.writeAll("  [unavailable]");
             try writer.writeByte('\n');
         }
     }
@@ -402,7 +403,7 @@ const SavedRun = struct {
     diagnostic: ?[]const u8 = null,
     diagnostic_details: ?[]const []const u8 = null,
     usage: struct {
-        models: ?[]const agent.ModelUsage = null,
+        models: ?[]const LegacyModelUsage = null,
         turn: ?agent.Tokens = null,
         session_total: ?agent.Tokens = null,
 
@@ -412,6 +413,14 @@ const SavedRun = struct {
     preamble: ?[]const u8 = null,
     board: ?[]const u8 = null,
     peer: ?[]const u8 = null,
+
+    const LegacyModelUsage = struct {
+        model: []const u8,
+        tokens: agent.Tokens,
+        cost_usd: ?f64 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    };
 
     pub const json_schema = .{ .require_nullable_fields = false };
 
@@ -895,7 +904,7 @@ test "runs preserve optional board metadata and harness args with other nulls ex
         }
     }
 
-    // A v1 record as written before the board fields existed.
+    // A v1 record as written before the board fields existed and while usage.models existed.
     const v1 =
         \\{"version":1,"id":"run_1","session_id":"s","forked_from":null,
         \\"selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":null,"effort":null},
@@ -905,12 +914,14 @@ test "runs preserve optional board metadata and harness args with other nulls ex
     const v1_with_args = try std.mem.replaceOwned(u8, arena, v1, "\"effort\":null", "\"effort\":null,\"harness_args\":[\"--color\",\"never\"]");
     for ([_][]const u8{ v1, v1_with_args }, [_]bool{ false, true }) |json, with_args| {
         const expected = if (with_args) run.selection.harness_args else null;
-        const old = try Json(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
-        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
-        try testing.expectEqualDeep(expected, old.selection.harness_args);
         const old_saved = try Json(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
         try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
         try testing.expectEqualDeep(expected, old_saved.selection.harness_args);
+
+        const without_models = try std.mem.replaceOwned(u8, arena, json, "\"models\":[],", "");
+        const old = try Json(store.Run).decodeWithWorkspace(arena, &workspace, without_models, null);
+        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
+        try testing.expectEqualDeep(expected, old.selection.harness_args);
     }
 }
 
@@ -993,7 +1004,7 @@ test "a missing store, an unknown session and a bad ID are distinct" {
     try testing.expectError(error.InvalidSessionId, inspectSession(io, gpa, arena, state, "../evil"));
 }
 
-test "models report the alias pin and availability, and roles sort by name" {
+test "models report the alias pin and historical families, and roles sort by name" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -1014,12 +1025,13 @@ test "models report the alias pin and availability, and roles sort by name" {
             pinned += 1;
         }
         for (family.members) |member| {
-            try testing.expect(member.available);
             if (member.provider == .codex) try testing.expectEqualStrings("codex_exec", member.transport);
             if (member.provider == .pi) try testing.expectEqualStrings("pi", member.transport);
         }
     }
     try testing.expectEqual(1, pinned);
+    const json = try encoded(arena, models);
+    try testing.expect(std.mem.find(u8, json, "\"available\"") == null);
 
     const roles = (try listRoles(arena, &cfg)).roles;
     try testing.expectEqual(2, roles.len);
@@ -1048,11 +1060,18 @@ const sample_inspection: SessionInspection = .{
     .run_count = 1,
     .latest_run = .{ .id = "run_1", .access = .@"read-only", .started_ms = 0, .diagnostic = "ClaudeFailed" },
 };
-const sample_models: ModelList = .{ .families = &.{.{
-    .name = "fable",
-    .latest = "5.2",
-    .members = &.{.{ .version = "5.2", .provider = .claude, .transport = "claude", .id = "claude-fable-5-2", .available = true }},
-}} };
+const sample_models: ModelList = .{ .families = &.{
+    .{
+        .name = "fable",
+        .latest = "5.2",
+        .members = &.{.{ .version = "5.2", .provider = .claude, .transport = "claude", .id = "claude-fable-5-2" }},
+    },
+    .{
+        .name = "flash",
+        .latest = "3.8",
+        .members = &.{.{ .version = "3.8", .provider = .agy, .transport = "agy", .id = "gemini-3.8-flash-medium", .historical = true }},
+    },
+} };
 const sample_roles: RoleList = .{ .roles = &.{.{ .name = "reader", .access = "read-only", .has_tool_filters = true }} };
 
 test "discovery results encode and decode through the codec" {
@@ -1093,7 +1112,7 @@ test "formatters print the key fields" {
     }
     out.clearRetainingCapacity();
     try formatModels(&out.writer, sample_models);
-    for ([_][]const u8{ "fable (latest 5.2)", "claude-fable-5-2" }) |text| try expectContains(out.written(), text);
+    for ([_][]const u8{ "fable (latest 5.2)", "claude-fable-5-2", "flash (latest 3.8)  [historical — name a version]" }) |text| try expectContains(out.written(), text);
     out.clearRetainingCapacity();
     try formatRoles(&out.writer, sample_roles);
     for ([_][]const u8{ "reader", "access=read-only", "[tool filters]" }) |text| try expectContains(out.written(), text);
