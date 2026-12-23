@@ -1007,7 +1007,7 @@ const Run = struct {
         };
         sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } }) catch {};
         return switch (cause) {
-            error.Cancelled => error.TurnInterrupted,
+            error.Cancelled => error.Cancelled,
             error.IdleTimeout => error.TurnTimedOut,
         };
     }
@@ -2372,7 +2372,7 @@ test "a signal or idle timeout confirms the interrupt with a diagnostic" {
         daemon_thread.join();
         if (daemon.failure) |err| return err;
 
-        try testing.expectError(if (case.signal) error.TurnInterrupted else error.TurnTimedOut, outcome);
+        try testing.expectError(if (case.signal) error.Cancelled else error.TurnTimedOut, outcome);
         try testing.expect(daemon.cleaned);
         const saw_diag = for (sink.events.items) |event| {
             if (std.mem.find(u8, event, case.want_msg) != null and std.mem.find(u8, event, "\"failure\":true") != null) break true;

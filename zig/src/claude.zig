@@ -386,7 +386,7 @@ const Control = struct {
         settled: Deadline,
     } = .ready,
     /// How the turn ended once an interrupt settles it.
-    stopped: error{ TurnInterrupted, TurnTimedOut } = error.TurnInterrupted,
+    stopped: error{ TurnInterrupted, TurnTimedOut, Cancelled } = error.TurnInterrupted,
 
     /// No claimed command goes unanswered, whatever ended the turn.
     fn deinit(self: *Control) void {
@@ -440,7 +440,12 @@ const Control = struct {
     fn stopFor(self: *Control, fallback_err: error{ Cancelled, IdleTimeout }) !void {
         const sent = try self.input.send(.interrupt) != null;
         const grace = switch (fallback_err) {
-            error.Cancelled => cancel_grace,
+            // Nobody continues a turn that a signal stopped. The interrupt
+            // lets Claude end the command it is running.
+            error.Cancelled => grace: {
+                self.stopped = error.Cancelled;
+                break :grace cancel_grace;
+            },
             error.IdleTimeout => grace: {
                 self.stopped = error.TurnTimedOut;
                 break :grace interrupt_grace;
@@ -1916,7 +1921,7 @@ test "signal cancel and idle timeout send interrupt and settle to their own erro
             }
         }.f, .{&cancel});
         defer trigger.join();
-        try testing.expectError(error.TurnInterrupted, turn.run(
+        try testing.expectError(error.Cancelled, turn.run(
             \\ready; want_user go; init; live
             \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
             \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'

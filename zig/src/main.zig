@@ -16,7 +16,7 @@ const help =
     \\It blocks until the turn ends. Everything is on stdout: the session and the
     \\command that continues it, then the whole answer, or the error and its status.
     \\Stderr stays empty, so leave out 2>&1 and tail. Killing the command stops the
-    \\turn and its provider.
+    \\turn and its provider for good.
     \\
     \\Usage: agent [options] PROMPT        PROMPT, or - to read stdin
     \\       agent [options] -- PROMPT     A prompt that starts with - or names a command
@@ -1489,6 +1489,25 @@ const Options = struct {
     steer: bool = false,
     interrupt: bool = false,
     harness_args: ?[]const u8 = null,
+
+    /// After a mistake, finds which session the command was for. The mistake can
+    /// come before the options that say so.
+    fn readSession(self: *Options, argv: []const [:0]const u8) void {
+        for (argv, 1..) |arg, next| {
+            if (eql(u8, arg, "--")) return;
+            const name, const attached = std.mem.cutScalar(u8, arg, '=') orelse .{ arg, null };
+            const value: []const u8 = attached orelse if (next < argv.len) argv[next] else return;
+            const option = std.meta.stringToEnum(ValueOption, name) orelse continue;
+            switch (option) {
+                .@"--resume" => if (self.saved == null) {
+                    self.saved = .{ .id = value, .action = .@"resume" };
+                },
+                .@"--state-dir" => self.state_dir = value,
+                .@"--access" => self.request.access = std.meta.stringToEnum(agent.Access, value) orelse continue,
+                else => {},
+            }
+        }
+    }
 
     /// Leaves `events` set even on failure, so errors follow the requested format.
     fn parse(self: *Options, arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !void {
@@ -3570,6 +3589,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     }
     output.layout = opts.layout();
     parsed catch |err| {
+        opts.readSession(argv[1..]);
         const saved = opts.saved orelse return err;
         if (saved.action != .@"resume" or opts.steer or opts.interrupt) return err;
         const mistake = diagnostic.*;
@@ -3653,7 +3673,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             output.resume_command = null;
             const path = try std.fs.path.join(arena, &.{ root, s.id, "runs", pending });
             const retire = try command(arena, executable, state, "close", s.id, null);
-            return fail(arena, diagnostic, error.SessionPending, "Unresolved run at {s}. To retire this session use {s}", .{ path, retire });
+            return fail(arena, diagnostic, error.SessionPending, "The last turn of this session was stopped or its process died, so the session cannot be continued. Start a new one. That turn is recorded at {s}. To retire the session use {s}", .{ path, retire });
         }
     }
     const dir = opts.workdir orelse if (source) |owner| owner.session.selection.workdir else ".";

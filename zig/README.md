@@ -118,7 +118,7 @@ $agent --resume SESSION_ID --interrupt
 
 | Route | `--steer` | `--interrupt` |
 | --- | --- | --- |
-| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable |
+| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable. On Claude and codex-app-server the command it was running stops too |
 | Codex exec, Antigravity | `unsupported` | Cancels the turn. Its outcome is unknown, so retire the session with `--close` |
 
 | Exit status | Meaning |
@@ -286,7 +286,7 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 - Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
 - Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `low`, `medium`, `high` and `xhigh`; a model ID ending in `-low` through `-xhigh` fixes its effort, and a different `--effort` fails with `EffortConflict`. Pi accepts none. Model support varies.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. Time inside an open tool call does not count toward `--idle-timeout` on Claude and Codex exec; `agy` is unchanged. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
-- SIGINT, SIGTERM and SIGHUP stop the turn, the provider and the command it was running within a second. The turn is recorded as interrupted, `status` is `interrupted` and the exit status is 1. Expect to start a new session. Codex exec, agy and Pi sessions cannot be continued after a signal.
+- SIGINT, SIGTERM and SIGHUP stop the turn, the provider and the command it was running within a second. The turn is recorded as interrupted, `status` is `interrupted` and the exit status is 1. The session cannot be continued afterwards. To stop a turn and keep its session, use `--interrupt` on a route where it [stays resumable](#steering-and-interrupting).
 
 ## Library
 
