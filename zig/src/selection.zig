@@ -99,6 +99,7 @@ const Model = struct {
     id: []const u8,
     provider_source: []const u8,
     pin_source: ?[]const u8,
+    from_catalog: bool = false,
 };
 
 /// The effort spelled at the end of a native model ID such as `gemini-4-neon-low`.
@@ -107,8 +108,8 @@ pub fn modelEffortSuffix(model_id: []const u8) ?agent.Effort {
     if (dash == 0) return null;
     const effort = std.meta.stringToEnum(agent.Effort, model_id[dash + 1 ..]) orelse return null;
     return switch (effort) {
-        .none, .minimal => null,
-        .low, .medium, .high, .xhigh, .max => effort,
+        .none, .minimal, .max => null,
+        .low, .medium, .high, .xhigh => effort,
     };
 }
 
@@ -290,6 +291,7 @@ pub const Resolver = struct {
         var id = name;
         var pin_source: ?[]const u8 = null;
         var provider_source: []const u8 = if (explicit != null) explicit_source else "native ID";
+        var from_catalog = false;
         if (self.catalog.shorthand(name)) |short| {
             const inferred = short.member.provider;
             if (explicit) |p| {
@@ -299,10 +301,12 @@ pub const Resolver = struct {
             } else provider_source = "catalog";
             route = explicit orelse inferred;
             id = short.member.id;
+            from_catalog = true;
             if (short.unversioned) {
                 if (Config.map(self.config.aliases).get(short.family)) |pin| {
                     id = pin.*;
                     pin_source = try self.file.key("aliases", short.family, "");
+                    from_catalog = false;
                 }
             }
         }
@@ -315,7 +319,7 @@ pub const Resolver = struct {
             .pi => .pi,
         };
         const transport: store.Transport = if (chosen == .@"codex-app-server") .codex_app_server else store.providerTransport(provider);
-        return .{ .provider = provider, .transport = transport, .id = id, .provider_source = provider_source, .pin_source = pin_source };
+        return .{ .provider = provider, .transport = transport, .id = id, .provider_source = provider_source, .pin_source = pin_source, .from_catalog = from_catalog };
     }
 
     fn accessSetting(self: Resolver, req: Request, selected: Config.Role) !Access {
@@ -355,7 +359,7 @@ pub const Resolver = struct {
                 if (access.value == .workspace) {
                     return self.file.fail(error.AgyWorkspaceUnsupported, access.source, "workspace access is available only on Codex and Pi", .{});
                 }
-                try self.validateAgyEffort(model_id, effort);
+                _ = try self.validateAgyEffort(model_id, false, effort);
             },
             .pi => try self.validatePiEffort(effort),
         }
@@ -366,16 +370,17 @@ pub const Resolver = struct {
         return self.file.fail(error.InvalidEffort, effort.source, "pi does not support effort levels (requested {t})", .{value});
     }
 
-    fn validateAgyEffort(self: Resolver, model_id: ?[]const u8, effort: Effort) !void {
-        const value = effort.value orelse return;
-        if (value == .minimal) return self.file.fail(error.InvalidEffort, effort.source, "agy does not support minimal effort", .{});
-        const id = model_id orelse return;
-        const suffix = modelEffortSuffix(id) orelse return;
-        if (value == suffix) return;
-        if (value == .none) {
-            return self.file.fail(error.EffortConflict, effort.source, "Model '{s}' already includes effort '{t}' (conflicts with --effort none). Omit --effort or choose a matching native ID.", .{ id, suffix });
+    fn validateAgyEffort(self: Resolver, model_id: ?[]const u8, from_catalog: bool, effort: Effort) !?[]const u8 {
+        const value = effort.value orelse return model_id;
+        switch (value) {
+            .low, .medium, .high, .xhigh => {},
+            .none, .minimal, .max => return self.file.fail(error.InvalidEffort, effort.source, "agy does not support {t} effort", .{value}),
         }
+        const id = model_id orelse return null;
+        const suffix = modelEffortSuffix(id) orelse return id;
+        if (value == suffix) return id;
         const base = id[0 .. id.len - @tagName(suffix).len - 1];
+        if (from_catalog) return try std.fmt.allocPrint(self.file.arena, "{s}-{t}", .{ base, value });
         return self.file.fail(error.EffortConflict, effort.source, "Model '{s}' already includes effort '{t}' (conflicts with --effort {t}). Use the matching native ID (e.g. '{s}-{t}') or omit --effort.", .{ id, suffix, value, base, value });
     }
 
@@ -393,14 +398,18 @@ pub const Resolver = struct {
         const chosen = try self.model(setting, req.provider, provider_flag);
         const access = try self.accessSetting(req, selected);
         const effort = try self.requestedEffort(req, selected) orelse Effort{ .value = null, .source = "provider" };
-        try self.validateTurn(chosen.provider, chosen.id, access, effort);
+        var model_id = chosen.id;
+        if (chosen.provider == .agy and chosen.from_catalog) {
+            if (try self.validateAgyEffort(model_id, true, effort)) |swapped| model_id = swapped;
+        }
+        try self.validateTurn(chosen.provider, model_id, access, effort);
         const tools = try self.roleTools(req.role, chosen.provider, access.value);
-        const chosen_router: ?agent.PiRouter = if (chosen.provider == .pi) try self.routerForModel(req, chosen.id) else null;
+        const chosen_router: ?agent.PiRouter = if (chosen.provider == .pi) try self.routerForModel(req, model_id) else null;
         return .{
             .provider = chosen.provider,
             .transport = chosen.transport,
             .router = if (chosen_router) |r| r.name orelse r.base_url else null,
-            .model = chosen.id,
+            .model = model_id,
             .effort = effort.value,
             .access = access.value,
             .caller = caller,
@@ -434,17 +443,22 @@ pub const Resolver = struct {
             }
         }
         if (try self.requestedModel(req, selected)) |setting| {
-            const requested = self.model(setting, saved_route, "the saved route") catch |err| switch (err) {
+            var requested = self.model(setting, saved_route, "the saved route") catch |err| switch (err) {
                 error.ModelProviderMismatch => return self.file.fail(error.ModelConflict, setting.source, "{s} conflicts with the saved {t} route", .{ setting.value, saved_route }),
                 else => return err,
             };
+            if (requested.provider == .agy and requested.from_catalog) {
+                if (try self.requestedEffort(req, selected)) |effort| {
+                    if (try self.validateAgyEffort(requested.id, true, effort)) |swapped| requested.id = swapped;
+                }
+            }
             if (saved.model == null or !std.mem.eql(u8, requested.id, saved.model.?)) {
                 return self.file.fail(error.ModelConflict, setting.source, "{s} conflicts with the saved model {s}", .{ requested.id, saved.model orelse "(provider default)" });
             }
         }
         if (try self.requestedEffort(req, selected)) |effort| {
             // Naming the model's own effort helps more than naming the saved one.
-            if (saved.provider == .agy) try self.validateAgyEffort(saved.model, effort);
+            if (saved.provider == .agy) _ = try self.validateAgyEffort(saved.model, false, effort);
             if (saved.provider == .pi) try self.validatePiEffort(effort);
             if (effort.value != saved.effort) {
                 const requested = if (effort.value) |value| @tagName(value) else "(provider default)";
@@ -688,7 +702,7 @@ test "a model's effort suffix needs a known effort and a name before it" {
         .{ "gemini-3.8-flash-medium", .medium },
         .{ "m-high", .high },
         .{ "m-xhigh", .xhigh },
-        .{ "m-max", .max },
+        .{ "m-max", null },
         .{ "m-minimal", null },
         .{ "m-none", null },
         .{ "-low", null },
@@ -713,7 +727,9 @@ test "agy routes resolve and reject settings agy cannot honour" {
         .{ .req = .{ .model = "gemini-helium-low", .provider = .agy }, .id = "gemini-helium-low" },
         .{ .req = .{ .model = "gemini-helium-low", .effort = "low" }, .id = "gemini-helium-low", .effort = .low },
         .{ .req = .{ .model = "gemini-helium", .effort = "high" }, .id = "gemini-helium", .effort = .high },
+        .{ .req = .{ .model = "neon", .effort = "high" }, .id = "gemini-4-neon-high", .effort = .high },
         .{ .req = .{ .model = "flash-3.8" }, .id = "gemini-3.8-flash-medium" },
+        .{ .req = .{ .model = "flash-3.8", .effort = "high" }, .id = "gemini-3.8-flash-high", .effort = .high },
     }) |case| {
         const decision = try resolver.fresh(case.req, .shell);
         try testing.expectEqual(store.Provider.agy, decision.provider);
@@ -735,19 +751,24 @@ test "agy routes resolve and reject settings agy cannot honour" {
             .message = &.{"--effort: agy does not support minimal effort"},
         },
         .{
+            .req = .{ .model = "gemini-helium-low", .effort = "none" },
+            .err = error.InvalidEffort,
+            .message = &.{"--effort: agy does not support none effort"},
+        },
+        .{
+            .req = .{ .model = "gemini-helium-low", .effort = "max" },
+            .err = error.InvalidEffort,
+            .message = &.{"--effort: agy does not support max effort"},
+        },
+        .{
             .req = .{ .model = "gemini-helium-low", .effort = "high" },
             .err = error.EffortConflict,
             .message = &.{ "'gemini-helium-low'", "'low'", "--effort high", "'gemini-helium-high'" },
         },
         .{
-            .req = .{ .model = "gemini-helium-low", .effort = "none" },
+            .req = .{ .model = "gemini-4-neon-low", .effort = "high" },
             .err = error.EffortConflict,
-            .message = &.{ "'gemini-helium-low'", "'low'", "--effort none", "Omit --effort" },
-        },
-        .{
-            .req = .{ .model = "flash-3.8", .effort = "high" },
-            .err = error.EffortConflict,
-            .message = &.{ "'gemini-3.8-flash-medium'", "'gemini-3.8-flash-high'" },
+            .message = &.{ "'gemini-4-neon-low'", "'low'", "--effort high", "'gemini-4-neon-high'" },
         },
     }) |case| {
         diagnostic = null;

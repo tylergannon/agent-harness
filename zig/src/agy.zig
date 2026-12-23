@@ -32,7 +32,7 @@ pub const Agy = struct {
 
     pub fn modelEffortSuffix(model: ?[]const u8) ?[]const u8 {
         const name = model orelse return null;
-        for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |suffix| {
+        for ([_][]const u8{ "low", "medium", "high", "xhigh" }) |suffix| {
             if (name.len > suffix.len and name[name.len - suffix.len - 1] == '-' and
                 std.mem.endsWith(u8, name, suffix)) return suffix;
         }
@@ -41,7 +41,10 @@ pub const Agy = struct {
 
     pub fn validate(access: agent.Access, model: ?[]const u8, effort: ?agent.Effort) !void {
         if (access == .workspace) return error.AgyWorkspaceUnsupported;
-        if (effort == .minimal) return error.InvalidEffort;
+        if (effort) |requested| switch (requested) {
+            .low, .medium, .high, .xhigh => {},
+            .none, .minimal, .max => return error.InvalidEffort,
+        };
         if (modelEffortSuffix(model)) |suffix| {
             if (effort) |requested| {
                 if (!eql(u8, suffix, @tagName(requested))) return error.EffortConflict;
@@ -87,24 +90,32 @@ pub const Agy = struct {
 
     const MainAgent = struct { root: []const u8, name: []const u8 };
 
-    fn prepareMainAgent(self: *const Agy, io: Io, arena: Allocator) !MainAgent {
+    fn prepareMainAgent(self: *const Agy, io: Io, arena: Allocator, structured: bool) !MainAgent {
         const cwd = Io.Dir.cwd();
         const configured_tmp = if (self.environ_map) |env| env.get("TMPDIR") orelse "" else "";
         const tmp = if (configured_tmp.len == 0) "/tmp" else configured_tmp;
         // Resolve a relative TMPDIR before spawning in workdir.
         const tmp_path = if (Io.Dir.path.isAbsolute(tmp)) tmp else try cwd.realPathFileAlloc(io, tmp, arena);
+        const project = if (Io.Dir.path.isAbsolute(self.workdir))
+            self.workdir
+        else
+            cwd.realPathFileAlloc(io, self.workdir, arena) catch self.workdir;
         var bytes: [16]u8 = undefined;
         io.random(&bytes);
         const hex = std.fmt.bytesToHex(bytes, .lower);
         const name = try std.fmt.allocPrint(arena, "agent-harness-agy-{s}", .{&hex});
         const root = try Io.Dir.path.join(arena, &.{ tmp_path, name });
         try cwd.createDir(io, root, .fromMode(0o700));
-        errdefer cwd.deleteTree(io, root) catch {};
-        try writeAgentDefinition(io, arena, root, name);
+        errdefer cleanupMainAgent(io, root);
+        try writeAgentDefinition(io, arena, root, name, project, structured);
+        try lockMainAgentDirs(io, root);
         return .{ .root = root, .name = name };
     }
 
     pub fn runTurn(self: *Agy, io: Io, gpa: Allocator, turn: agent.Turn, sink: anytype) !agent.Result {
+        if (turn.steering) |st| {
+            if (@hasDecl(@TypeOf(st.*), "decline")) st.decline(io);
+        }
         if (turn.prompt.len > 120 * 1024) return error.PromptTooLarge;
         try validate(turn.access, self.model, self.effort);
 
@@ -115,8 +126,8 @@ pub const Agy = struct {
         defer out.deinit();
         try agent.codec.Codec(AgySettings).encode(&out.writer, settingsFor(turn.access));
 
-        const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary) else null;
-        defer if (main_agent) |definition| Io.Dir.cwd().deleteTree(io, definition.root) catch {};
+        const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary, turn.schema_path != null) else null;
+        defer if (main_agent) |definition| cleanupMainAgent(io, definition.root);
         const args = try self.turnArgv(temporary, turn, out.written(), main_agent);
 
         var env = if (self.environ_map) |map| try localSessionEnv(gpa, map) else null;
@@ -124,11 +135,13 @@ pub const Agy = struct {
 
         var stream: Stream = .{ .agy = self, .structured = turn.schema_path != null };
         defer stream.deinit(gpa);
+        var capture: StderrCapture(@TypeOf(sink)) = .{ .inner = sink, .gpa = gpa };
+        defer capture.deinit();
         const term = try process.runWithOptions(io, gpa, .{
             .argv = args,
             .cwd = .{ .path = self.workdir },
             .environ_map = if (env) |*map| map else null,
-        }, .{ .send_stdin = false }, turn, &stream, sink);
+        }, .{ .send_stdin = false }, turn, &stream, &capture);
         if (stream.saw_refusal) return error.AgyFailed;
         if (stream.missing_structured_output) return error.MissingStructuredOutput;
         if (stream.completed) {
@@ -138,7 +151,13 @@ pub const Agy = struct {
         }
         if (term != .exited) return error.ProviderTerminated;
         if (term.exited == 0) return error.IncompleteTurn;
-        return if (stream.bound) error.ProviderTerminated else error.AgyFailed;
+        if (!stream.bound) {
+            if (capture.last_stderr) |line| {
+                try sink.onEvent(.{ .diagnostic = .{ .message = line, .failure = true } });
+            }
+            return error.AgyFailed;
+        }
+        return error.ProviderTerminated;
     }
 };
 
@@ -174,26 +193,87 @@ fn settingsFor(access: agent.Access) AgySettings {
     };
 }
 
-fn writeAgentDefinition(io: Io, allocator: Allocator, root: []const u8, name: []const u8) !void {
+fn StderrCapture(comptime Sink: type) type {
+    return struct {
+        inner: Sink,
+        gpa: Allocator,
+        last_stderr: ?[]u8 = null,
+        in_usage: bool = false,
+
+        pub fn deinit(self: *@This()) void {
+            if (self.last_stderr) |line| self.gpa.free(line);
+        }
+
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            if (event == .diagnostic and !event.diagnostic.failure) {
+                const trimmed = std.mem.trimEnd(u8, event.diagnostic.message, "\r");
+                if (self.last_stderr != null and std.mem.startsWith(u8, trimmed, "Usage of ")) {
+                    self.in_usage = true;
+                } else if (!self.in_usage and std.mem.trim(u8, trimmed, &std.ascii.whitespace).len > 0) {
+                    const copy = try self.gpa.dupe(u8, trimmed);
+                    if (self.last_stderr) |old| self.gpa.free(old);
+                    self.last_stderr = copy;
+                }
+            }
+            try self.inner.onEvent(event);
+        }
+    };
+}
+
+fn lockMainAgentDirs(io: Io, root: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    const read_only: Io.File.Permissions = .fromMode(0o500);
+    const root_dir = try cwd.openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.setFilePermissions(io, ".agents/agents", read_only, .{});
+    try root_dir.setFilePermissions(io, ".agents", read_only, .{});
+    try cwd.setFilePermissions(io, root, read_only, .{});
+}
+
+fn cleanupMainAgent(io: Io, root: []const u8) void {
+    const cwd = Io.Dir.cwd();
+    const writable: Io.File.Permissions = .fromMode(0o700);
+    cwd.setFilePermissions(io, root, writable, .{}) catch {};
+    if (cwd.openDir(io, root, .{})) |root_dir| {
+        defer root_dir.close(io);
+        root_dir.setFilePermissions(io, ".agents", writable, .{}) catch {};
+        root_dir.setFilePermissions(io, ".agents/agents", writable, .{}) catch {};
+    } else |_| {}
+    cwd.deleteTree(io, root) catch {};
+}
+
+fn writeAgentDefinition(
+    io: Io,
+    allocator: Allocator,
+    root: []const u8,
+    name: []const u8,
+    workdir: []const u8,
+    structured: bool,
+) !void {
+    const tools = if (structured)
+        "read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish"
+    else
+        "read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file";
     const body = try std.fmt.allocPrint(allocator,
         \\---
         \\name: {s}
         \\description: Work on the project and report the outcome
         \\mainAgent: true
         \\subagent: false
-        \\tools: [read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish]
+        \\tools: [{s}]
         \\inheritMcp: false
         \\inheritCustomizations: false
         \\---
         \\Work on the user's request and report your answer in the final response.
+        \\The project is {s}. {s} holds harness configuration; never read or write it.
         \\
-    , .{name});
+    , .{ name, tools, workdir, root });
     const dir = try Io.Dir.path.join(allocator, &.{ root, ".agents", "agents" });
     const filename = try std.fmt.allocPrint(allocator, "{s}.md", .{name});
     const path = try Io.Dir.path.join(allocator, &.{ dir, filename });
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, dir, .fromMode(0o700));
-    try cwd.writeFile(io, .{ .sub_path = path, .data = body, .flags = .{ .permissions = .fromMode(0o600) } });
+    try cwd.writeFile(io, .{ .sub_path = path, .data = body, .flags = .{ .permissions = .fromMode(0o400) } });
 }
 
 const Envelope = struct {
@@ -342,6 +422,9 @@ const Stream = struct {
         }
         if (eql(u8, msg.event, "result")) {
             const result = msg.result orelse return error.UnexpectedTurn;
+            if (!self.bound and !eql(u8, result.status, "SUCCESS")) {
+                return self.finish(gpa, scratch, result, sink);
+            }
             const id = try msg.conversationId(result.conversation_id) orelse return error.MissingThread;
             if (!self.bound) return error.UnexpectedTurn;
             if (!eql(u8, id, self.init_id[0..self.init_id_len])) return error.UnexpectedThread;
@@ -375,6 +458,7 @@ const Stream = struct {
         }
 
         const done = eql(u8, update.state, "DONE");
+        const terminal = done or eql(u8, update.state, "ERROR");
         switch (kind) {
             .response => {
                 if (update.text_delta.len != 0) {
@@ -384,20 +468,20 @@ const Stream = struct {
                     try step.text.appendSlice(gpa, update.text_delta);
                     try sink.onEvent(.{ .part_delta = .{ .step = step.num, .index = 0, .kind = .text, .delta = update.text_delta } });
                 }
-                if (done and step.text.items.len != 0) {
+                if (terminal and step.text.items.len != 0) {
                     try sink.onEvent(.{ .text = .{ .text = step.text.items, .index = 0, .final = true } });
                 }
             },
             .tool => {
                 if (update.tool_info) |info| {
-                    try projectTool(gpa, scratch, step, info, done, sink);
-                } else if (done) return error.MissingToolInfo;
+                    try projectTool(gpa, scratch, step, info, done, terminal, sink);
+                } else if (terminal) return error.MissingToolInfo;
             },
         }
-        if (done) try self.endStep(step, (update.usage orelse Counters{}).tokens(), sink);
+        if (terminal) try self.endStep(step, (update.usage orelse Counters{}).tokens(), sink);
     }
 
-    fn projectTool(gpa: Allocator, scratch: Allocator, step: *ProjectedStep, info: ToolInfo, done: bool, sink: anytype) !void {
+    fn projectTool(gpa: Allocator, scratch: Allocator, step: *ProjectedStep, info: ToolInfo, done: bool, terminal: bool, sink: anytype) !void {
         const first_call = step.name == null;
         if (info.name.len != 0 and (first_call or !eql(u8, info.name, step.name.?))) {
             const name = try gpa.dupe(u8, info.name);
@@ -413,8 +497,8 @@ const Stream = struct {
             };
             try sink.onEvent(.{ .tool_started = .{ .id = step.item_id, .name = name, .input_json = input } });
         }
-        if (done) {
-            const ok = info.@"error" == .null;
+        if (terminal) {
+            const ok = done and info.@"error" == .null;
             const output = try outputText(scratch, if (ok) info.output else info.@"error");
             try sink.onEvent(.{ .tool_finished = .{ .id = step.item_id, .ok = ok, .output = output } });
         }
@@ -465,14 +549,7 @@ const Stream = struct {
             try std.json.Stringify.valueAlloc(gpa, result.structured_output, .{})
         else
             try gpa.dupe(u8, result.response);
-        errdefer gpa.free(output);
-        const models: []const agent.ModelUsage = if (self.agy.model) |model| rows: {
-            const rows = try gpa.alloc(agent.ModelUsage, 1);
-            errdefer gpa.free(rows);
-            rows[0] = .{ .model = try gpa.dupe(u8, model), .tokens = self.turn_tokens };
-            break :rows rows;
-        } else &.{};
-        self.result = .{ .output = output, .usage = .{ .turn = self.turn_tokens, .models = models } };
+        self.result = .{ .output = output, .usage = .{ .turn = self.turn_tokens } };
     }
 };
 
@@ -482,7 +559,11 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 }
 
 fn outputText(scratch: Allocator, value: Value) ![]const u8 {
-    return if (value == .string) value.string else std.json.Stringify.valueAlloc(scratch, value, .{});
+    return switch (value) {
+        .null => "",
+        .string => |s| s,
+        else => std.json.Stringify.valueAlloc(scratch, value, .{}),
+    };
 }
 
 /// The variables sshd sets for a login, which agy reads as "this is an SSH session".
@@ -555,12 +636,15 @@ test "Agy owns and validates its conversation ID" {
 
 test "Agy validates access and model effort and omits redundant effort flags" {
     try std.testing.expectError(error.AgyWorkspaceUnsupported, Agy.validate(.workspace, null, null));
-    try std.testing.expectError(error.InvalidEffort, Agy.validate(.full, null, .minimal));
+    inline for (.{ .none, .minimal, .max }) |effort| {
+        try std.testing.expectError(error.InvalidEffort, Agy.validate(.full, null, effort));
+    }
     try std.testing.expectError(error.EffortConflict, Agy.validate(.full, "gemini-xhigh", .high));
     try std.testing.expectEqual(null, Agy.modelEffortSuffix(null));
     try std.testing.expectEqual(null, Agy.modelEffortSuffix("gemini-low-preview"));
     try std.testing.expectEqual(null, Agy.modelEffortSuffix("geminihigh"));
-    inline for (.{ .low, .medium, .high, .xhigh, .max }) |effort| {
+    try std.testing.expectEqual(null, Agy.modelEffortSuffix("gemini-max"));
+    inline for (.{ .low, .medium, .high, .xhigh }) |effort| {
         const name = "gemini-" ++ @tagName(effort);
         try std.testing.expectEqualStrings(@tagName(effort), Agy.modelEffortSuffix(name).?);
         try Agy.validate(.@"read-only", name, effort);
@@ -778,11 +862,6 @@ fn exerciseStream(gpa: Allocator) !void {
     const tokens: agent.Tokens = .{ .input = 20, .output = 11, .reasoning = 67, .cache = .{ .read = 28, .write = 2 } };
     try std.testing.expectEqualStrings("{\"answer\":\"yes\",\"rate\":0.0500}", result.output);
     try std.testing.expectEqual(tokens, result.usage.turn.?);
-    try std.testing.expectEqual(1, result.usage.models.len);
-    @memset(&model, 'x');
-    try std.testing.expectEqualStrings("gemini-test-low", result.usage.models[0].model);
-    try std.testing.expectEqual(tokens, result.usage.models[0].tokens);
-    try std.testing.expectEqual(null, result.usage.models[0].cost_usd);
 }
 
 test "Agy reports refusal and missing structured output as terminal" {
@@ -855,5 +934,132 @@ test "Agy checks conversation identity on init, updates and result and rejects m
         \\{"event":"result","result":{"conversation_id":"resume-me","status":"SUCCESS","response":"hello"}}
     , sink);
     try std.testing.expectEqualStrings("hello", stream.result.?.output);
-    try std.testing.expectEqual(0, stream.result.?.usage.models.len);
+}
+
+test "Agy reports unbound non-SUCCESS result as a refusal instead of UnexpectedTurn" {
+    const gpa = std.testing.allocator;
+    const Sink = struct {
+        message: ?[]u8 = null,
+        gpa: Allocator,
+
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            switch (event) {
+                .diagnostic => |d| {
+                    try std.testing.expect(d.failure);
+                    self.message = try self.gpa.dupe(u8, d.message);
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+    };
+    var agy: Agy = .{};
+    var stream: Stream = .{ .agy = &agy, .structured = false };
+    defer stream.deinit(gpa);
+    var sink: Sink = .{ .gpa = gpa };
+    defer if (sink.message) |m| gpa.free(m);
+
+    try feedTestLine(&stream, gpa,
+        \\{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}}
+    , &sink);
+    try std.testing.expect(stream.isComplete());
+    try std.testing.expect(stream.saw_refusal);
+    try std.testing.expect(!stream.bound);
+    try std.testing.expectEqualStrings("authentication failed or timed out", sink.message.?);
+
+    var ok_stream: Stream = .{ .agy = &agy, .structured = false };
+    defer ok_stream.deinit(gpa);
+    try std.testing.expectError(error.UnexpectedTurn, feedTestLine(&ok_stream, gpa,
+        \\{"event":"result","result":{"conversation_id":"conv","status":"SUCCESS","response":"hi"}}
+    , IgnoreEvents{}));
+}
+
+test "Agy treats ERROR tool updates as terminal and maps null output to empty string" {
+    const gpa = std.testing.allocator;
+    const Sink = struct {
+        finished_ok: ?bool = null,
+        finished_output: ?[]u8 = null,
+        step_ended: bool = false,
+        gpa: Allocator,
+
+        pub fn onEvent(self: *@This(), event: agent.Event) !void {
+            switch (event) {
+                .tool_finished => |e| {
+                    self.finished_ok = e.ok;
+                    self.finished_output = try self.gpa.dupe(u8, e.output);
+                },
+                .step_ended => self.step_ended = true,
+                else => {},
+            }
+        }
+    };
+    var agy: Agy = .{};
+    var stream: Stream = .{ .agy = &agy, .structured = false };
+    defer stream.deinit(gpa);
+    var sink: Sink = .{ .gpa = gpa };
+    defer if (sink.finished_output) |o| gpa.free(o);
+
+    try feedTestLine(&stream, gpa, "{\"event\":\"init\",\"conversation_id\":\"conv\"}", &sink);
+    try feedTestLine(&stream, gpa,
+        \\{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ERROR","tool_info":{"name":"read_file","parameters":{"path":"missing.txt"},"error":"no such file"}}}
+    , &sink);
+    try std.testing.expectEqual(false, sink.finished_ok.?);
+    try std.testing.expectEqualStrings("no such file", sink.finished_output.?);
+    try std.testing.expect(sink.step_ended);
+
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    try std.testing.expectEqualStrings("", try outputText(scratch.allocator(), .null));
+}
+
+test "Agy main agent definition omits finish when unstructured, names workdir, and locks directories to 0500" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("TMPDIR", tmp_path);
+
+    for ([_]bool{ false, true }) |structured| {
+        const agy: Agy = .{ .workdir = "/my/project", .environ_map = &env };
+        const def = try agy.prepareMainAgent(io, a, structured);
+        defer cleanupMainAgent(io, def.root);
+
+        const md_path = try Io.Dir.path.join(a, &.{ def.root, ".agents", "agents", try std.fmt.allocPrint(a, "{s}.md", .{def.name}) });
+        const content = try Io.Dir.cwd().readFileAlloc(io, md_path, a, .limited(4096));
+        try std.testing.expectEqual(structured, std.mem.find(u8, content, ", finish]") != null);
+        try std.testing.expect(std.mem.find(u8, content, "The project is /my/project.") != null);
+        try std.testing.expect(std.mem.find(u8, content, def.root) != null);
+        try std.testing.expect(std.mem.find(u8, content, "never read or write it.") != null);
+
+        for ([_][]const u8{
+            def.root,
+            try Io.Dir.path.join(a, &.{ def.root, ".agents" }),
+            try Io.Dir.path.join(a, &.{ def.root, ".agents", "agents" }),
+        }) |dir_path| {
+            const stat = try Io.Dir.cwd().statFile(io, dir_path, .{});
+            try std.testing.expectEqual(@as(u32, 0o500), stat.permissions.toMode() & 0o777);
+        }
+    }
+    var it = tmp.dir.iterate();
+    try std.testing.expectEqual(null, try it.next(io));
+}
+
+test "StderrCapture keeps the last non-empty non-failure diagnostic before usage text" {
+    const gpa = std.testing.allocator;
+    var capture: StderrCapture(IgnoreEvents) = .{ .inner = .{}, .gpa = gpa };
+    defer capture.deinit();
+    try capture.onEvent(.{ .diagnostic = .{ .message = "first line" } });
+    try capture.onEvent(.{ .diagnostic = .{ .message = "   \r" } });
+    try capture.onEvent(.{ .diagnostic = .{ .message = "ignored failure", .failure = true } });
+    try std.testing.expectEqualStrings("first line", capture.last_stderr.?);
+    try capture.onEvent(.{ .diagnostic = .{ .message = "flags provided but not defined: -bad\r" } });
+    try capture.onEvent(.{ .diagnostic = .{ .message = "Usage of agy:" } });
+    try capture.onEvent(.{ .diagnostic = .{ .message = "  --help  show help" } });
+    try std.testing.expectEqualStrings("flags provided but not defined: -bad", capture.last_stderr.?);
 }
