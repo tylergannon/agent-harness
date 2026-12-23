@@ -57,7 +57,7 @@ compaction: ?Compaction = null,
 
 pub const json_schema = .{ .require_nullable_fields = false };
 
-const Codec = codec.Codec(Config);
+const Json = codec.Json(Config);
 
 // The starter shared with Go and Rust.
 const starter =
@@ -157,11 +157,11 @@ pub const File = struct {
             else => return self.fail(err, "", "{s}", .{@errorName(err)}),
         };
         defer gpa.free(data);
-        var workspace: Codec.Workspace = .init(gpa);
+        var workspace: Json.Workspace = .init(gpa);
         defer workspace.deinit();
         var segments: [codec.max_depth]codec.Segment = undefined;
         var diagnostic: codec.Diagnostic = .{ .storage = &segments };
-        return Codec.decodeWithWorkspace(self.arena, &workspace, data, &diagnostic) catch |err| switch (err) {
+        return Json.decodeWithWorkspace(self.arena, &workspace, data, &diagnostic) catch |err| switch (err) {
             error.Syntax,
             error.TrailingData,
             error.InvalidText,
@@ -212,8 +212,8 @@ pub const File = struct {
                 else => {},
             }
         }
-        // Codec uses Syntax for both malformed input and unexpected value types.
-        // Keep Codec authoritative and inspect JSON syntax only to explain a failure.
+        // Json uses Syntax for both malformed input and unexpected value types.
+        // Keep Json authoritative and inspect JSON syntax only to explain a failure.
         const reason = if (err == error.Syntax and try std.json.validate(self.arena, data))
             "unexpected JSON value type"
         else
@@ -233,7 +233,7 @@ fn writeField(writer: *Io.Writer, name: []const u8) !void {
 
 fn writeKey(writer: *Io.Writer, name: []const u8) !void {
     try writer.writeByte('[');
-    try codec.Codec([]const u8).encode(writer, name);
+    try codec.Json([]const u8).encode(writer, name);
     try writer.writeByte(']');
 }
 
@@ -405,9 +405,9 @@ test "starter config decodes and validates against the embedded catalog" {
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var ws: Codec.Workspace = .init(testing.allocator);
+    var ws: Json.Workspace = .init(testing.allocator);
     defer ws.deinit();
-    const config = try Codec.decodeWithWorkspace(arena, &ws, starter, null);
+    const config = try Json.decodeWithWorkspace(arena, &ws, starter, null);
     var diagnostic: ?[]const u8 = null;
     const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
     try config.validate(file, try Catalog.load(arena, testing.allocator));
@@ -419,16 +419,16 @@ test "caller defaults are limited to claude, codex and agy" {
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var ws: Codec.Workspace = .init(testing.allocator);
+    var ws: Json.Workspace = .init(testing.allocator);
     defer ws.deinit();
     const catalog = try Catalog.load(arena, testing.allocator);
     var diagnostic: ?[]const u8 = null;
     const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
 
-    const accepted = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"claude\":\"sol\",\"codex\":\"opus\",\"agy\":\"sol\"}}", null);
+    const accepted = try Json.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"claude\":\"sol\",\"codex\":\"opus\",\"agy\":\"sol\"}}", null);
     try accepted.validate(file, catalog);
 
-    const rejected = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"pi\":\"sol\"}}", null);
+    const rejected = try Json.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"pi\":\"sol\"}}", null);
     try testing.expectError(error.InvalidConfig, rejected.validate(file, catalog));
     try testing.expectEqualStrings("config.json: callers[\"pi\"]: only claude, codex and agy have caller defaults", diagnostic.?);
 }

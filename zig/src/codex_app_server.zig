@@ -14,7 +14,7 @@ const Cancel = agent.Cancel;
 const Steering = agent.Steering;
 const process = @import("process.zig");
 const steeringFd = @import("control.zig").steeringFd;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const Value = std.json.Value;
 const StringSet = std.StringHashMapUnmanaged(void);
 const posix = std.posix;
@@ -174,7 +174,7 @@ const Posix = struct {
     }
 };
 
-// Outbound messages. Codec writes every typed one. The pinned codec cannot pass
+// Outbound messages. Json writes every typed one. The pinned codec cannot pass
 // raw JSON through, so withOutputSchema and refusalReply splice theirs in.
 
 fn Request(comptime Params: type) type {
@@ -183,7 +183,7 @@ fn Request(comptime Params: type) type {
 
 fn encode(arena: Allocator, value: anytype) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
-    Codec(@TypeOf(value)).encode(&out.writer, value) catch |err| switch (err) {
+    Json(@TypeOf(value)).encode(&out.writer, value) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };

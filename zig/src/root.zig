@@ -194,7 +194,7 @@ pub const Event = union(enum) {
 };
 
 test "Event is supported by the JSON codec" {
-    _ = codec.Codec(Event);
+    _ = codec.Json(Event);
 }
 
 pub const Result = struct {
