@@ -980,6 +980,7 @@ const Run = struct {
             steering.respond(self.io, .{ .status = .uncertain, .detail = "Interrupt sent; turn did not settle within 3s grace." });
             return error.ProviderTerminated;
         };
+        if (ending == .interrupted) self.stopCommands();
         steering.respond(self.io, switch (ending) {
             .interrupted => .{ .status = .interrupted, .detail = "Turn interrupted gracefully." },
             .completed => .{ .status = .idle, .detail = "Turn completed before interrupt took effect." },
@@ -998,7 +999,7 @@ const Run = struct {
             error.IdleTimeout => self.stop(sink) orelse return error.ProviderTerminated,
         };
         if (ending != .interrupted) return self.conclude(ending, sink);
-        if (cause == error.Cancelled) self.stopCommands();
+        self.stopCommands();
         self.stream.close("interrupted", sink) catch {};
         const message = switch (cause) {
             error.Cancelled => "Stopped by a signal",
@@ -1012,8 +1013,8 @@ const Run = struct {
     }
 
     /// The daemon keeps an interrupted turn's shell commands running for the
-    /// thread's next turn. Nobody is waiting for them after a signal. This
-    /// touches only this thread, and the turn has ended whatever the reply.
+    /// thread's next turn. Whoever stopped the turn wants them gone too.
+    /// This touches only this thread, and the turn has ended whatever the reply.
     fn stopCommands(self: *Run) void {
         _ = self.conn.expect(struct {}, self.arena, "thread/backgroundTerminals/clean", .{
             .threadId = @as([]const u8, &self.thread_id),
@@ -2299,6 +2300,7 @@ test "a running turn answers steers and interrupts" {
 
         try testing.expectEqual(status, caller.receipt.status);
         try testing.expectEqualStrings(detail, caller.receipt.detail.?);
+        try testing.expectEqual(script == .interrupted, daemon.cleaned);
         if (failure) |err| {
             try testing.expectError(err, outcome);
         } else {
@@ -2371,7 +2373,7 @@ test "a signal or idle timeout confirms the interrupt with a diagnostic" {
         if (daemon.failure) |err| return err;
 
         try testing.expectError(if (case.signal) error.TurnInterrupted else error.TurnTimedOut, outcome);
-        try testing.expectEqual(case.signal, daemon.cleaned);
+        try testing.expect(daemon.cleaned);
         const saw_diag = for (sink.events.items) |event| {
             if (std.mem.find(u8, event, case.want_msg) != null and std.mem.find(u8, event, "\"failure\":true") != null) break true;
         } else false;
