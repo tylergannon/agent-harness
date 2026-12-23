@@ -90,7 +90,7 @@ fn Setting(comptime T: type) type {
 }
 
 const Text = Setting([]const u8);
-const Access = Setting(agent.Access);
+pub const Access = Setting(agent.Access);
 const Effort = Setting(?agent.Effort);
 
 const Model = struct {
@@ -292,6 +292,9 @@ pub const Resolver = struct {
         var pin_source: ?[]const u8 = null;
         var provider_source: []const u8 = if (explicit != null) explicit_source else "native ID";
         var from_catalog = false;
+        if (self.catalog.historicalFamily(name)) |hist| {
+            return self.file.fail(error.UnknownModel, setting.source, "{s} is historical; name a version such as {s}-{s}", .{ hist.name, hist.name, hist.latest });
+        }
         if (self.catalog.shorthand(name)) |short| {
             const inferred = short.member.provider;
             if (explicit) |p| {
@@ -425,7 +428,7 @@ pub const Resolver = struct {
 
     /// Resolve this turn's access and check only the identity settings supplied
     /// for this turn. The caller continues to use the saved selection.
-    pub fn continued(self: Resolver, req: Request, saved: store.Selection) !agent.Access {
+    pub fn continued(self: Resolver, req: Request, saved: store.Selection) !Access {
         if (req.routerFlag()) |flag| {
             return self.file.fail(error.RouterConflict, flag, "resumed and forked Pi sessions keep their saved router. Omit --router, --api-key-env and --secret, or start a new session", .{});
         }
@@ -469,7 +472,7 @@ pub const Resolver = struct {
         const access = try self.accessSetting(req, selected);
         try self.validateTurn(saved.provider, saved.model, access, .{ .value = saved.effort, .source = "saved effort" });
         _ = try self.roleTools(req.role, saved.provider, access.value);
-        return access.value;
+        return access;
     }
 };
 
@@ -541,16 +544,18 @@ test "continuation ignores fresh defaults and treats supplied identity settings 
         .workdir = "/project",
         .provider_home = "/account",
     };
-    try std.testing.expectEqual(agent.Access.full, try resolver.continued(.{}, saved));
-    try std.testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{ .role = "reader" }, saved));
+    try std.testing.expectEqual(agent.Access.full, (try resolver.continued(.{}, saved)).value);
+    try std.testing.expectEqualStrings("built-in", (try resolver.continued(.{}, saved)).source);
+    try std.testing.expectEqual(agent.Access.@"read-only", (try resolver.continued(.{ .role = "reader" }, saved)).value);
+    try std.testing.expectEqualStrings("roles[\"reader\"].access", (try resolver.continued(.{ .role = "reader" }, saved)).source);
     try std.testing.expectError(error.ModelConflict, resolver.continued(.{ .role = "planner" }, saved));
     try std.testing.expectError(error.EffortConflict, resolver.continued(.{ .role = "planner", .model = "fable-5.2" }, saved));
     try std.testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "" }, saved));
-    try std.testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{
+    try std.testing.expectEqual(agent.Access.@"read-only", (try resolver.continued(.{
         .role = "planner",
         .model = "fable-5.2",
         .effort = "high",
-    }, saved));
+    }, saved)).value);
     try std.testing.expectError(error.ClaudeWorkspaceUnsupported, resolver.continued(.{ .role = "reader", .access = .workspace }, saved));
 }
 
@@ -678,9 +683,9 @@ test "fresh and continued role tool filters reject unsupported providers and too
     try testing.expectError(error.UnsupportedToolFilter, resolver.fresh(.{ .provider = .claude, .model = "claude-native", .role = "bash", .access = .@"read-only" }, .shell));
     try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "bash", .access = .@"read-only" }, saved));
     try expectDiagnostic(diagnostic, &.{ "Bash", "read-only" });
-    try testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{ .role = "read", .access = .@"read-only" }, saved));
-    try testing.expectEqual(agent.Access.@"read-only", try resolver.continued(.{ .access = .@"read-only" }, saved));
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .role = "bash" }, saved));
+    try testing.expectEqual(agent.Access.@"read-only", (try resolver.continued(.{ .role = "read", .access = .@"read-only" }, saved)).value);
+    try testing.expectEqual(agent.Access.@"read-only", (try resolver.continued(.{ .access = .@"read-only" }, saved)).value);
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{ .role = "bash" }, saved)).value);
 
     const Case = struct { route: Catalog.Route, provider: store.Provider, transport: store.Transport };
     for ([_]Case{
@@ -770,6 +775,11 @@ test "agy routes resolve and reject settings agy cannot honour" {
             .err = error.EffortConflict,
             .message = &.{ "'gemini-4-neon-low'", "'low'", "--effort high", "'gemini-4-neon-high'" },
         },
+        .{
+            .req = .{ .model = "flash" },
+            .err = error.UnknownModel,
+            .message = &.{ "flash is historical", "flash-3.8" },
+        },
     }) |case| {
         diagnostic = null;
         try testing.expectError(case.err, resolver.fresh(case.req, .shell));
@@ -810,9 +820,9 @@ test "an agy continuation may change access but not effort" {
     };
 
     for ([_]agent.Access{ .@"read-only", .full }) |access| {
-        try testing.expectEqual(access, try resolver.continued(.{ .access = access }, saved));
+        try testing.expectEqual(access, (try resolver.continued(.{ .access = access }, saved)).value);
     }
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .provider = .agy, .model = "gemini-helium-low" }, saved));
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{ .provider = .agy, .model = "gemini-helium-low" }, saved)).value);
     try testing.expectError(error.AgyWorkspaceUnsupported, resolver.continued(.{ .access = .workspace }, saved));
     try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .claude }, saved));
 
@@ -821,7 +831,7 @@ test "an agy continuation may change access but not effort" {
         try testing.expectError(error.EffortConflict, resolver.continued(.{ .effort = "high" }, saved));
         try expectDiagnostic(diagnostic, &.{ "'gemini-helium-low'", "'low'", "--effort high", "'gemini-helium-high'" });
     }
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .effort = "low" }, saved));
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{ .effort = "low" }, saved)).value);
 
     // Without a suffix the saved effort is the only thing to conflict with.
     saved.model = "gemini-helium";
@@ -869,11 +879,11 @@ test "a codex-app-server continuation keeps its transport" {
         .provider_home = "/account",
     };
 
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{}, saved));
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .provider = .@"codex-app-server", .model = "luna" }, saved));
-    try testing.expectEqual(agent.Access.full, try resolver.continued(.{ .model = "luna", .effort = "high" }, saved));
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{}, saved)).value);
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{ .provider = .@"codex-app-server", .model = "luna" }, saved)).value);
+    try testing.expectEqual(agent.Access.full, (try resolver.continued(.{ .model = "luna", .effort = "high" }, saved)).value);
     for (std.enums.values(agent.Access)) |access| {
-        try testing.expectEqual(access, try resolver.continued(.{ .access = access }, saved));
+        try testing.expectEqual(access, (try resolver.continued(.{ .access = access }, saved)).value);
     }
     try testing.expectError(error.ProviderConflict, resolver.continued(.{ .provider = .codex }, saved));
     try testing.expectError(error.ModelConflict, resolver.continued(.{ .model = "sol" }, saved));
@@ -1004,7 +1014,7 @@ test "Pi roles filter its own tools, and a continuation keeps its router" {
     try testing.expectError(error.UnsupportedToolFilter, resolver.continued(.{ .role = "shell", .access = .@"read-only" }, saved));
     try expectDiagnostic(diagnostic, &.{"cannot allow bash with read-only access"});
 
-    try testing.expectEqual(agent.Access.workspace, try resolver.continued(.{ .provider = .pi, .model = "deepseek-flash", .access = .workspace }, saved));
+    try testing.expectEqual(agent.Access.workspace, (try resolver.continued(.{ .provider = .pi, .model = "deepseek-flash", .access = .workspace }, saved)).value);
     try testing.expectError(error.InvalidEffort, resolver.continued(.{ .effort = "high" }, saved));
     for ([_]Request{ .{ .router = "diffusion" }, .{ .api_key_env = "MY_KEY" }, .{ .secret = "my_secret" } }) |req| {
         try testing.expectError(error.RouterConflict, resolver.continued(req, saved));

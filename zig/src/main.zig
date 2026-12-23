@@ -15,7 +15,7 @@ const help =
     \\       agent [options] -- PROMPT     A prompt that starts with - or names a command
     \\       agent [options] --prompt-file PATH
     \\       agent --resume ID | --fork ID [options] PROMPT
-    \\       agent --close ID
+    \\       agent --close ID [--json]
     \\       agent --resume ID --steer [--json] TEXT|-
     \\       agent --resume ID --interrupt [--json]
     \\       agent --board BOARD --to NAME --steer [--json] TEXT|-
@@ -33,8 +33,8 @@ const help =
     \\  roles                 List roles from ~/.agent/config.json
     \\
     \\Selection:
-    \\  --model NAME          Family (fable, opus, sonnet, sol, helium, hydrogen,
-    \\                        carbon, neon), version (fable-5.2) or native ID
+    \\  --model NAME          Family (fable, sol, neon, …; run `agent models`),
+    \\                        version or native ID
     \\  --provider NAME       codex             Codex CLI, run directly
     \\                        codex-app-server  Shared Codex daemon. Adds live text to
     \\                                          --events=live, and --fork
@@ -43,7 +43,7 @@ const help =
     \\  --role NAME           Role from ~/.agent/config.json
     \\  --effort LEVEL        codex:  none minimal low medium high xhigh max
     \\                        claude: low medium high xhigh max
-    \\                        agy:    none low medium high xhigh max
+    \\                        agy:    low medium high xhigh
     \\                        pi:     unsupported
     \\                        An agy model with an effort suffix fixes the effort
     \\                        "" uses the provider default
@@ -427,13 +427,18 @@ const Output = struct {
     }
 
     fn closed(self: Output, s: store.Session) !void {
-        const warning: ?[]const u8 = if (s.release == .unconfirmed) "Native release unconfirmed. Prior work may still be running." else null;
-        if (self.events != .none) return self.emit(.{ .session_closed = .{ .session_id = s.id, .release = s.release, .warning = warning } });
+        const event = closedEvent(s);
+        if (self.events != .none) return self.emit(event);
         try self.writer.print("Closed {s} ({t})\n", .{ s.id, s.release });
-        if (warning) |message| try self.writer.print("{s}\n", .{message});
+        if (event.session_closed.warning) |message| try self.writer.print("{s}\n", .{message});
         try self.writer.flush();
     }
 };
+
+fn closedEvent(s: store.Session) agent.Event {
+    const warning: ?[]const u8 = if (s.release == .unconfirmed) "Native release unconfirmed. Prior work may still be running." else null;
+    return .{ .session_closed = .{ .session_id = s.id, .release = s.release, .warning = warning } };
+}
 
 test "stderr tiers filter events and shorten only tool output" {
     const testing = std.testing;
@@ -824,6 +829,7 @@ const Options = struct {
     fn parse(self: *Options, arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !void {
         // The first option that a discovery command cannot take.
         var turn_flag: ?[]const u8 = null;
+        var bare_post_answer_word: ?[]const u8 = null;
         var i: usize = 0;
         while (i < argv.len) {
             const arg = argv[i];
@@ -874,6 +880,10 @@ const Options = struct {
             const global = eql(u8, name, "--state-dir") or eql(u8, name, "--json");
             if (!global and turn_flag == null) turn_flag = name;
             if (eql(u8, name, "--events")) {
+                if (attached == null and i < argv.len and (eql(u8, argv[i], "live") or eql(u8, argv[i], "action"))) {
+                    const mode = argv[i];
+                    return fail(arena, diagnostic, error.InvalidEventsMode, "Write --events={s}. To send {s} as the prompt, put -- before it.", .{ mode, mode });
+                }
                 self.events = parseEventsArg(arg) catch |err|
                     return fail(arena, diagnostic, err, "Invalid --events mode '{f}'. Choose --events, --events=action, or --events=live.", .{escaped(attached orelse "", .lower)});
                 continue;
@@ -881,6 +891,11 @@ const Options = struct {
             if (eql(u8, name, "--post-answer")) {
                 const target = if (attached) |raw| try recipientName(arena, name, raw, diagnostic) else null;
                 self.post_answer = if (target) |peer| .{ .peer = peer } else .broadcast;
+                if (attached == null and i + 1 == argv.len and !looksLikeFlag(argv[i]) and !eql(u8, argv[i], "--") and !eql(u8, argv[i], "-")) {
+                    if (agent.Board.normalizePeerName(argv[i])) |_| {
+                        bare_post_answer_word = argv[i];
+                    } else |_| {}
+                }
                 continue;
             }
             if (std.meta.stringToEnum(Switch, name)) |flag| {
@@ -961,9 +976,36 @@ const Options = struct {
         } else if (self.post_answer != null and !seated) {
             return fail(arena, diagnostic, error.UnexpectedArgument, "--post-answer requires a board turn (--as NAME or --to NAME).", .{});
         } else if (self.saved != null and self.saved.?.action == .close) {
-            if (turn_options or selection_options or self.json)
-                return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID. Omit the prompt and turn options.", .{});
+            if (self.closeConflict()) |conflict|
+                return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID and does not take {s}.", .{conflict});
+            if (self.prompt) |prompt| switch (prompt) {
+                .file => return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID and does not take --prompt-file.", .{}),
+                .stdin => return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID and does not take '-'.", .{}),
+                .text => |text| return fail(arena, diagnostic, error.UnexpectedArgument, "--close takes a session ID and does not take '{f}'.", .{escaped(text, .lower)}),
+            };
+        } else if (bare_post_answer_word) |word| {
+            return fail(arena, diagnostic, error.UnexpectedArgument, "Attach a recipient with --post-answer=PEER PROMPT, or write --post-answer -- PROMPT to send '{f}' as the prompt.", .{escaped(word, .lower)});
         } else if (self.prompt == null) return error.MissingPrompt;
+    }
+
+    fn closeConflict(self: Options) ?[]const u8 {
+        for ([_]struct { bool, []const u8 }{
+            .{ self.request.model != null, "--model" },
+            .{ self.request.role != null, "--role" },
+            .{ self.request.effort != null, "--effort" },
+            .{ self.request.access != null, "--access" },
+            .{ self.request.router != null, "--router" },
+            .{ self.request.api_key_env != null, "--api-key-env" },
+            .{ self.request.secret != null, "--secret" },
+            .{ self.workdir != null, "--workdir" },
+            .{ self.schema != null, "--output-schema" },
+            .{ self.result_file != null, "--result-file" },
+            .{ self.idle_timeout != null, "--idle-timeout" },
+            .{ self.harness_args != null, "--harness-args" },
+        }) |option| {
+            if (option[0]) return option[1];
+        }
+        return null;
     }
 
     /// `--steer` and `--interrupt` act on a running turn, so they take a
@@ -1035,13 +1077,26 @@ test "commands, prompts and option values are told apart" {
     try testing.expect(forced.verb == null);
     try testing.expectEqualStrings("sessions", forced.prompt.?.text);
 
-    const attached = try Case.parse(arena, &.{ "--model=-foo", "--effort", "", "-C=/w", "--events", "live" });
+    const attached = try Case.parse(arena, &.{ "--model=-foo", "--effort", "", "-C=/w", "--events", "--", "live" });
     try testing.expectEqualStrings("-foo", attached.request.model.?);
     try testing.expectEqualStrings("", attached.request.effort.?);
     try testing.expectEqualStrings("/w", attached.workdir.?);
     try testing.expectEqual(EventMode.action, attached.events);
     try testing.expectEqualStrings("live", attached.prompt.?.text);
 
+    const close_json = try Case.parse(arena, &.{ "--close", "session_1", "--json" });
+    try testing.expect(close_json.json and close_json.saved.?.action == .close);
+    {
+        var diag: ?[]const u8 = null;
+        try testing.expectError(error.UnexpectedArgument, parseForTest(arena, &.{ "--close", "session_1", "--model", "sol" }, &diag));
+        try testing.expect(std.mem.find(u8, diag.?, "--model") != null);
+        try testing.expectError(error.UnexpectedArgument, parseForTest(arena, &.{ "--close", "session_1", "extra" }, &diag));
+        try testing.expect(std.mem.find(u8, diag.?, "extra") != null);
+        try testing.expectError(error.InvalidEventsMode, parseForTest(arena, &.{ "--events", "live" }, &diag));
+        try testing.expect(std.mem.find(u8, diag.?, "--events=live") != null);
+        try testing.expectError(error.InvalidEventsMode, parseForTest(arena, &.{ "--events", "action" }, &diag));
+        try testing.expect(std.mem.find(u8, diag.?, "--events=action") != null);
+    }
     try testing.expectError(error.MissingOptionValue, Case.parse(arena, &.{ "--model", "--events", "hi" }));
     for ([_][]const [:0]const u8{
         &.{ "--model", "fable", "sessions" },
@@ -1063,7 +1118,7 @@ fn fail(arena: Allocator, diagnostic: *?[]const u8, err: anytype, comptime fmt: 
 /// the available choices added where it lacks them.
 fn explainError(arena: Allocator, diagnostic: ?[]const u8, err: anyerror) []const u8 {
     const hint: ?[]const u8 = switch (err) {
-        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max. agy: none, low, medium, high, xhigh or max; a model with an effort suffix fixes the effort. Pi accepts none of them.",
+        error.InvalidEffort => "Codex accepts none, minimal, low, medium, high, xhigh or max. Claude accepts low, medium, high, xhigh or max. agy: low, medium, high or xhigh; a model with an effort suffix fixes the effort. Pi accepts none of them.",
         error.UnknownModel => "Run agent models to list families and versions.",
         error.MissingRole => "Run agent roles to list configured roles.",
         else => null,
@@ -1346,10 +1401,17 @@ const Signals = struct {
 
 fn stateRoot(init: std.process.Init, state_dir: ?[]const u8) ![]const u8 {
     const arena = init.arena.allocator();
-    const requested = state_dir orelse init.environ_map.get("AGENT_STATE_DIR") orelse
+    const requested = state_dir orelse Config.nonempty(init.environ_map.get("AGENT_STATE_DIR")) orelse
         try std.fs.path.join(arena, &.{ Config.nonempty(init.environ_map.get("HOME")) orelse return error.MissingHome, ".agent" });
     if (requested.len == 0) return error.InvalidStateDir;
     return resolvePath(init.io, arena, requested);
+}
+
+fn ignoreBrokenPipe(stdout: *const Io.File.Writer, err: anyerror) !void {
+    if (err == error.WriteFailed) {
+        if (stdout.err) |write_err| if (write_err == error.BrokenPipe) return;
+    }
+    return err;
 }
 
 fn configFile(init: std.process.Init, diagnostic: *?[]const u8) !Config.File {
@@ -1363,12 +1425,12 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &buf);
     const writer = &stdout.interface;
-    switch (verb) {
-        .sessions => {
+    const outcome: anyerror!void = switch (verb) {
+        .sessions => blk: {
             const list = try inspect.listSessions(io, init.gpa, arena, try stateRoot(init, opts.state_dir));
-            try if (opts.json) store.line(writer, list) else inspect.formatSessions(writer, list);
+            break :blk if (opts.json) store.line(writer, list) else inspect.formatSessions(writer, list);
         },
-        .inspect => {
+        .inspect => blk: {
             const id = opts.inspect_id.?;
             const state = try stateRoot(init, opts.state_dir);
             const info = inspect.inspectSession(io, init.gpa, arena, state, id) catch |err| switch (err) {
@@ -1376,20 +1438,21 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
                 error.SessionNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} under '{f}'. Run agent sessions, or pass the session's original --state-dir.", .{ id, escaped(state, .lower) }),
                 else => return err,
             };
-            try if (opts.json) store.line(writer, info) else inspect.formatInspection(writer, info);
+            break :blk if (opts.json) store.line(writer, info) else inspect.formatInspection(writer, info);
         },
         // A missing config file loads as an empty one.
-        .models => {
+        .models => blk: {
             const resolver = try selection_cli.Resolver.load(try configFile(init, diagnostic), io, init.gpa);
             const list = try inspect.listModels(init.gpa, arena, &resolver.config);
-            try if (opts.json) store.line(writer, list) else inspect.formatModels(writer, list);
+            break :blk if (opts.json) store.line(writer, list) else inspect.formatModels(writer, list);
         },
-        .roles => {
+        .roles => blk: {
             const resolver = try selection_cli.Resolver.load(try configFile(init, diagnostic), io, init.gpa);
             const list = try inspect.listRoles(arena, &resolver.config);
-            try if (opts.json) store.line(writer, list) else inspect.formatRoles(writer, list);
+            break :blk if (opts.json) store.line(writer, list) else inspect.formatRoles(writer, list);
         },
-    }
+    };
+    outcome catch |err| return ignoreBrokenPipe(&stdout, err);
 }
 
 fn openBoard(init: std.process.Init, state: []const u8, requested: ?[]const u8, diagnostic: *?[]const u8) !agent.Board.Board {
@@ -1808,10 +1871,22 @@ fn readPrompt(io: Io, arena: Allocator, opts: Options, diagnostic: *?[]const u8)
         .file => |path| Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err|
             return fail(arena, diagnostic, err, "Cannot read --prompt-file '{f}' ({s}).", .{ escaped(path, .lower), @errorName(err) }),
     };
-    if (prompt.len == 0) return error.MissingPrompt;
+    if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) return error.MissingPrompt;
     if (!std.unicode.utf8ValidateSlice(prompt))
         return fail(arena, diagnostic, error.InvalidPrompt, "The prompt is not valid UTF-8 text.", .{});
     return prompt;
+}
+
+test "readPrompt rejects empty and whitespace-only prompts" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    for ([_][]const u8{ "", "   ", "\t\r\n  " }) |blank| {
+        try testing.expectError(error.MissingPrompt, readPrompt(testing.io, arena, .{ .prompt = .{ .text = blank } }, &diagnostic));
+    }
+    try testing.expectEqualStrings(" hi ", try readPrompt(testing.io, arena, .{ .prompt = .{ .text = " hi " } }, &diagnostic));
 }
 
 const Schema = union(enum) {
@@ -1952,6 +2027,11 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
                 if (!same) return error.ProviderConflict;
             }
             try closeSession(init, owner, diagnostic);
+            if (opts.json) {
+                var buf: [4096]u8 = undefined;
+                var stdout = Io.File.stdout().writerStreaming(io, &buf);
+                return store.line(&stdout.interface, closedEvent(s.*));
+            }
             return output.closed(s.*);
         }
         if (s.state != .open) {
@@ -1974,7 +2054,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         const saved = owner.session.selection;
         if (opts.harness_args != null)
             return fail(arena, diagnostic, error.HarnessArgsConflict, "--harness-args can only be set when starting a new session. Omit it to reuse the session's saved arguments.", .{});
-        turn.access = try resolver.?.continued(opts.request, saved);
+        turn.access = (try resolver.?.continued(opts.request, saved)).value;
         try store.validateHarnessArgsContinuation(saved, turn.access, opts.harness_args != null);
         role_tools = try resolver.?.roleTools(opts.request.role, saved.provider, turn.access);
         if (!eql(u8, resolved_dir, saved.workdir))
@@ -1986,8 +2066,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         turn.access = chosen.access;
         role_tools = chosen.tools;
         const extra_args: ?[]const []const u8 = if (opts.harness_args) |raw| args: {
-            const args = try harness_args.split(arena, raw);
-            try harness_args.validate(chosen.transport, chosen.access, args);
+            const args = try harness_args.split(arena, raw, diagnostic);
+            try harness_args.validate(arena, chosen.transport, chosen.access, args, diagnostic);
             break :args args;
         } else null;
         break :blk .{
@@ -2376,10 +2456,16 @@ test "board turns take one seat and explain conflicts" {
     const arena = scratch.allocator();
     var diagnostic: ?[]const u8 = null;
 
-    const joined = try parseForTest(arena, &.{ "--as", "@amy", "--board=b", "--post-answer", "bob" }, &diagnostic);
+    const joined = try parseForTest(arena, &.{ "--as", "@amy", "--board=b", "--post-answer", "--", "bob" }, &diagnostic);
     try testing.expectEqualStrings("amy", joined.as.?);
     try testing.expect(joined.post_answer.? == .broadcast);
     try testing.expectEqualStrings("bob", joined.prompt.?.text);
+    const prose = try parseForTest(arena, &.{ "--as", "@amy", "--board=b", "--post-answer", "Review the code." }, &diagnostic);
+    try testing.expect(prose.post_answer.? == .broadcast);
+    try testing.expectEqualStrings("Review the code.", prose.prompt.?.text);
+    try testing.expectError(error.UnexpectedArgument, parseForTest(arena, &.{ "--as", "amy", "--board=b", "--post-answer", "bob" }, &diagnostic));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "--post-answer=PEER PROMPT") != null);
+    try testing.expect(std.mem.find(u8, diagnostic.?, "--post-answer -- PROMPT") != null);
     for ([_][:0]const u8{ "--post-answer=all", "--post-answer=@all" }) |flag| {
         try testing.expect((try parseForTest(arena, &.{ "--to", "amy", flag, "hi" }, &diagnostic)).post_answer.? == .broadcast);
     }

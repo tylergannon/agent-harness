@@ -214,13 +214,52 @@ pub const File = struct {
         }
         // Codec uses Syntax for both malformed input and unexpected value types.
         // Keep Codec authoritative and inspect JSON syntax only to explain a failure.
-        const reason = if (err == error.Syntax and try std.json.validate(self.arena, data))
-            "unexpected JSON value type"
+        const reason: []const u8 = switch (err) {
+            error.Syntax => if (try std.json.validate(self.arena, data))
+                "unexpected JSON value type"
+            else
+                "invalid JSON syntax",
+            error.UnknownKey => "unknown key",
+            error.DuplicateKey => "duplicate key",
+            error.MissingKey => "missing required key",
+            error.TrailingData => "trailing data after JSON document",
+            error.InvalidText => "invalid string",
+            error.InvalidNumber => "invalid number",
+            error.OutOfRange => "number out of range",
+            error.InvalidLength => "invalid length",
+            error.MaxItemsExceeded => "too many items",
+            error.UnknownEnum => "unknown value",
+            error.UnknownTag => "unknown type tag",
+        };
+        const pos = lineAndColumn(data, diagnostic.offset);
+        const field = writer.buffered();
+        self.diagnostic.* = if (field.len != 0)
+            try std.fmt.allocPrint(self.arena, "{s}:{d}:{d}: {s}: {s}", .{ self.path, pos.line, pos.col, field, reason })
         else
-            @errorName(err);
-        return self.fail(err, writer.buffered(), "{s} at byte {d}", .{ reason, diagnostic.offset });
+            try std.fmt.allocPrint(self.arena, "{s}:{d}:{d}: {s}", .{ self.path, pos.line, pos.col, reason });
+        return err;
     }
 };
+
+fn lineAndColumn(data: []const u8, offset: usize) struct { line: usize, col: usize } {
+    const end = @min(offset, data.len);
+    var line: usize = 1;
+    var col: usize = 1;
+    var i: usize = 0;
+    while (i < end) : (i += 1) {
+        if (data[i] == '\n') {
+            line += 1;
+            col = 1;
+        } else if (data[i] == '\r') {
+            line += 1;
+            col = 1;
+            if (i + 1 < end and data[i + 1] == '\n') i += 1;
+        } else {
+            col += 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
 
 fn writeField(writer: *Io.Writer, name: []const u8) !void {
     if (name.len == 0 or std.ascii.isDigit(name[0])) return writeKey(writer, name);
@@ -269,6 +308,9 @@ fn pathKey(scanner: *std.json.Scanner, arena: Allocator, segment: codec.Segment)
 pub fn validate(self: Config, file: File, catalog: Catalog) !void {
     for (map(self.aliases).entries) |entry| {
         const field = try file.key("aliases", entry.key, "");
+        if (catalog.historicalFamily(entry.key)) |hist| {
+            return file.fail(error.InvalidConfig, field, "{s} is historical and cannot be pinned; name a version such as {s}-{s}", .{ hist.name, hist.name, hist.latest });
+        }
         const family = catalog.shorthand(entry.key) orelse
             return invalidFamily(file, field);
         if (!family.unversioned or !std.mem.eql(u8, entry.key, family.family)) return invalidFamily(file, field);
@@ -431,4 +473,48 @@ test "caller defaults are limited to claude, codex and agy" {
     const rejected = try Codec.decodeWithWorkspace(arena, &ws, "{\"callers\":{\"pi\":\"sol\"}}", null);
     try testing.expectError(error.InvalidConfig, rejected.validate(file, catalog));
     try testing.expectEqualStrings("config.json: callers[\"pi\"]: only claude, codex and agy have caller defaults", diagnostic.?);
+}
+
+test "config decode errors report line, column and plain reasons" {
+    const testing = std.testing;
+    const io = testing.io;
+    var home = testing.tmpDir(.{});
+    defer home.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    const file = try File.init(try home.dir.realPathFileAlloc(io, ".", arena), arena, &diagnostic);
+    try home.dir.createDir(io, ".agent", .default_dir);
+
+    try home.dir.writeFile(io, .{ .sub_path = ".agent/config.json", .data = "{\n  \"default\": \"sol\",\n  \"access\": }\n" });
+    try testing.expectError(error.Syntax, file.load(io, testing.allocator));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "config.json:3:13:") != null);
+    try testing.expect(std.mem.find(u8, diagnostic.?, "invalid JSON syntax") != null);
+
+    try home.dir.writeFile(io, .{ .sub_path = ".agent/config.json", .data = "{\n  \"default\": \"sol\",\n  \"bogus\": 1\n}\n" });
+    try testing.expectError(error.UnknownKey, file.load(io, testing.allocator));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "config.json:3:3: bogus: unknown key") != null);
+
+    try home.dir.writeFile(io, .{ .sub_path = ".agent/config.json", .data = "{\n  \"default\": \"sol\",\n  \"default\": \"opus\"\n}\n" });
+    try testing.expectError(error.DuplicateKey, file.load(io, testing.allocator));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "config.json:3:") != null);
+    try testing.expect(std.mem.find(u8, diagnostic.?, "duplicate key") != null);
+}
+
+test "pinning a historical family explains that a version is required" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var ws: Codec.Workspace = .init(testing.allocator);
+    defer ws.deinit();
+    const catalog = try Catalog.load(arena, testing.allocator);
+    var diagnostic: ?[]const u8 = null;
+    const file: File = .{ .path = "config.json", .arena = arena, .diagnostic = &diagnostic };
+
+    const cfg = try Codec.decodeWithWorkspace(arena, &ws, "{\"default\":\"sol\",\"aliases\":{\"flash\":\"gemini-3.8-flash-medium\"}}", null);
+    try testing.expectError(error.InvalidConfig, cfg.validate(file, catalog));
+    try testing.expect(std.mem.find(u8, diagnostic.?, "flash is historical") != null);
+    try testing.expect(std.mem.find(u8, diagnostic.?, "flash-3.8") != null);
 }
