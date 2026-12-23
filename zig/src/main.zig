@@ -1882,9 +1882,121 @@ fn openBoard(init: std.process.Init, state: []const u8, requested: ?[]const u8, 
     return .init(try std.fs.path.join(arena, &.{ state, "zig/boards" }), name);
 }
 
-const BoardErrorJson = struct {
+const BoardError = struct {
     @"error": []const u8,
     help: []const u8,
+};
+
+const BoardListRow = struct {
+    name: []const u8,
+    messages: usize,
+    active_peers: usize,
+    head_seq: u64,
+    last_post: ?[]const u8,
+};
+
+const BoardListToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    boards: []const BoardListRow,
+    note: ?[]const u8 = null,
+    help: []const u8,
+};
+
+const BoardStatusPeerRow = struct {
+    name: []const u8,
+    state: PeerState,
+    provider: []const u8,
+    model: ?[]const u8,
+    committed: u64,
+    last_post: ?[]const u8,
+};
+
+const BoardPosterRow = struct {
+    name: []const u8,
+    last_seq: u64,
+    preview: []const u8,
+};
+
+const BoardStatusToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    board: []const u8,
+    exists: ?bool = null,
+    head_seq: ?u64 = null,
+    messages: ?usize = null,
+    active_peers: ?usize = null,
+    peers: ?[]const BoardStatusPeerRow = null,
+    posters: ?[]const BoardPosterRow = null,
+    note: ?[]const u8 = null,
+    help: ?[]const u8 = null,
+};
+
+const BoardHomeToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    bin: []const u8,
+    description: []const u8,
+    boards: ?[]const BoardListRow = null,
+    board: ?BoardStatusToon = null,
+    note: ?[]const u8 = null,
+    help: []const []const u8,
+};
+
+const BoardMessageRow = struct {
+    seq: u64,
+    from: []const u8,
+    to: ?[]const u8,
+    kind: []const u8,
+    reply_to: ?u64,
+    text: []const u8,
+};
+
+const BoardReadToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    board: []const u8,
+    note: ?[]const u8 = null,
+    messages: ?[]const BoardMessageRow = null,
+    missing_seqs: ?[]const u64 = null,
+    showing: ?[]const u8 = null,
+    cursor: u64,
+    head_seq: ?u64 = null,
+    help: ?[]const []const u8 = null,
+};
+
+const BoardWaitTimeoutToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    wait: []const u8,
+    board: []const u8,
+    cursor: u64,
+    head_seq: ?u64 = null,
+    help: []const u8,
+};
+
+const BoardPostToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    posted: []const u8,
+    seq: u64,
+    board: []const u8,
+    from: []const u8,
+    to: []const u8,
+    kind: agent.Board.MessageKind,
+    reply_to: ?u64 = null,
+};
+
+const BoardLeaveStatus = enum { left, already_left, not_seated };
+
+const BoardLeaveToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    status: BoardLeaveStatus,
+    board: []const u8,
+    peer: []const u8,
+    seq: ?u64 = null,
+    reason: ?[]const u8 = null,
 };
 
 const LeaveNoop = struct {
@@ -1897,6 +2009,12 @@ const LeaveNoop = struct {
 const default_board_read_limit: usize = 50;
 const default_board_preview_bytes: usize = 1200;
 
+fn toonLine(writer: *Io.Writer, value: anytype) !void {
+    try agent.codec.Toon(@TypeOf(value)).encode(writer, value);
+    try writer.writeByte('\n');
+    try writer.flush();
+}
+
 fn isBrokenPipe(stdout: *const Io.File.Writer, err: anyerror) bool {
     if (err == error.BrokenPipe) return true;
     if (err != error.WriteFailed) return false;
@@ -1904,11 +2022,9 @@ fn isBrokenPipe(stdout: *const Io.File.Writer, err: anyerror) bool {
 }
 
 fn writeBoardUsageError(writer: *Io.Writer, json: bool, message: []const u8, help_text: []const u8) !void {
-    if (json) {
-        return store.line(writer, BoardErrorJson{ .@"error" = message, .help = help_text });
-    }
-    try writer.print("error: {s}\nhelp: {s}\n", .{ message, help_text });
-    try writer.flush();
+    const payload: BoardError = .{ .@"error" = message, .help = help_text };
+    if (json) return store.line(writer, payload);
+    return toonLine(writer, payload);
 }
 
 fn collapseHome(arena: Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
@@ -1969,6 +2085,31 @@ fn formatStateDirFlag(arena: Allocator, explicit_state_dir: ?[]const u8) ![]cons
     return std.fmt.allocPrint(arena, " --state-dir {s}", .{try formatShellArg(arena, dir)});
 }
 
+fn collectBoardListRows(
+    io: Io,
+    arena: Allocator,
+    gpa: Allocator,
+    boards_root: []const u8,
+    boards: []const []const u8,
+) ![]const BoardListRow {
+    const rows = try arena.alloc(BoardListRow, boards.len);
+    for (rows, boards) |*row, name| {
+        const b = try agent.Board.Board.init(boards_root, name);
+        const summary = try b.summarize(io, arena, gpa);
+        row.* = .{
+            .name = summary.name,
+            .messages = summary.message_count,
+            .active_peers = summary.active_peers,
+            .head_seq = summary.head_seq,
+            .last_post = if (summary.last_post_from) |from|
+                try std.fmt.allocPrint(arena, "#{d} @{s}", .{ summary.last_post_seq, from })
+            else
+                null,
+        };
+    }
+    return rows;
+}
+
 fn writeBoardList(
     io: Io,
     arena: Allocator,
@@ -1982,22 +2123,17 @@ fn writeBoardList(
     const boards = try agent.Board.listBoards(io, arena, gpa, boards_root);
     if (json) return store.line(writer, BoardList{ .boards = boards });
     if (boards.len == 0) {
-        try writer.print("boards: 0 boards found under '{s}'\n", .{state});
-        try writer.print("help: run `agent board post{s} --board <name> '<message>'` to create a board\n", .{state_flag});
-        return writer.flush();
+        return toonLine(writer, BoardListToon{
+            .boards = &.{},
+            .note = try std.fmt.allocPrint(arena, "0 boards found under '{s}'", .{state}),
+            .help = try std.fmt.allocPrint(arena, "run `agent board post{s} --board <name> '<message>'` to create a board", .{state_flag}),
+        });
     }
-    try writer.print("boards[{d}]{{name,messages,active_peers,head_seq,last_post}}:\n", .{boards.len});
-    for (boards) |name| {
-        const b = try agent.Board.Board.init(boards_root, name);
-        const summary = try b.summarize(io, arena, gpa);
-        if (summary.last_post_from) |from| {
-            try writer.print("  {s},{d},{d},{d},#{d} @{s}\n", .{ summary.name, summary.message_count, summary.active_peers, summary.head_seq, summary.last_post_seq, from });
-        } else {
-            try writer.print("  {s},{d},{d},{d},-\n", .{ summary.name, summary.message_count, summary.active_peers, summary.head_seq });
-        }
-    }
-    try writer.print("help: run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`\n", .{ state_flag, state_flag });
-    try writer.flush();
+    const rows = try collectBoardListRows(io, arena, gpa, boards_root, boards);
+    return toonLine(writer, BoardListToon{
+        .boards = rows,
+        .help = try std.fmt.allocPrint(arena, "run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`", .{ state_flag, state_flag }),
+    });
 }
 
 fn formatFilterFlags(arena: Allocator, filter: agent.Board.ReadFilter, wake_for: ?[]const u8, include_all_events: bool) ![]const u8 {
@@ -2042,16 +2178,48 @@ fn writeBoardHome(
     const gpa = init.gpa;
     const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
     const bin_display = try collapseHome(arena, executable, Config.nonempty(init.environ_map.get("HOME")));
-    try writer.print("bin: {s}\ndescription: Coordinate multiple agents through append-only message boards\n", .{bin_display});
+    const description = "Coordinate multiple agents through append-only message boards";
     if (Config.nonempty(init.environ_map.get("AGENT_BOARD"))) |env_board| {
         if (agent.Board.Board.init(boards_root, env_board)) |board| {
             const status = try boardStatus(io, arena, gpa, state, board);
-            try formatStatus(writer, status, state_flag);
-            try writer.print("help[3]:\n  Run `agent board read{s} --board {s}` to read messages\n  Run `agent board post{s} --board {s} --to <peer|all> '<message>'` to post\n  Run `agent board --help` for all commands\n", .{ state_flag, board.name, state_flag, board.name });
-            return writer.flush();
+            const hints = try arena.dupe([]const u8, &.{
+                try std.fmt.allocPrint(arena, "Run `agent board read{s} --board {s}` to read messages", .{ state_flag, board.name }),
+                try std.fmt.allocPrint(arena, "Run `agent board post{s} --board {s} --to <peer|all> '<message>'` to post", .{ state_flag, board.name }),
+                "Run `agent board --help` for all commands",
+            });
+            return toonLine(writer, BoardHomeToon{
+                .bin = bin_display,
+                .description = description,
+                .board = try buildBoardStatusToon(arena, status, state_flag),
+                .help = hints,
+            });
         } else |_| {}
     }
-    return writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, false);
+    const boards = try agent.Board.listBoards(io, arena, gpa, boards_root);
+    if (boards.len == 0) {
+        const hints = try arena.dupe([]const u8, &.{
+            try std.fmt.allocPrint(arena, "run `agent board post{s} --board <name> '<message>'` to create a board", .{state_flag}),
+            "run `agent board --help` for all commands",
+        });
+        return toonLine(writer, BoardHomeToon{
+            .bin = bin_display,
+            .description = description,
+            .boards = &.{},
+            .note = try std.fmt.allocPrint(arena, "0 boards found under '{s}'", .{state}),
+            .help = hints,
+        });
+    }
+    const rows = try collectBoardListRows(io, arena, gpa, boards_root, boards);
+    const hints = try arena.dupe([]const u8, &.{
+        try std.fmt.allocPrint(arena, "run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`", .{ state_flag, state_flag }),
+        "run `agent board --help` for all commands",
+    });
+    return toonLine(writer, BoardHomeToon{
+        .bin = bin_display,
+        .description = description,
+        .boards = rows,
+        .help = hints,
+    });
 }
 
 fn writeBoardWaitTimeout(
@@ -2066,16 +2234,15 @@ fn writeBoardWaitTimeout(
 ) !void {
     if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
     const flags = try formatFilterFlags(arena, filter, wake_for, false);
-    try writer.print("wait: timed out on board '{s}' (0 matching messages arrived)\n", .{board_name});
-    if (wake_for != null and result.head_seq > result.cursor) {
-        try writer.print("cursor: {d} (head_seq: {d})\n", .{ result.cursor, result.head_seq });
-    } else {
-        try writer.print("cursor: {d}\n", .{result.cursor});
-    }
-    try writer.print("help: run `agent board wait{s} --board {s}{s} --after {d} --timeout <duration>` to keep waiting\n", .{
-        state_flag, board_name, flags, result.cursor,
+    return toonLine(writer, BoardWaitTimeoutToon{
+        .wait = "timed out (0 matching messages arrived)",
+        .board = board_name,
+        .cursor = result.cursor,
+        .head_seq = if (wake_for != null and result.head_seq > result.cursor) result.head_seq else null,
+        .help = try std.fmt.allocPrint(arena, "run `agent board wait{s} --board {s}{s} --after {d} --timeout <duration>` to keep waiting", .{
+            state_flag, board_name, flags, result.cursor,
+        }),
     });
-    return writer.flush();
 }
 
 fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCommand, diagnostic: *?[]const u8) !void {
@@ -2176,15 +2343,36 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                     output.emit(.{ .diagnostic = .{ .message = warn } }) catch {};
                 };
             }
-            if (json) return store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
+            if (json) {
+                store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
+                    .seq = seq,
+                    .ts_ms = store.now(io),
+                    .from = from,
+                    .body = .{ .message = message },
+                }) catch |err| {
+                    if (isBrokenPipe(&stdout, err)) return;
+                    return err;
+                };
+                return;
+            }
+            const to_label = cmd.to orelse "all";
+            const summary = if (cmd.reply_to) |reply|
+                try std.fmt.allocPrint(arena, "Posted seq {d} from {s} -> @{s} on {s} ({t}, reply #{d})", .{ seq, from, to_label, board.name, kind, reply })
+            else
+                try std.fmt.allocPrint(arena, "Posted seq {d} from {s} -> @{s} on {s} ({t})", .{ seq, from, to_label, board.name, kind });
+            toonLine(writer, BoardPostToon{
+                .posted = summary,
                 .seq = seq,
-                .ts_ms = store.now(io),
+                .board = board.name,
                 .from = from,
-                .body = .{ .message = message },
-            });
-            try writer.print("Posted seq {d} from {s} -> @{s} on {s} ({t}", .{ seq, from, cmd.to orelse "all", board.name, kind });
-            if (cmd.reply_to) |reply| try writer.print(", reply #{d}", .{reply});
-            try writer.writeAll(")\n");
+                .to = to_label,
+                .kind = kind,
+                .reply_to = cmd.reply_to,
+            }) catch |err| {
+                if (isBrokenPipe(&stdout, err)) return;
+                return err;
+            };
+            return;
         },
         .read => {
             var effective_filter = cmd.filter;
@@ -2226,7 +2414,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         },
         .status => {
             const status = try boardStatus(io, arena, gpa, state, board);
-            const write_res = if (json) store.line(writer, status.wire) else formatStatus(writer, status, state_flag);
+            const write_res = if (json) store.line(writer, status.wire) else formatStatus(arena, writer, status, state_flag);
             write_res catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
@@ -2248,40 +2436,58 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 if (active) try closePeer(init, output.*, state, board, name, diagnostic);
             }
             const leave_res = try board.leaveIdempotent(io, gpa, name, cmd.reason);
-            switch (leave_res) {
-                .left => |seq| {
-                    if (json) return store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
+            const write_res = switch (leave_res) {
+                .left => |seq| if (json)
+                    store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
                         .seq = seq,
                         .ts_ms = store.now(io),
                         .from = name,
                         .body = .{ .left = .{ .reason = cmd.reason } },
-                    });
-                    try writer.print("Left board {s} as @{s} (seq {d})\n", .{ board.name, name, seq });
-                },
-                .already_left => |seq| {
-                    if (json) return store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
+                    })
+                else
+                    toonLine(writer, BoardLeaveToon{
+                        .status = .left,
+                        .board = board.name,
+                        .peer = name,
+                        .seq = seq,
+                        .reason = cmd.reason,
+                    }),
+                .already_left => |seq| if (json)
+                    store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
                         .seq = seq,
                         .ts_ms = store.now(io),
                         .from = name,
                         .body = .{ .left = .{ .reason = cmd.reason } },
-                    });
-                    try writer.print("Peer @{s} already left board {s} at seq {d} (no-op)\n", .{ name, board.name, seq });
-                },
-                .not_seated => |why| {
-                    if (json) return store.line(writer, LeaveNoop{
+                    })
+                else
+                    toonLine(writer, BoardLeaveToon{
+                        .status = .already_left,
+                        .board = board.name,
+                        .peer = name,
+                        .seq = seq,
+                        .reason = "no-op",
+                    }),
+                .not_seated => |why| if (json)
+                    store.line(writer, LeaveNoop{
                         .board = board.name,
                         .from = name,
                         .reason = @tagName(why),
-                    });
-                    switch (why) {
-                        .board_missing => try writer.print("Board '{s}' does not exist; @{s} is not seated (no-op)\n", .{ board.name, name }),
-                        .never_participated => try writer.print("Peer @{s} is not seated on board '{s}' (no-op)\n", .{ name, board.name }),
-                    }
-                },
-            }
+                    })
+                else
+                    toonLine(writer, BoardLeaveToon{
+                        .status = .not_seated,
+                        .board = board.name,
+                        .peer = name,
+                        .reason = @tagName(why),
+                    }),
+            };
+            write_res catch |err| {
+                if (isBrokenPipe(&stdout, err)) return;
+                return err;
+            };
+            return;
         },
     }
-    try writer.flush();
 }
 
 /// Closes the session of the peer that holds `name`. With no session left to
@@ -2380,96 +2586,167 @@ fn writeRecords(
         for (result.records) |record| try store.line(writer, record);
         return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
     }
+    const doc = try buildBoardReadToon(arena, board_name, state_flag, filter, result, full);
+    return toonLine(writer, doc);
+}
+
+fn buildBoardReadToon(
+    arena: Allocator,
+    board_name: []const u8,
+    state_flag: []const u8,
+    filter: agent.Board.ReadFilter,
+    result: agent.Board.ReadResult,
+    full: bool,
+) !BoardReadToon {
     if (result.records.len == 0) {
         if (!result.board_exists) {
-            try writer.print("messages: 0 (board '{s}' does not exist yet)\ncursor: {d}\nhelp: run `agent board post{s} --board {s} '<message>'` to start this board\n", .{
-                board_name, result.cursor, state_flag, board_name,
-            });
-        } else if (filter.seqs) |wanted| {
-            try writer.print("messages: 0 (requested seqs not found on board '{s}'; head_seq: {d})\nmissing_seqs: ", .{ board_name, result.head_seq });
-            for (wanted, 0..) |seq, idx| try writer.print("{s}{d}", .{ if (idx == 0) "" else ", ", seq });
-            try writer.print("\ncursor: {d}\n", .{result.cursor});
-        } else if (filter.limit != null and filter.limit.? == 0) {
-            try writer.print("messages: 0 (limit 0; head_seq: {d})\ncursor: {d}\n", .{ result.head_seq, result.cursor });
-        } else if (filter.after > result.head_seq) {
-            try writer.print("messages: 0 (cursor --after {d} is past board head {d})\ncursor: {d}\nhelp: run `agent board read{s} --board {s}` from start or pass --after {d}\n", .{
-                filter.after, result.head_seq, result.cursor, state_flag, board_name, result.head_seq,
-            });
-        } else if (filter.after == result.head_seq and result.head_seq > 0) {
-            try writer.print("messages: 0 new messages since seq {d} (head_seq: {d})\ncursor: {d}\n", .{
-                filter.after, result.head_seq, result.cursor,
-            });
-        } else if (filter.for_peer != null or filter.from != null or filter.kind != null) {
-            try writer.print("messages: 0 matching messages on board '{s}' (head_seq: {d})\ncursor: {d}\n", .{
-                board_name, result.head_seq, result.cursor,
-            });
-        } else {
-            try writer.print("messages: 0 messages on board '{s}'\ncursor: {d}\n", .{ board_name, result.cursor });
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 messages (board '{s}' does not exist yet)", .{board_name}),
+                .messages = &.{},
+                .cursor = result.cursor,
+                .help = try arena.dupe([]const u8, &.{
+                    try std.fmt.allocPrint(arena, "run `agent board post{s} --board {s} '<message>'` to start this board", .{ state_flag, board_name }),
+                }),
+            };
         }
-        return writer.flush();
+        if (filter.seqs) |wanted| {
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 messages (requested seqs not found on board '{s}')", .{board_name}),
+                .messages = &.{},
+                .missing_seqs = wanted,
+                .cursor = result.cursor,
+                .head_seq = result.head_seq,
+            };
+        }
+        if (filter.limit != null and filter.limit.? == 0) {
+            return .{
+                .board = board_name,
+                .note = "0 messages (limit 0)",
+                .messages = &.{},
+                .cursor = result.cursor,
+                .head_seq = result.head_seq,
+            };
+        }
+        if (filter.after > result.head_seq) {
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 messages (cursor --after {d} is past board head {d})", .{ filter.after, result.head_seq }),
+                .messages = &.{},
+                .cursor = result.cursor,
+                .head_seq = result.head_seq,
+                .help = try arena.dupe([]const u8, &.{
+                    try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s}` from start or pass --after {d}", .{ state_flag, board_name, result.head_seq }),
+                }),
+            };
+        }
+        if (filter.after == result.head_seq and result.head_seq > 0) {
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 new messages since seq {d}", .{filter.after}),
+                .messages = &.{},
+                .cursor = result.cursor,
+                .head_seq = result.head_seq,
+            };
+        }
+        if (filter.for_peer != null or filter.from != null or filter.kind != null) {
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 matching messages on board '{s}'", .{board_name}),
+                .messages = &.{},
+                .cursor = result.cursor,
+                .head_seq = result.head_seq,
+            };
+        }
+        return .{
+            .board = board_name,
+            .note = try std.fmt.allocPrint(arena, "0 messages on board '{s}'", .{board_name}),
+            .messages = &.{},
+            .cursor = result.cursor,
+        };
     }
 
+    const rows = try arena.alloc(BoardMessageRow, result.records.len);
     var truncated_seqs: std.ArrayList(u64) = .empty;
     defer truncated_seqs.deinit(arena);
-    for (result.records) |record| {
-        if (try formatRecord(writer, board_name, state_flag, record, full)) {
-            try truncated_seqs.append(arena, record.seq);
-        }
+    for (rows, result.records) |*row, record| {
+        const built = try buildBoardMessageRow(arena, board_name, state_flag, record, full);
+        row.* = built.row;
+        if (built.truncated) try truncated_seqs.append(arena, record.seq);
     }
+
+    var missing: ?[]const u64 = null;
+    var showing: ?[]const u8 = null;
+    var head_seq: ?u64 = null;
+    var help_items: std.ArrayList([]const u8) = .empty;
+    defer help_items.deinit(arena);
+
     if (filter.seqs) |wanted| {
-        var missing_any = false;
+        var missing_list: std.ArrayList(u64) = .empty;
         for (wanted) |seq| {
             const found = for (result.records) |r| {
                 if (r.seq == seq) break true;
             } else false;
-            if (!found) {
-                try writer.print("{s}{d}", .{ if (missing_any) ", " else "missing_seqs: ", seq });
-                missing_any = true;
-            }
+            if (!found) try missing_list.append(arena, seq);
         }
-        if (missing_any) try writer.writeByte('\n');
-        try writer.print("cursor: {d}\n", .{result.cursor});
+        if (missing_list.items.len > 0) missing = try missing_list.toOwnedSlice(arena);
     } else if (filter.last != null and result.total_matches > result.records.len) {
-        try writer.print("showing: last {d} of {d} matching (seqs {d}-{d}, head_seq: {d})\ncursor: {d}\n", .{
+        showing = try std.fmt.allocPrint(arena, "last {d} of {d} matching (seqs {d}-{d})", .{
             result.records.len,
             result.total_matches,
             result.records[0].seq,
             result.records[result.records.len - 1].seq,
-            result.head_seq,
-            result.cursor,
         });
+        head_seq = result.head_seq;
     } else if (result.total_matches > result.records.len) {
         const remaining = result.total_matches - result.records.len;
         const noun = if (remaining == 1) "message" else "messages";
         const flags = try formatFilterFlags(arena, filter, null, true);
-        try writer.print("showing: {d} of {d} matching ({d} more, head_seq: {d})\ncursor: {d}\nhelp: run `agent board read{s} --board {s}{s} --after {d}` for remaining {d} {s}\n", .{
-            result.records.len, result.total_matches, remaining, result.head_seq, result.cursor, state_flag, board_name, flags, result.cursor, remaining, noun,
+        showing = try std.fmt.allocPrint(arena, "{d} of {d} matching ({d} more)", .{
+            result.records.len, result.total_matches, remaining,
         });
-    } else {
-        try writer.print("cursor: {d}\n", .{result.cursor});
+        head_seq = result.head_seq;
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s}{s} --after {d}` for remaining {d} {s}", .{
+            state_flag, board_name, flags, result.cursor, remaining, noun,
+        }));
     }
+
     if (truncated_seqs.items.len > 1) {
         const shown_n = @min(truncated_seqs.items.len, 5);
-        try writer.print("help: run `agent board read{s} --board {s} --seqs ", .{ state_flag, board_name });
+        var seq_buf: Io.Writer.Allocating = .init(arena);
         for (truncated_seqs.items[0..shown_n], 0..) |seq, idx| {
-            try writer.print("{s}{d}", .{ if (idx == 0) "" else ",", seq });
+            try seq_buf.writer.print("{s}{d}", .{ if (idx == 0) "" else ",", seq });
         }
-        try writer.print("` (or add --full) to see all {d} complete message bodies\n", .{truncated_seqs.items.len});
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s} --seqs {s}` (or add --full) to see all {d} complete message bodies", .{
+            state_flag, board_name, seq_buf.written(), truncated_seqs.items.len,
+        }));
     }
-    try writer.flush();
+
+    return .{
+        .board = board_name,
+        .messages = rows,
+        .missing_seqs = missing,
+        .showing = showing,
+        .cursor = result.cursor,
+        .head_seq = head_seq,
+        .help = if (help_items.items.len > 0) try help_items.toOwnedSlice(arena) else null,
+    };
 }
 
-/// Returns true if the message body was truncated for display.
-fn formatRecord(writer: *Io.Writer, board_name: []const u8, state_flag: []const u8, record: agent.Board.BoardRecord, full: bool) !bool {
-    try writer.print("#{d} @{s} ", .{ record.seq, record.from });
+fn buildBoardMessageRow(
+    arena: Allocator,
+    board_name: []const u8,
+    state_flag: []const u8,
+    record: agent.Board.BoardRecord,
+    full: bool,
+) !struct { row: BoardMessageRow, truncated: bool } {
     switch (record.body) {
         .message => |m| {
-            try writer.print("-> @{s} ({t}", .{ m.to orelse "all", m.kind });
-            if (m.reply_to) |reply| try writer.print(", reply #{d}", .{reply});
-            try writer.writeAll("): ");
             const truncated = !full and m.text.len > default_board_preview_bytes;
+            var out: Io.Writer.Allocating = .init(arena);
             if (truncated) {
-                try writer.print("{s}... (truncated, {d} bytes; run: agent board read{s} --board {s} --seqs {d})", .{
+                try out.writer.print("{s}... (truncated, {d} bytes; run: agent board read{s} --board {s} --seqs {d})", .{
                     agent.Board.truncateUtf8Prefix(m.text, default_board_preview_bytes),
                     m.text.len,
                     state_flag,
@@ -2477,23 +2754,71 @@ fn formatRecord(writer: *Io.Writer, board_name: []const u8, state_flag: []const 
                     record.seq,
                 });
             } else {
-                try writer.writeAll(m.text);
+                try out.writer.writeAll(m.text);
             }
             if (m.truncated == true) {
                 if (m.run_path) |path|
-                    try writer.print(" [answer truncated at 16 KiB; full run: {s}]", .{path})
+                    try out.writer.print(" [answer truncated at 16 KiB; full run: {s}]", .{path})
                 else
-                    try writer.writeAll(" [answer truncated at 16 KiB]");
+                    try out.writer.writeAll(" [answer truncated at 16 KiB]");
             }
-            try writer.writeByte('\n');
-            return truncated;
+            return .{
+                .row = .{
+                    .seq = record.seq,
+                    .from = record.from,
+                    .to = m.to orelse "all",
+                    .kind = @tagName(m.kind),
+                    .reply_to = m.reply_to,
+                    .text = try out.toOwnedSlice(),
+                },
+                .truncated = truncated,
+            };
         },
-        .joined => |j| try writer.print("joined ({s}/{s}, {s})\n", .{ j.provider, j.model orelse "default", j.session_id }),
-        .turn_started => |t| try writer.print("started {s}\n", .{t.run_id}),
-        .turn_finished => |t| try writer.print("finished {s} ({t})\n", .{ t.run_id, t.outcome }),
-        .left => |l| try writer.print("left{s}{s}\n", .{ if (l.reason == null) "" else ": ", l.reason orelse "" }),
+        .joined => |j| return .{
+            .row = .{
+                .seq = record.seq,
+                .from = record.from,
+                .to = null,
+                .kind = "joined",
+                .reply_to = null,
+                .text = try std.fmt.allocPrint(arena, "{s}/{s}, {s}", .{ j.provider, j.model orelse "default", j.session_id }),
+            },
+            .truncated = false,
+        },
+        .turn_started => |t| return .{
+            .row = .{
+                .seq = record.seq,
+                .from = record.from,
+                .to = null,
+                .kind = "turn_started",
+                .reply_to = null,
+                .text = t.run_id,
+            },
+            .truncated = false,
+        },
+        .turn_finished => |t| return .{
+            .row = .{
+                .seq = record.seq,
+                .from = record.from,
+                .to = null,
+                .kind = "turn_finished",
+                .reply_to = null,
+                .text = try std.fmt.allocPrint(arena, "{s} ({t})", .{ t.run_id, t.outcome }),
+            },
+            .truncated = false,
+        },
+        .left => |l| return .{
+            .row = .{
+                .seq = record.seq,
+                .from = record.from,
+                .to = null,
+                .kind = "left",
+                .reply_to = null,
+                .text = l.reason orelse "",
+            },
+            .truncated = false,
+        },
     }
-    return false;
 }
 
 const PeerState = enum { running, stale, idle, pending, closed, left };
@@ -2604,46 +2929,63 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
     };
 }
 
-fn formatStatus(writer: *Io.Writer, view: BoardStatusView, state_flag: []const u8) !void {
+fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []const u8) !BoardStatusToon {
     const status = view.wire;
     if (!view.board_exists) {
-        try writer.print("board: {s} (does not exist yet)\nhelp: run `agent board post{s} --board {s} '<message>'` to create it\n", .{ status.board, state_flag, status.board });
-        return writer.flush();
+        return .{
+            .board = status.board,
+            .exists = false,
+            .help = try std.fmt.allocPrint(arena, "run `agent board post{s} --board {s} '<message>'` to create it", .{ state_flag, status.board }),
+        };
     }
     var active: usize = 0;
     for (status.peers) |peer| {
         if (peer.state != .left and peer.state != .closed) active += 1;
     }
-    try writer.print("board: {s} (head_seq: {d}, messages: {d}, active_peers: {d}/{d})\n", .{
-        status.board, status.head_seq, view.message_count, active, status.peers.len,
-    });
-    if (status.peers.len > 0) {
-        try writer.print("peers[{d}]{{name,state,provider,model,committed,last_post}}:\n", .{status.peers.len});
-        for (status.peers, view.peer_posts) |peer, post_meta| {
-            try writer.print("  {s},{s},{s},{s},{d},", .{
-                peer.name,
-                @tagName(peer.state),
-                peer.provider,
-                peer.model orelse "default",
-                peer.committed_through,
-            });
-            if (post_meta.last_post_seq) |seq| {
-                try writer.print("\"#{d} '{s}'\"\n", .{ seq, post_meta.last_post_preview orelse "" });
-            } else {
-                try writer.writeAll("-\n");
-            }
+    const peer_rows: ?[]const BoardStatusPeerRow = if (status.peers.len > 0) blk: {
+        const rows = try arena.alloc(BoardStatusPeerRow, status.peers.len);
+        for (rows, status.peers, view.peer_posts) |*row, peer, post_meta| {
+            row.* = .{
+                .name = peer.name,
+                .state = peer.state,
+                .provider = peer.provider,
+                .model = peer.model,
+                .committed = peer.committed_through,
+                .last_post = if (post_meta.last_post_seq) |seq|
+                    try std.fmt.allocPrint(arena, "#{d} {s}", .{ seq, post_meta.last_post_preview orelse "" })
+                else
+                    null,
+            };
         }
-    } else if (view.unseated_posters.len == 0) {
-        try writer.print("peers: 0 peers on board '{s}'\n", .{status.board});
-    }
-    if (view.unseated_posters.len > 0) {
-        try writer.print("posters[{d}]: ", .{view.unseated_posters.len});
-        for (view.unseated_posters, 0..) |poster, idx| {
-            try writer.print("{s}@{s} (#{d} \"{s}\")", .{ if (idx == 0) "" else ", ", poster.name, poster.last_post_seq, poster.last_post_preview });
+        break :blk rows;
+    } else null;
+    const poster_rows: ?[]const BoardPosterRow = if (view.unseated_posters.len > 0) blk: {
+        const rows = try arena.alloc(BoardPosterRow, view.unseated_posters.len);
+        for (rows, view.unseated_posters) |*row, poster| {
+            row.* = .{
+                .name = poster.name,
+                .last_seq = poster.last_post_seq,
+                .preview = poster.last_post_preview,
+            };
         }
-        try writer.writeByte('\n');
-    }
-    try writer.flush();
+        break :blk rows;
+    } else null;
+    return .{
+        .board = status.board,
+        .head_seq = status.head_seq,
+        .messages = view.message_count,
+        .active_peers = active,
+        .peers = peer_rows,
+        .posters = poster_rows,
+        .note = if (peer_rows == null and poster_rows == null)
+            try std.fmt.allocPrint(arena, "0 peers on board '{s}'", .{status.board})
+        else
+            null,
+    };
+}
+
+fn formatStatus(arena: Allocator, writer: *Io.Writer, view: BoardStatusView, state_flag: []const u8) !void {
+    return toonLine(writer, try buildBoardStatusToon(arena, view, state_flag));
 }
 
 /// The named peer that a turn runs as.
@@ -3814,4 +4156,167 @@ test "Signals catches SIGHUP when not ignored and preserves SIG.IGN for nohup" {
         try std.posix.raise(.HUP);
         try testing.expect(!try sigs.cancel.isTriggered());
     }
+}
+
+fn expectJsonRoundTrip(comptime T: type, arena: Allocator, value: T) !void {
+    const JsonCodec = agent.codec.Json(T);
+    var encoded: Io.Writer.Allocating = .init(arena);
+    try JsonCodec.encode(&encoded.writer, value);
+    var ws: JsonCodec.Workspace = if (@hasDecl(JsonCodec.Workspace, "init")) .init(arena) else .{};
+    defer if (@hasDecl(JsonCodec.Workspace, "deinit")) ws.deinit();
+    const decoded = try JsonCodec.decodeWithWorkspace(arena, &ws, encoded.written(), null);
+    var reencoded: Io.Writer.Allocating = .init(arena);
+    try JsonCodec.encode(&reencoded.writer, decoded);
+    try std.testing.expectEqualStrings(encoded.written(), reencoded.written());
+}
+
+test "agent board TOON views encode canonically via codec.Toon and round-trip via codec.Json" {
+    const testing = std.testing;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    // 1. BoardStatusToon: tabular peers + posters with commas/quotes safely escaped by codec.Toon
+    const status_view: BoardStatusView = .{
+        .wire = .{
+            .board = "collab",
+            .head_seq = 5,
+            .peers = &.{
+                .{
+                    .name = "worker",
+                    .state = .idle,
+                    .provider = "claude",
+                    .model = "claude-sonnet-5-6",
+                    .committed_through = 4,
+                    .last_activity_ms = 100,
+                    .session_id = "s1",
+                },
+                .{
+                    .name = "auditor",
+                    .state = .running,
+                    .provider = "agy",
+                    .model = null,
+                    .committed_through = 2,
+                    .last_activity_ms = 200,
+                    .session_id = "s2",
+                },
+            },
+        },
+        .board_exists = true,
+        .message_count = 3,
+        .peer_posts = &.{
+            .{ .last_post_seq = 4, .last_post_preview = "Done, ready for review" },
+            .{},
+        },
+        .unseated_posters = &.{
+            .{ .name = "coordinator", .last_post_seq = 1, .last_post_preview = "Start task, then report" },
+        },
+    };
+    const status_toon = try buildBoardStatusToon(arena, status_view, "");
+    try expectJsonRoundTrip(BoardStatusToon, arena, status_toon);
+    var status_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&status_out.writer, status_toon);
+    try testing.expectEqualStrings(
+        \\board: collab
+        \\head_seq: 5
+        \\messages: 3
+        \\active_peers: 2
+        \\peers[2]{name,state,provider,model,committed,last_post}:
+        \\  worker,idle,claude,claude-sonnet-5-6,4,"#4 Done, ready for review"
+        \\  auditor,running,agy,null,2,null
+        \\posters[1]{name,last_seq,preview}:
+        \\  coordinator,1,"Start task, then report"
+        \\
+    , status_out.written());
+
+    // 2. BoardReadToon: tabular messages with multiline text, null reply_to vs non-null reply_to, missing_seqs
+    const read_records = [_]agent.Board.BoardRecord{
+        .{
+            .seq = 1,
+            .ts_ms = 10,
+            .from = "coordinator",
+            .body = .{ .message = .{ .to = null, .kind = .brief, .text = "Line 1\nLine 2, with comma" } },
+        },
+        .{
+            .seq = 2,
+            .ts_ms = 20,
+            .from = "worker",
+            .body = .{ .message = .{ .to = "coordinator", .kind = .done, .reply_to = 1, .text = "All good" } },
+        },
+    };
+    const wanted_seqs = [_]u64{ 1, 2, 99 };
+    const read_doc = try buildBoardReadToon(arena, "collab", " --state-dir /tmp/st", .{ .seqs = &wanted_seqs }, .{
+        .board_exists = true,
+        .records = &read_records,
+        .total_matches = 2,
+        .cursor = 2,
+        .head_seq = 2,
+    }, true);
+    try expectJsonRoundTrip(BoardReadToon, arena, read_doc);
+    var read_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&read_out.writer, read_doc);
+    try testing.expectEqualStrings(
+        \\board: collab
+        \\messages[2]{seq,from,to,kind,reply_to,text}:
+        \\  1,coordinator,all,brief,null,"Line 1\nLine 2, with comma"
+        \\  2,worker,coordinator,done,1,All good
+        \\missing_seqs[1]: 99
+        \\cursor: 2
+        \\
+    , read_out.written());
+
+    // 3. BoardHomeToon, BoardListToon, BoardWaitTimeoutToon, BoardPostToon, BoardLeaveToon, BoardError
+    const home_doc: BoardHomeToon = .{
+        .bin = "~/bin/agent",
+        .description = "Coordinate multiple agents through append-only message boards",
+        .boards = &.{.{ .name = "collab", .messages = 3, .active_peers = 2, .head_seq = 5, .last_post = "#4 @worker" }},
+        .help = &.{ "run `agent board read --board <name>`", "run `agent board --help` for all commands" },
+    };
+    try expectJsonRoundTrip(BoardHomeToon, arena, home_doc);
+    var home_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&home_out.writer, home_doc);
+    try testing.expect(std.mem.find(u8, home_out.written(), "boards[1]{name,messages,active_peers,head_seq,last_post}:\n") != null);
+
+    const list_empty: BoardListToon = .{ .boards = &.{}, .note = "0 boards found under '/tmp/st'", .help = "run post" };
+    try expectJsonRoundTrip(BoardListToon, arena, list_empty);
+    var list_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&list_out.writer, list_empty);
+    try testing.expect(std.mem.find(u8, list_out.written(), "boards: []\n") != null);
+
+    const wait_doc: BoardWaitTimeoutToon = .{
+        .wait = "timed out (0 matching messages arrived)",
+        .board = "collab",
+        .cursor = 0,
+        .head_seq = 2,
+        .help = "run wait --after 0",
+    };
+    try expectJsonRoundTrip(BoardWaitTimeoutToon, arena, wait_doc);
+    var wait_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&wait_out.writer, wait_doc);
+    try testing.expect(std.mem.find(u8, wait_out.written(), "cursor: 0\nhead_seq: 2\n") != null);
+
+    const post_doc: BoardPostToon = .{
+        .posted = "Posted seq 2 from coordinator -> @worker on collab (note)",
+        .seq = 2,
+        .board = "collab",
+        .from = "coordinator",
+        .to = "worker",
+        .kind = .note,
+    };
+    try expectJsonRoundTrip(BoardPostToon, arena, post_doc);
+    var post_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&post_out.writer, post_doc);
+    try testing.expect(std.mem.find(u8, post_out.written(), "Posted seq 2 from coordinator -> @worker on collab (note)") != null);
+
+    const leave_doc: BoardLeaveToon = .{ .status = .left, .board = "collab", .peer = "worker", .seq = 6, .reason = "done" };
+    try expectJsonRoundTrip(BoardLeaveToon, arena, leave_doc);
+    var leave_out: Io.Writer.Allocating = .init(arena);
+    try toonLine(&leave_out.writer, leave_doc);
+    try testing.expectEqualStrings("status: left\nboard: collab\npeer: worker\nseq: 6\nreason: done\n", leave_out.written());
+
+    const err_doc: BoardError = .{ .@"error" = "unknown flag '--since'", .help = "Valid flags: --after" };
+    try expectJsonRoundTrip(BoardError, arena, err_doc);
+    var err_out: Io.Writer.Allocating = .init(arena);
+    try writeBoardUsageError(&err_out.writer, false, err_doc.@"error", err_doc.help);
+    try testing.expectEqualStrings("error: unknown flag '--since'\nhelp: \"Valid flags: --after\"\n", err_out.written());
 }
