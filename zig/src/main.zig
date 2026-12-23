@@ -11,6 +11,13 @@ const help =
     \\Run one Codex, Claude Code, Antigravity (agy) or Pi turn and keep the session
     \\for later.
     \\
+    \\  agent --model sol 'Write fib.py, run it and report its output.'
+    \\
+    \\It blocks until the turn ends. Everything is on stdout: the session and the
+    \\command that continues it, then the whole answer, or the error and its status.
+    \\Stderr stays empty, so leave out 2>&1 and tail. Killing the command stops the
+    \\turn and its provider.
+    \\
     \\Usage: agent [options] PROMPT        PROMPT, or - to read stdin
     \\       agent [options] -- PROMPT     A prompt that starts with - or names a command
     \\       agent [options] --prompt-file PATH
@@ -874,6 +881,7 @@ const Sink = struct {
     parent: ?store.Owner = null,
     failures: std.ArrayList([]const u8) = .empty,
     /// The provider's last line on stderr, in case it reports nothing better.
+    /// A line that says it is an error stays, since advice can follow it.
     last_line: std.ArrayList(u8) = .empty,
 
     /// The provider's own account of what went wrong.
@@ -918,7 +926,9 @@ const Sink = struct {
                 } else {
                     try self.failures.append(self.arena, try self.arena.dupe(u8, d.message));
                 }
-            } else if (std.mem.trim(u8, d.message, &std.ascii.whitespace).len != 0) {
+            } else if (std.mem.trim(u8, d.message, &std.ascii.whitespace).len != 0 and
+                !std.ascii.startsWithIgnoreCase(self.last_line.items, "error:"))
+            {
                 self.last_line.clearRetainingCapacity();
                 try self.last_line.appendSlice(self.arena, d.message);
             },
@@ -3559,7 +3569,16 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         if (argvHasJson(argv[1..])) opts.json = true;
     }
     output.layout = opts.layout();
-    try parsed;
+    parsed catch |err| {
+        const saved = opts.saved orelse return err;
+        if (saved.action != .@"resume" or opts.steer or opts.interrupt) return err;
+        const mistake = diagnostic.*;
+        defer diagnostic.* = mistake;
+        const resolver = selection_cli.Resolver.load(configFile(init, diagnostic) catch return err, io, init.gpa) catch return err;
+        const state = stateRoot(init, opts.state_dir) catch return err;
+        nameSession(init, output, opts, resolver, state, null, saved.id, diagnostic) catch {};
+        return err;
+    };
     if (opts.info) |info| return Io.File.stdout().writeStreamingAll(io, switch (info) {
         .help => help,
         .version => version,
@@ -3593,15 +3612,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
     const executable: []const u8 = std.process.executablePathAlloc(io, arena) catch "agent";
     if (id) |key| if (!close and !fork) {
-        // The session exists already, so whatever fails next is reported under it.
-        const before = diagnostic.*;
-        defer diagnostic.* = before;
-        if (store.readSessionSnapshot(io, init.gpa, arena, state, key)) |saved| {
-            if (resolver.?.continued(opts.request, saved.selection)) |access| {
-                output.head = .{ .session = saved.id, .access = access.value, .@"resume" = try resumeLine(init, state, try sessionTarget(arena, seat, saved.id), access.value) };
-                if (saved.state == .open) output.resume_command = try handoffFor(arena, executable, state, seat, saved.id, access.value);
-            } else |_| {}
-        } else |_| {}
+        try nameSession(init, output, opts, resolver.?, state, seat, key, diagnostic);
     };
     var source: ?store.Owner = if (id) |key| store.Owner.open(io, arena, init.gpa, root, key) catch |err| switch (err) {
         error.FileNotFound => return if (seat) |s| s.unusable(arena, err, "missing", diagnostic) else fail(arena, diagnostic, err, "Cannot find session {s} or its checkpoint under '{f}'. Check the ID and use the session's original --state-dir.", .{ key, escaped(root, .lower) }),
@@ -3955,6 +3966,32 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         return output.stdout.flush();
     }
     try output.writeAnswer(result.output, posted_seq);
+}
+
+/// Has whatever fails next reported under the session, which exists already.
+fn nameSession(
+    init: std.process.Init,
+    output: *Output,
+    opts: Options,
+    resolver: selection_cli.Resolver,
+    state: []const u8,
+    seat: ?Seat,
+    id: []const u8,
+    diagnostic: *?[]const u8,
+) !void {
+    const arena = init.arena.allocator();
+    const before = diagnostic.*;
+    defer diagnostic.* = before;
+    const saved = store.readSessionSnapshot(init.io, init.gpa, arena, state, id) catch return;
+    // Settings that conflict with the session are the failure to report. The
+    // access to continue it with does not depend on them.
+    const access = for ([_]selection_cli.Request{ opts.request, .{ .access = opts.request.access }, .{} }) |request| {
+        break (resolver.continued(request, saved.selection) catch continue).value;
+    } else return;
+    output.head = .{ .session = saved.id, .access = access, .@"resume" = try resumeLine(init, state, try sessionTarget(arena, seat, saved.id), access) };
+    if (saved.state != .open) return;
+    const executable: []const u8 = std.process.executablePathAlloc(init.io, arena) catch "agent";
+    output.resume_command = try handoffFor(arena, executable, state, seat, saved.id, access);
 }
 
 /// How a command names the session: a board peer by its seat, and any other by ID.

@@ -166,20 +166,23 @@ pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []cons
     while (try iterator.next(io)) |item| {
         if (item.kind != .directory) continue;
         // One damaged session must not hide the healthy ones.
-        const dir, const session = reader.open(sessions, item.name) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => continue,
-        } orelse continue;
-        defer dir.close(io);
-        var summary = try summarize(arena, session);
-        const activity = try reader.runs(dir, null);
-        summary.created_ms = activity.first_started_ms;
-        if (summary.state == .closed) summary.closed_ms = activity.last_active_ms;
-        const status = reader.status(dir, summary, activity) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => |e| return e,
-            else => continue,
-        };
-        try entries.append(gpa, .{ .summary = summary, .status = status, .last_active_ms = activity.last_active_ms });
+        const entry = for ([_]bool{ false, true }) |again| {
+            const dir, const session = reader.open(sessions, item.name) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => break null,
+            } orelse break null;
+            defer dir.close(io);
+            var summary = try summarize(arena, session);
+            const activity = try reader.runs(dir, null);
+            summary.created_ms = activity.first_started_ms;
+            if (summary.state == .closed) summary.closed_ms = activity.last_active_ms;
+            const status = reader.status(dir, summary, activity, again) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => break null,
+            } orelse continue;
+            break Entry{ .summary = summary, .status = status, .last_active_ms = activity.last_active_ms };
+        } else null;
+        try entries.append(gpa, entry orelse continue);
     }
 
     std.mem.sort(Entry, entries.items, {}, Entry.before);
@@ -218,33 +221,9 @@ pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []co
     var reader: Reader = .init(io, gpa);
     defer reader.deinit();
 
-    const session = try reader.session(dir, id) orelse return error.SessionNotFound;
-    var info: SessionInspection = .{
-        .status = .idle,
-        .session = try summarize(arena, session),
-        .provider_home = try arena.dupe(u8, session.selection.provider_home),
-        .native_id = try dupeOptional(arena, session.nativeId()),
-        .session_total = session.session_total,
-        .run_count = 0,
-    };
-    var latest: Latest = .{ .arena = .init(gpa) };
-    defer latest.arena.deinit();
-    const activity = try reader.runs(dir, &latest);
-    info.session.created_ms = activity.first_started_ms;
-    if (info.session.state == .closed) info.session.closed_ms = activity.last_active_ms;
-    info.run_count = activity.count;
-    if (latest.run) |run| {
-        var owned = run;
-        owned.id = try arena.dupe(u8, run.id);
-        owned.forked_from = try dupeOptional(arena, run.forked_from);
-        owned.diagnostic = try dupeOptional(arena, run.diagnostic);
-        owned.detail = try dupeOptional(arena, run.detail);
-        owned.prompt = try arena.dupe(u8, run.prompt);
-        owned.output = try dupeOptional(arena, run.output);
-        info.latest_run = owned;
-    }
-    info.status = try reader.status(dir, info.session, activity);
-    return info;
+    // Read again if a turn ends in the meantime, so that the status and the
+    // answer belong together.
+    return try reader.inspect(arena, dir, id, false) orelse (try reader.inspect(arena, dir, id, true)).?;
 }
 
 /// Every catalog family in catalog order. Aliases are borrowed from `cfg`.
@@ -452,6 +431,8 @@ const Activity = struct {
     last_started_ms: ?i64 = null,
     /// The run that started last was stopped by a signal or an interrupt.
     stopped: bool = false,
+    /// The run that started last has not recorded how it ended.
+    unfinished: bool = false,
 };
 
 /// The newest run seen so far. Its strings live in `arena`, which is reset when
@@ -553,18 +534,50 @@ const Reader = struct {
     }
 
     /// Whether a turn is in progress comes from the lock, which the kernel
-    /// frees however its process ends.
-    fn status(self: *Reader, dir: Io.Dir, summary: SessionSummary, activity: Activity) !Status {
+    /// frees however its process ends. Null means that the turn ended after
+    /// `summary` and `activity` were read, so they have to be read again. The
+    /// second reading, with `again` set, always has an answer: a run that still
+    /// has no end then belongs to a process that died as it started.
+    fn status(self: *Reader, dir: Io.Dir, summary: SessionSummary, activity: Activity, again: bool) !?Status {
         if (summary.state != .open) return .closed;
-        if (summary.pending == null) return if (activity.stopped) .interrupted else .idle;
+        // A turn saves its run before it marks the session.
+        if (summary.pending == null and !activity.unfinished) return if (activity.stopped) .interrupted else .idle;
         const lock = try dir.openFile(self.io, "owner.lock", .{ .follow_symlinks = false });
         defer lock.close(self.io);
         if (!try lock.tryLock(self.io, .shared)) return .running;
-        // The turn may have ended since the session was read.
         const settled = try self.session(dir, summary.id) orelse return error.InvalidSession;
-        if (settled.state != .open) return .closed;
-        if (settled.pending != null) return .interrupted;
-        return if ((try self.runs(dir, null)).stopped) .interrupted else .idle;
+        return if (settled.pending != null or again) .interrupted else null;
+    }
+
+    /// Null when the session has to be read again. See `status`.
+    fn inspect(self: *Reader, arena: Allocator, dir: Io.Dir, id: []const u8, again: bool) !?SessionInspection {
+        const saved = try self.session(dir, id) orelse return error.SessionNotFound;
+        var info: SessionInspection = .{
+            .status = .idle,
+            .session = try summarize(arena, saved),
+            .provider_home = try arena.dupe(u8, saved.selection.provider_home),
+            .native_id = try dupeOptional(arena, saved.nativeId()),
+            .session_total = saved.session_total,
+            .run_count = 0,
+        };
+        var latest: Latest = .{ .arena = .init(self.gpa) };
+        defer latest.arena.deinit();
+        const activity = try self.runs(dir, &latest);
+        info.status = try self.status(dir, info.session, activity, again) orelse return null;
+        info.session.created_ms = activity.first_started_ms;
+        if (info.session.state == .closed) info.session.closed_ms = activity.last_active_ms;
+        info.run_count = activity.count;
+        if (latest.run) |last| {
+            var owned = last;
+            owned.id = try arena.dupe(u8, last.id);
+            owned.forked_from = try dupeOptional(arena, last.forked_from);
+            owned.diagnostic = try dupeOptional(arena, last.diagnostic);
+            owned.detail = try dupeOptional(arena, last.detail);
+            owned.prompt = try arena.dupe(u8, last.prompt);
+            owned.output = try dupeOptional(arena, last.output);
+            info.latest_run = owned;
+        }
+        return info;
     }
 
     fn runs(self: *Reader, session_dir: Io.Dir, latest: ?*Latest) !Activity {
@@ -589,6 +602,7 @@ const Reader = struct {
             if (saved.started_ms >= activity.last_started_ms orelse saved.started_ms) {
                 activity.last_started_ms = saved.started_ms;
                 activity.stopped = wasStopped(saved.diagnostic);
+                activity.unfinished = saved.finished_ms == null;
             }
             if (latest) |best| try best.offer(saved);
         }
