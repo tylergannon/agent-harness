@@ -61,6 +61,25 @@ pub const Shorthand = struct {
     unversioned: bool,
 };
 
+pub const HistoricalFamily = struct {
+    name: []const u8,
+    latest: []const u8,
+};
+
+/// Returns the family when `name` refers to an unversioned historical family.
+pub fn historicalFamily(self: Catalog, name: []const u8) ?HistoricalFamily {
+    for (self.families) |family| {
+        const latest = family.member(family.latest) orelse @panic("catalog family has no latest member");
+        const claude_short = latest.provider == .claude and startsWith(u8, name, "claude-") and
+            eql(u8, name["claude-".len..], family.name);
+        if (eql(u8, name, family.name) or claude_short) {
+            if (latest.historical orelse false) return .{ .name = family.name, .latest = family.latest };
+            return null;
+        }
+    }
+    return null;
+}
+
 /// A historical model needs its version spelled out.
 pub fn shorthand(self: Catalog, name: []const u8) ?Shorthand {
     for (self.families) |family| {
@@ -106,7 +125,13 @@ test "embedded catalog resolves active families and requires a version for histo
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const catalog = try load(arena.allocator(), testing.allocator);
-    for ([_][]const u8{ "flash", "pro" }) |name| try testing.expect(catalog.shorthand(name) == null);
+    for ([_][]const u8{ "flash", "pro" }) |name| {
+        try testing.expect(catalog.shorthand(name) == null);
+        const hist = catalog.historicalFamily(name) orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(name, hist.name);
+    }
+    try testing.expect(catalog.historicalFamily("sol") == null);
+    try testing.expect(catalog.historicalFamily("flash-3.8") == null);
 
     const flash = catalog.shorthand("flash-3.8").?;
     try testing.expectEqualStrings("gemini-3.8-flash-medium", flash.member.id);
