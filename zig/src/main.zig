@@ -1853,12 +1853,36 @@ fn discardSessionDir(io: Io, root: []const u8, session_id: []const u8) void {
     sessions.deleteTree(io, session_id) catch {};
 }
 
-fn writeBoardList(io: Io, arena: Allocator, gpa: Allocator, writer: *Io.Writer, state: []const u8, boards_root: []const u8, json: bool) !void {
+fn formatShellArg(arena: Allocator, text: []const u8) ![]const u8 {
+    const simple = text.len > 0 and blk: {
+        for (text) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '/' or c == '.' or c == '_' or c == '-' or c == '~')) break :blk false;
+        }
+        break :blk true;
+    };
+    return if (simple) text else shellQuote(arena, text);
+}
+
+fn formatStateDirFlag(arena: Allocator, explicit_state_dir: ?[]const u8) ![]const u8 {
+    const dir = explicit_state_dir orelse return "";
+    return std.fmt.allocPrint(arena, " --state-dir {s}", .{try formatShellArg(arena, dir)});
+}
+
+fn writeBoardList(
+    io: Io,
+    arena: Allocator,
+    gpa: Allocator,
+    writer: *Io.Writer,
+    state: []const u8,
+    state_flag: []const u8,
+    boards_root: []const u8,
+    json: bool,
+) !void {
     const boards = try agent.Board.listBoards(io, arena, gpa, boards_root);
     if (json) return store.line(writer, BoardList{ .boards = boards });
     if (boards.len == 0) {
         try writer.print("boards: 0 boards found under '{s}'\n", .{state});
-        try writer.writeAll("help: run `agent board post --board <name> '<message>'` to create a board\n");
+        try writer.print("help: run `agent board post{s} --board <name> '<message>'` to create a board\n", .{state_flag});
         return writer.flush();
     }
     try writer.print("boards[{d}]{{name,messages,active_peers,head_seq,last_post}}:\n", .{boards.len});
@@ -1871,7 +1895,7 @@ fn writeBoardList(io: Io, arena: Allocator, gpa: Allocator, writer: *Io.Writer, 
             try writer.print("  {s},{d},{d},{d},-\n", .{ summary.name, summary.message_count, summary.active_peers, summary.head_seq });
         }
     }
-    try writer.writeAll("help: run `agent board read --board <name>` or `agent board status --board <name>`\n");
+    try writer.print("help: run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`\n", .{ state_flag, state_flag });
     try writer.flush();
 }
 
@@ -1910,6 +1934,7 @@ fn writeBoardHome(
     arena: Allocator,
     writer: *Io.Writer,
     state: []const u8,
+    state_flag: []const u8,
     boards_root: []const u8,
 ) !void {
     const io = init.io;
@@ -1920,27 +1945,34 @@ fn writeBoardHome(
     if (Config.nonempty(init.environ_map.get("AGENT_BOARD"))) |env_board| {
         if (agent.Board.Board.init(boards_root, env_board)) |board| {
             const status = try boardStatus(io, arena, gpa, state, board);
-            try formatStatus(writer, status);
-            try writer.print("help[3]:\n  Run `agent board read --board {s}` to read messages\n  Run `agent board post --board {s} --to <peer|all> '<message>'` to post\n  Run `agent board --help` for all commands\n", .{ board.name, board.name });
+            try formatStatus(writer, status, state_flag);
+            try writer.print("help[3]:\n  Run `agent board read{s} --board {s}` to read messages\n  Run `agent board post{s} --board {s} --to <peer|all> '<message>'` to post\n  Run `agent board --help` for all commands\n", .{ state_flag, board.name, state_flag, board.name });
             return writer.flush();
         } else |_| {}
     }
-    return writeBoardList(io, arena, gpa, writer, state, boards_root, false);
+    return writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, false);
 }
 
 fn writeBoardWaitTimeout(
     arena: Allocator,
     writer: *Io.Writer,
     board_name: []const u8,
+    state_flag: []const u8,
     filter: agent.Board.ReadFilter,
     wake_for: ?[]const u8,
-    head_seq: u64,
+    result: agent.Board.ReadResult,
     json: bool,
 ) !void {
-    if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = head_seq } });
+    if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
     const flags = try formatFilterFlags(arena, filter, wake_for, false);
-    try writer.print("wait: timed out on board '{s}' (0 matching messages arrived)\ncursor: {d}\nhelp: run `agent board wait --board {s}{s} --after {d} --timeout <duration>` to keep waiting\n", .{
-        board_name, head_seq, board_name, flags, head_seq,
+    try writer.print("wait: timed out on board '{s}' (0 matching messages arrived)\n", .{board_name});
+    if (wake_for != null and result.head_seq > result.cursor) {
+        try writer.print("cursor: {d} (head_seq: {d})\n", .{ result.cursor, result.head_seq });
+    } else {
+        try writer.print("cursor: {d}\n", .{result.cursor});
+    }
+    try writer.print("help: run `agent board wait{s} --board {s}{s} --after {d} --timeout <duration>` to keep waiting\n", .{
+        state_flag, board_name, flags, result.cursor,
     });
     return writer.flush();
 }
@@ -1967,7 +1999,9 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         return;
     }
 
-    const state = stateRoot(init, cmd.state_dir orelse opts.state_dir) catch |err| {
+    const explicit_state_dir = cmd.state_dir orelse opts.state_dir;
+    const state_flag = try formatStateDirFlag(arena, explicit_state_dir);
+    const state = stateRoot(init, explicit_state_dir) catch |err| {
         const msg = explainError(arena, diagnostic.*, err);
         writeBoardUsageError(writer, json, msg, "pass --state-dir <dir> or set AGENT_STATE_DIR") catch {};
         output.reported = true;
@@ -1977,13 +2011,13 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
 
     if (cmd.verb == .home) {
         if (json) {
-            writeBoardList(io, arena, gpa, writer, state, boards_root, true) catch |err| {
+            writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, true) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
             return;
         }
-        writeBoardHome(init, arena, writer, state, boards_root) catch |err| {
+        writeBoardHome(init, arena, writer, state, state_flag, boards_root) catch |err| {
             if (isBrokenPipe(&stdout, err)) return;
             return err;
         };
@@ -1991,7 +2025,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
     }
 
     if (cmd.verb == .list) {
-        writeBoardList(io, arena, gpa, writer, state, boards_root, json) catch |err| {
+        writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, json) catch |err| {
             if (isBrokenPipe(&stdout, err)) return;
             return err;
         };
@@ -2058,7 +2092,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 effective_filter.limit = default_board_read_limit;
             }
             const result = try board.read(io, arena, gpa, effective_filter);
-            writeRecords(arena, writer, board.name, effective_filter, result, json, effective_full) catch |err| {
+            writeRecords(arena, writer, board.name, state_flag, effective_filter, result, json, effective_full) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
@@ -2077,13 +2111,13 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 else => return err,
             };
             if (result.timed_out) {
-                writeBoardWaitTimeout(arena, writer, board.name, cmd.filter, cmd.wake_for, result.head_seq, json) catch |err| {
+                writeBoardWaitTimeout(arena, writer, board.name, state_flag, cmd.filter, cmd.wake_for, result, json) catch |err| {
                     if (!isBrokenPipe(&stdout, err)) return err;
                 };
                 output.reported = true;
                 return error.WaitTimeout;
             }
-            writeRecords(arena, writer, board.name, cmd.filter, result, json, cmd.full) catch |err| {
+            writeRecords(arena, writer, board.name, state_flag, cmd.filter, result, json, cmd.full) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
@@ -2091,7 +2125,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         },
         .status => {
             const status = try boardStatus(io, arena, gpa, state, board);
-            const write_res = if (json) store.line(writer, status.wire) else formatStatus(writer, status);
+            const write_res = if (json) store.line(writer, status.wire) else formatStatus(writer, status, state_flag);
             write_res catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
@@ -2235,6 +2269,7 @@ fn writeRecords(
     arena: Allocator,
     writer: *Io.Writer,
     board_name: []const u8,
+    state_flag: []const u8,
     filter: agent.Board.ReadFilter,
     result: agent.Board.ReadResult,
     json: bool,
@@ -2246,8 +2281,8 @@ fn writeRecords(
     }
     if (result.records.len == 0) {
         if (!result.board_exists) {
-            try writer.print("messages: 0 (board '{s}' does not exist yet)\ncursor: {d}\nhelp: run `agent board post --board {s} '<message>'` to start this board\n", .{
-                board_name, result.cursor, board_name,
+            try writer.print("messages: 0 (board '{s}' does not exist yet)\ncursor: {d}\nhelp: run `agent board post{s} --board {s} '<message>'` to start this board\n", .{
+                board_name, result.cursor, state_flag, board_name,
             });
         } else if (filter.seqs) |wanted| {
             try writer.print("messages: 0 (requested seqs not found on board '{s}'; head_seq: {d})\nmissing_seqs: ", .{ board_name, result.head_seq });
@@ -2256,8 +2291,8 @@ fn writeRecords(
         } else if (filter.limit != null and filter.limit.? == 0) {
             try writer.print("messages: 0 (limit 0; head_seq: {d})\ncursor: {d}\n", .{ result.head_seq, result.cursor });
         } else if (filter.after > result.head_seq) {
-            try writer.print("messages: 0 (cursor --after {d} is past board head {d})\ncursor: {d}\nhelp: run `agent board read --board {s}` from start or pass --after {d}\n", .{
-                filter.after, result.head_seq, result.cursor, board_name, result.head_seq,
+            try writer.print("messages: 0 (cursor --after {d} is past board head {d})\ncursor: {d}\nhelp: run `agent board read{s} --board {s}` from start or pass --after {d}\n", .{
+                filter.after, result.head_seq, result.cursor, state_flag, board_name, result.head_seq,
             });
         } else if (filter.after == result.head_seq and result.head_seq > 0) {
             try writer.print("messages: 0 new messages since seq {d} (head_seq: {d})\ncursor: {d}\n", .{
@@ -2273,10 +2308,11 @@ fn writeRecords(
         return writer.flush();
     }
 
-    var first_truncated_seq: ?u64 = null;
+    var truncated_seqs: std.ArrayList(u64) = .empty;
+    defer truncated_seqs.deinit(arena);
     for (result.records) |record| {
-        if (try formatRecord(writer, board_name, record, full)) {
-            if (first_truncated_seq == null) first_truncated_seq = record.seq;
+        if (try formatRecord(writer, board_name, state_flag, record, full)) {
+            try truncated_seqs.append(arena, record.seq);
         }
     }
     if (filter.seqs) |wanted| {
@@ -2303,23 +2339,27 @@ fn writeRecords(
         });
     } else if (result.total_matches > result.records.len) {
         const remaining = result.total_matches - result.records.len;
+        const noun = if (remaining == 1) "message" else "messages";
         const flags = try formatFilterFlags(arena, filter, null, true);
-        try writer.print("showing: {d} of {d} matching ({d} more, head_seq: {d})\ncursor: {d}\nhelp: run `agent board read --board {s}{s} --after {d}` for remaining {d} messages\n", .{
-            result.records.len, result.total_matches, remaining, result.head_seq, result.cursor, board_name, flags, result.cursor, remaining,
+        try writer.print("showing: {d} of {d} matching ({d} more, head_seq: {d})\ncursor: {d}\nhelp: run `agent board read{s} --board {s}{s} --after {d}` for remaining {d} {s}\n", .{
+            result.records.len, result.total_matches, remaining, result.head_seq, result.cursor, state_flag, board_name, flags, result.cursor, remaining, noun,
         });
     } else {
         try writer.print("cursor: {d}\n", .{result.cursor});
     }
-    if (first_truncated_seq) |seq| {
-        try writer.print("help: run `agent board read --board {s} --seqs {d}` (or add --full) to see complete message bodies\n", .{
-            board_name, seq,
-        });
+    if (truncated_seqs.items.len > 1) {
+        const shown_n = @min(truncated_seqs.items.len, 5);
+        try writer.print("help: run `agent board read{s} --board {s} --seqs ", .{ state_flag, board_name });
+        for (truncated_seqs.items[0..shown_n], 0..) |seq, idx| {
+            try writer.print("{s}{d}", .{ if (idx == 0) "" else ",", seq });
+        }
+        try writer.print("` (or add --full) to see all {d} complete message bodies\n", .{truncated_seqs.items.len});
     }
     try writer.flush();
 }
 
 /// Returns true if the message body was truncated for display.
-fn formatRecord(writer: *Io.Writer, board_name: []const u8, record: agent.Board.BoardRecord, full: bool) !bool {
+fn formatRecord(writer: *Io.Writer, board_name: []const u8, state_flag: []const u8, record: agent.Board.BoardRecord, full: bool) !bool {
     try writer.print("#{d} @{s} ", .{ record.seq, record.from });
     switch (record.body) {
         .message => |m| {
@@ -2328,9 +2368,10 @@ fn formatRecord(writer: *Io.Writer, board_name: []const u8, record: agent.Board.
             try writer.writeAll("): ");
             const truncated = !full and m.text.len > default_board_preview_bytes;
             if (truncated) {
-                try writer.print("{s}... (truncated, {d} bytes; run: agent board read --board {s} --seqs {d})", .{
+                try writer.print("{s}... (truncated, {d} bytes; run: agent board read{s} --board {s} --seqs {d})", .{
                     agent.Board.truncateUtf8Prefix(m.text, default_board_preview_bytes),
                     m.text.len,
+                    state_flag,
                     board_name,
                     record.seq,
                 });
@@ -2462,10 +2503,10 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
     };
 }
 
-fn formatStatus(writer: *Io.Writer, view: BoardStatusView) !void {
+fn formatStatus(writer: *Io.Writer, view: BoardStatusView, state_flag: []const u8) !void {
     const status = view.wire;
     if (!view.board_exists) {
-        try writer.print("board: {s} (does not exist yet)\nhelp: run `agent board post --board {s} '<message>'` to create it\n", .{ status.board, status.board });
+        try writer.print("board: {s} (does not exist yet)\nhelp: run `agent board post{s} --board {s} '<message>'` to create it\n", .{ status.board, state_flag, status.board });
         return writer.flush();
     }
     var active: usize = 0;
@@ -2486,7 +2527,7 @@ fn formatStatus(writer: *Io.Writer, view: BoardStatusView) !void {
                 peer.committed_through,
             });
             if (post_meta.last_post_seq) |seq| {
-                try writer.print("#{d} \"{s}\"\n", .{ seq, post_meta.last_post_preview orelse "" });
+                try writer.print("\"#{d} '{s}'\"\n", .{ seq, post_meta.last_post_preview orelse "" });
             } else {
                 try writer.writeAll("-\n");
             }

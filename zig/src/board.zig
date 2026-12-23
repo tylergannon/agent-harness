@@ -171,7 +171,7 @@ pub const ReadFilter = struct {
         if (self.for_peer) |peer| {
             if (std.mem.eql(u8, record.from, peer)) return false;
             if (message.to) |to| {
-                return std.mem.eql(u8, to, peer) or mentionsPeer(message.text, peer) or mentionsPeer(message.text, "all");
+                return std.mem.eql(u8, to, peer) or mentionsPeer(message.text, peer);
             }
         }
         return true;
@@ -593,7 +593,7 @@ pub const Board = struct {
                 if (remaining.nanoseconds <= 0) return .{
                     .records = &.{},
                     .head_seq = last_head,
-                    .cursor = last_head,
+                    .cursor = if (wake_peer != null) filter.after else last_head,
                     .total_matches = 0,
                     .board_exists = board_exists,
                     .timed_out = true,
@@ -933,7 +933,7 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, log_path: []cons
         if (record.body != .message or record.seq <= committed or std.mem.eql(u8, record.from, peer_name)) continue;
         const message = record.body.message;
         const direct = if (message.to) |to| std.mem.eql(u8, to, peer_name) else false;
-        const mentioned = mentionsPeer(message.text, peer_name) or mentionsPeer(message.text, "all");
+        const mentioned = mentionsPeer(message.text, peer_name);
         const preferred = direct or message.to == null or mentioned;
         const label = if (direct) "you" else message.to orelse "all";
         const mark = if (direct) "" else "@";
@@ -991,10 +991,10 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, log_path: []cons
         }
     }
 
-    // Fast path: all unread lines fit with an explicit completeness header.
+    // Fast path: all unread lines fit with an explicit completeness header aligned with the intro's --after cursor.
     const all_header = try std.fmt.allocPrint(arena, "\nUnread board messages (all {d} unread through seq {d} shown):", .{
         lines.items.len,
-        lines.items[lines.items.len - 1].seq,
+        @max(fold.head_seq, lines.items[lines.items.len - 1].seq),
     });
     if (intro_buf.written().len + all_header.len + total_lines_bytes <= opts.max_bytes) {
         try intro_buf.writer.writeAll(all_header);
@@ -1872,16 +1872,19 @@ test "mentionsPeer respects token boundaries, --seqs/--last read accurately and 
     try testing.expectEqual(@as(u64, 2), woken.records[0].seq);
     try testing.expectEqual(@as(u64, 5), woken.records[3].seq);
 
-    // wake_for does NOT wake after seq 3 for alice when only non-mention seq 4 exists -> wait on seq 3..4 with bob.
+    // wake_for does NOT wake on non-mention or inline @all inside a direct message,
+    // and on timeout keeps cursor = filter.after (not head_seq) so unseen context is never lost.
     const board2 = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "quiet");
-    _ = try board2.post(io, gpa, "bob", .{ .to = "charlie", .text = "not for alice test@alice.com" });
+    _ = try board2.post(io, gpa, "bob", .{ .to = "charlie", .text = "not for alice test@alice.com and don't spam @all" });
+    try testing.expectEqual(@as(usize, 0), (try board2.read(io, a, gpa, .{ .for_peer = "alice" })).records.len);
     var reject_alloc: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     const slept = try board2.wait(io, reject_alloc.allocator(), gpa, .{
-        .filter = .{},
+        .filter = .{ .after = 0 },
         .wake_for = "alice",
         .timeout = .fromMilliseconds(8),
         .poll_interval = .fromMilliseconds(2),
     }, null);
     try testing.expect(slept.timed_out);
     try testing.expectEqual(@as(u64, 1), slept.head_seq);
+    try testing.expectEqual(@as(u64, 0), slept.cursor);
 }
