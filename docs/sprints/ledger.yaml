@@ -129,7 +129,7 @@ sprints:
     updated: "2026-12-21T16:05:44+00:00"
   - id: SPRINT-0023
     title: A Zig agent turn prints one document on stdout
-    status: in_progress
+    status: done
     chapter: CHAPTER-0002
     created: "2026-12-23T18:08:13+00:00"
-    updated: "2026-12-23T20:59:13+00:00"
+    updated: "2026-12-23T21:05:45+00:00"

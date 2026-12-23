@@ -31,7 +31,7 @@ Opus 5.6 wrote the code. GPT-6.2 Sol did not see it being written. It got the sp
 
 It failed proof 6 on its literal wording, "never read stderr". Its four cold Fable callers ran `agent --help 2>&1 | head -60` before the turn. It put the cause down as the calling model's choice. Help wrote 0 bytes to stderr, each turn read only stdout, and each caller had the session ID from the first call. My own cold sessions did the same.
 
-I have not changed the criterion or repeated the run until a caller happened to skip the redirection. Whether proof 6 is met is the owner's call.
+I have not changed the criterion or repeated the run until a caller happened to skip the redirection. The owner then accepted proof 6: how a caller asks for help is a matter for instructions or a skill, not for this program.
 
 ## The six proofs on the final build
 
