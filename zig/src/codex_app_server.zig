@@ -28,6 +28,9 @@ const attempt_timeout: Io.Duration = .fromSeconds(10);
 const steer_timeout: Io.Duration = .fromSeconds(5);
 const stop_timeout: Io.Duration = .fromSeconds(3);
 const release_timeout: Io.Duration = .fromSeconds(2);
+/// A signal has to end the turn within a second. This covers the interrupt, and
+/// then again the shell commands it leaves running.
+const cancel_timeout: Io.Duration = .fromMilliseconds(400);
 const poll_interval: Io.Duration = .fromMilliseconds(100);
 const max_attempts = 3;
 
@@ -990,15 +993,31 @@ const Run = struct {
     /// Stops the turn for the caller. An answer that Codex finished in the
     /// meantime wins over `cause`.
     fn abandon(self: *Run, cause: error{ Cancelled, IdleTimeout }, sink: anytype) !agent.Result {
-        const ending = self.stop(sink) orelse return error.ProviderTerminated;
+        const ending = switch (cause) {
+            error.Cancelled => self.interrupt(within(self.io, cancel_timeout), sink) catch return error.Cancelled,
+            error.IdleTimeout => self.stop(sink) orelse return error.ProviderTerminated,
+        };
         if (ending != .interrupted) return self.conclude(ending, sink);
+        if (cause == error.Cancelled) self.stopCommands();
         self.stream.close("interrupted", sink) catch {};
         const message = switch (cause) {
             error.Cancelled => "Stopped by a signal",
             error.IdleTimeout => "Stopped after --idle-timeout",
         };
         sink.onEvent(agent.Event{ .diagnostic = .{ .message = message, .failure = true } }) catch {};
-        return error.TurnInterrupted;
+        return switch (cause) {
+            error.Cancelled => error.TurnInterrupted,
+            error.IdleTimeout => error.TurnTimedOut,
+        };
+    }
+
+    /// The daemon keeps an interrupted turn's shell commands running for the
+    /// thread's next turn. Nobody is waiting for them after a signal. This
+    /// touches only this thread, and the turn has ended whatever the reply.
+    fn stopCommands(self: *Run) void {
+        _ = self.conn.expect(struct {}, self.arena, "thread/backgroundTerminals/clean", .{
+            .threadId = @as([]const u8, &self.thread_id),
+        }, within(self.io, cancel_timeout), null) catch {};
     }
 
     /// Interrupts the turn and returns how it ended, or null if that stays
@@ -2288,7 +2307,7 @@ test "a running turn answers steers and interrupts" {
     }
 }
 
-test "a signal or idle timeout confirms interrupt as TurnInterrupted with diagnostic" {
+test "a signal or idle timeout confirms the interrupt with a diagnostic" {
     const io = testing.io;
     const gpa = testing.allocator;
     for ([_]struct { signal: bool, want_msg: []const u8 }{
@@ -2345,7 +2364,7 @@ test "a signal or idle timeout confirms interrupt as TurnInterrupted with diagno
         daemon_thread.join();
         if (daemon.failure) |err| return err;
 
-        try testing.expectError(error.TurnInterrupted, outcome);
+        try testing.expectError(if (case.signal) error.TurnInterrupted else error.TurnTimedOut, outcome);
         const saw_diag = for (sink.events.items) |event| {
             if (std.mem.find(u8, event, case.want_msg) != null and std.mem.find(u8, event, "\"failure\":true") != null) break true;
         } else false;

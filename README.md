@@ -23,6 +23,7 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 | Token counts by model | Yes | Yes | [Claude model counts and reported USD costs](zig/README.md#usage). Pi counts as reported by its router. Codex needs a known model and turn counts. Neither has a reported price |
 | Validate answers against JSON Schema | Yes | Yes | Codex, Claude and Antigravity get `--output-schema` natively. Pi sends native `response_format` (`json_schema`) on Diffusion Router alongside prompt instructions, and checks locally with `std.json.validate`. No local schema validator |
 | Decode and encode typed JSON answers and emit a schema from a Zig type | — | — | [agent.codec.Json(T)](zig/README.md#library) |
+| One document on stdout for a calling agent: session, resume command, then the answer or the failure | — | — | [Every turn](zig/README.md#what-a-turn-prints), plus [`agent status ID`](zig/README.md#discovery) |
 | Resume and close sessions across invocations | Yes | Yes | [Retained CLI sessions](zig/README.md#retained-state). Close archives Codex and retires Claude, Antigravity and Pi locally |
 | Fork sessions and steer active turns | Library only ([`Steer` and `Fork`](go/harness.go)), provider dependent. No CLI flags | Provider dependent | `--fork` for Claude, [codex-app-server](zig/README.md#codex-app-server) and Pi. [`--steer`](zig/README.md#steering-and-interrupting) on those three. `--interrupt` on every route, resumable on those three only |
 | Control agent access | Run and plan modes | Access levels and role tool filters | Per-turn flag, role, or config. Codex supports full, workspace and read-only. Antigravity (`agy`) supports full and read-only. The shared `codex-app-server` daemon does not receive per-peer `AGENT_*` environment variables. Claude supports full and read-only with read tools only. Pi supports all three, but does not sandbox `bash`. [Role tool filters](zig/README.md#role-tool-filters) on Claude and Pi. [`--harness-args`](zig/README.md#extra-provider-arguments) on new `codex exec` and `agy` sessions with full access |
@@ -47,7 +48,7 @@ zig/zig-out/bin/agent --explain --model fable --access read-only
 zig/zig-out/bin/agent --model fable --access read-only 'Find the entry point for this project.'
 ```
 
-Use the printed `session_…` ID with `--resume` or `--close`. Zig resolves access afresh on every turn, including forks. Repeat `--access read-only` or set it in `~/.agent/config.json` to keep that restriction. The fallback is **full**.
+Each turn prints its `session_…` ID, a `resume:` line to copy, and the answer on stdout. Use the ID with `--resume`, `--close` or `agent status`. Zig resolves access afresh on every turn, including forks. Repeat `--access read-only` or set it in `~/.agent/config.json` to keep that restriction. The fallback is **full**.
 
 The [prototype index](inspiration/index/README.md) covers the separate snapshot at `4450374`.
 

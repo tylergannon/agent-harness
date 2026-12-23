@@ -55,7 +55,7 @@ configuration and model shorthand.
 
 ## Resume from another directory
 
-Copy the `Resume with` command from stderr once it appears. With `--events`,
+Copy the `resume:` line from stdout once the turn has ended. With `--events`,
 `run_started` provides `resume_command` at admission. That command alone
 does not establish that a session became available to resume. `session_bound`
 confirms a native binding. A resume can retain an existing binding even if

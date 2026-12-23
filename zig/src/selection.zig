@@ -281,6 +281,14 @@ pub const Resolver = struct {
         return self.file.fail(error.MissingDefaultModel, "default", "no configured default model; pass --model or run agent --create-config", .{});
     }
 
+    fn unknownModel(self: Resolver, setting: Text) anyerror {
+        const name = std.ascii.hexEscape(setting.value, .lower);
+        if (!std.mem.eql(u8, setting.source, "--model"))
+            return self.file.fail(error.UnknownModel, setting.source, "unknown model '{f}'. Run agent models.", .{name});
+        self.file.diagnostic.* = try std.fmt.allocPrint(self.file.arena, "Unknown model '{f}'. Run agent models.", .{name});
+        return error.UnknownModel;
+    }
+
     /// `explicit_source` is the flag that chose the explicit route.
     fn model(self: Resolver, setting: Text, explicit: ?Catalog.Route, explicit_source: []const u8) !Model {
         const name = setting.value;
@@ -314,7 +322,7 @@ pub const Resolver = struct {
             }
         }
         const chosen = route orelse self.catalog.nativeRoute(id) orelse
-            return self.file.fail(error.UnknownModel, setting.source, "unknown model '{f}'. Use a catalog family or version, or specify --provider for a native model ID.", .{std.ascii.hexEscape(name, .lower)});
+            return self.unknownModel(setting);
         const provider: store.Provider = switch (chosen) {
             .codex, .@"codex-app-server" => .codex,
             .claude => .claude,

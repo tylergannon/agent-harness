@@ -1,7 +1,8 @@
 //! Read-only discovery of saved sessions, catalog models and configured roles.
 //!
-//! Nothing here takes or touches a session's `owner.lock`, so a running turn
-//! never blocks a reader. The store replaces its JSON files atomically, so each
+//! Nothing here waits for a session's `owner.lock`, so a running turn never
+//! blocks a reader. A session with an unresolved run has its lock probed, which
+//! tells a running turn from one whose process is gone. The store replaces its JSON files atomically, so each
 //! read sees one whole checkpoint. A listing is not a snapshot across files.
 const std = @import("std");
 const agent = @import("agent");
@@ -13,6 +14,9 @@ const Allocator = std.mem.Allocator;
 const Json = agent.codec.Json;
 
 pub const SessionState = enum { open, closing, closed };
+
+/// `interrupted` means that the latest turn was stopped before it ended.
+pub const Status = enum { running, idle, interrupted, closed };
 
 pub const SessionSummary = struct {
     id: []const u8,
@@ -36,6 +40,20 @@ pub const SessionSummary = struct {
 
 pub const SessionList = struct { sessions: []const SessionSummary };
 
+pub const SessionRow = struct {
+    id: []const u8,
+    status: Status,
+    provider: Catalog.Route,
+    model: ?[]const u8,
+    created: ?[]const u8,
+    workdir: []const u8,
+};
+
+pub const SessionTable = struct { sessions: []const SessionRow };
+
+/// The same sessions in the same order: `list` for JSON, `table` for text.
+pub const Sessions = struct { list: SessionList, table: SessionTable };
+
 pub const RunSummary = struct {
     id: []const u8,
     forked_from: ?[]const u8 = null,
@@ -43,14 +61,19 @@ pub const RunSummary = struct {
     started_ms: i64,
     finished_ms: ?i64 = null,
     diagnostic: ?[]const u8 = null,
+    /// The provider's own last error message.
+    detail: ?[]const u8 = null,
     output_bytes: usize = 0,
     has_output: bool = false,
     storage_warning: bool = false,
+    prompt: []const u8,
+    output: ?[]const u8 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 pub const SessionInspection = struct {
+    status: Status,
     session: SessionSummary,
     provider_home: []const u8,
     native_id: ?[]const u8 = null,
@@ -82,6 +105,17 @@ pub const ModelFamily = struct {
 
 pub const ModelList = struct { families: []const ModelFamily };
 
+pub const ModelRow = struct {
+    family: []const u8,
+    version: []const u8,
+    id: []const u8,
+    provider: Catalog.Route,
+    /// The bare family name selects this version.
+    default: bool,
+};
+
+pub const ModelTable = struct { models: []const ModelRow };
+
 pub const RoleSummary = struct {
     name: []const u8,
     model: ?[]const u8 = null,
@@ -94,16 +128,27 @@ pub const RoleSummary = struct {
 
 pub const RoleList = struct { roles: []const RoleSummary };
 
+pub const RoleRow = struct {
+    name: []const u8,
+    model: ?[]const u8,
+    effort: ?[]const u8,
+    access: ?[]const u8,
+};
+
+pub const RoleTable = struct { roles: []const RoleRow };
+
 /// Sessions under `state_root`, most recently active first. Sessions that never
 /// ran come last. The result belongs to `arena`.
-pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8) !SessionList {
-    const sessions = try openSessions(io, gpa, state_root) orelse return .{ .sessions = &.{} };
+pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8) !Sessions {
+    const sessions = try openSessions(io, gpa, state_root) orelse
+        return .{ .list = .{ .sessions = &.{} }, .table = .{ .sessions = &.{} } };
     defer sessions.close(io);
     var reader: Reader = .init(io, gpa);
     defer reader.deinit();
 
     const Entry = struct {
         summary: SessionSummary,
+        status: Status,
         last_active_ms: ?i64,
 
         fn before(_: void, a: @This(), b: @This()) bool {
@@ -130,13 +175,34 @@ pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []cons
         const activity = try reader.runs(dir, null);
         summary.created_ms = activity.first_started_ms;
         if (summary.state == .closed) summary.closed_ms = activity.last_active_ms;
-        try entries.append(gpa, .{ .summary = summary, .last_active_ms = activity.last_active_ms });
+        const status = reader.status(dir, summary, activity) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
+        try entries.append(gpa, .{ .summary = summary, .status = status, .last_active_ms = activity.last_active_ms });
     }
 
     std.mem.sort(Entry, entries.items, {}, Entry.before);
     const summaries = try arena.alloc(SessionSummary, entries.items.len);
-    for (summaries, entries.items) |*summary, entry| summary.* = entry.summary;
-    return .{ .sessions = summaries };
+    const rows = try arena.alloc(SessionRow, entries.items.len);
+    for (summaries, rows, entries.items) |*summary, *row, entry| {
+        summary.* = entry.summary;
+        row.* = .{
+            .id = entry.summary.id,
+            .status = entry.status,
+            .provider = switch (entry.summary.transport) {
+                .codex_exec => .codex,
+                .codex_app_server => .@"codex-app-server",
+                .claude => .claude,
+                .agy => .agy,
+                .pi => .pi,
+            },
+            .model = entry.summary.model,
+            .created = try formatTime(arena, entry.summary.created_ms),
+            .workdir = entry.summary.workdir,
+        };
+    }
+    return .{ .list = .{ .sessions = summaries }, .table = .{ .sessions = rows } };
 }
 
 /// One session and its latest run. The result belongs to `arena`.
@@ -154,6 +220,7 @@ pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []co
 
     const session = try reader.session(dir, id) orelse return error.SessionNotFound;
     var info: SessionInspection = .{
+        .status = .idle,
         .session = try summarize(arena, session),
         .provider_home = try arena.dupe(u8, session.selection.provider_home),
         .native_id = try dupeOptional(arena, session.nativeId()),
@@ -171,8 +238,12 @@ pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []co
         owned.id = try arena.dupe(u8, run.id);
         owned.forked_from = try dupeOptional(arena, run.forked_from);
         owned.diagnostic = try dupeOptional(arena, run.diagnostic);
+        owned.detail = try dupeOptional(arena, run.detail);
+        owned.prompt = try arena.dupe(u8, run.prompt);
+        owned.output = try dupeOptional(arena, run.output);
         info.latest_run = owned;
     }
+    info.status = try reader.status(dir, info.session, activity);
     return info;
 }
 
@@ -227,115 +298,50 @@ pub fn listRoles(arena: Allocator, cfg: *const Config) !RoleList {
     return .{ .roles = roles };
 }
 
-pub fn formatSessions(writer: *Io.Writer, list: SessionList) !void {
-    if (list.sessions.len == 0) try writer.writeAll("No sessions.\n");
-    for (list.sessions) |session| {
-        try writer.print("{s}  {t}  {t}  {s}", .{ session.id, session.state, session.provider, session.model orelse "(provider default)" });
-        if (session.effort) |effort| try writer.print("  effort={t}", .{effort});
-        if (session.pending) |run| try writer.print("  pending={s}", .{run});
-        try writer.writeAll("\n  created ");
-        try writeTime(writer, session.created_ms);
-        if (session.closed_ms != null) {
-            try writer.writeAll("  closed ");
-            try writeTime(writer, session.closed_ms);
-        }
-        try writer.print("  {s}\n", .{session.workdir});
-    }
-    try writer.flush();
-}
-
-pub fn formatInspection(writer: *Io.Writer, info: SessionInspection) !void {
-    const session = info.session;
-    try writer.print(
-        \\Session:       {s}
-        \\State:         {t}
-        \\Release:       {t}
-        \\Provider:      {t} ({t})
-        \\Model:         {s}
-        \\Effort:        {s}
-        \\Workdir:       {s}
-        \\Provider home: {s}
-        \\Native ID:     {s}
-        \\
-    , .{
-        session.id,
-        session.state,
-        session.release,
-        session.provider,
-        session.transport,
-        session.model orelse "(provider default)",
-        if (session.effort) |effort| @tagName(effort) else "(provider default)",
-        session.workdir,
-        info.provider_home,
-        info.native_id orelse "(not bound)",
-    });
-    if (session.pending) |run| try writer.print("Pending run:   {s}\n", .{run});
-    try writer.writeAll("Created:       ");
-    try writeTime(writer, session.created_ms);
-    if (session.closed_ms != null) {
-        try writer.writeAll("\nClosed:        ");
-        try writeTime(writer, session.closed_ms);
-    }
-    if (info.session_total) |total| {
-        try writer.writeAll("\nSession total: ");
-        try writer.print("input {d}, output {d}, reasoning {d}, cache read {d}, cache write {d}", .{ total.input, total.output, total.reasoning, total.cache.read, total.cache.write });
-    }
-    try writer.print("\nRuns:          {d}\n", .{info.run_count});
-    if (info.latest_run) |run| {
-        try writer.print("Latest run:    {s} ({t})\n  started      ", .{ run.id, run.access });
-        try writeTime(writer, run.started_ms);
-        try writer.writeAll("\n  finished     ");
-        try writeTime(writer, run.finished_ms);
-        if (run.has_output) {
-            try writer.print("\n  output       {d} bytes\n", .{run.output_bytes});
-        } else try writer.writeAll("\n  output       none\n");
-        if (run.forked_from) |parent| try writer.print("  forked from  {s}\n", .{parent});
-        if (run.diagnostic) |diagnostic| try writer.print("  diagnostic   {s}\n", .{diagnostic});
-        if (run.storage_warning) try writer.writeAll("  warning      some run records could not be stored\n");
-    }
-    try writer.flush();
-}
-
-pub fn formatModels(writer: *Io.Writer, list: ModelList) !void {
+/// One row per version. A historical family has no default: its bare name
+/// selects nothing.
+pub fn modelTable(arena: Allocator, list: ModelList) !ModelTable {
+    var rows: std.ArrayList(ModelRow) = .empty;
     for (list.families) |family| {
-        const is_historical = for (family.members) |member| {
-            if (std.mem.eql(u8, member.version, family.latest)) break member.historical;
-        } else false;
-        try writer.print("{s} (latest {s})", .{ family.name, family.latest });
-        if (is_historical) try writer.writeAll("  [historical — name a version]");
-        if (family.active_pin) |pin| try writer.print("  pinned to {s}", .{pin});
-        try writer.writeByte('\n');
-        for (family.members) |member| {
-            try writer.print("  {s}  {s}  {t} via {s}", .{ member.version, member.id, member.provider, member.transport });
-            if (member.historical) try writer.writeAll("  [historical]");
-            try writer.writeByte('\n');
-        }
+        const selected = family.active_pin orelse for (family.members) |member| {
+            if (std.mem.eql(u8, member.version, family.latest)) break if (member.historical) null else member.id;
+        } else null;
+        for (family.members) |member| try rows.append(arena, .{
+            .family = family.name,
+            .version = member.version,
+            .id = member.id,
+            .provider = member.provider,
+            .default = if (selected) |id| std.mem.eql(u8, id, member.id) else false,
+        });
     }
+    return .{ .models = rows.items };
+}
+
+pub fn roleTable(arena: Allocator, list: RoleList) !RoleTable {
+    const rows = try arena.alloc(RoleRow, list.roles.len);
+    for (rows, list.roles) |*row, role| {
+        row.* = .{ .name = role.name, .model = role.model, .effort = role.effort, .access = role.access };
+    }
+    return .{ .roles = rows };
+}
+
+/// One TOON document. A missing value prints as `null`, so rows keep the same
+/// columns and a list stays a table.
+pub fn writeTable(writer: *Io.Writer, value: anytype) !void {
+    try agent.codec.Toon(@TypeOf(value)).encodeWithOptions(writer, value, .{ .absent_as_null = true });
+    try writer.writeByte('\n');
     try writer.flush();
 }
 
-pub fn formatRoles(writer: *Io.Writer, list: RoleList) !void {
-    if (list.roles.len == 0) try writer.writeAll("No roles configured.\n");
-    for (list.roles) |role| {
-        try writer.writeAll(role.name);
-        if (role.model) |model| try writer.print("  model={s}", .{model});
-        if (role.effort) |effort| try writer.print("  effort={s}", .{effort});
-        if (role.access) |access| try writer.print("  access={s}", .{access});
-        if (role.has_tool_filters) try writer.writeAll("  [tool filters]");
-        try writer.writeByte('\n');
-    }
-    try writer.flush();
-}
-
-/// UTC to the second. A missing or pre-1970 time prints as `-`.
-fn writeTime(writer: *Io.Writer, ms: ?i64) !void {
-    const value = ms orelse return writer.writeByte('-');
-    if (value < 0) return writer.writeByte('-');
+/// UTC to the second. Null for a missing or pre-1970 time.
+fn formatTime(arena: Allocator, ms: ?i64) !?[]const u8 {
+    const value = ms orelse return null;
+    if (value < 0) return null;
     const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divTrunc(value, std.time.ms_per_s)) };
     const year = seconds.getEpochDay().calculateYearDay();
     const month = year.calculateMonthDay();
     const day = seconds.getDaySeconds();
-    try writer.print("{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return try std.fmt.allocPrint(arena, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year.year,             month.month.numeric(),    month.day_index + 1,
         day.getHoursIntoDay(), day.getMinutesIntoHour(), day.getSecondsIntoMinute(),
     });
@@ -431,10 +437,21 @@ const SavedRun = struct {
     }
 };
 
+fn wasStopped(diagnostic: ?[]const u8) bool {
+    const name = diagnostic orelse return false;
+    for ([_]anyerror{ error.TurnInterrupted, error.Cancelled, error.Canceled }) |err| {
+        if (std.mem.eql(u8, name, @errorName(err))) return true;
+    }
+    return false;
+}
+
 const Activity = struct {
     count: usize = 0,
     first_started_ms: ?i64 = null,
     last_active_ms: ?i64 = null,
+    last_started_ms: ?i64 = null,
+    /// The run that started last was stopped by a signal or an interrupt.
+    stopped: bool = false,
 };
 
 /// The newest run seen so far. Its strings live in `arena`, which is reset when
@@ -458,9 +475,12 @@ const Latest = struct {
             .started_ms = run.started_ms,
             .finished_ms = run.finished_ms,
             .diagnostic = try dupeOptional(arena, run.diagnostic),
+            .detail = if (run.diagnostic_details) |details| (if (details.len > 0) try arena.dupe(u8, details[details.len - 1]) else null) else null,
             .output_bytes = if (run.output) |output| output.len else 0,
             .has_output = run.output != null,
             .storage_warning = run.storage_warning,
+            .prompt = try arena.dupe(u8, run.prompt),
+            .output = try dupeOptional(arena, run.output),
         };
     }
 };
@@ -532,6 +552,21 @@ const Reader = struct {
         return self.run(dir);
     }
 
+    /// Whether a turn is in progress comes from the lock, which the kernel
+    /// frees however its process ends.
+    fn status(self: *Reader, dir: Io.Dir, summary: SessionSummary, activity: Activity) !Status {
+        if (summary.state != .open) return .closed;
+        if (summary.pending == null) return if (activity.stopped) .interrupted else .idle;
+        const lock = try dir.openFile(self.io, "owner.lock", .{ .follow_symlinks = false });
+        defer lock.close(self.io);
+        if (!try lock.tryLock(self.io, .shared)) return .running;
+        // The turn may have ended since the session was read.
+        const settled = try self.session(dir, summary.id) orelse return error.InvalidSession;
+        if (settled.state != .open) return .closed;
+        if (settled.pending != null) return .interrupted;
+        return if ((try self.runs(dir, null)).stopped) .interrupted else .idle;
+    }
+
     fn runs(self: *Reader, session_dir: Io.Dir, latest: ?*Latest) !Activity {
         var activity: Activity = .{};
         const dir = session_dir.openDir(self.io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
@@ -551,6 +586,10 @@ const Reader = struct {
             activity.count += 1;
             activity.first_started_ms = @min(saved.started_ms, activity.first_started_ms orelse saved.started_ms);
             activity.last_active_ms = @max(active_ms, activity.last_active_ms orelse active_ms);
+            if (saved.started_ms >= activity.last_started_ms orelse saved.started_ms) {
+                activity.last_started_ms = saved.started_ms;
+                activity.stopped = wasStopped(saved.diagnostic);
+            }
             if (latest) |best| try best.offer(saved);
         }
         return activity;
@@ -608,6 +647,8 @@ test "reading succeeds while a turn holds the session lock" {
     try testing.expectError(error.SessionBusy, store.Owner.open(io, arena, gpa, root, id));
 
     const running = try inspectSession(io, gpa, arena, state, id);
+    try testing.expectEqual(Status.running, running.status);
+    try testing.expectEqual(Status.running, (try listSessions(io, gpa, arena, state)).table.sessions[0].status);
     try testing.expectEqualStrings(first.run.id, running.session.pending.?);
     try testing.expectEqualStrings(first.run.id, running.latest_run.?.id);
     try testing.expect(running.latest_run.?.finished_ms == null);
@@ -620,7 +661,7 @@ test "reading succeeds while a turn holds the session lock" {
         .cache = .{ .read = 2, .write = 0 },
     } } });
 
-    const list = try listSessions(io, gpa, arena, state);
+    const list = (try listSessions(io, gpa, arena, state)).list;
     try testing.expectEqual(1, list.sessions.len);
     const summary = list.sessions[0];
     try testing.expectEqualStrings(id, summary.id);
@@ -693,7 +734,7 @@ test "run history sets the order, the times and the latest run" {
     try tmp.dir.createDirPath(io, "zig/sessions/session_" ++ @as([32]u8, @splat('f')));
     try tmp.dir.createDirPath(io, "zig/sessions/" ++ older ++ "/runs/run_unwritten");
 
-    const list = try listSessions(io, gpa, arena, state);
+    const list = (try listSessions(io, gpa, arena, state)).list;
     try testing.expectEqual(4, list.sessions.len);
     for (list.sessions, [_][]const u8{ newer_a, newer_b, older, never_ran }) |summary, id| {
         try testing.expectEqualStrings(id, summary.id);
@@ -755,7 +796,7 @@ test "a damaged session is left out of the listing but still reported by inspect
     // A directory where the file belongs cannot be read, whoever runs the test.
     try tmp.dir.createDirPath(io, "zig/sessions/" ++ unreadable ++ "/session.json");
 
-    const list = try listSessions(io, gpa, arena, state);
+    const list = (try listSessions(io, gpa, arena, state)).list;
     try testing.expectEqual(1, list.sessions.len);
     try testing.expectEqualStrings(healthy, list.sessions[0].id);
     try testing.expectError(error.InvalidSession, inspectSession(io, gpa, arena, state, mismatched));
@@ -808,7 +849,7 @@ test "sessions saved by either version read, whatever their transport" {
         });
     }
 
-    const list = try listSessions(io, gpa, arena, state);
+    const list = (try listSessions(io, gpa, arena, state)).list;
     try testing.expectEqual(cases.len, list.sessions.len);
     // None has run, so the listing is in ID order.
     for (cases, list.sessions) |case, summary| {
@@ -844,7 +885,7 @@ test "a damaged run is skipped and the healthy run still counts" {
     // A directory where the file belongs cannot be read, whoever runs the test.
     try owner.dir.createDirPath(io, "runs/run_unreadable/run.json");
 
-    const list = try listSessions(io, gpa, arena, state);
+    const list = (try listSessions(io, gpa, arena, state)).list;
     try testing.expectEqual(1, list.sessions.len);
     try testing.expectEqual(healthy.run.started_ms, list.sessions[0].created_ms.?);
     const info = try inspectSession(io, gpa, arena, state, owner.session.id);
@@ -995,7 +1036,7 @@ test "a missing store, an unknown session and a bad ID are distinct" {
     const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const id = "session_" ++ @as([32]u8, @splat('0'));
 
-    try testing.expectEqual(0, (try listSessions(io, gpa, arena, state)).sessions.len);
+    try testing.expectEqual(0, (try listSessions(io, gpa, arena, state)).list.sessions.len);
     try testing.expectError(error.SessionNotFound, inspectSession(io, gpa, arena, state, id));
     try tmp.dir.createDirPath(io, "zig/sessions");
     try testing.expectError(error.SessionNotFound, inspectSession(io, gpa, arena, state, id));
@@ -1055,10 +1096,11 @@ const sample_session: SessionSummary = .{
     .closed_ms = 86_401_000,
 };
 const sample_inspection: SessionInspection = .{
+    .status = .closed,
     .session = sample_session,
     .provider_home = "/account",
     .run_count = 1,
-    .latest_run = .{ .id = "run_1", .access = .@"read-only", .started_ms = 0, .diagnostic = "ClaudeFailed" },
+    .latest_run = .{ .id = "run_1", .access = .@"read-only", .started_ms = 0, .diagnostic = "ClaudeFailed", .prompt = "Review it." },
 };
 const sample_models: ModelList = .{ .families = &.{
     .{
@@ -1096,24 +1138,31 @@ test "discovery results encode and decode through the codec" {
     }
 }
 
-test "formatters print the key fields" {
+test "lists print as tables, with nulls keeping the columns" {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
-    var out: Io.Writer.Allocating = .init(scratch.allocator());
+    const arena = scratch.allocator();
+    var out: Io.Writer.Allocating = .init(arena);
 
-    try formatSessions(&out.writer, .{ .sessions = &.{sample_session} });
-    for ([_][]const u8{ sample_session.id, "closed", "claude-fable-5-2", "/project", "1970-01-01T00:00:00Z", "1970-01-02T00:00:01Z" }) |text| {
-        try expectContains(out.written(), text);
-    }
+    try writeTable(&out.writer, SessionTable{ .sessions = &.{
+        .{ .id = "session_a", .status = .running, .provider = .claude, .model = "claude-fable-5-2", .created = try formatTime(arena, 86_401_000), .workdir = "/project" },
+        .{ .id = "session_b", .status = .idle, .provider = .codex, .model = null, .created = null, .workdir = "/project" },
+    } });
+    try testing.expectEqualStrings(
+        \\sessions[2]{id,status,provider,model,created,workdir}:
+        \\  session_a,running,claude,claude-fable-5-2,"1970-01-02T00:00:01Z",/project
+        \\  session_b,idle,codex,null,null,/project
+        \\
+    , out.written());
     out.clearRetainingCapacity();
-    try formatInspection(&out.writer, sample_inspection);
-    for ([_][]const u8{ sample_session.id, "/account", "(not bound)", "Runs:          1", "run_1", "read-only", "ClaudeFailed" }) |text| {
-        try expectContains(out.written(), text);
-    }
+    try writeTable(&out.writer, try modelTable(arena, sample_models));
+    try testing.expectEqualStrings(
+        \\models[2]{family,version,id,provider,default}:
+        \\  fable,"5.2",claude-fable-5-2,claude,true
+        \\  flash,"3.8",gemini-3.8-flash-medium,agy,false
+        \\
+    , out.written());
     out.clearRetainingCapacity();
-    try formatModels(&out.writer, sample_models);
-    for ([_][]const u8{ "fable (latest 5.2)", "claude-fable-5-2", "flash (latest 3.8)  [historical — name a version]" }) |text| try expectContains(out.written(), text);
-    out.clearRetainingCapacity();
-    try formatRoles(&out.writer, sample_roles);
-    for ([_][]const u8{ "reader", "access=read-only", "[tool filters]" }) |text| try expectContains(out.written(), text);
+    try writeTable(&out.writer, try roleTable(arena, sample_roles));
+    try testing.expectEqualStrings("roles[1]{name,model,effort,access}:\n  reader,null,null,read-only\n", out.written());
 }

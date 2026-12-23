@@ -7,6 +7,10 @@ const Io = std.Io;
 const Child = std.process.Child;
 const posix = std.posix;
 const poll_interval: Io.Duration = .fromMilliseconds(20);
+/// How long a provider gets between SIGTERM and SIGKILL. Claude and Codex kill
+/// the command they are running within 40ms of the SIGTERM, which SIGKILL alone
+/// would leave running. Codex then waits out its own 2s shutdown.
+const kill_grace: Io.Duration = .fromMilliseconds(400);
 
 /// A one-way cancellation signal. Keep this alive until the turn and any
 /// callers of trigger have finished.
@@ -111,7 +115,7 @@ pub const Posix = struct {
         defer _ = io.swapCancelProtection(protection);
 
         _ = signalGroup(pgid, .TERM);
-        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake });
+        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = kill_grace, .clock = .awake });
         while (true) {
             if (child.id != null) _ = reap(child, posix.W.NOHANG) catch break;
             // The leader may exit before other processes in its group.
