@@ -2105,6 +2105,8 @@ test "projection and recovery release everything when memory runs out" {
 const TestDaemon = struct {
     stream: Io.net.Stream,
     script: Script,
+    /// The client asked to stop the thread's shell commands.
+    cleaned: bool = false,
     failure: ?anyerror = null,
 
     const Script = enum { steered, ping_then_steered, steer_refused, steer_too_late, interrupted, completed_first, unsettled };
@@ -2139,6 +2141,10 @@ const TestDaemon = struct {
         if (eql(u8, call.method, "thread/turns/list"))
             return self.reply(arena, call.id, "\"result\":{\"data\":[{\"id\":\"turn\",\"status\":\"inProgress\"}]}");
         try testing.expectEqualStrings(test_thread, params.get("threadId").?.string);
+        if (eql(u8, call.method, "thread/backgroundTerminals/clean")) {
+            self.cleaned = true;
+            return self.reply(arena, call.id, "\"result\":{}");
+        }
         // Traffic from the running turn precedes the answer.
         try self.notify(arena, "item/completed", answer);
         if (eql(u8, call.method, "turn/steer")) {
@@ -2365,6 +2371,7 @@ test "a signal or idle timeout confirms the interrupt with a diagnostic" {
         if (daemon.failure) |err| return err;
 
         try testing.expectError(if (case.signal) error.TurnInterrupted else error.TurnTimedOut, outcome);
+        try testing.expectEqual(case.signal, daemon.cleaned);
         const saw_diag = for (sink.events.items) |event| {
             if (std.mem.find(u8, event, case.want_msg) != null and std.mem.find(u8, event, "\"failure\":true") != null) break true;
         } else false;
