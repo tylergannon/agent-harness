@@ -42,6 +42,7 @@ pub const control = struct {
     pub const ReceiptStatus = control_impl.ReceiptStatus;
     pub const Server = control_impl.Server;
     pub const send = control_impl.send;
+    pub const sweep = control_impl.sweep;
 };
 
 pub fn nativeId(value: []const u8) ![36]u8 {
@@ -102,6 +103,7 @@ pub const FileChange = struct { path: []const u8, kind: []const u8 };
 pub const Text = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
+    ts_ms: i64 = 0,
     text: []const u8,
     index: ?usize = null,
     final: ?bool = null,
@@ -111,6 +113,7 @@ pub const Text = struct {
 pub const ToolCall = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
+    ts_ms: i64 = 0,
     id: []const u8,
     name: []const u8,
     description: ?[]const u8 = null,
@@ -124,6 +127,7 @@ pub const ToolCall = struct {
 pub const ToolResult = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
+    ts_ms: i64 = 0,
     id: []const u8,
     ok: bool,
     exit_code: ?i32 = null,
@@ -140,6 +144,7 @@ pub const PartKind = enum { text, reasoning, tool_input };
 /// Slices are borrowed until onEvent returns. Copy only what you keep.
 pub const Event = union(enum) {
     run_started: struct {
+        ts_ms: i64 = 0,
         session_id: []const u8,
         run_id: []const u8,
         session_path: []const u8,
@@ -151,12 +156,14 @@ pub const Event = union(enum) {
     session_bound: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         session_id: ?[]const u8 = null,
         native_id: []const u8,
     },
     run_finished: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         ok: bool,
         diagnostic: ?[]const u8 = null,
         usage: Usage = .{},
@@ -170,6 +177,7 @@ pub const Event = union(enum) {
     session_closed: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         session_id: []const u8,
         release: Release,
         warning: ?[]const u8 = null,
@@ -177,6 +185,7 @@ pub const Event = union(enum) {
     step_started: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         step: u32,
         message_id: ?[]const u8 = null,
         model: ?[]const u8 = null,
@@ -184,28 +193,31 @@ pub const Event = union(enum) {
     part_started: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         step: u32,
         index: usize,
         kind: PartKind,
         id: ?[]const u8 = null,
         name: ?[]const u8 = null,
     },
-    part_delta: struct { step: u32, index: usize, kind: PartKind, delta: []const u8 },
+    part_delta: struct { ts_ms: i64 = 0, step: u32, index: usize, kind: PartKind, delta: []const u8 },
     text: Text,
     reasoning: Text,
     tool_started: ToolCall,
     tool_finished: ToolResult,
-    step_streamed: struct { step: u32 },
-    file_change: struct { id: []const u8, status: []const u8, changes: []const FileChange },
+    step_streamed: struct { ts_ms: i64 = 0, step: u32 },
+    file_change: struct { ts_ms: i64 = 0, id: []const u8, status: []const u8, changes: []const FileChange },
     diagnostic: struct {
+        ts_ms: i64 = 0,
         message: []const u8,
         /// A provider error or launch error, as opposed to subprocess stderr.
         failure: bool = false,
     },
-    raw_native: struct { json: []const u8 },
+    raw_native: struct { ts_ms: i64 = 0, json: []const u8 },
     step_ended: struct {
         pub const json_schema = .{ .require_nullable_fields = false };
 
+        ts_ms: i64 = 0,
         // Claude reports a step per message, Codex a step per turn.
         step: u32,
         finish_reason: ?[]const u8 = null,
@@ -215,8 +227,12 @@ pub const Event = union(enum) {
     },
 };
 
-test "Event is supported by the JSON codec" {
+test "Event is supported by the JSON codec and carries ts_ms first" {
     _ = codec.Codec(Event);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try codec.Codec(Event).encode(&out.writer, .{ .diagnostic = .{ .ts_ms = 1700000000001, .message = "ok" } });
+    try std.testing.expectStringStartsWith(out.written(), "{\"type\":\"diagnostic\",\"ts_ms\":1700000000001,");
 }
 
 test "tagged union schema uses anyOf instead of oneOf for Codex strict mode" {

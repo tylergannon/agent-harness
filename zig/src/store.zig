@@ -330,7 +330,7 @@ fn save(io: Io, dir: Io.Dir, name: []const u8, value: anytype) !void {
     defer file.deinit(io);
     var buf: [4096]u8 = undefined;
     var writer = file.file.writer(io, &buf);
-    try line(&writer.interface, value);
+    line(&writer.interface, value) catch |err| return if (err == error.WriteFailed) writer.err orelse err else err;
     try file.file.sync(io);
     try file.replace(io);
 }
@@ -495,6 +495,12 @@ pub const Attempt = struct {
         self.run.output = result.output;
         self.run.usage = result.usage;
         try self.publish();
+        const prev_total = self.owner.session.session_total;
+        const prev_pending = self.owner.session.pending;
+        errdefer {
+            self.owner.session.session_total = prev_total;
+            self.owner.session.pending = prev_pending;
+        }
         self.owner.session.session_total = result.usage.session_total;
         self.owner.session.pending = null;
         try self.owner.checkpoint();
@@ -780,4 +786,37 @@ test "retiring an app-server session keeps it closing until the daemon answers" 
     try unbound.retire(testing.allocator, &env);
     try testing.expect(unbound.session.state == .closed);
     try testing.expectEqual(Release.unconfirmed, unbound.session.release);
+}
+
+test "refused turn retains provided session_total instead of erasing it" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    var selection = testSelection(.codex);
+    selection.transport = .codex_app_server;
+    const baseline: agent.Tokens = .{ .input = 100, .output = 40, .reasoning = 5, .cache = .{ .read = 10, .write = 0 } };
+    var owner = try Owner.create(io, arena, root, selection);
+    defer owner.deinit();
+    {
+        var first = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+        defer first.dir.close(io);
+        try first.bind(test_uuid);
+        try first.finish(.{ .output = "ok", .usage = .{ .turn = baseline, .session_total = baseline } });
+    }
+    try testing.expectEqualDeep(baseline, owner.session.session_total.?);
+    {
+        var second = try owner.begin(arena, .{ .prompt = "stop", .access = .full }, null);
+        defer second.dir.close(io);
+        const kept = second.run.usage.session_total orelse second.owner.session.session_total;
+        try second.fail(error.TurnInterrupted, .{ .refused = kept });
+    }
+    const saved = try readSession(io, gpa, arena, owner.dir, owner.session.id);
+    try testing.expect(saved.pending == null);
+    try testing.expectEqualDeep(baseline, saved.session_total.?);
 }
