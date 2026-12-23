@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    agent.addImport("codec", b.dependency("json", .{ .target = target, .optimize = optimize }).module("json"));
+    agent.addImport("codec", b.dependency("codec", .{ .target = target, .optimize = optimize }).module("codec"));
 
     const cli = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

@@ -3,7 +3,7 @@ const std = @import("std");
 const agent = @import("agent");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 
@@ -266,18 +266,18 @@ fn validId(id: []const u8, comptime prefix: []const u8) bool {
 /// Decodes either version of `session.json`. A v1 record comes back as v2, and
 /// is only rewritten by the next checkpoint. The result belongs to `arena`.
 pub fn decodeSession(arena: Allocator, gpa: Allocator, bytes: []const u8) !Session {
-    const Workspace = Codec(Session).Workspace;
+    const Workspace = Json(Session).Workspace;
     var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{};
     defer ws.deinit();
-    const session: Session = if (Codec(Session).decodeWithWorkspace(arena, &ws, bytes, null)) |v2| v2: {
+    const session: Session = if (Json(Session).decodeWithWorkspace(arena, &ws, bytes, null)) |v2| v2: {
         if (v2.version != 2) return error.InvalidSession;
         break :v2 v2;
     } else |err| v1: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const OldWorkspace = Codec(SessionV1).Workspace;
+        const OldWorkspace = Json(SessionV1).Workspace;
         var old_ws: OldWorkspace = if (@hasDecl(OldWorkspace, "init")) .init(gpa) else .{};
         defer old_ws.deinit();
-        const old = try Codec(SessionV1).decodeWithWorkspace(arena, &old_ws, bytes, null);
+        const old = try Json(SessionV1).decodeWithWorkspace(arena, &old_ws, bytes, null);
         if (old.version != 1) return error.InvalidSession;
         break :v1 .{
             .id = old.id,
@@ -320,7 +320,7 @@ pub fn readSessionSnapshot(io: Io, gpa: Allocator, arena: Allocator, state_root:
 }
 
 pub fn line(writer: *Io.Writer, value: anytype) !void {
-    try Codec(@TypeOf(value)).encode(writer, value);
+    try Json(@TypeOf(value)).encode(writer, value);
     try writer.writeByte('\n');
     try writer.flush();
 }
@@ -537,7 +537,7 @@ fn testSelection(provider: Provider) Selection {
 
 fn encoded(arena: Allocator, value: anytype) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
-    try Codec(@TypeOf(value)).encode(&out.writer, value);
+    try Json(@TypeOf(value)).encode(&out.writer, value);
     return out.written();
 }
 

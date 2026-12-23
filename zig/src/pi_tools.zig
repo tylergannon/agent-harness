@@ -9,7 +9,7 @@ const process = @import("process.zig");
 const pi_http = @import("pi_http.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 
 pub const Tool = enum { read, grep, find, ls, bash, edit, write };
 
@@ -128,7 +128,7 @@ pub const ToolSet = struct {
         }
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        try Codec([]const Definition).encode(&out.writer, defs[0..count_enabled]);
+        try Json([]const Definition).encode(&out.writer, defs[0..count_enabled]);
         return out.toOwnedSlice();
     }
 };
@@ -263,10 +263,10 @@ fn call(
     context: Context,
     args_json: []const u8,
 ) anyerror!Outcome {
-    const Workspace = Codec(Args).Workspace;
+    const Workspace = Json(Args).Workspace;
     var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(context.arena) else .{};
     defer ws.deinit();
-    const args = Codec(Args).decodeWithWorkspace(context.arena, &ws, args_json, null) catch |err| {
+    const args = Json(Args).decodeWithWorkspace(context.arena, &ws, args_json, null) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return failure(try std.fmt.allocPrint(context.arena, "Invalid arguments: {t}", .{err}));
     };
@@ -824,9 +824,9 @@ test "pi_tools: definitions list only enabled tools" {
         defer testing.allocator.free(json);
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        var ws: Codec([]const Probe).Workspace = .init(testing.allocator);
+        var ws: Json([]const Probe).Workspace = .init(testing.allocator);
         defer ws.deinit();
-        const parsed = try Codec([]const Probe).decodeWithWorkspace(arena.allocator(), &ws, json, null);
+        const parsed = try Json([]const Probe).decodeWithWorkspace(arena.allocator(), &ws, json, null);
         try testing.expectEqual(set.count(), parsed.len);
         for (parsed) |item| {
             try testing.expectEqualStrings("function", item.type);

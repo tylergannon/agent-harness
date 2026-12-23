@@ -113,7 +113,7 @@ pub const Agy = struct {
         const temporary = arena.allocator();
         var out = Io.Writer.Allocating.init(gpa);
         defer out.deinit();
-        try agent.codec.Codec(AgySettings).encode(&out.writer, settingsFor(turn.access));
+        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(turn.access));
 
         const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary) else null;
         defer if (main_agent) |definition| Io.Dir.cwd().deleteTree(io, definition.root) catch {};
@@ -618,7 +618,7 @@ test "Agy settings encode policy in declaration order and omit null permissions"
     for (cases) |case| {
         var out = Io.Writer.Allocating.init(std.testing.allocator);
         defer out.deinit();
-        try agent.codec.Codec(AgySettings).encode(&out.writer, settingsFor(case.access));
+        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(case.access));
         try std.testing.expectEqualStrings(case.json, out.written());
     }
 }

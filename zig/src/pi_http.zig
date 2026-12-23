@@ -4,7 +4,7 @@ const agent = @import("root.zig");
 const secret = @import("secret.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Codec = agent.codec.Codec;
+const Json = agent.codec.Json;
 const Cancel = agent.Cancel;
 const Steering = agent.Steering;
 const steeringFd = @import("control.zig").steeringFd;
@@ -342,7 +342,7 @@ pub fn encodeRequestBody(out: *Io.Writer.Allocating, req: CompletionRequest) !vo
         .stream_options = .{},
         .max_tokens = req.max_tokens orelse req.router.max_tokens,
     };
-    try Codec(WireRequest).encode(&out.writer, wire);
+    try Json(WireRequest).encode(&out.writer, wire);
     if (req.router.isDiffusion()) {
         if (req.response_schema_json) |schema| {
             // The pinned codec has no raw-JSON leaf type (L2), so splice the
