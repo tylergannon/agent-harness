@@ -231,6 +231,8 @@ fn lockMainAgentDirs(io: Io, root: []const u8) !void {
 }
 
 fn cleanupMainAgent(io: Io, root: []const u8) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     const cwd = Io.Dir.cwd();
     const writable: Io.File.Permissions = .fromMode(0o700);
     cwd.setFilePermissions(io, root, writable, .{}) catch {};
