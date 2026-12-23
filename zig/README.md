@@ -14,9 +14,9 @@ zig/zig-out/bin/agent --resume SESSION_ID --access read-only 'Which module does 
 zig/zig-out/bin/agent --close SESSION_ID
 ```
 
-Replace `SESSION_ID` with the `session_…` ID from stderr. This replaces the old CLI's native UUID interface. Start a new session to use the retained CLI. It cannot import native UUIDs, run IDs or other implementations' sessions. The [library](#library) still accepts native continuations.
+Replace `SESSION_ID` with the `session_…` ID on the first line of output, or copy the `resume:` line. This replaces the old CLI's native UUID interface. Start a new session to use the retained CLI. It cannot import native UUIDs, run IDs or other implementations' sessions. The [library](#library) still accepts native continuations.
 
-**Access is chosen again on every turn.** With no restriction configured, a resume or fork you write yourself requests **full**, even after a read-only turn. The printed `Resume with` command and every JSON `resume_command` always include `--access LEVEL`, and plain stderr states `Access LEVEL (SOURCE)` before launch. See the [decision and native evidence](../docs/zig-resume.md).
+**Access is chosen again on every turn.** With no restriction configured, a resume or fork you write yourself requests **full**, even after a read-only turn. The printed `resume:` line and every JSON `resume_command` always include `--access LEVEL`, and the `access:` line states the level before launch. See the [decision and native evidence](../docs/zig-resume.md).
 
 For Claude, start with a catalog family such as `fable`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
 
@@ -25,6 +25,44 @@ zig/zig-out/bin/agent --model fable --access read-only 'Read the main module.'
 zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
 zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
+
+### What a turn prints
+
+A turn blocks until it ends. Everything the caller needs is on stdout, and stderr is empty.
+
+```
+$ agent --model astra 'Write fib.py that prints the first 15 Fibonacci numbers, run it, report the last one.'
+session: session_3c7f…
+access: full
+resume: agent --resume session_3c7f… --access full 'PROMPT'
+answer:
+The last number is 377.
+```
+
+The first three lines print before the provider starts. Copy the `resume:` line and replace `PROMPT` to continue. It names `agent` by its full path if you ran it by path, and adds `--state-dir` when the state root is not `~/.agent`. The answer is last, byte for byte as the model wrote it, with no newline added. On a board turn `posted: SEQ` and `warning: …` come just before `answer:` when they apply.
+
+A failure prints why in the same place. If the session exists, its three lines come first.
+
+```
+$ agent --model nosuch 'hi'
+error: Unknown model 'nosuch'. Run agent models.
+status: not_found
+```
+
+| `status` | Meaning |
+| --- | --- |
+| `usage` | The command is wrong as written |
+| `not_found` | No such session, model, role, peer or file |
+| `busy` | Another process or client is using the session |
+| `closed` | The session is retired |
+| `idle` | Nothing is running to steer or interrupt |
+| `timeout` | The provider was silent for the whole `--idle-timeout` |
+| `interrupted` | The turn was stopped, or an earlier one was and left the session unresolved |
+| `failed` | Anything else, such as an error from the provider |
+
+`error:` is present exactly when the exit status is not 0. The exit status is 1 for a failure and 2 for a mistake in the command (`usage`). `--json` prints one object with `error` and `status` instead, plus `session_id`, `access` and, when the session is resumable, `resume_command`.
+
+Values are encoded as TOON: one that contains a colon, for example, is in double quotes. The `resume:` line is always plain text. Board, secret and config commands keep their own output, with errors on stderr or as their help describes.
 
 ### Codex app-server
 
@@ -80,28 +118,41 @@ $agent --resume SESSION_ID --interrupt
 
 | Route | `--steer` | `--interrupt` |
 | --- | --- | --- |
-| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable |
+| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable. On Claude and codex-app-server the command it was running stops too |
 | Codex exec, Antigravity | `unsupported` | Cancels the turn. Its outcome is unknown, so retire the session with `--close` |
 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | `steered` or `interrupted`. Elsewhere, success, including a `board wait` that woke |
-| 1 | `unsupported`, `uncertain` or any other error |
-| 2 | `idle`: no turn is running. Start one with `--resume` or `--to` |
+| 1 | `idle`, `unsupported`, `uncertain` or any other failure, with `error:` and `status:` on stdout |
+| 2 | A mistake in the command |
 | 3 | `board wait` timed out |
+
+`idle` means no turn is running. Start one with `--resume` or `--to`.
 
 `uncertain` means the outcome of the command is unknown. You can also get it just after a turn starts, before its control socket is ready.
 
 ### Discovery
 
-These commands read saved state without taking a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
+These commands read saved state without waiting for a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
 
 ```sh
 zig/zig-out/bin/agent sessions
-zig/zig-out/bin/agent inspect SESSION_ID --json
+zig/zig-out/bin/agent status SESSION_ID
 zig/zig-out/bin/agent models
 zig/zig-out/bin/agent roles
 ```
+
+`sessions`, `models` and `roles` each print one TOON table. `status` prints a session as its turn did, with the state and the start of the prompt, and the whole answer last. A failed turn's `error:` takes the answer's place.
+
+| `status` | Meaning |
+| --- | --- |
+| `running` | A turn holds the session's lock. The kernel frees it however the process ends |
+| `idle` | No turn is running |
+| `interrupted` | The latest turn was stopped, or its process died |
+| `closed` | The session is retired |
+
+`resume:` is left out when the session cannot take another turn.
 
 To send one of these words, or `board` or `secret`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help`, or no arguments, prints help. `-v` or `--version` prints the version.
 
@@ -133,8 +184,8 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 - `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. The message links to `run.json`, and `run_finished` carries its `posted_seq`.
 - If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.
 - `board leave --close` retires the session as `--close ID` does, then gives up the seat. If the session is busy or the close can be retried, the peer keeps its seat. A session that is missing or already closed does not stop it from leaving.
-- `Resume with` and `resume_command` name the peer on a board turn, as in `--board 'parser' --to reviewer`. Other turns use `--resume`.
-- After the provider has answered, a failed board write is a warning on stderr. The answer still reaches stdout.
+- `resume:` and `resume_command` name the peer on a board turn, as in `--board parser --to reviewer`. Other turns use `--resume`.
+- After the provider has answered, a failed board write is a `warning:` line before the answer.
 
 Board turns set `AGENT_BOARD`, `AGENT_BOARD_DIR`, `AGENT_PEER`, `AGENT_SESSION_ID`, `AGENT_STATE_DIR` and `AGENT_BIN` in the provider's environment, so an agent can run `$AGENT_BIN board post TEXT` as itself. Every turn sets `AGENT_CALLER` in the environment of the provider process it starts. On `codex-app-server` tools run inside the shared daemon, so neither it nor the board variables reach them; board peers there get literal commands in their preamble. Other turns and `--close` remove the first four, so a nested agent does not inherit its parent's seat.
 
@@ -206,7 +257,7 @@ It needs a new session with `--access full`. The arguments are saved and reused 
 
 ## Retained state
 
-To resume from another directory, copy the `Resume with` command from stderr once a bound session is ready for another turn. With `--events`, `run_started` includes `resume_command` at admission, and `run_finished` repeats it only when the session is resumable. The command includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, `--resume` with the harness session ID (or `--board` and `--to` on a board turn), and `--access LEVEL`. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
+To resume from another directory, copy the `resume:` line once the turn has ended. With `--events`, `run_started` includes `resume_command` at admission, and `run_finished` repeats it only when the session is resumable. A JSON `resume_command` includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, `--resume` with the harness session ID (or `--board` and `--to` on a board turn), and `--access LEVEL`. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
 
 When writing the command yourself, repeat `--access` on every turn that needs a specific level (including `--access full` to override a restricted default in `~/.agent/config.json`). A role's access applies when you pass `--role` again. Resume and fork resolve access from current settings and fall back to `full`.
 
@@ -214,12 +265,12 @@ Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.co
 
 Resume and fork keep the saved route, model, and effort. Sessions that delegated model choice still do so. Any provider, model, or effort supplied for continuation, including model or effort from a role after flag overrides, must agree with the saved values. Changing fresh defaults or pins leaves plain continuation on its saved identity. `--close` works independently of configuration validity.
 
-`ProviderLaunchFailed` means the provider could not start. Stderr and `run.json` identify the executable and the launch error. An unbound session closes locally after a launch failure. An already bound session stays resumable. A Codex warning about fallback model metadata can precede `turn.started` and a final refusal. If Codex rejects the request and exits unsuccessfully, the CLI reports `CodexFailed`.
+`ProviderLaunchFailed` means the provider could not start. The `error:` line and `run.json` identify the executable and the launch error. An unbound session closes locally after a launch failure. An already bound session stays resumable. A Codex warning about fallback model metadata can precede `turn.started` and a final refusal. If Codex rejects the request and exits unsuccessfully, the CLI prints its reason with `status: failed`.
 
 Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Keep it private even after close. Prompts, answers, diagnostic messages and tool output can contain sensitive data.
 
 - `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
-- `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Check the printed paths. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
+- `session.json` holds the native binding, selection, lifecycle and pending run ID. A pending run blocks further prompts, even if an answer reached disk just before an interruption. Read it with `agent status ID`. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
 - `runs/RUN_ID/run.json` records the prompt, requested settings, timestamps in Unix milliseconds, answer or error and [usage](#usage). On failure, `diagnostic` holds the harness error name and `diagnostic_details` holds any structured provider errors or launch explanation. A finished answer is saved before delivery to stdout. An interrupted run can retain only the original request.
 - `runs/RUN_ID/events.jsonl` streams the turn in every output mode, with full tool output, previews and private native frames. An incomplete log can end mid-line. Only the session checkpoint determines readiness.
 - `runs/RUN_ID/schema.json` holds an inline `--output-schema` with mode 0600.
@@ -227,15 +278,15 @@ Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Ke
 
 ### Turn options
 
-- The final answer goes to stdout. Plain stderr prints IDs and absolute paths before launch. With `--events`, stderr is [JSONL](#following-a-turn).
-- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failed turn leaves stdout empty and exits 1, including an interrupted one.
-- `--result-file PATH` also writes the exact stdout content to PATH, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
+- Stdout carries [the whole result](#what-a-turn-prints). With `--events`, stderr is [JSONL](#following-a-turn).
+- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failure prints an object with `error` and `status`.
+- `--result-file PATH` also writes the answer to PATH, or the JSON object with `--json`, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
 - Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
-- `--output-schema PATH|JSON` takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Pi receives them as instructions. Missing structured output fails the turn.
+- `--output-schema PATH|JSON` prints only the answer on stdout, so it can be piped to a JSON reader. The other lines, and any failure, go to stderr. It takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Pi receives them as instructions. Missing structured output fails the turn.
 - Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
 - Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `low`, `medium`, `high` and `xhigh`; a model ID ending in `-low` through `-xhigh` fixes its effort, and a different `--effort` fails with `EffortConflict`. Pi accepts none. Model support varies.
 - `--idle-timeout` sets the maximum silence while reading stdout and stderr. Time inside an open tool call does not count toward `--idle-timeout` on Claude and Codex exec; `agy` is unchanged. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
-- SIGINT, SIGTERM and SIGHUP stop the turn and the provider; the exit status is 1. On Claude and codex-app-server the session stays resumable; on Codex exec and agy it must be retired with `--close`.
+- SIGINT, SIGTERM and SIGHUP stop the turn, the provider and the command it was running within a second. The turn is recorded as interrupted, `status` is `interrupted` and the exit status is 1. The session cannot be continued afterwards. To stop a turn and keep its session, use `--interrupt` on a route where it [stays resumable](#steering-and-interrupting).
 
 ## Library
 
@@ -281,7 +332,7 @@ Stderr, `events.jsonl`, and provider callbacks share one unified `agent.Event` u
 
 | Mode | Stderr |
 | --- | --- |
-| no `--events` | Plain paths, diagnostics and the resume command |
+| no `--events` | Nothing, except the lines around the answer with `--output-schema` |
 | `--events` or `--events=action` | `run_started`, `session_bound`, `step_started`, `text`, `reasoning`, `tool_started`, `tool_finished`, `file_change`, `diagnostic`, `step_ended`, `run_finished`, `session_closed` |
 | `--events=live` | The same, plus `part_started`, `part_delta` and `step_streamed` |
 

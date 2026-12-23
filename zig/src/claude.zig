@@ -20,6 +20,8 @@ const structured_output = "StructuredOutput";
 const init_timeout: Io.Duration = .fromSeconds(60);
 const write_timeout: Io.Duration = .fromSeconds(5);
 const interrupt_grace: Io.Duration = .fromSeconds(3);
+/// A signal has to end the turn within a second, including the kill that follows.
+const cancel_grace: Io.Duration = .fromMilliseconds(400);
 /// How long an early steer waits for Claude to reach `status: requesting`.
 const early_steer_grace: Io.Duration = .fromSeconds(6);
 /// What Claude gets at least to exit once an interrupt has settled the turn.
@@ -383,6 +385,8 @@ const Control = struct {
         /// The interrupt was answered. Claude has until then to exit.
         settled: Deadline,
     } = .ready,
+    /// How the turn ended once an interrupt settles it.
+    stopped: error{ TurnInterrupted, TurnTimedOut, Cancelled } = error.TurnInterrupted,
 
     /// No claimed command goes unanswered, whatever ended the turn.
     fn deinit(self: *Control) void {
@@ -433,11 +437,23 @@ const Control = struct {
     }
 
     /// Initiates a graceful interrupt on behalf of a signal or idle timeout (no steering caller).
-    fn stopFor(self: *Control, fallback_err: anyerror) !void {
+    fn stopFor(self: *Control, fallback_err: error{ Cancelled, IdleTimeout }) !void {
         const sent = try self.input.send(.interrupt) != null;
+        const grace = switch (fallback_err) {
+            // Nobody continues a turn that a signal stopped. The interrupt
+            // lets Claude end the command it is running.
+            error.Cancelled => grace: {
+                self.stopped = error.Cancelled;
+                break :grace cancel_grace;
+            },
+            error.IdleTimeout => grace: {
+                self.stopped = error.TurnTimedOut;
+                break :grace interrupt_grace;
+            },
+        };
         self.stream.interrupt = .requested;
         self.state = .{ .interrupting = .{
-            .deadline = within(self.io, if (sent) interrupt_grace else .zero),
+            .deadline = within(self.io, if (sent) grace else .zero),
             .caller = false,
             .fallback_err = fallback_err,
         } };
@@ -507,7 +523,7 @@ const Control = struct {
                 const soonest = within(self.io, exit_grace);
                 self.state = .{ .settled = if (i.deadline.compare(.lt, soonest)) soonest else i.deadline };
             } else if (expired(self.io, i.deadline)) return error.InterruptIgnored,
-            .settled => |end| if (expired(self.io, end)) return error.TurnInterrupted,
+            .settled => |end| if (expired(self.io, end)) return self.stopped,
         }
     }
 
@@ -627,14 +643,14 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
         }
         if (!control.isStopping()) {
             if (process.checkCancelled(turn.cancel)) {} else |e| {
-                if (stream.submitted and !stream.hasEnded() and control.state == .ready) {
-                    try control.stopFor(e);
+                if (e == error.Cancelled and stream.submitted and !stream.hasEnded() and control.state == .ready) {
+                    try control.stopFor(error.Cancelled);
                 } else {
                     return e;
                 }
             }
         } else if (control.state == .settled) {
-            process.checkCancelled(turn.cancel) catch return error.TurnInterrupted;
+            process.checkCancelled(turn.cancel) catch return control.stopped;
         }
         control.advance(sink) catch |e| {
             if (e != error.InterruptIgnored) return e;
@@ -705,9 +721,9 @@ fn converse(io: Io, gpa: Allocator, options: std.process.SpawnOptions, turn: age
         }
     }
     if (control.state == .settled) {
-        _ = process.waitForExit(io, &child, control.deadline(), null) catch return error.TurnInterrupted;
+        _ = process.waitForExit(io, &child, control.deadline(), null) catch return control.stopped;
         finished = true;
-        return error.TurnInterrupted;
+        return control.stopped;
     }
     if (out.rest().len > 0) return error.IncompleteTurn;
     const term = try process.waitForExit(io, &child, idle, turn.cancel);
@@ -1890,7 +1906,7 @@ test "silent open tool call does not trigger idle timeout on Claude" {
     try testing.expectEqualStrings("after_tool", result.output);
 }
 
-test "signal cancel and idle timeout send interrupt and settle to TurnInterrupted" {
+test "signal cancel and idle timeout send interrupt and settle to their own errors" {
     {
         var cancel: agent.Cancel = try .init();
         defer cancel.deinit();
@@ -1905,7 +1921,7 @@ test "signal cancel and idle timeout send interrupt and settle to TurnInterrupte
             }
         }.f, .{&cancel});
         defer trigger.join();
-        try testing.expectError(error.TurnInterrupted, turn.run(
+        try testing.expectError(error.Cancelled, turn.run(
             \\ready; want_user go; init; live
             \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
             \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
@@ -1917,7 +1933,7 @@ test "signal cancel and idle timeout send interrupt and settle to TurnInterrupte
         defer turn.steering.deinit();
         var t = test_turn;
         t.idle_timeout = .fromMilliseconds(300);
-        try testing.expectError(error.TurnInterrupted, turn.run(
+        try testing.expectError(error.TurnTimedOut, turn.run(
             \\ready; want_user go; init; live
             \\want '"request_id":"agent-interrupt","request":{"subtype":"interrupt"}'
             \\echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"],"session_id":"22222222-2222-4222-8222-222222222222"}'
