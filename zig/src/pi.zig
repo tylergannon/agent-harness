@@ -230,18 +230,14 @@ pub const Pi = struct {
     }
 
     /// The caller owns the result.
-    fn result(self: *const Pi, gpa: Allocator, content: []const u8, structured: bool, usage: ?agent.Tokens) !agent.Result {
+    fn result(_: *const Pi, gpa: Allocator, content: []const u8, structured: bool, usage: ?agent.Tokens) !agent.Result {
         const answer = if (structured) stripFence(content) else content;
         if (structured and !try std.json.validate(gpa, answer)) return error.MissingStructuredOutput;
         if (answer.len == 0) return error.MissingAnswer;
         const output = try gpa.dupe(u8, answer);
         errdefer gpa.free(output);
         const tokens = usage orelse return .{ .output = output, .usage = .{} };
-        const model = try gpa.dupe(u8, self.model);
-        errdefer gpa.free(model);
-        const models = try gpa.alloc(agent.ModelUsage, 1);
-        models[0] = .{ .model = model, .tokens = tokens };
-        return .{ .output = output, .usage = .{ .models = models, .turn = tokens } };
+        return .{ .output = output, .usage = .{ .turn = tokens } };
     }
 };
 
@@ -727,10 +723,8 @@ test "Pi runs tools over several steps, saves the history and resumes" {
     });
     defer first.deinit(test_gpa);
     try testing.expectEqualStrings("It says kiwi.", first.output);
-    try testing.expectEqualStrings("fixture", first.usage.models[0].model);
-    try testing.expectEqual(null, first.usage.models[0].cost_usd);
     try testing.expectEqual(30, first.usage.turn.?.input);
-    try testing.expectEqual(6, first.usage.models[0].tokens.output);
+    try testing.expectEqual(6, first.usage.turn.?.output);
     try testing.expectEqual(3, f.sink.steps);
     try testing.expectEqual(3, f.sink.steps_ended);
     try testing.expectEqual(true, f.sink.final.?);

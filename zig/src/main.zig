@@ -2056,6 +2056,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .effort = selection.effort,
             .environ_map = &child_env,
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
+            .session_total = if (source != null and !fork) source.?.session.session_total else null,
         } },
         .claude => .{ .claude = .{
             .workdir = selection.workdir,
