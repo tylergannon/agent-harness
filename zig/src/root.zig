@@ -1,6 +1,28 @@
 //! One blocking turn at a time. The caller owns the harness and its options.
 const std = @import("std");
-pub const codec = @import("codec");
+const codec_pkg = @import("codec");
+pub const codec = struct {
+    pub const max_depth = codec_pkg.max_depth;
+    pub const default_stack_threshold = codec_pkg.default_stack_threshold;
+    pub const WireError = codec_pkg.WireError;
+    pub const Reason = codec_pkg.Reason;
+    pub const ResourceError = codec_pkg.ResourceError;
+    pub const DecodeError = codec_pkg.DecodeError;
+    pub const EncodeError = codec_pkg.EncodeError;
+    pub const Segment = codec_pkg.Segment;
+    pub const Diagnostic = codec_pkg.Diagnostic;
+    pub const SchemaOptions = codec_pkg.SchemaOptions;
+    pub const EncodeOptions = codec_pkg.EncodeOptions;
+    pub const ToonOptions = codec_pkg.ToonOptions;
+    pub const ToonDelimiter = codec_pkg.ToonDelimiter;
+    pub const toon_spec_version = codec_pkg.toon_spec_version;
+    pub const FixedWorkspace = codec_pkg.FixedWorkspace;
+    pub const ExpandableWorkspace = codec_pkg.ExpandableWorkspace;
+    pub const Map = codec_pkg.Map;
+    pub const Json = codec_pkg.Json;
+    pub const Toon = codec_pkg.Toon;
+    pub const Codec = codec_pkg.Json;
+};
 pub const Codex = @import("codex.zig").Codex;
 pub const CodexAppServer = @import("codex_app_server.zig").CodexAppServer;
 pub const Claude = @import("claude.zig").Claude;
@@ -195,6 +217,21 @@ pub const Event = union(enum) {
 
 test "Event is supported by the JSON codec" {
     _ = codec.Codec(Event);
+}
+
+test "tagged union schema uses anyOf instead of oneOf for Codex strict mode" {
+    const Shape = struct {
+        shape: union(enum) {
+            circle: struct { r: f64 },
+            square: struct { side: f64 },
+        },
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try codec.Codec(Shape).writeSchema(&out.writer, .{});
+    const schema = out.written();
+    try std.testing.expect(std.mem.find(u8, schema, "\"oneOf\"") == null);
+    try std.testing.expect(std.mem.find(u8, schema, "\"anyOf\"") != null);
 }
 
 pub const Result = struct {

@@ -403,7 +403,7 @@ const SavedRun = struct {
     diagnostic: ?[]const u8 = null,
     diagnostic_details: ?[]const []const u8 = null,
     usage: struct {
-        models: ?[]const agent.ModelUsage = null,
+        models: ?[]const LegacyModelUsage = null,
         turn: ?agent.Tokens = null,
         session_total: ?agent.Tokens = null,
 
@@ -413,6 +413,14 @@ const SavedRun = struct {
     preamble: ?[]const u8 = null,
     board: ?[]const u8 = null,
     peer: ?[]const u8 = null,
+
+    const LegacyModelUsage = struct {
+        model: []const u8,
+        tokens: agent.Tokens,
+        cost_usd: ?f64 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    };
 
     pub const json_schema = .{ .require_nullable_fields = false };
 

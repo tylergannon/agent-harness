@@ -323,8 +323,10 @@ pub const WsClient = struct {
         try self.writeFrame(io, .close, payload[0 .. 2 + reason.len], makeDeadline(io, timeout), cancel);
     }
 
-    /// Reuses out_list for one complete UTF-8 message.
-    pub fn readText(self: *WsClient, io: Io, gpa: Allocator, out_list: *std.ArrayList(u8), timeout: ?Io.Duration, cancel: ?*const Cancel) !void {
+    /// Reuses out_list for one complete UTF-8 message. Returns false after
+    /// handling a ping or pong outside a fragmented message so callers can
+    /// re-poll steering or cancellation before waiting for the next frame.
+    pub fn readText(self: *WsClient, io: Io, gpa: Allocator, out_list: *std.ArrayList(u8), timeout: ?Io.Duration, cancel: ?*const Cancel) !bool {
         if (out_list.capacity > shrink_threshold_bytes) {
             out_list.shrinkAndFree(gpa, 0);
         } else {
@@ -347,7 +349,7 @@ pub const WsClient = struct {
                     try self.readExact(io, payload, deadline, cancel);
                     if (frame.fin) {
                         if (!std.unicode.utf8ValidateSlice(out_list.items)) return error.InvalidUtf8;
-                        return;
+                        return true;
                     }
                     fragmented = true;
                 },
@@ -357,8 +359,11 @@ pub const WsClient = struct {
                     const payload = control[0..@intCast(frame.len)];
                     try self.readExact(io, payload, deadline, cancel);
                     switch (frame.opcode) {
-                        .ping => try self.writeFrame(io, .pong, payload, deadline, cancel),
-                        .pong => {},
+                        .ping => {
+                            try self.writeFrame(io, .pong, payload, deadline, cancel);
+                            if (!fragmented) return false;
+                        },
+                        .pong => if (!fragmented) return false,
                         .close => {
                             self.writeFrame(io, .close, payload, makeDeadline(io, .fromMilliseconds(100)), null) catch {};
                             return error.Closed;
@@ -783,12 +788,33 @@ test "fragmentation, coalescing, and UTF-8 across frame boundaries" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
-    try client.readText(io, gpa, &out, test_timeout, null);
+    try testing.expect(try client.readText(io, gpa, &out, test_timeout, null));
     try testing.expectEqualStrings("hé!", out.items);
     try testing.expectEqual(@as(usize, 5), client.bufferedLen());
-    try client.readText(io, gpa, &out, test_timeout, null);
+    try testing.expect(try client.readText(io, gpa, &out, test_timeout, null));
     try testing.expectEqualStrings("bye", out.items);
     try testing.expectEqual(@as(usize, 0), client.bufferedLen());
+}
+
+test "unfragmented ping and pong return false so callers can re-poll steering" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const streams = try testSocketPair();
+    defer streams[1].close(io);
+    var client: WsClient = .{ .stream = streams[0], .gpa = gpa };
+    defer client.deinit(io);
+    try Posix.setNonblocking(streams[0].socket.handle);
+    try Posix.setNonblocking(streams[1].socket.handle);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    const deadline = makeDeadline(io, test_timeout);
+    try Posix.writeAll(streams[1].socket.handle, io, "\x89\x04ping\x8a\x04pong\x81\x02ok", deadline, null);
+    try testing.expect(!(try client.readText(io, gpa, &out, test_timeout, null)));
+    try TestPeer.expectMasked(streams[1].socket.handle, deadline, .pong, "ping");
+    try testing.expect(!(try client.readText(io, gpa, &out, test_timeout, null)));
+    try testing.expect(try client.readText(io, gpa, &out, test_timeout, null));
+    try testing.expectEqualStrings("ok", out.items);
 }
 
 test "rejects invalid frame sequencing, flags, lengths, opcodes, and UTF-8" {
@@ -944,7 +970,7 @@ fn checkExchange(client: *WsClient) !void {
     defer out.deinit(gpa);
 
     try testing.expectEqual(@as(usize, 7), client.bufferedLen());
-    try client.readText(io, gpa, &out, test_timeout, null);
+    try testing.expect(try client.readText(io, gpa, &out, test_timeout, null));
     try testing.expectEqualStrings("hello", out.items);
 
     var payload = test_large_payload;
@@ -952,7 +978,7 @@ fn checkExchange(client: *WsClient) !void {
     try testing.expectEqualSlices(u8, &test_large_payload, &payload);
 
     for ([_][]const u8{ "hello", "one", "two" }) |expected| {
-        try client.readText(io, gpa, &out, test_timeout, null);
+        try testing.expect(try client.readText(io, gpa, &out, test_timeout, null));
         try testing.expectEqualStrings(expected, out.items);
     }
     try testing.expectEqual(@as(usize, 0), client.bufferedLen());
