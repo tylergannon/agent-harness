@@ -44,9 +44,35 @@ pub const Release = enum { none, archived, local, unconfirmed };
 /// empty `deny` changes nothing.
 pub const ToolFilter = union(enum) { allow: []const []const u8, deny: []const []const u8 };
 
+/// The board as tools for one seated peer: a stdio MCP server the provider
+/// starts next to its model. The board and the peer are fixed in `command`, so
+/// no argument of the model's chooses them.
+pub const BoardTools = struct {
+    /// The server's argv. Borrowed for the turn.
+    command: []const []const u8,
+    /// The same seat, for a provider that runs its tools itself.
+    boards_root: []const u8,
+    board: []const u8,
+    peer: []const u8,
+
+    pub const server = "agent_board";
+    pub const names = [_][]const u8{ "board_post", "board_read" };
+
+    /// `{"command":…,"args":[…]}`, the shape Claude and Antigravity both read.
+    pub fn writeServerJson(self: BoardTools, writer: *std.Io.Writer) !void {
+        try writer.writeAll("{\"command\":");
+        try codec.Json([]const u8).encode(writer, self.command[0]);
+        try writer.writeAll(",\"args\":");
+        try codec.Json([]const []const u8).encode(writer, self.command[1..]);
+        try writer.writeByte('}');
+    }
+};
+
 pub const Turn = struct {
     prompt: []const u8,
     access: Access,
+    /// Set for a turn seated on a board. A provider that cannot offer them leaves them out.
+    board_tools: ?BoardTools = null,
     idle_timeout: ?std.Io.Duration = null,
     schema_path: ?[]const u8 = null,
     cancel: ?*const Cancel = null,

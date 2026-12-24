@@ -86,7 +86,7 @@ pub const Claude = struct {
         defer if (stream.step) |s| s.arena.deinit();
         errdefer if (stream.result) |result| result.deinit(gpa);
         const term = try converse(io, gpa, .{
-            .argv = try self.arguments(arena, turn.access, schema),
+            .argv = try self.arguments(arena, turn.access, schema, turn.board_tools),
             .cwd = .{ .path = self.workdir },
             .environ_map = if (env) |*map| map else null,
         }, turn, &stream, sink);
@@ -94,7 +94,7 @@ pub const Claude = struct {
         return stream.result orelse error.IncompleteTurn;
     }
 
-    fn arguments(self: *const Claude, arena: Allocator, access: agent.Access, schema: ?[]const u8) ![]const []const u8 {
+    fn arguments(self: *const Claude, arena: Allocator, access: agent.Access, schema: ?[]const u8, board_tools: ?agent.BoardTools) ![]const []const u8 {
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(arena, &.{ "claude", "-p", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json", "--include-partial-messages" });
         const read_only = access == .@"read-only";
@@ -109,10 +109,23 @@ pub const Claude = struct {
             if (schema != null and !contains(names, structured_output))
                 list = if (names.len == 0) structured_output else try std.mem.concat(arena, u8, &.{ list, ",", structured_output });
             try args.appendSlice(arena, &.{ "--tools", list });
-            // dontAsk refuses whatever is not approved in advance.
-            if (read_only) try args.appendSlice(arena, &.{ "--allowed-tools", list });
+            // dontAsk refuses whatever is not approved in advance. --tools
+            // names built-in tools only, so the board's are approved here alone.
+            if (read_only) {
+                const approved = if (board_tools == null) list else try std.mem.concat(arena, u8, &.{
+                    list, if (list.len == 0) "" else ",", "mcp__" ++ agent.BoardTools.server ++ "__" ++ agent.BoardTools.names[0] ++ ",mcp__" ++ agent.BoardTools.server ++ "__" ++ agent.BoardTools.names[1],
+                });
+                try args.appendSlice(arena, &.{ "--allowed-tools", approved });
+            }
             // --tools covers the built-in tools only.
             try args.append(arena, "--strict-mcp-config");
+        }
+        if (board_tools) |tools| {
+            var config: Io.Writer.Allocating = .init(arena);
+            try config.writer.writeAll("{\"mcpServers\":{\"" ++ agent.BoardTools.server ++ "\":");
+            try tools.writeServerJson(&config.writer);
+            try config.writer.writeAll("}}");
+            try args.appendSlice(arena, &.{ "--mcp-config", config.written() });
         }
         if (denied.len > 0) try args.appendSlice(arena, &.{ "--disallowed-tools", try std.mem.join(arena, ",", denied) });
         if (self.model) |model| try args.appendSlice(arena, &.{ "--model", model });
@@ -1538,7 +1551,7 @@ test "a tool filter becomes native options" {
         var arena: ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const claude: Claude = .{ .tools = case.tools };
-        const args = try claude.arguments(arena.allocator(), case.access, case.schema);
+        const args = try claude.arguments(arena.allocator(), case.access, case.schema, null);
         try testing.expectEqualDeep(case.available, testValue(args, "--tools"));
         try testing.expectEqualDeep(case.approved, testValue(args, "--allowed-tools"));
         try testing.expectEqualDeep(case.denied, testValue(args, "--disallowed-tools"));

@@ -35,6 +35,33 @@ fn integer(comptime name: []const u8, description: []const u8) Properties.Entry 
     return .{ .key = name, .value = .{ .type = "integer", .description = description } };
 }
 
+/// What a seated peer gets on top of its own tools.
+pub const board_tool_defs = [_]Definition{
+    .{ .function = .{
+        .name = agent.Board.SeatTools.post_name,
+        .description = agent.Board.SeatTools.post_description,
+        .parameters = .{
+            .properties = .{ .entries = &.{
+                string("to", "A peer name, or all."),
+                string("text", "The message."),
+                string("kind", "brief, note (default), question, handoff or done. Use done for a final result."),
+                integer("reply_to", "The seq this answers."),
+            } },
+            .required = &.{ "to", "text" },
+            .additionalProperties = false,
+        },
+    } },
+    .{ .function = .{
+        .name = agent.Board.SeatTools.read_name,
+        .description = "Read board messages addressed to you that you have not seen yet, oldest first.",
+        .parameters = .{
+            .properties = .{ .entries = &.{integer("after", "Only messages above this seq. Default: where you left off.")} },
+            .required = &.{},
+            .additionalProperties = false,
+        },
+    } },
+};
+
 /// Comptime only: the definitions borrow their property lists.
 fn describe(tool: Tool) Definition {
     const spec: struct { []const u8, []const Properties.Entry, []const []const u8 } = switch (tool) {

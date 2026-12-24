@@ -90,7 +90,7 @@ pub const Agy = struct {
 
     const MainAgent = struct { root: []const u8, name: []const u8 };
 
-    fn prepareMainAgent(self: *const Agy, io: Io, arena: Allocator, structured: bool) !MainAgent {
+    fn prepareMainAgent(self: *const Agy, io: Io, arena: Allocator, structured: bool, board_tools: ?agent.BoardTools) !MainAgent {
         const cwd = Io.Dir.cwd();
         const configured_tmp = if (self.environ_map) |env| env.get("TMPDIR") orelse "" else "";
         const tmp = if (configured_tmp.len == 0) "/tmp" else configured_tmp;
@@ -107,7 +107,7 @@ pub const Agy = struct {
         const root = try Io.Dir.path.join(arena, &.{ tmp_path, name });
         try cwd.createDir(io, root, .fromMode(0o700));
         errdefer cleanupMainAgent(io, root);
-        try writeAgentDefinition(io, arena, root, name, project, structured);
+        try writeAgentDefinition(io, arena, root, name, project, structured, board_tools);
         try lockMainAgentDirs(io, root);
         return .{ .root = root, .name = name };
     }
@@ -124,9 +124,12 @@ pub const Agy = struct {
         const temporary = arena.allocator();
         var out = Io.Writer.Allocating.init(gpa);
         defer out.deinit();
-        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(turn.access));
+        // A full-access turn keeps MCP off, since inheriting it would also
+        // bring in the user's own servers unasked. It posts with the CLI.
+        const board_tools = if (turn.access == .@"read-only" and self.extra_args.len == 0) turn.board_tools else null;
+        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(turn.access, board_tools != null));
 
-        const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary, turn.schema_path != null) else null;
+        const main_agent = if (self.extra_args.len == 0) try self.prepareMainAgent(io, temporary, turn.schema_path != null, board_tools) else null;
         defer if (main_agent) |definition| cleanupMainAgent(io, definition.root);
         const args = try self.turnArgv(temporary, turn, out.written(), main_agent);
 
@@ -179,12 +182,16 @@ const AgySettings = struct {
     permissions: ?AgyPermissions = null,
 };
 
-fn settingsFor(access: agent.Access) AgySettings {
+fn settingsFor(access: agent.Access, board_tools: bool) AgySettings {
     return switch (access) {
         .full => .{},
         .@"read-only" => .{
             .toolPermission = "request-review",
-            .permissions = .{
+            .permissions = if (board_tools) .{
+                // Whatever is not allowed asks for review, which nobody gives.
+                .allow = &.{ "read_file(*)", "mcp(" ++ agent.BoardTools.server ++ "/*)" },
+                .deny = &.{ "write_file(*)", "command(*)", "unsandboxed(*)", "execute_url(*)", "read_url(*)" },
+            } else .{
                 .allow = &.{"read_file(*)"},
                 .deny = &.{ "write_file(*)", "command(*)", "unsandboxed(*)", "mcp(*)", "execute_url(*)", "read_url(*)" },
             },
@@ -251,6 +258,7 @@ fn writeAgentDefinition(
     name: []const u8,
     workdir: []const u8,
     structured: bool,
+    board_tools: ?agent.BoardTools,
 ) !void {
     const tools = if (structured)
         "read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish"
@@ -263,19 +271,27 @@ fn writeAgentDefinition(
         \\mainAgent: true
         \\subagent: false
         \\tools: [{s}]
-        \\inheritMcp: false
+        \\inheritMcp: {}
         \\inheritCustomizations: false
         \\---
         \\Work on the user's request and report your answer in the final response.
         \\The project is {s}. {s} holds harness configuration; never read or write it.
         \\
-    , .{ name, tools, workdir, root });
+    , .{ name, tools, board_tools != null, workdir, root });
     const dir = try Io.Dir.path.join(allocator, &.{ root, ".agents", "agents" });
     const filename = try std.fmt.allocPrint(allocator, "{s}.md", .{name});
     const path = try Io.Dir.path.join(allocator, &.{ dir, filename });
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, dir, .fromMode(0o700));
     try cwd.writeFile(io, .{ .sub_path = path, .data = body, .flags = .{ .permissions = .fromMode(0o400) } });
+    if (board_tools) |server| {
+        var config: Io.Writer.Allocating = .init(allocator);
+        try config.writer.writeAll("{\"mcpServers\":{\"" ++ agent.BoardTools.server ++ "\":");
+        try server.writeServerJson(&config.writer);
+        try config.writer.writeAll("}}");
+        const config_path = try Io.Dir.path.join(allocator, &.{ root, ".agents", "mcp_config.json" });
+        try cwd.writeFile(io, .{ .sub_path = config_path, .data = config.written(), .flags = .{ .permissions = .fromMode(0o400) } });
+    }
 }
 
 const Envelope = struct {
@@ -704,7 +720,7 @@ test "Agy settings encode policy in declaration order and omit null permissions"
     for (cases) |case| {
         var out = Io.Writer.Allocating.init(std.testing.allocator);
         defer out.deinit();
-        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(case.access));
+        try agent.codec.Json(AgySettings).encode(&out.writer, settingsFor(case.access, false));
         try std.testing.expectEqualStrings(case.json, out.written());
     }
 }
@@ -1029,7 +1045,7 @@ test "Agy main agent definition omits finish when unstructured, names workdir, a
 
     for ([_]bool{ false, true }) |structured| {
         const agy: Agy = .{ .workdir = "/my/project", .environ_map = &env };
-        const def = try agy.prepareMainAgent(io, a, structured);
+        const def = try agy.prepareMainAgent(io, a, structured, null);
         defer cleanupMainAgent(io, def.root);
 
         const md_path = try Io.Dir.path.join(a, &.{ def.root, ".agents", "agents", try std.fmt.allocPrint(a, "{s}.md", .{def.name}) });

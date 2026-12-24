@@ -53,6 +53,20 @@ pub const Codex = struct {
             try args.appendSlice(arena, &.{ "-c", cfg });
         }
         if (turn.schema_path) |path| try args.appendSlice(arena, &.{ "--output-schema", path });
+        if (turn.board_tools) |tools| {
+            // For this run only. With approval_policy=never a tool call that
+            // needs approval is refused, so each board tool is approved here.
+            const prefix = "mcp_servers." ++ agent.BoardTools.server;
+            var command: Io.Writer.Allocating = .init(arena);
+            try command.writer.writeAll(prefix ++ ".command=");
+            try agent.codec.Json([]const u8).encode(&command.writer, tools.command[0]);
+            var argv: Io.Writer.Allocating = .init(arena);
+            try argv.writer.writeAll(prefix ++ ".args=");
+            try agent.codec.Json([]const []const u8).encode(&argv.writer, tools.command[1..]);
+            try args.appendSlice(arena, &.{ "-c", command.written(), "-c", argv.written() });
+            inline for (agent.BoardTools.names) |name|
+                try args.appendSlice(arena, &.{ "-c", prefix ++ ".tools." ++ name ++ ".approval_mode=\"approve\"" });
+        }
         try args.appendSlice(arena, self.extra_args);
         if (self.thread_id) |*id| {
             try args.appendSlice(arena, &.{ "resume", "--", id, "-" });
