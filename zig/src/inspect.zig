@@ -526,7 +526,7 @@ pub fn writeTable(writer: *Io.Writer, value: anytype) !void {
 }
 
 /// UTC to the second. Null for a missing or pre-1970 time.
-fn formatTime(arena: Allocator, ms: ?i64) !?[]const u8 {
+pub fn formatTime(arena: Allocator, ms: ?i64) !?[]const u8 {
     const value = ms orelse return null;
     if (value < 0) return null;
     const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divTrunc(value, std.time.ms_per_s)) };

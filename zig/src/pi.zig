@@ -369,7 +369,7 @@ const Loop = struct {
                 if (loop.turn.board_tools) |seat| {
                     var scratch: std.heap.ArenaAllocator = .init(loop.gpa);
                     defer scratch.deinit();
-                    const board: agent.Board.SeatTools = .{ .io = loop.io, .gpa = loop.gpa, .board = try .init(seat.boards_root, seat.board), .peer = seat.peer };
+                    const board: agent.Board.SeatTools = .{ .io = loop.io, .gpa = loop.gpa, .board = try .init(seat.boards_root, seat.board), .peer = seat.peer, .apps = seat.apps };
                     if (try board.call(scratch.allocator(), c.name, c.arguments)) |reply|
                         return .{ .ok = !reply.failed, .output = try loop.gpa.dupe(u8, reply.text) };
                 }

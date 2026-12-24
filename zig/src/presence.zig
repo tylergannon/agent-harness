@@ -18,6 +18,21 @@ pub fn isLocal(io: Io, arena: Allocator, here: agent.worktree.Identity, workdir:
 
 pub const App = struct { report: Report, linked: bool };
 
+/// The handles of the native sessions that get this board's mail without a
+/// seat: live ones working where the board was started. The command line and
+/// a seated peer's board tools ask this same question before saying nobody
+/// by that name is here.
+pub fn receivers(io: Io, arena: Allocator, gpa: Allocator, state: Text, board: agent.Board.Board, fold: agent.Board.FoldResult) ![]const Text {
+    const origin = try board.discoveryScope(io, arena, gpa) orelse
+        try agent.worktree.resolve(io, arena, fold.first_join_workdir orelse return &.{});
+    var handles: std.ArrayList(Text) = .empty;
+    for (try (try Store.init(io, arena, state)).list()) |report| {
+        if (report.status == .ended or !try isLocal(io, arena, origin, report.workdir)) continue;
+        try handles.append(arena, try report.handle(arena));
+    }
+    return handles.toOwnedSlice(arena);
+}
+
 pub const Report = struct {
     provider: store.Provider,
     native_id: Text,

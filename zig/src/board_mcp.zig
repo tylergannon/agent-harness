@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const Json = agent.codec.Json;
 const Value = std.json.Value;
 const Board = agent.Board;
+const presence = @import("presence.zig");
 
 pub const server_name = "agent_board";
 
@@ -19,12 +20,14 @@ pub const server_name = "agent_board";
 const max_line = 1024 * 1024;
 
 const tools_json =
-    \\{"tools":[{"name":"board_post","description":"Post a message to your team's board. `to` is a teammate's name, or `all` for everyone. Writing @name inside the text also wakes that teammate; write the bare name to mention one without waking it.","inputSchema":{"type":"object","properties":{"to":{"type":"string","description":"A peer name, or all"},"text":{"type":"string"},"kind":{"type":"string","enum":["brief","note","question","handoff","done"],"description":"Default note. Use done for a final result."},"reply_to":{"type":"integer","description":"The seq this answers"}},"required":["to","text"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},{"name":"board_read","description":"Read board messages addressed to you that you have not seen yet, oldest first. Pass `seqs` to read specific messages in full, whoever they were for.","inputSchema":{"type":"object","properties":{"after":{"type":"integer","description":"Only messages above this seq. Default: where you left off."},"seqs":{"type":"array","items":{"type":"integer"}}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]}
+    \\{"tools":[{"name":"board_post","description":"Post a message to your team's board. `to` is a teammate's name, or `all` for everyone. Writing @name inside the text also wakes that teammate; write the bare name to mention one without waking it.","inputSchema":{"type":"object","properties":{"to":{"type":"string","description":"A peer name, or all"},"text":{"type":"string"},"kind":{"type":"string","enum":["brief","note","question","answer","review","handoff","done"],"description":"Default note. Use answer with reply_to for a reply, review for findings and done for a final result."},"reply_to":{"type":"integer","description":"The seq this answers"}},"required":["to","text"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},{"name":"board_read","description":"Read board messages addressed to you that you have not seen yet, oldest first. Pass `seqs` to read specific messages in full, whoever they were for.","inputSchema":{"type":"object","properties":{"after":{"type":"integer","description":"Leave out to get everything unread. Set it to skip unread messages at or below this seq."},"seqs":{"type":"array","items":{"type":"integer"}}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]}
 ;
 
 pub const Server = struct {
     io: Io,
     gpa: Allocator,
+    /// Where native sessions report themselves. Null knows of none.
+    state: ?[]const u8 = null,
     board: Board.Board,
     peer: []const u8,
 
@@ -90,7 +93,12 @@ pub const Server = struct {
         };
         var args: Io.Writer.Allocating = .init(arena);
         if (object.get("arguments")) |value| try std.json.Stringify.value(value, .{}, &args.writer) else try args.writer.writeAll("{}");
-        const tools: Board.SeatTools = .{ .io = self.io, .gpa = self.gpa, .board = self.board, .peer = self.peer };
+        // Asked for a post alone: only its recipient check uses them.
+        const apps: []const []const u8 = if (std.mem.eql(u8, name, Board.SeatTools.post_name))
+            presence.receivers(self.io, arena, self.gpa, self.state orelse "", self.board, try self.board.foldPeers(self.io, arena, self.gpa)) catch &.{}
+        else
+            &.{};
+        const tools: Board.SeatTools = .{ .io = self.io, .gpa = self.gpa, .board = self.board, .peer = self.peer, .apps = apps };
         return try tools.call(arena, name, args.written()) orelse usage("Unknown tool. Use board_post or board_read.");
     }
 
@@ -114,13 +122,13 @@ fn respond(writer: *Io.Writer, id: Value, result: []const u8) !void {
     try writer.flush();
 }
 
-pub fn run(io: Io, gpa: Allocator, board: Board.Board, peer: []const u8) !void {
+pub fn run(io: Io, gpa: Allocator, state: []const u8, board: Board.Board, peer: []const u8) !void {
     const in_buf = try gpa.alloc(u8, max_line);
     defer gpa.free(in_buf);
     var out_buf: [4096]u8 = undefined;
     var stdin = Io.File.stdin().readerStreaming(io, in_buf);
     var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
-    const server: Server = .{ .io = io, .gpa = gpa, .board = board, .peer = peer };
+    const server: Server = .{ .io = io, .gpa = gpa, .state = state, .board = board, .peer = peer };
     server.serve(&stdin.interface, &stdout.interface) catch |err| switch (err) {
         error.ReadFailed, error.WriteFailed => {},
         else => return err,
