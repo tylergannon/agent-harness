@@ -10,6 +10,7 @@ pub const PiRouter = @import("pi_http.zig").Router;
 pub const secret = @import("secret.zig");
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
+pub const worktree = @import("worktree.zig");
 pub const Steering = control_impl.Steering;
 const control_impl = @import("control.zig");
 
