@@ -243,7 +243,9 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
         try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
         // Peers seated from this repository work elsewhere, so their sessions
         // are not in this worktree's lists. This is where to find their work.
-        for (open.items) |peer| {
+        // A seat keeps its worktree until it leaves, whatever became of its session.
+        for (snapshot.fold.peers) |peer| {
+            if (!peer.active) continue;
             const owned = peer.worktree orelse continue;
             if (!eql(u8, owned.repo, scope.repo orelse continue)) continue;
             try result.worktrees.append(arena, .{
