@@ -1389,7 +1389,12 @@ fn writePreambleIntro(
     for (fold.peers) |peer| {
         if (!peer.active or !std.mem.eql(u8, peer.name, peer_name)) continue;
         const owned = peer.worktree orelse break;
-        try writer.print("\nYou work in your own Git worktree on branch {s}, apart from every other peer. Commit your work there: the coordinator merges that branch.", .{owned.branch});
+        try writer.print("\nYou work in your own Git worktree on branch {s}, apart from every other peer.", .{owned.branch});
+        if (opts.access != .@"read-only") try writer.writeAll(" Commit your work there: the coordinator merges that branch.");
+    }
+    var many_repos = false;
+    for (fold.claims) |claim| {
+        if (!sameRepo(claim.repo, fold.claims[0].repo)) many_repos = true;
     }
     var claims_shown: usize = 0;
     var claims_hidden: usize = 0;
@@ -1399,13 +1404,14 @@ fn writePreambleIntro(
             claims_hidden += 1;
             continue;
         }
-        try writer.writeAll(if (claims_shown == 0) "\nPaths other peers have claimed (declared, not enforced):" else ",");
+        try writer.writeAll(if (claims_shown == 0) "\nPaths other peers have claimed, from the repository root (declared, not enforced):" else ",");
         try writer.print(" @{s} {s}", .{ claim.holder, truncateUtf8Prefix(claim.path, 120) });
+        if (many_repos) try writer.print(" [repository {s}]", .{truncateUtf8Prefix(claim.repo orelse "none", 120)});
         claims_shown += 1;
     }
     if (claims_hidden > 0) try writer.print(" and {d} more", .{claims_hidden});
-    if (fold.claims.len > 0 and opts.access != .@"read-only") {
-        try writer.print("\nClaim what you edit: {s} board claim --board {s} --as {s} PATH...", .{ agent_cmd, board_name, peer_name });
+    if (opts.access != .@"read-only") {
+        try writer.print("\nDeclare what you edit, with paths from your current directory: {s} board claim --board {s} --as {s} PATH...", .{ agent_cmd, board_name, peer_name });
     }
     if (opts.post_answer) |answer| {
         const target = switch (answer) {

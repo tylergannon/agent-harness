@@ -272,7 +272,9 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\Usage: agent board status [options]
         \\
         \\Show head seq, message count, seated peer states (running, stale, idle,
-        \\pending, closed, left), and unseated posters on a board.
+        \\pending, closed, left), and unseated posters on a board. Peers seated with
+        \\--worktree are listed with their branch, path, commits not yet merged
+        \\(ahead) and uncommitted paths (dirty). Declared claims are listed by holder.
         \\
         \\Flags:
         \\  --board NAME      Target board (default: $AGENT_BOARD)
@@ -325,8 +327,9 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         .leave =>
         \\Usage: agent board leave [options]
         \\
-        \\Give up a board seat so its name can be reused. Idempotent: repeating leave
-        \\or leaving a board you are not seated on exits 0 without modifying the log.
+        \\Give up a board seat so its name can be reused, and release the name's
+        \\claims, seated or not. Idempotent: repeating leave, or leaving a board you
+        \\never joined, posted or claimed on, exits 0 without modifying the log.
         \\
         \\Flags:
         \\  --board NAME      Target board (default: $AGENT_BOARD)
@@ -2360,23 +2363,35 @@ const BoardPosterRow = struct {
     preview: []const u8,
 };
 
-const BoardStatusToon = struct {
-    pub const json_schema = .{ .require_nullable_fields = false };
+/// A table has one set of columns, so the claims table that names each
+/// claim's repository is a type of its own.
+fn BoardStatusToonOf(comptime ClaimRow: type) type {
+    return struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
 
-    board: []const u8,
-    exists: ?bool = null,
-    head_seq: ?u64 = null,
-    messages: ?usize = null,
-    active_peers: ?usize = null,
-    peers: ?[]const BoardStatusPeerRow = null,
-    worktrees: ?[]const BoardWorktreeRow = null,
-    claims: ?[]const BoardClaimRow = null,
-    /// Stands in for `claims` when they span more than one repository.
-    claims_by_repo: ?[]const BoardRepoClaimRow = null,
-    posters: ?[]const BoardPosterRow = null,
-    note: ?[]const u8 = null,
-    help: ?[]const u8 = null,
-};
+        board: []const u8,
+        exists: ?bool = null,
+        head_seq: ?u64 = null,
+        messages: ?usize = null,
+        active_peers: ?usize = null,
+        peers: ?[]const BoardStatusPeerRow = null,
+        worktrees: ?[]const BoardWorktreeRow = null,
+        claims: ?[]const ClaimRow = null,
+        posters: ?[]const BoardPosterRow = null,
+        note: ?[]const u8 = null,
+        help: ?[]const u8 = null,
+    };
+}
+
+const BoardStatusToon = BoardStatusToonOf(BoardClaimRow);
+
+/// Claims in one repository need no repository column.
+fn claimsSpanRepos(claims: []const agent.Board.Claim) bool {
+    for (claims) |claim| {
+        if (!eql(u8, claim.repo orelse "", claims[0].repo orelse "")) return true;
+    }
+    return false;
+}
 
 const BoardWorktreeRow = struct {
     peer: []const u8,
@@ -2404,16 +2419,20 @@ const BoardClaimToon = struct {
     warning: ?[]const u8 = null,
 };
 
-const BoardHomeToon = struct {
-    pub const json_schema = .{ .require_nullable_fields = false };
+fn BoardHomeToonOf(comptime BoardView: type) type {
+    return struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
 
-    bin: []const u8,
-    description: []const u8,
-    boards: ?[]const BoardListRow = null,
-    board: ?BoardStatusToon = null,
-    note: ?[]const u8 = null,
-    help: []const []const u8,
-};
+        bin: []const u8,
+        description: []const u8,
+        boards: ?[]const BoardListRow = null,
+        board: ?BoardView = null,
+        note: ?[]const u8 = null,
+        help: []const []const u8,
+    };
+}
+
+const BoardHomeToon = BoardHomeToonOf(BoardStatusToon);
 
 const BoardMessageRow = struct {
     seq: u64,
@@ -2661,12 +2680,15 @@ fn writeBoardHome(
                 try std.fmt.allocPrint(arena, "Run `agent board post{s} --board {s} --to <peer|all> '<message>'` to post", .{ state_flag, board.name }),
                 "Run `agent board --help` for all commands",
             });
-            return toonLine(writer, BoardHomeToon{
-                .bin = bin_display,
-                .description = description,
-                .board = try buildBoardStatusToon(arena, status, state_flag),
-                .help = hints,
-            });
+            inline for (.{ BoardRepoClaimRow, BoardClaimRow }) |ClaimRow| {
+                if (claimsSpanRepos(status.wire.claims) == @hasField(ClaimRow, "repo")) return toonLine(writer, BoardHomeToonOf(BoardStatusToonOf(ClaimRow)){
+                    .bin = bin_display,
+                    .description = description,
+                    .board = try buildBoardStatusToon(ClaimRow, arena, status, state_flag),
+                    .help = hints,
+                });
+            }
+            unreachable;
         } else |_| {}
     }
     const boards = try agent.Board.listBoards(io, arena, gpa, boards_root);
@@ -2961,22 +2983,22 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                     output.reported = true;
                     return error.BoardUsage;
                 }
-                // Refuse before anything changes.
+                // Holding the session means no turn can add work between
+                // the look and the removal. A busy session keeps the seat.
+                const sessions = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+                var owner: ?store.Owner = store.Owner.open(io, arena, gpa, sessions, peer.?.session_id) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => return err,
+                };
+                defer if (owner) |*held| held.deinit();
                 if (!cmd.force) if (try worktreeHolds(io, arena, worktree, name)) |held| {
                     writeBoardUsageError(writer, json, held, try worktreeRecovery(arena, worktree, leave_command)) catch {};
                     output.reported = true;
                     return error.WorktreeHoldsWork;
                 };
-            }
-            // A close that can be retried has to leave the seat in place.
-            if (cmd.close and peer != null) try closePeer(init, output.*, state, board, name, diagnostic);
-            if (owned) |worktree| {
-                // The session is closed, so nothing can add work after this look.
-                if (!cmd.force) if (try worktreeHolds(io, arena, worktree, name)) |held| {
-                    const msg = try std.fmt.allocPrint(arena, "{s}. The session is closed and the seat is kept", .{held});
-                    writeBoardUsageError(writer, json, msg, try worktreeRecovery(arena, worktree, leave_command)) catch {};
-                    output.reported = true;
-                    return error.WorktreeHoldsWork;
+                if (owner) |*held| if (held.session.state != .closed) {
+                    try closeSession(init, held, diagnostic);
+                    try output.closed(held.session);
                 };
                 if (try agent.worktree.remove(io, arena, worktree)) |refusal| {
                     const msg = try std.fmt.allocPrint(arena, "Git could not remove @{s}'s worktree or branch: {s}. The seat is kept", .{ name, refusal.message });
@@ -2984,6 +3006,9 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                     output.reported = true;
                     return error.WorktreeHoldsWork;
                 }
+            } else if (cmd.close and peer != null) {
+                // A close that can be retried has to leave the seat in place.
+                try closePeer(init, output.*, state, board, name, diagnostic);
             }
             const removed: ?[]const u8 = if (owned) |worktree|
                 try std.fmt.allocPrint(arena, "worktree {s} and branch {s}", .{ worktree.path, worktree.branch })
@@ -3045,6 +3070,15 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
     }
 }
 
+/// True for a directory inside a worktree that `--worktree` created.
+fn inBoardWorktree(arena: Allocator, state: []const u8, workdir: []const u8) !bool {
+    const boards = try std.fs.path.join(arena, &.{ state, "zig/boards" });
+    if (!std.mem.startsWith(u8, workdir, boards) or workdir.len == boards.len or workdir[boards.len] != '/') return false;
+    var parts = std.mem.splitScalar(u8, workdir[boards.len + 1 ..], '/');
+    _ = parts.next();
+    return eql(u8, parts.next() orelse return false, "worktrees") and parts.next() != null;
+}
+
 /// What removing the worktree would lose, or null when nothing would be.
 fn worktreeHolds(io: Io, arena: Allocator, owned: agent.Board.Worktree, name: []const u8) !?[]const u8 {
     const now = try agent.worktree.inspect(io, arena, owned);
@@ -3052,17 +3086,29 @@ fn worktreeHolds(io: Io, arena: Allocator, owned: agent.Board.Worktree, name: []
     var out: Io.Writer.Allocating = .init(arena);
     try out.writer.print("@{s}'s worktree still holds work:", .{name});
     var listed = false;
-    if (now.exists and !now.onBranch(owned)) {
-        try out.writer.print(" HEAD is on '{s}' instead of {s}", .{ now.head, owned.branch });
-        listed = true;
-    }
-    if (now.dirty > 0) {
-        try out.writer.print("{s} {d} uncommitted or untracked path{s}", .{ if (listed) ";" else "", now.dirty, if (now.dirty == 1) "" else "s" });
-        listed = true;
+    switch (now.presence) {
+        .unreadable => {
+            try out.writer.print(" Git cannot read {s} as the checkout of {s}, so what it holds is unknown", .{ owned.path, owned.branch });
+            listed = true;
+        },
+        .gone => {},
+        .checkout => {
+            if (!now.onBranch(owned)) {
+                if (now.head.len == 0)
+                    try out.writer.print(" HEAD is detached instead of on {s}", .{owned.branch})
+                else
+                    try out.writer.print(" HEAD is on '{s}' instead of {s}", .{ now.head, owned.branch });
+                listed = true;
+            }
+            if (now.dirty > 0) {
+                try out.writer.print("{s} {d} uncommitted or untracked path{s}", .{ if (listed) ";" else "", now.dirty, if (now.dirty == 1) "" else "s" });
+                listed = true;
+            }
+        },
     }
     if (now.ahead) |count| {
         if (count > 0) try out.writer.print("{s} {d} commit{s} on {s} not merged into {s}", .{ if (listed) ";" else "", count, if (count == 1) "" else "s", owned.branch, owned.origin });
-    } else {
+    } else if (now.branch_exists) {
         try out.writer.print("{s} cannot compare {s} with the checkout at {s}", .{ if (listed) ";" else "", owned.branch, owned.origin });
     }
     return try out.toOwnedSlice();
@@ -3454,8 +3500,9 @@ const PeerWorktree = struct {
     base: []const u8,
     origin: []const u8,
     repo: []const u8,
-    exists: bool,
-    /// What HEAD names in the worktree.
+    /// `checkout` when Git reads the path as this peer's worktree.
+    presence: enum { gone, checkout, unreadable },
+    /// The branch HEAD is on. Empty when detached.
     head: []const u8,
     /// Changed and untracked paths.
     dirty: usize,
@@ -3538,7 +3585,11 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
                     .base = owned.base,
                     .origin = owned.origin,
                     .repo = owned.repo,
-                    .exists = now.exists,
+                    .presence = switch (now.presence) {
+                        .gone => .gone,
+                        .checkout => .checkout,
+                        .unreadable => .unreadable,
+                    },
                     .head = now.head,
                     .dirty = now.dirty,
                     .ahead = now.ahead,
@@ -3567,7 +3618,7 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
     };
 }
 
-fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []const u8) !BoardStatusToon {
+fn buildBoardStatusToon(comptime ClaimRow: type, arena: Allocator, view: BoardStatusView, state_flag: []const u8) !BoardStatusToonOf(ClaimRow) {
     const status = view.wire;
     if (!view.board_exists) {
         return .{
@@ -3603,8 +3654,8 @@ fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []c
         try worktree_rows.append(arena, .{
             .peer = peer.name,
             .branch = owned.branch,
-            .path = if (!owned.exists)
-                try std.fmt.allocPrint(arena, "{s} (missing)", .{owned.path})
+            .path = if (owned.presence != .checkout)
+                try std.fmt.allocPrint(arena, "{s} ({t})", .{ owned.path, owned.presence })
             else if (owned.ahead == null)
                 try std.fmt.allocPrint(arena, "{s} (cannot compare with {s})", .{ owned.path, owned.origin })
             else
@@ -3613,14 +3664,12 @@ fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []c
             .dirty = owned.dirty,
         });
     }
-    var claim_rows: std.ArrayList(BoardClaimRow) = .empty;
-    var repo_claim_rows: std.ArrayList(BoardRepoClaimRow) = .empty;
-    var many_repos = false;
+    var claim_rows: std.ArrayList(ClaimRow) = .empty;
     for (status.claims) |claim| {
-        const first = status.claims[0].repo orelse "";
-        if (!eql(u8, claim.repo orelse "", first)) many_repos = true;
-        try claim_rows.append(arena, .{ .who = claim.holder, .path = claim.path });
-        try repo_claim_rows.append(arena, .{ .who = claim.holder, .path = claim.path, .repo = claim.repo orelse "none" });
+        try claim_rows.append(arena, if (@hasField(ClaimRow, "repo"))
+            .{ .who = claim.holder, .path = claim.path, .repo = claim.repo orelse "none" }
+        else
+            .{ .who = claim.holder, .path = claim.path });
     }
     const poster_rows: ?[]const BoardPosterRow = if (view.unseated_posters.len > 0) blk: {
         const rows = try arena.alloc(BoardPosterRow, view.unseated_posters.len);
@@ -3640,8 +3689,7 @@ fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []c
         .active_peers = active,
         .peers = peer_rows,
         .worktrees = if (worktree_rows.items.len > 0) worktree_rows.items else null,
-        .claims = if (!many_repos and claim_rows.items.len > 0) claim_rows.items else null,
-        .claims_by_repo = if (many_repos) repo_claim_rows.items else null,
+        .claims = if (claim_rows.items.len > 0) claim_rows.items else null,
         .posters = poster_rows,
         .note = if (peer_rows == null and poster_rows == null and status.claims.len == 0)
             try std.fmt.allocPrint(arena, "0 peers on board '{s}'", .{status.board})
@@ -3655,7 +3703,8 @@ fn buildBoardStatusToon(arena: Allocator, view: BoardStatusView, state_flag: []c
 }
 
 fn formatStatus(arena: Allocator, writer: *Io.Writer, view: BoardStatusView, state_flag: []const u8) !void {
-    return toonLine(writer, try buildBoardStatusToon(arena, view, state_flag));
+    if (claimsSpanRepos(view.wire.claims)) return toonLine(writer, try buildBoardStatusToon(BoardRepoClaimRow, arena, view, state_flag));
+    return toonLine(writer, try buildBoardStatusToon(BoardClaimRow, arena, view, state_flag));
 }
 
 /// The named peer that a turn runs as.
@@ -3672,12 +3721,14 @@ const Seat = struct {
     worktree: ?agent.Board.Worktree = null,
     /// This turn created `worktree`, and nothing depends on it yet.
     created: bool = false,
+    /// ` --state-dir DIR` when the caller named one, for commands it is told to run.
+    state_flag: []const u8 = "",
 
     fn find(init: std.process.Init, state: []const u8, name: []const u8, opts: Options, diagnostic: *?[]const u8) !Seat {
         const arena = init.arena.allocator();
         const board = try openBoard(init, state, opts.board, diagnostic);
         const fold = try board.foldPeers(init.io, arena, init.gpa);
-        var seat: Seat = .{ .io = init.io, .gpa = init.gpa, .board = board, .name = name, .session_id = null };
+        var seat: Seat = .{ .io = init.io, .gpa = init.gpa, .board = board, .name = name, .session_id = null, .state_flag = try formatStateDirFlag(arena, opts.state_dir) };
         var active: Io.Writer.Allocating = .init(arena);
         for (fold.peers) |peer| {
             if (!peer.active) continue;
@@ -3760,8 +3811,8 @@ const Seat = struct {
 
     /// The error for a seat whose session can no longer take a turn.
     fn unusable(self: Seat, arena: Allocator, err: anyerror, what: []const u8, diagnostic: *?[]const u8) anyerror {
-        return fail(arena, diagnostic, err, "The session of @{s} on board {s} is {s} ({s}). Run agent board leave --board {s} --as {s}{s}, then use --as {s} to start a new one.", .{
-            self.name, self.board.name, what, self.session_id.?, self.board.name, self.name, if (self.worktree != null) " --close" else "", self.name,
+        return fail(arena, diagnostic, err, "The session of @{s} on board {s} is {s} ({s}). Run agent board leave{s} --board {s} --as {s}{s}, then use --as {s} to start a new one.", .{
+            self.name, self.board.name, what, self.session_id.?, self.state_flag, self.board.name, self.name, if (self.worktree != null) " --close" else "", self.name,
         });
     }
 
@@ -4076,8 +4127,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .provider_home = try providerHome(init, chosen.provider, state),
         };
     };
-    if (seat) |s| if (s.worktree) |owned| if (selection.provider == .codex and turn.access == .workspace)
-        return fail(arena, diagnostic, error.WorktreeAccessConflict, "@{s} works in its own Git worktree, and Codex at workspace access cannot commit there: Git has to write to {s}, outside the worktree. Use --access full, or read-only for a turn that only reads.", .{ s.name, owned.repo });
+    // A --resume of a peer's session carries no seat, so the directory decides.
+    if (selection.provider == .codex and turn.access == .workspace and try inBoardWorktree(arena, state, selection.workdir))
+        return fail(arena, diagnostic, error.WorktreeAccessConflict, "This session works in a board peer's own Git worktree, and Codex at workspace access cannot commit there: Git has to write to the repository's .git, outside the worktree. Use --access full, or read-only for a turn that only reads.", .{});
     if (selection.transport == .codex_exec and fork) return error.CodexForkUnsupported;
     if (selection.provider == .agy and fork) return error.AgyForkUnsupported;
     const result_file = if (opts.result_file) |path| try resultPath(io, arena, path, diagnostic) else null;
@@ -5022,7 +5074,7 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
             .{ .name = "coordinator", .last_post_seq = 1, .last_post_preview = "Start task, then report" },
         },
     };
-    const status_toon = try buildBoardStatusToon(arena, status_view, "");
+    const status_toon = try buildBoardStatusToon(BoardClaimRow, arena, status_view, "");
     try expectJsonRoundTrip(BoardStatusToon, arena, status_toon);
     var status_out: Io.Writer.Allocating = .init(arena);
     try toonLine(&status_out.writer, status_toon);

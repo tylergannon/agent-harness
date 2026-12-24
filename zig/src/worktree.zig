@@ -47,44 +47,70 @@ pub fn create(io: Io, arena: Allocator, worktree: Worktree) !?Refusal {
 }
 
 pub const State = struct {
-    /// False once the directory is gone.
-    exists: bool = false,
-    /// What HEAD names: the seat's branch unless someone switched it.
+    presence: enum {
+        /// Nothing is at the path any more.
+        gone,
+        /// Git reads the path as the seat's checkout.
+        checkout,
+        /// Something is at the path that Git cannot read as that checkout.
+        unreadable,
+    } = .unreadable,
+    /// The branch HEAD is on, even before its first commit. Empty when HEAD
+    /// is detached.
     head: []const u8 = "",
     /// Changed and untracked paths.
     dirty: usize = 0,
+    /// Whether the seat's branch still exists.
+    branch_exists: bool = false,
     /// Commits on the branch that the origin checkout does not have. Null
-    /// when the origin checkout or the branch is gone.
+    /// when Git cannot compare them.
     ahead: ?usize = null,
 
     pub fn onBranch(self: State, worktree: Worktree) bool {
         return std.mem.eql(u8, self.head, worktree.branch);
     }
 
-    /// Nothing would be lost by removing the worktree and its branch.
+    fn merged(self: State) bool {
+        return if (self.ahead) |count| count == 0 else false;
+    }
+
+    /// True only on positive evidence that removing the worktree and its
+    /// branch loses nothing.
     pub fn disposable(self: State, worktree: Worktree) bool {
-        if (!self.exists) return self.ahead == null or self.ahead.? == 0;
-        return self.onBranch(worktree) and self.dirty == 0 and self.ahead != null and self.ahead.? == 0;
+        return switch (self.presence) {
+            .gone => !self.branch_exists or self.merged(),
+            .checkout => self.onBranch(worktree) and self.dirty == 0 and self.merged(),
+            .unreadable => false,
+        };
     }
 };
 
 pub fn inspect(io: Io, arena: Allocator, worktree: Worktree) !State {
     var state: State = .{};
-    const branch_ref = try std.fmt.allocPrint(arena, "HEAD..refs/heads/{s}", .{worktree.branch});
-    const ahead = try git(io, arena, worktree.origin, &.{ "rev-list", "--count", branch_ref });
+    const git_dir = try std.fmt.allocPrint(arena, "--git-dir={s}", .{worktree.repo});
+    const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{worktree.branch});
+    state.branch_exists = (try run(io, arena, &.{ "git", git_dir, "show-ref", "--verify", "--quiet", ref })).ok;
+    const range = try std.fmt.allocPrint(arena, "HEAD..{s}", .{ref});
+    const ahead = try git(io, arena, worktree.origin, &.{ "rev-list", "--count", range });
     if (ahead.ok) state.ahead = std.fmt.parseInt(usize, ahead.stdout, 10) catch null;
 
-    const current = try git(io, arena, worktree.path, &.{ "rev-parse", "--abbrev-ref", "HEAD" });
+    Io.Dir.cwd().access(io, worktree.path, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            state.presence = .gone;
+            return state;
+        },
+        else => return state,
+    };
     const top = try git(io, arena, worktree.path, &.{ "rev-parse", "--show-toplevel" });
-    // A missing directory makes `git -C` fail, and so does one that is no
-    // longer a checkout of its own.
-    if (!current.ok or !top.ok or !std.mem.eql(u8, top.stdout, worktree.path)) return state;
-    state.exists = true;
-    state.head = current.stdout;
+    if (!top.ok or !std.mem.eql(u8, top.stdout, worktree.path)) return state;
     const status = try git(io, arena, worktree.path, &.{ "status", "--porcelain", "--untracked-files=all" });
-    if (!status.ok) return error.GitStatusFailed;
+    if (!status.ok) return state;
     var lines = std.mem.tokenizeScalar(u8, status.stdout, '\n');
     while (lines.next()) |_| state.dirty += 1;
+    // Names the branch even when it has no commit yet, and fails when detached.
+    const current = try git(io, arena, worktree.path, &.{ "symbolic-ref", "--quiet", "--short", "HEAD" });
+    if (current.ok) state.head = current.stdout;
+    state.presence = .checkout;
     return state;
 }
 
