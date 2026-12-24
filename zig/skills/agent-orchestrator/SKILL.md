@@ -23,34 +23,35 @@ what happens next, and land the result.
   design and critique, Codex (`sol`, `astra`) for implementation and
   verification, Gemini (`neon`) for synthesis.
   `agent models` lists what is available.
-- Give each author its own worktree, so no two authors share a working copy:
-
-```sh
-git worktree add -b BRANCH DIR
-```
 
 ## Start
 
-Seat every worker, start the runner, then post the briefs. Seating calls no
-model. A brief is all a worker knows: say what it owns, what it must not
-touch, who checks its work, and what done looks like.
+Run these from the repository. Seat every worker, start the runner, then
+post the briefs. Seating calls no model.
 
 ```sh
-agent --as NAME --board BOARD --model MODEL -C DIR
+agent --as AUTHOR --board BOARD --model MODEL --worktree
+agent board status --board BOARD
+agent --as VERIFIER --board BOARD --model MODEL -C PATH
 agent board run --board BOARD --detach
 agent board post --board BOARD --as coordinator --kind brief 'SHARED CONTEXT FOR EVERYONE'
 agent board post --board BOARD --as coordinator --to NAME --kind brief 'THE BRIEF'
 ```
 
+- `--worktree` gives an author its own copy of the repository on branch
+  `board/BOARD/AUTHOR`, cut from your current commit. `board status` prints
+  each one's PATH. Seat a verifier with `-C PATH` of the author it checks.
+- A brief is all a worker knows: say what it owns, what it must not touch,
+  who checks its work, and what done looks like.
 - The runner starts a turn for a seated worker whenever a message is addressed
   to it, with `--to NAME` or `@NAME`. Workers run at the same time. A worker
   nobody addresses sleeps and costs nothing.
 - Tell each worker in its brief to hand its work straight to its verifier with
   `@verifier`, and to report to `@coordinator` with kind done when the pair
   agrees. You are then woken only for results, questions and failures.
-- A verifier gets the `-C DIR` of the worktree it checks. Give it full access
-  and tell it not to edit. `--access read-only` also stops test runs: Claude
-  and Gemini workers get no shell, and Codex workers no writable temp directory.
+- Give a verifier full access and tell it not to edit. `--access read-only`
+  also stops test runs: Claude and Gemini workers get no shell, and Codex
+  workers no writable temp directory.
 - If the runner does not survive in your shell tool, start it as a background
   task without `--detach`.
 
@@ -69,9 +70,10 @@ wait again:
 agent board status --board BOARD
 ```
 
-It shows each worker as running or idle, what a running one is doing, and
-whether the runner is still there. A worker that is idle with its work
-unfinished needs a message from you.
+It shows each worker as running or idle, what a running one is doing, whether
+the runner is still there, and how many commits and uncommitted paths each
+worktree holds. A worker that is idle with its work unfinished needs a
+message from you.
 
 ## Keep the work moving
 - Refer to earlier messages as #SEQ instead of pasting them. `board read --seqs A,B` prints any message in full.
@@ -102,37 +104,32 @@ The runner reports a failed turn to you once, as a message from `runner`. The
 worker's commits and edits are in its worktree and its messages are on the
 board, so nothing is lost. Do not redo the work yourself.
 
-1. Release its seat:
-
-```sh
-agent board leave --board BOARD --as NAME --close
-```
-
-   If it says the release is unconfirmed, the old worker may still be writing.
-   Compare the output of `git -C DIR diff` a minute apart and go on only when
-   it has stopped changing.
-2. Seat a replacement under a new name, on another provider or model, with the
-   same `-C DIR`.
-3. Post it a brief that names the branch, what `git -C DIR status` and
-   `git -C DIR log` show as finished and unfinished, and the #SEQ numbers to
+1. Leave the failed worker seated, because its seat holds the worktree, and
+   do not address it again. If `board status` still shows it running, stop it
+   with `--interrupt`.
+2. Seat a replacement under a new name, on another provider or model, with
+   `-C PATH` of that worktree.
+3. Post it a brief that names the branch, what `git -C PATH status` and
+   `git -C PATH log` show as finished and unfinished, and the #SEQ numbers to
    read first. Tell the other workers the new name in the same message or
    another.
 
 ## Land and clean up
 
-- Look at each result yourself with `git -C DIR log` and `git -C DIR diff`. A
-  done message is a claim. Have a verifier run it.
-- Merge or cherry-pick each branch into yours, then run the project's checks
-  on the combined result.
-- Then stop the runner, release every worker and remove its worktree:
+- Look at each result yourself with `git -C PATH log` and `git -C PATH diff`.
+  A done message is a claim. Have a verifier run it.
+- Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
+  then run the project's checks on the combined result.
+- Then stop the runner and release every worker, verifiers and replacements
+  before the authors whose worktrees they used:
 
 ```sh
 agent board run --board BOARD --stop
 agent board leave --board BOARD --as NAME --close
-git worktree remove DIR
-git branch -d BRANCH
 ```
 
+  Releasing an author removes its worktree and branch. It refuses while they
+  hold work you have not merged, and says how to keep or discard it.
   If `leave` says another process is using the session, that worker is still
   in a turn. Interrupt it, then release it again.
 - Tell the user what was built, what was verified, and what is left.
