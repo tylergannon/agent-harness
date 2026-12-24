@@ -2920,7 +2920,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         .claim, .unclaim => {
             const holder = self_name orelse "coordinator";
             const cwd = try canonicalDir(io, arena, ".");
-            const checkout = try agent.worktree.discover(io, arena, cwd);
+            const checkout = try checkoutOf(io, arena, cwd);
             const paths = try arena.alloc([]const u8, cmd.paths.len);
             for (paths, cmd.paths) |*path, raw| {
                 path.* = if (checkout) |found|
@@ -3068,6 +3068,15 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             return;
         },
     }
+}
+
+/// The Git checkout around `dir`, for commands that work without one. A
+/// machine with no Git has no checkouts.
+fn checkoutOf(io: Io, arena: Allocator, dir: []const u8) !?agent.worktree.Checkout {
+    return agent.worktree.discover(io, arena, dir) catch |err| switch (err) {
+        error.GitNotFound => null,
+        else => err,
+    };
 }
 
 /// True for a directory inside a worktree that `--worktree` created.
@@ -3796,7 +3805,11 @@ const Seat = struct {
         const io = self.io;
         const source = canonicalDir(io, arena, dir) catch |err|
             return fail(arena, diagnostic, err, "Cannot open working directory '{f}' ({s}).", .{ escaped(dir, .lower), @errorName(err) });
-        const checkout = (try agent.worktree.discover(io, arena, source)) orelse
+        const found = agent.worktree.discover(io, arena, source) catch |err| switch (err) {
+            error.GitNotFound => return fail(arena, diagnostic, error.NotAGitCheckout, "--worktree needs the git command, and it is not on PATH.", .{}),
+            else => return err,
+        };
+        const checkout = found orelse
             return fail(arena, diagnostic, error.NotAGitCheckout, "--worktree needs a Git checkout, and '{f}' is not inside one.", .{escaped(source, .lower)});
         const base = (try agent.worktree.head(io, arena, source)) orelse
             return fail(arena, diagnostic, error.NotAGitCheckout, "--worktree branches from the current commit, and this repository has none yet.", .{});
@@ -4257,7 +4270,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     const preamble: ?agent.Board.PreambleResult = if (seat) |s| try s.board.buildPreamble(io, arena, init.gpa, .{
         .peer_name = s.name,
-        .repo = if (try agent.worktree.discover(io, arena, selection.workdir)) |checkout| checkout.repo else null,
+        .repo = if (try checkoutOf(io, arena, selection.workdir)) |checkout| checkout.repo else null,
         .access = turn.access,
         .post_answer = opts.post_answer,
         .literal_command = if (selection.transport == .codex_app_server) .{
