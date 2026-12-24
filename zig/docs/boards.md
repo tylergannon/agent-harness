@@ -93,8 +93,8 @@ As a coordinator, I want to see each peer's state, so that I know who is working
 agent board status --board parser
 ```
 
-- States are `running`, `stale` (alive but silent for five minutes), `idle`, `pending`, `closed` and `left`.
-- A peer whose process has died is never shown as `running`. (V-13)
+- States are `running`, `idle`, `interrupted`, `closed` and `left`.
+- `running` means that a turn holds the session's lock, which the kernel frees however the process ends. A peer whose process has died is therefore never shown as `running`; it is `interrupted`, as is a peer whose turn was stopped. (V-13)
 
 ### 9. Redirect or stop a working peer
 
