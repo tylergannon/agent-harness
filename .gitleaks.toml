@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+# Public WebSocket handshake example from https://www.rfc-editor.org/rfc/rfc6455#section-1.2
+# The test uses the literal published challenge to verify the corresponding response.
+[[allowlists]]
+description = "RFC 6455 example nonce in the WebSocket upgrade test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['^zig/src/ws\.zig$']
+regexTarget = "line"
+regexes = ['(?m)^    const key = "dGhlIHNhbXBsZSBub25jZQ==";$']
