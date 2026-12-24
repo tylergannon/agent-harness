@@ -119,6 +119,8 @@ pub const HomeSession = struct {
 };
 
 pub const HomeSessions = struct {
+    /// All local bindings, including sessions outside the preview.
+    native_ids: std.EnumArray(store.Provider, std.StringHashMapUnmanaged(void)) = .initFill(.empty),
     /// Sessions whose turn lock is held, newest first.
     running: []const HomeSession,
     /// Idle sessions that can take another turn, newest first, at most `limit`.
@@ -317,6 +319,7 @@ pub fn homeSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []cons
     for (entries) |entry| {
         const session = entry.session;
         const last: ?store.Turn = if (session.turns.len > 0) session.turns[session.turns.len - 1] else null;
+        if (session.nativeId()) |id| try home.native_ids.getPtr(session.selection.provider).put(arena, id, {});
         const can_resume = session.state == .open and session.nativeId() != null and session.pending == null;
         const list = switch (entry.status) {
             .closed => {

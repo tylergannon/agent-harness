@@ -133,3 +133,9 @@ sprints:
     chapter: CHAPTER-0002
     created: "2026-12-23T18:08:13+00:00"
     updated: "2026-12-23T21:05:45+00:00"
+  - id: SPRINT-0024
+    title: See who is working here
+    status: in-progress
+    chapter: CHAPTER-0002
+    created: "2026-12-24T01:19:00+00:00"
+    updated: "2026-12-24T17:38:00+00:00"

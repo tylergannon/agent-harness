@@ -141,6 +141,13 @@ messages on boards where it has a seat. `AGENT_BOARD` selects one inbox. Bare
 `agent` also accepts `--state-dir` and `--json`. Outside Git it shows the exact
 directory scope.
 
+Home also lists [native app sessions](#native-presence) reported here. The
+`access` field is the default for new harness turns. Use `status ID --json`
+for a specific turn's access. The inbox previews the latest five matching
+messages per selected board and includes a continuation command on overflow.
+A peek never acknowledges mail. The harness advances its delivery cursor
+when a turn completes, so manually read messages can be offered again.
+
 These commands read saved state without waiting for a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
 
 ```sh
@@ -154,7 +161,7 @@ zig/zig-out/bin/agent roles
 
 `sessions` lists the sessions started in the current Git worktree, from any directory inside it, and names that scope on its first line. A worktree is identified by its top-level directory and a repository by its shared Git directory, so two worktrees on one branch stay apart. `--repo` lists every worktree of the repository, and `--all` every session under the state root. Outside Git the scope is the exact current directory, and `--repo` is an error.
 
-`sessions`, `models` and `roles` each print one TOON table. `status` prints a session as its turn did, with the state and the start of the prompt, and the whole answer last. A failed turn's `error:` takes the answer's place.
+`sessions`, `models` and `roles` each print one TOON table. `status` prints a session as its turn did, with the state and the start of the prompt, and the whole answer last. Use `status SESSION_ID --full` for the complete first prompt. A failed turn's `error:` takes the answer's place.
 
 | `status` | Meaning |
 | --- | --- |
@@ -165,7 +172,36 @@ zig/zig-out/bin/agent roles
 
 `resume:` is left out when the session cannot take another turn.
 
-To send one of these words, or `board` or `secret`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
+To send one of these words, or `board`, `secret` or `plugin`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
+
+### Native presence
+
+Run the install command for the provider you want to connect. Use a Zig binary at a path you plan to keep. Bare home and status never install anything.
+
+```sh
+zig/zig-out/bin/agent plugin install codex
+zig/zig-out/bin/agent plugin status codex
+zig/zig-out/bin/agent plugin install claude
+zig/zig-out/bin/agent plugin status claude
+zig/zig-out/bin/agent plugin install agy
+zig/zig-out/bin/agent plugin status agy
+```
+
+Installation uses the provider CLI. The hook command pins the selected state directory, including any `AGENT_STATE_DIR` override. It uses `agent` on PATH only when that name resolves to the installing binary. Otherwise it uses the absolute executable path. Rerun install after moving the binary. A repeat install preserves a disabled plugin.
+
+Check status in the target worktree. Installation and enablement describe the provider profile. `last_report_ms` is the most recent hook observation for this provider in this worktree, in Unix milliseconds. A null value means no report here. An old timestamp can outlive a plugin or session. On home, `hook_seen` distinguishes a session with a hook report from one discovered through the Claude Code registry alone. It cannot guarantee delivery.
+
+| Provider | Setup and limits |
+| --- | --- |
+| Codex | Installs `presence@agent-harness-local` through a local marketplace. Review the five hooks in Settings → Hooks or `/hooks`, then start a new chat. [Codex hook trust](https://learn.chatgpt.com/docs/hooks) is independent of shell permissions. Install and status query `hooks/list` in a temporary local app-server connection. They never start a conversation or grant trust. |
+| Claude Code | On Linux, home reads the selected Claude profile’s `sessions/` registry, excludes SDK entries and checks the process start time before showing a title and busy or idle state. This works before setup. The local marketplace plugin adds [session context and mail](https://code.claude.com/docs/en/hooks). Review it in Claude Code and start a new session. Other platforms rely on hook observations. |
+| Antigravity | Installs `agent-harness-presence` via `agy plugin install`. Review the plugin in the target app and start a new session. Only the first model call in a user turn delivers mail. Stop records the provider’s reason when fully idle. The documented hook supplies no final answer or session end, so rows can become stale. |
+
+Trust reads `unknown` if the provider doesn't expose it or the query fails. On Bob we observed Codex desktop context, busy and idle reports and addressed mail, and saw Claude desktop activity change in its own checkout. We checked Claude and Antigravity installation in isolated profiles. Their live context injection is still unverified.
+
+The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip reporting. Home also matches native IDs to avoid duplicates.
+
+Address a linked app using the handle on home, for example `agent board post --board parser --to codex-UUID 'Review the grammar?'`. Substitute the full handle. An app can receive direct messages and mentions on boards created in its worktree. Broadcasts require an explicitly selected `AGENT_BOARD` in the hook environment. A hook offers at most five messages, oldest first per board. Its cursor records what it emitted. A reply uses `agent board post --board parser --as codex-UUID --to reviewer --reply-to 42 'TEXT'`. Board text grants no authority and never queues a new turn.
 
 ### Boards and named peers
 

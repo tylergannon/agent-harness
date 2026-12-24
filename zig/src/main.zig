@@ -30,6 +30,7 @@ const help =
     \\       agent --as NAME | --to NAME --board BOARD [options] PROMPT
     \\       agent board COMMAND
     \\       agent secret COMMAND
+    \\       agent plugin COMMAND       Install or check native session reporting
     \\       agent --explain [selection options]
     \\       agent --create-config
     \\
@@ -37,7 +38,7 @@ const help =
     \\  sessions              List the sessions of this Git worktree, or of this
     \\                        directory outside Git. --repo lists every worktree
     \\                        of the repository, --all every session saved
-    \\  status ID             Show one session: running, idle, interrupted or closed,
+    \\  status ID [--full]    Show one session: running, idle, interrupted or closed,
     \\                        what it was asked, and its answer. While it runs:
     \\                        what it is doing, when it last did anything, and
     \\                        the commands that steer or stop it
@@ -328,6 +329,8 @@ const Config = @import("config.zig");
 const Catalog = @import("catalog.zig");
 const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
+const plugin = @import("plugin.zig");
+const presence = @import("presence.zig");
 const dashboard = @import("home.zig");
 const harness_args = @import("harness_args.zig");
 
@@ -337,6 +340,8 @@ test {
     _ = Catalog;
     _ = Config;
     _ = dashboard;
+    _ = plugin;
+    _ = presence;
     _ = inspect;
 }
 
@@ -565,7 +570,7 @@ fn handoff(arena: Allocator, executable: []const u8, state: []const u8, target: 
 fn programName(init: std.process.Init, argv0: []const u8) ![]const u8 {
     const arena = init.arena.allocator();
     if (std.mem.findScalar(u8, argv0, '/') == null) return formatShellArg(arena, argv0);
-    return formatShellArg(arena, std.process.executablePathAlloc(init.io, arena) catch argv0);
+    return formatShellArg(arena, invokedPath(init) catch argv0);
 }
 
 /// The command that gives a session its next turn, ready to copy once PROMPT is
@@ -1168,10 +1173,11 @@ fn commandHelp(verb: ?Verb) []const u8 {
         \\
         ,
         .status =>
-        \\Usage: agent status ID [--state-dir DIR] [--json]
+        \\Usage: agent status ID [--full] [--state-dir DIR] [--json]
         \\
         \\Show the saved prompt, current state and latest answer or failure for ID.
         \\Use agent sessions to find the session ID.
+        \\  --full           Include the entire first prompt
         \\  --state-dir DIR  State root (default: $AGENT_STATE_DIR, then ~/.agent)
         \\  --json           Print the session status as JSON
         \\
@@ -1702,6 +1708,7 @@ const Options = struct {
     to: ?[]const u8 = null,
     post_answer: ?agent.Board.PostAnswer = null,
     home_view: bool = false,
+    full_status: bool = false,
     json: bool = false,
     explain: bool = false,
     create_config: bool = false,
@@ -1789,6 +1796,10 @@ const Options = struct {
             }
 
             const name: []const u8, const attached: ?[]const u8 = if (std.mem.cutScalar(u8, arg, '=')) |pair| .{ pair[0], pair[1] } else .{ arg, null };
+            if (self.verb == .status and eql(u8, arg, "--full")) {
+                self.full_status = true;
+                continue;
+            }
             const scope_flag = eql(u8, name, "--repo") or eql(u8, name, "--all");
             const global = eql(u8, name, "--state-dir") or eql(u8, name, "--json") or scope_flag;
             if (!global and turn_flag == null) turn_flag = name;
@@ -2401,7 +2412,7 @@ fn writeHome(init: std.process.Init, opts: Options, diagnostic: *?[]const u8) !v
     const arena = init.arena.allocator();
     const state = try stateRoot(init, opts.state_dir);
     const resolver = try selection_cli.Resolver.load(try configFile(init, diagnostic), init.io, init.gpa);
-    const executable = try std.process.executablePathAlloc(init.io, arena);
+    const executable = try invokedPath(init);
     const custom_state = opts.state_dir != null or Config.nonempty(init.environ_map.get("AGENT_STATE_DIR")) != null;
     var buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &buffer);
@@ -2436,7 +2447,7 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
                 error.SessionNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} under '{f}'. Run agent sessions, or pass the session's original --state-dir.", .{ id, escaped(state, .lower) }),
                 else => return err,
             };
-            break :blk if (opts.json) store.line(writer, info) else writeStatus(init, writer, state, opts.state_dir, info);
+            break :blk if (opts.json) store.line(writer, info) else writeStatus(init, writer, state, opts.state_dir, info, opts.full_status);
         },
         // A missing config file loads as an empty one.
         .models => blk: {
@@ -2491,7 +2502,7 @@ fn writeSessions(arena: Allocator, writer: *Io.Writer, state_flag: []const u8, f
 }
 
 /// A session in the shape of a turn's document, with the whole answer last.
-fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, explicit_state: ?[]const u8, info: inspect.SessionInspection) !void {
+fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, explicit_state: ?[]const u8, info: inspect.SessionInspection, full: bool) !void {
     const arena = init.arena.allocator();
     const session = info.session;
     const Opening = struct {
@@ -2508,7 +2519,7 @@ fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, ex
     var opening: Opening = .{
         .session = session.id,
         .status = info.status,
-        .asked = if (info.status == .running) null else if (info.asked) |asked| try formatInlinePreview(arena, asked, 200) else null,
+        .asked = if (full) info.asked else if (info.status == .running) null else if (info.asked) |asked| try formatInlinePreview(arena, asked, 200) else null,
     };
     if (info.status == .running) {
         const now_ms = store.now(init.io);
@@ -2519,6 +2530,9 @@ fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, ex
         }
     }
     try toonLine(writer, opening);
+    if (!full and info.asked != null and info.asked.?.len > 200) {
+        try writer.print("help: {s} status {s} --full\n", .{ try stateCommand(init, state, try invokedCommand(init)), session.id });
+    }
     if (info.status == .running) {
         const program = try programName(init, (try init.minimal.args.toSlice(arena))[0]);
         const target = try std.fmt.allocPrint(arena, "{s}{s} --resume {s}", .{ program, try formatStateDirFlag(arena, explicit_state), session.id });
@@ -2737,15 +2751,35 @@ fn formatActivePeers(arena: Allocator, peers: []const agent.Board.PeerSnapshot) 
     return if (out.written().len == 0) "none" else try out.toOwnedSlice();
 }
 
+// Native handles can receive direct mail before their first post. Match
+// the same local board membership that the hook uses to collect mail.
+fn receivesAppMail(init: std.process.Init, state: []const u8, name: []const u8, fold: agent.Board.FoldResult, target: []const u8) !bool {
+    const split = std.mem.indexOfScalar(u8, target, '-') orelse return false;
+    const provider = std.meta.stringToEnum(store.Provider, target[0..split]) orelse return false;
+    const id = target[split + 1 ..];
+    _ = agent.nativeId(id) catch return false;
+    const arena = init.arena.allocator();
+    const reports = try presence.Store.init(init.io, arena, state);
+    const report = try reports.get(provider, id) orelse return false;
+    if (report.status == .ended) return false;
+    const root = try std.fs.path.join(arena, &.{ state, "zig/boards" });
+    const board = try agent.Board.Board.init(root, name);
+    const origin = try board.discoveryScope(init.io, arena, init.gpa) orelse
+        try agent.worktree.resolve(init.io, arena, fold.first_join_workdir orelse return false);
+    return presence.isLocal(init.io, arena, origin, report.workdir);
+}
+
 fn warnUnknownRecipient(
-    arena: Allocator,
+    init: std.process.Init,
+    state: []const u8,
     output: *Output,
     board_name: []const u8,
     fold: agent.Board.FoldResult,
     target: []const u8,
     suffix: []const u8,
 ) void {
-    if (fold.hasParticipant(target)) return;
+    if (fold.hasParticipant(target) or (receivesAppMail(init, state, board_name, fold, target) catch false)) return;
+    const arena = init.arena.allocator();
     const active = formatActivePeers(arena, fold.peers) catch "none";
     const msg = std.fmt.allocPrint(arena, "No peer @{s} has joined or posted on board {s} (active: {s}). {s}", .{
         target, board_name, active, suffix,
@@ -2951,7 +2985,8 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         return error.BoardUsage;
     }
     if (cmd.verb == .help) {
-        Io.File.stdout().writeStreamingAll(io, boardSubcommandHelp(cmd.help_for orelse .help)) catch |err| {
+        const examples = try std.mem.replaceOwned(u8, arena, boardSubcommandHelp(cmd.help_for orelse .help), "agent board", try std.fmt.allocPrint(arena, "{s} board", .{try invokedCommand(init)}));
+        Io.File.stdout().writeStreamingAll(io, examples) catch |err| {
             if (err == error.BrokenPipe) return;
             return err;
         };
@@ -3029,7 +3064,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             const scope = try agent.worktree.resolve(io, arena, ".");
             const seq = try board.withCreationScope(scope).post(io, gpa, from, message);
             if (fold) |snapshot| {
-                if (cmd.to) |target| warnUnknownRecipient(arena, output, board.name, snapshot, target, "The message was posted.");
+                if (cmd.to) |target| warnUnknownRecipient(init, state, output, board.name, snapshot, target, "The message was posted.");
                 if (cmd.reply_to) |reply| if (reply > snapshot.head_seq) {
                     const warn = try std.fmt.allocPrint(arena, "Sequence #{d} does not exist yet on board {s} (head seq {d}). The message was posted.", .{ reply, board.name, snapshot.head_seq });
                     output.emit(.{ .diagnostic = .{ .message = warn } }) catch {};
@@ -3073,7 +3108,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 effective_filter.limit = default_board_read_limit;
             }
             const result = try board.read(io, arena, gpa, effective_filter);
-            writeRecords(arena, writer, board.name, state_flag, effective_filter, result, json, effective_full) catch |err| {
+            writeRecords(arena, writer, try invokedCommand(init), board.name, state_flag, effective_filter, result, json, effective_full) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
@@ -3098,7 +3133,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 output.reported = true;
                 return error.WaitTimeout;
             }
-            writeRecords(arena, writer, board.name, state_flag, cmd.filter, result, json, cmd.full) catch |err| {
+            writeRecords(arena, writer, try invokedCommand(init), board.name, state_flag, cmd.filter, result, json, cmd.full) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
@@ -3267,6 +3302,7 @@ fn postedRecord(io: Io, arena: Allocator, gpa: Allocator, board: agent.Board.Boa
 fn writeRecords(
     arena: Allocator,
     writer: *Io.Writer,
+    exe: []const u8,
     board_name: []const u8,
     state_flag: []const u8,
     filter: agent.Board.ReadFilter,
@@ -3278,12 +3314,13 @@ fn writeRecords(
         for (result.records) |record| try store.line(writer, record);
         return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
     }
-    const doc = try buildBoardReadToon(arena, board_name, state_flag, filter, result, full);
+    const doc = try buildBoardReadToon(arena, exe, board_name, state_flag, filter, result, full);
     return toonLine(writer, doc);
 }
 
 fn buildBoardReadToon(
     arena: Allocator,
+    exe: []const u8,
     board_name: []const u8,
     state_flag: []const u8,
     filter: agent.Board.ReadFilter,
@@ -3298,7 +3335,7 @@ fn buildBoardReadToon(
                 .messages = &.{},
                 .cursor = result.cursor,
                 .help = try arena.dupe([]const u8, &.{
-                    try std.fmt.allocPrint(arena, "run `agent board post{s} --board {s} '<message>'` to start this board", .{ state_flag, board_name }),
+                    try std.fmt.allocPrint(arena, "run `{s} board post{s} --board {s} '<message>'` to start this board", .{ exe, state_flag, board_name }),
                 }),
             };
         }
@@ -3329,7 +3366,7 @@ fn buildBoardReadToon(
                 .cursor = result.cursor,
                 .head_seq = result.head_seq,
                 .help = try arena.dupe([]const u8, &.{
-                    try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s}` from start or pass --after {d}", .{ state_flag, board_name, result.head_seq }),
+                    try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s}` from start or pass --after {d}", .{ exe, state_flag, board_name, result.head_seq }),
                 }),
             };
         }
@@ -3363,7 +3400,7 @@ fn buildBoardReadToon(
     var truncated_seqs: std.ArrayList(u64) = .empty;
     defer truncated_seqs.deinit(arena);
     for (rows, result.records) |*row, record| {
-        const built = try buildBoardMessageRow(arena, board_name, state_flag, record, full);
+        const built = try buildBoardMessageRow(arena, exe, board_name, state_flag, record, full);
         row.* = built.row;
         if (built.truncated) try truncated_seqs.append(arena, record.seq);
     }
@@ -3399,8 +3436,8 @@ fn buildBoardReadToon(
             result.records.len, result.total_matches, remaining,
         });
         head_seq = result.head_seq;
-        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s}{s} --after {d}` for remaining {d} {s}", .{
-            state_flag, board_name, flags, result.cursor, remaining, noun,
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s}{s} --after {d}` for remaining {d} {s}", .{
+            exe, state_flag, board_name, flags, result.cursor, remaining, noun,
         }));
     }
 
@@ -3410,8 +3447,8 @@ fn buildBoardReadToon(
         for (truncated_seqs.items[0..shown_n], 0..) |seq, idx| {
             try seq_buf.writer.print("{s}{d}", .{ if (idx == 0) "" else ",", seq });
         }
-        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `agent board read{s} --board {s} --seqs {s}` (or add --full) to see all {d} complete message bodies", .{
-            state_flag, board_name, seq_buf.written(), truncated_seqs.items.len,
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s} --seqs {s}` (or add --full) to see all {d} complete message bodies", .{
+            exe, state_flag, board_name, seq_buf.written(), truncated_seqs.items.len,
         }));
     }
 
@@ -3428,6 +3465,7 @@ fn buildBoardReadToon(
 
 fn buildBoardMessageRow(
     arena: Allocator,
+    exe: []const u8,
     board_name: []const u8,
     state_flag: []const u8,
     record: agent.Board.BoardRecord,
@@ -3438,9 +3476,10 @@ fn buildBoardMessageRow(
             const truncated = !full and m.text.len > default_board_preview_bytes;
             var out: Io.Writer.Allocating = .init(arena);
             if (truncated) {
-                try out.writer.print("{s}... (truncated, {d} bytes; run: agent board read{s} --board {s} --seqs {d})", .{
+                try out.writer.print("{s}... (truncated, {d} bytes; run: {s} board read{s} --board {s} --seqs {d})", .{
                     agent.Board.truncateUtf8Prefix(m.text, default_board_preview_bytes),
                     m.text.len,
+                    exe,
                     state_flag,
                     board_name,
                     record.seq,
@@ -3946,10 +3985,103 @@ fn mapToolFilter(filter: ?selection_cli.ToolFilter) ?agent.ToolFilter {
     };
 }
 
+const plugin_help =
+    \\agent plugin install codex|claude|agy   Install or repair through the native CLI
+    \\agent plugin status codex|claude|agy    Check installation and last hook in this worktree
+    \\agent plugin hook codex|claude|agy      Receive lifecycle JSON on stdin
+    \\
+;
+
+fn runPlugin(init: std.process.Init, output: *Output, args: []const [:0]const u8, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    for (args) |arg| if (eql(u8, arg, "--help") or eql(u8, arg, "-h")) return Io.File.stdout().writeStreamingAll(init.io, plugin_help);
+    const action = if (args.len == 2) std.meta.stringToEnum(enum { install, status, hook }, args[0]) else null;
+    const command_kind = action orelse return fail(arena, diagnostic, error.UnexpectedArgument, "Expected agent plugin install|status|hook codex|claude|agy. No flags except --help.", .{});
+    const target = std.meta.stringToEnum(plugin.Target, args[1]) orelse return fail(arena, diagnostic, error.UnexpectedArgument, "Expected codex, claude or agy. Run agent plugin --help.", .{});
+    const provider: store.Provider = switch (target) {
+        .codex => .codex,
+        .claude => .claude,
+        .agy => .agy,
+    };
+    // Codex reserves exit 2 for blocking a prompt or continuing a stopped
+    // turn. Hook failures are diagnostics on stderr and must never do either.
+    if (command_kind == .hook) output.layout = .plain;
+    const writer = output.stdout;
+    const state = try stateRoot(init, null);
+    const reports = try presence.Store.init(init.io, arena, state);
+    if (command_kind != .hook) {
+        const here = try agent.worktree.resolve(init.io, arena, ".");
+        const last = for (try reports.list()) |report| {
+            if (report.provider == provider and try presence.isLocal(init.io, arena, here, report.workdir)) break report.updated_ms;
+        } else null;
+        return plugin.run(init, target, state, try stateCommand(init, state, try invokedCommand(init)), command_kind == .install, last, diagnostic);
+    }
+    if (init.environ_map.get("AGENT_HARNESS_SESSION_ID") != null) return store.line(writer, struct {}{});
+    const input = try readStdin(init.io, arena);
+    const allow_stop = struct { decision: []const u8 }{ .decision = "stop" };
+    const event = switch (target) {
+        .codex, .claude => presence.Lifecycle.parse(arena, input) catch
+            return fail(arena, diagnostic, error.InvalidPrompt, "Expected native lifecycle JSON with session_id, cwd and hook_event_name on stdin.", .{}),
+        .agy => switch (presence.parseAgy(arena, input) catch
+            return fail(arena, diagnostic, error.InvalidPrompt, "Expected Antigravity JSON with conversationId, cwd and hookEventName on stdin.", .{})) {
+            .event => |event| event,
+            .skip_call => return store.line(writer, struct {}{}),
+            .background_stop => return store.line(writer, allow_stop),
+        },
+    };
+    var report = event.apply(provider, try reports.get(provider, event.session_id), store.now(init.io));
+    if (event.hook_event_name == .SessionStart or event.hook_event_name == .UserPromptSubmit) {
+        var context: Io.Writer.Allocating = .init(arena);
+        try dashboard.inject(init, try stateCommand(init, state, try invokedCommand(init)), state, &report, event.hook_event_name == .SessionStart, &context.writer);
+        if (context.written().len == 0) {
+            try store.line(writer, struct {}{});
+        } else if (target == .agy) {
+            const Response = struct { injectSteps: [1]struct { systemMessage: struct { systemMessage: []const u8 } } };
+            try store.line(writer, Response{ .injectSteps = .{.{ .systemMessage = .{ .systemMessage = context.written() } }} });
+        } else {
+            const Response = struct { hookSpecificOutput: struct { hookEventName: []const u8, additionalContext: []const u8 } };
+            try store.line(writer, Response{ .hookSpecificOutput = .{ .hookEventName = @tagName(event.hook_event_name), .additionalContext = context.written() } });
+        }
+    } else if (event.hook_event_name == .Stop) {
+        if (target == .agy) try store.line(writer, allow_stop) else try store.line(writer, struct {}{});
+    }
+    try reports.save(report);
+}
+
+fn stateCommand(init: std.process.Init, state: []const u8, exe: []const u8) ![]const u8 {
+    const arena = init.arena.allocator();
+    if (init.environ_map.get("HOME")) |home| {
+        if (eql(u8, state, try std.fs.path.join(arena, &.{ home, ".agent" }))) return exe;
+    }
+    return std.mem.concat(arena, u8, &.{ try plugin.statePrefix(arena, state), exe });
+}
+
+fn invokedPath(init: std.process.Init) ![]const u8 {
+    const arena = init.arena.allocator();
+    const absolute = try std.process.executablePathAlloc(init.io, arena);
+    const argv = try init.minimal.args.toSlice(arena);
+    // Keep an explicitly invoked symlink in examples when it resolves to us.
+    if (argv.len == 0 or std.mem.indexOfScalar(u8, argv[0], '/') == null) return absolute;
+    const candidate = try std.fs.path.resolveAlloc(arena, &.{ try canonicalDir(init.io, arena, "."), argv[0] });
+    const real = Io.Dir.cwd().realPathFileAlloc(init.io, candidate, arena) catch return absolute;
+    return if (eql(u8, real, absolute)) candidate else absolute;
+}
+
+fn invokedCommand(init: std.process.Init) ![]const u8 {
+    const arena = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(arena);
+    if (argv.len > 0 and std.mem.findScalar(u8, argv[0], '/') == null) return formatShellArg(arena, argv[0]);
+    const path = try invokedPath(init);
+    const bin = try collapseHome(arena, path, init.environ_map.get("HOME"));
+    const display = try formatShellArg(arena, bin);
+    return if (eql(u8, display, bin)) display else try formatShellArg(arena, path);
+}
+
 fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
+    if (argv.len > 1 and eql(u8, argv[1], "plugin")) return runPlugin(init, output, argv[2..], diagnostic);
     var opts: Options = .{};
     const parsed = opts.parse(arena, argv[1..], diagnostic);
     output.events = opts.events;
@@ -4125,6 +4257,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     } else null);
     defer child_env.deinit();
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
+    try child_env.put("AGENT_HARNESS_SESSION_ID", owner.session.id);
     var harness: agent.AgentHarness = switch (selection.transport) {
         .codex_exec => .{ .codex_exec = .{
             .workdir = selection.workdir,
@@ -4199,7 +4332,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     if (seat) |s| if (opts.post_answer) |answer| switch (answer) {
         .peer => |target| {
             const fold = try s.board.foldPeers(io, arena, init.gpa);
-            warnUnknownRecipient(arena, output, s.board.name, fold, target, "The answer will still be posted.");
+            warnUnknownRecipient(init, state, output, s.board.name, fold, target, "The answer will still be posted.");
         },
         .broadcast => {},
     };
@@ -5068,7 +5201,7 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
         },
     };
     const wanted_seqs = [_]u64{ 1, 2, 99 };
-    const read_doc = try buildBoardReadToon(arena, "collab", " --state-dir /tmp/st", .{ .seqs = &wanted_seqs }, .{
+    const read_doc = try buildBoardReadToon(arena, "agent", "collab", " --state-dir /tmp/st", .{ .seqs = &wanted_seqs }, .{
         .board_exists = true,
         .records = &read_records,
         .total_matches = 2,
