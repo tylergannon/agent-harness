@@ -9,7 +9,10 @@ case "$(uname -s)/$(uname -m)" in
 esac
 test "$platform" = "$PLATFORM"
 case "$IMPLEMENTATION" in
-  zig) version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon) ;;
+  zig)
+    target=native
+    if [[ $platform == linux_arm64 ]]; then target=aarch64-linux; fi
+    version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon) ;;
   go) version=$(awk '/^## v/{print substr($2,2);exit}' go/CHANGELOG.md) ;;
   rust) version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml) ;;
   *) exit 2 ;;
@@ -24,8 +27,8 @@ case "$1" in
         test "$(zig version)" = "$(cat .zigversion)"
         zig fmt --check build.zig build.zig.zon src examples
         zig build --fetch=all
-        zig build check --summary all
-        zig build check -Doptimize=safe --summary all ;;
+        zig build check -Dtarget="$target" --summary all
+        zig build check -Dtarget="$target" -Doptimize=safe --summary all ;;
       rust)
         just rust-check
         cargo test --workspace --locked --manifest-path third_party/pi-rust/Cargo.toml ;;
@@ -39,7 +42,7 @@ case "$1" in
     mkdir -p dist
     case "$IMPLEMENTATION" in
       zig)
-        zig/release/package.sh --archive-only
+        zig/release/package.sh --archive-only "$target"
         cp "zig/zig-out/release/$archive" dist/ ;;
       rust)
         cargo build --release --locked -p agent-cli --bin agent --bin codex-supervisor
