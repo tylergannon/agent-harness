@@ -566,7 +566,7 @@ fn replaceFile(io: Io, dir: Io.Dir, name: []const u8, context: anytype, comptime
     try file.replace(io);
 }
 
-fn save(io: Io, dir: Io.Dir, name: []const u8, value: anytype) !void {
+pub fn save(io: Io, dir: Io.Dir, name: []const u8, value: anytype) !void {
     return replaceFile(io, dir, name, value, struct {
         fn write(v: @TypeOf(value), writer: *Io.Writer) anyerror!void {
             return line(writer, v);
