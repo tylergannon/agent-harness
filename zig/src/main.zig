@@ -36,7 +36,9 @@ const help =
     \\Discovery (accepts --state-dir and --json):
     \\  sessions              List saved sessions
     \\  status ID             Show one session: running, idle, interrupted or closed,
-    \\                        what it was asked, and its answer
+    \\                        what it was asked, and its answer. While it runs:
+    \\                        what it is doing, when it last did anything, and
+    \\                        the commands that steer or stop it
     \\  models                List catalog families, versions and pins
     \\  roles                 List roles from ~/.agent/config.json
     \\
@@ -86,10 +88,10 @@ const help =
     \\Running turns (target --resume ID or --to NAME, from another process):
     \\  --steer               Send more text to the turn (Claude, codex-app-server
     \\                        and pi)
-    \\  --interrupt           Stop the turn. On Claude, codex-app-server and pi a
-    \\                        confirmed interrupt leaves the session resumable.
-    \\                        On codex exec and agy it cancels the turn, and the
-    \\                        session has to be retired with --close
+    \\  --interrupt           Stop the turn, and return once it has stopped. Prints
+    \\                        the session's status and its resume: command, or
+    \\                        its close: command where the session cannot be
+    \\                        continued (codex exec and agy)
     \\
     \\Boards:
     \\  board                 Post, read and wait for messages. See agent board --help
@@ -99,13 +101,14 @@ const help =
     \\  --post-answer[=PEER]  Post the answer as kind done to the whole board, or to PEER
     \\
     \\Output:
-    \\  A turn blocks until it ends and prints everything on stdout. The first three
+    \\  A turn blocks until it ends and prints everything on stdout. The first two
     \\  lines come before the provider starts. The answer is last, exactly as written:
     \\    session: session_...
     \\    access: full
     \\    resume: agent --resume session_... --access full 'PROMPT'
     \\    answer:
     \\    ...
+    \\  resume: is there only when the session can take another turn.
     \\  A failure prints error: and status: in place of the answer. status is usage,
     \\  not_found, busy, closed, idle, timeout, interrupted or failed. A refused
     \\  --steer or --interrupt can also be unsupported or uncertain.
@@ -660,11 +663,12 @@ const Layout = enum {
 const Head = struct {
     session: []const u8,
     access: agent.Access,
-    /// Printed outside the TOON encoder, which would quote it.
+    /// The command for the session's next turn. It is printed once the turn
+    /// has ended, and only if the session can take another.
     @"resume": []const u8,
 
     fn write(self: Head, writer: *Io.Writer) !void {
-        try writer.print("session: {s}\naccess: {t}\nresume: {s}\n", .{ self.session, self.access, self.@"resume" });
+        try writer.print("session: {s}\naccess: {t}\n", .{ self.session, self.access });
         try writer.flush();
     }
 };
@@ -683,7 +687,8 @@ const Output = struct {
     head: ?Head = null,
     head_written: bool = false,
     run_id: ?[]const u8 = null,
-    /// For `--json`, while the session is resumable.
+    /// Set while the session can take another turn. `--json` prints it, and a
+    /// document prints the head's shorter `resume` line.
     resume_command: ?[]const u8 = null,
     /// A control receipt's own word, in place of the error's `Status`.
     receipt: ?agent.control.ReceiptStatus = null,
@@ -709,6 +714,14 @@ const Output = struct {
         if (self.document()) |writer| try head.write(writer);
     }
 
+    /// Printed outside the TOON encoder, which would quote the command.
+    fn writeResume(self: *const Output, writer: *Io.Writer) !void {
+        const head = self.head orelse return;
+        if (self.resume_command == null) return;
+        try writer.print("resume: {s}\n", .{head.@"resume"});
+        try writer.flush();
+    }
+
     /// Something went wrong that does not fail the command.
     fn warn(self: *Output, arena: Allocator, message: []const u8) void {
         self.emit(.{ .diagnostic = .{ .message = message } }) catch {};
@@ -727,6 +740,7 @@ const Output = struct {
         if (self.document()) |writer| {
             if (posted_seq) |seq| try toonLine(writer, struct { posted: u64 }{ .posted = seq });
             if (self.warning()) |text| try toonLine(writer, struct { warning: []const u8 }{ .warning = text });
+            try self.writeResume(writer);
         }
         if (self.layout == .document) try self.stdout.writeAll("answer:\n");
         try self.stdout.writeAll(answer);
@@ -755,6 +769,7 @@ const Output = struct {
         if (self.document()) |writer| {
             if (self.warning()) |text| try toonLine(writer, struct { warning: []const u8 }{ .warning = text });
             try toonLine(writer, Failure{ .@"error" = message, .status = status });
+            try self.writeResume(writer);
         }
         if (self.answer) |answer| {
             if (self.layout == .document) try self.stdout.writeAll("answer:\n");
@@ -2176,7 +2191,7 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
                 error.SessionNotFound => return fail(arena, diagnostic, err, "Cannot find session {s} under '{f}'. Run agent sessions, or pass the session's original --state-dir.", .{ id, escaped(state, .lower) }),
                 else => return err,
             };
-            break :blk if (opts.json) store.line(writer, info) else writeStatus(init, writer, state, info);
+            break :blk if (opts.json) store.line(writer, info) else writeStatus(init, writer, state, opts.state_dir, info);
         },
         // A missing config file loads as an empty one.
         .models => blk: {
@@ -2194,7 +2209,7 @@ fn discover(init: std.process.Init, opts: Options, verb: Verb, diagnostic: *?[]c
 }
 
 /// A session in the shape of a turn's document, with the whole answer last.
-fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, info: inspect.SessionInspection) !void {
+fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, explicit_state: ?[]const u8, info: inspect.SessionInspection) !void {
     const arena = init.arena.allocator();
     const session = info.session;
     const Opening = struct {
@@ -2203,16 +2218,37 @@ fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, in
         session: []const u8,
         status: inspect.Status,
         asked: ?[]const u8,
+        started: ?[]const u8 = null,
+        last_activity: ?[]const u8 = null,
+        doing: ?[]const u8 = null,
     };
-    try toonLine(writer, Opening{
+    // Whoever checks on a running turn is the one who asked.
+    var opening: Opening = .{
         .session = session.id,
         .status = info.status,
-        .asked = if (info.latest_run) |latest| try formatInlinePreview(arena, latest.prompt, 200) else null,
-    });
+        .asked = if (info.status == .running) null else if (info.latest_run) |latest| try formatInlinePreview(arena, latest.prompt, 200) else null,
+    };
+    if (info.status == .running) {
+        const now_ms = store.now(init.io);
+        if (info.latest_run) |latest| opening.started = try ago(arena, now_ms - latest.started_ms);
+        if (info.progress) |progress| {
+            opening.last_activity = try ago(arena, now_ms - progress.last_event_ms);
+            if (progress.doing) |doing| opening.doing = try formatInlinePreview(arena, doing, 160);
+        }
+    }
+    try toonLine(writer, opening);
+    if (info.status == .running) {
+        const program = try programName(init, (try init.minimal.args.toSlice(arena))[0]);
+        const target = try std.fmt.allocPrint(arena, "{s}{s} --resume {s}", .{ program, try formatStateDirFlag(arena, explicit_state), session.id });
+        switch (session.transport) {
+            .claude, .codex_app_server, .pi => try writer.print("steer: {s} --steer 'TEXT'\n", .{target}),
+            .codex_exec, .agy => {},
+        }
+        try writer.print("interrupt: {s} --interrupt\n", .{target});
+    }
     const latest = info.latest_run orelse return;
-    // A running turn's session can be continued once it ends.
-    const continues = session.state == .open and
-        (info.status == .running or (session.native_bound and session.pending == null));
+    // Whether a running turn leaves its session resumable is not known yet.
+    const continues = session.state == .open and session.native_bound and session.pending == null and info.status != .running;
     if (continues) {
         const target = try std.fmt.allocPrint(arena, "--resume {s}", .{session.id});
         try writer.print("resume: {s}\n", .{try resumeLine(init, state, target, latest.access)});
@@ -2224,6 +2260,25 @@ fn writeStatus(init: std.process.Init, writer: *Io.Writer, state: []const u8, in
         try writer.writeAll(answer);
     }
     try writer.flush();
+}
+
+/// How long ago, to the precision a reader acts on: `42s ago`, `4m12s ago`, `2h05m ago`.
+fn ago(arena: Allocator, elapsed_ms: i64) ![]const u8 {
+    const seconds: u64 = @intCast(@max(0, @divTrunc(elapsed_ms, 1000)));
+    if (seconds < 60) return std.fmt.allocPrint(arena, "{d}s ago", .{seconds});
+    if (seconds < 3600) return std.fmt.allocPrint(arena, "{d}m{d:0>2}s ago", .{ seconds / 60, seconds % 60 });
+    return std.fmt.allocPrint(arena, "{d}h{d:0>2}m ago", .{ seconds / 3600, seconds % 3600 / 60 });
+}
+
+test "ago keeps two units at most" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    for ([_]struct { i64, []const u8 }{
+        .{ -5, "0s ago" },
+        .{ 42_999, "42s ago" },
+        .{ 252_000, "4m12s ago" },
+        .{ 7_500_000, "2h05m ago" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try ago(scratch.allocator(), case[0]));
 }
 
 fn openBoard(init: std.process.Init, state: []const u8, requested: ?[]const u8, diagnostic: *?[]const u8) !agent.Board.Board {
@@ -3550,6 +3605,9 @@ fn control(init: std.process.Init, output: *Output, opts: Options, diagnostic: *
         .{ .interrupt = .{} };
     const receipt = try agent.control.send(io, init.gpa, arena, session_dir, snapshot.pending, action);
 
+    // An interrupt that may have landed is settled by watching the turn end.
+    if (opts.interrupt and (receipt.status == .interrupted or receipt.status == .uncertain))
+        return stopped(init, output, opts, state, id, session_dir, diagnostic);
     switch (receipt.status) {
         .steered, .interrupted => {},
         .idle, .unsupported, .uncertain => |status| {
@@ -3564,6 +3622,47 @@ fn control(init: std.process.Init, output: *Output, opts: Options, diagnostic: *
         try writer.print("{t}: {s}\n", .{ receipt.status, detail })
     else
         try writer.print("{t}\n", .{receipt.status});
+    try writer.flush();
+}
+
+/// Long enough for a provider to be terminated after its grace period, and for
+/// the turn's process to record how the turn ended.
+const stop_wait: Io.Duration = .fromSeconds(20);
+
+/// Reports an interrupt once the turn has ended, with the session's next
+/// command. The turn's process holds `owner.lock` until it has saved the outcome.
+fn stopped(init: std.process.Init, output: *Output, opts: Options, state: []const u8, id: []const u8, session_dir: []const u8, diagnostic: *?[]const u8) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const lock = try Io.Dir.cwd().openFile(io, try std.fs.path.join(arena, &.{ session_dir, "owner.lock" }), .{});
+    defer lock.close(io);
+    const end: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = stop_wait });
+    while (!try lock.tryLock(io, .shared)) {
+        if (end.untilNow(io).raw.nanoseconds >= 0) {
+            output.receipt = .uncertain;
+            return fail(arena, diagnostic, error.ControlFailed, "The turn was told to stop and is still running after {d}s. Check it with agent status {s}", .{ stop_wait.toSeconds(), id });
+        }
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    const info = try inspect.inspectSession(io, init.gpa, arena, state, id);
+    const session = info.session;
+    const continues = session.state == .open and session.native_bound and session.pending == null;
+    const access: agent.Access = if (info.latest_run) |latest| latest.access else .full;
+    const next = if (continues)
+        try resumeLine(init, state, try sessionTarget(arena, null, id), access)
+    else
+        try std.fmt.allocPrint(arena, "{s}{s} --close {s}", .{
+            try programName(init, (try init.minimal.args.toSlice(arena))[0]),
+            try formatStateDirFlag(arena, opts.state_dir),
+            id,
+        });
+    const writer = output.stdout;
+    if (opts.json) return store.line(writer, agent.control.ControlReceipt{
+        .status = .interrupted,
+        .detail = if (continues) "The turn has stopped. The session can be resumed." else "The turn has stopped. The session cannot be resumed, so retire it with --close.",
+    });
+    try toonLine(writer, struct { session: []const u8, status: inspect.Status }{ .session = id, .status = info.status });
+    try writer.print("{s}: {s}\n", .{ if (continues) "resume" else "close", next });
     try writer.flush();
 }
 
@@ -3985,6 +4084,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         try output.stdout.writeAll(object);
         return output.stdout.flush();
     }
+    output.resume_command = resumable_next;
     try output.writeAnswer(result.output, posted_seq);
 }
 
@@ -4009,7 +4109,7 @@ fn nameSession(
         break (resolver.continued(request, saved.selection) catch continue).value;
     } else return;
     output.head = .{ .session = saved.id, .access = access, .@"resume" = try resumeLine(init, state, try sessionTarget(arena, seat, saved.id), access) };
-    if (saved.state != .open) return;
+    if (!resumable(saved)) return;
     const executable: []const u8 = std.process.executablePathAlloc(init.io, arena) catch "agent";
     output.resume_command = try handoffFor(arena, executable, state, seat, saved.id, access);
 }
@@ -4456,10 +4556,13 @@ test "a turn's document holds the head, then the answer or the failure" {
     defer scratch.deinit();
     const arena = scratch.allocator();
     const head: Head = .{ .session = "session_1", .access = .full, .@"resume" = "agent --resume session_1 --access full 'PROMPT'" };
-    const opening = "session: session_1\naccess: full\nresume: agent --resume session_1 --access full 'PROMPT'\n";
+    const opening = "session: session_1\naccess: full\n";
+    const next = "resume: agent --resume session_1 --access full 'PROMPT'\n";
     const answer = "Two paragraphs.\n\n```\nanswer:\n```";
-    for ([_]struct { layout: Layout, fails: bool = false, late: bool = false, stdout: []const u8, stderr: []const u8 = "" }{
+    for ([_]struct { layout: Layout, fails: bool = false, late: bool = false, continues: bool = false, stdout: []const u8, stderr: []const u8 = "" }{
         .{ .layout = .document, .stdout = opening ++ "posted: 7\nwarning: Nobody is there.\nanswer:\n" ++ answer },
+        .{ .layout = .document, .continues = true, .stdout = opening ++ "posted: 7\nwarning: Nobody is there.\n" ++ next ++ "answer:\n" ++ answer },
+        .{ .layout = .document, .fails = true, .continues = true, .stdout = opening ++ "warning: Nobody is there.\nerror: In use.\nstatus: busy\n" ++ next },
         .{ .layout = .answer, .stdout = answer, .stderr = opening ++ "posted: 7\nwarning: Nobody is there.\n" },
         .{ .layout = .document, .fails = true, .stdout = opening ++ "warning: Nobody is there.\nerror: In use.\nstatus: busy\n" },
         .{ .layout = .answer, .fails = true, .stdout = "", .stderr = opening ++ "warning: Nobody is there.\nerror: In use.\nstatus: busy\n" },
@@ -4472,6 +4575,7 @@ test "a turn's document holds the head, then the answer or the failure" {
         var output: Output = .{ .io = testing.io, .layout = case.layout, .writer = &stderr.writer, .stdout = &stdout.writer, .head = head };
         output.warn(arena, "Nobody is there.");
         if (case.late) output.answer = answer;
+        if (case.continues) output.resume_command = "/bin/agent --resume session_1 --access full";
         if (case.fails) try output.fail(error.SessionBusy, "In use.") else try output.writeAnswer(answer, 7);
         try testing.expectEqualStrings(case.stdout, stdout.written());
         try testing.expectEqualStrings(case.stderr, stderr.written());
