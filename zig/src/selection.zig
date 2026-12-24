@@ -273,12 +273,34 @@ pub const Resolver = struct {
                 return self.file.fail(error.MissingProviderDefault, source, "missing provider default; pass --model or set this entry (--create-config creates a starter)", .{});
             return .{ .value = entry.*, .source = source };
         }
+        return (try self.defaultModelSetting(caller)) orelse
+            self.file.fail(error.MissingDefaultModel, "default", "no configured default model; pass --model or run agent --create-config", .{});
+    }
+
+    fn defaultModelSetting(self: Resolver, caller: Caller) !?Text {
         const caller_name = @tagName(caller);
         if (Config.map(self.config.callers).get(caller_name)) |entry| {
             return .{ .value = entry.*, .source = try self.file.key("callers", caller_name, "") };
         }
         if (Config.nonempty(self.config.default)) |value| return .{ .value = value, .source = "default" };
-        return self.file.fail(error.MissingDefaultModel, "default", "no configured default model; pass --model or run agent --create-config", .{});
+        return null;
+    }
+
+    pub const Defaults = struct {
+        model: ?struct { name: []const u8, id: []const u8, provider: store.Provider },
+        access: agent.Access,
+    };
+
+    /// The caller's selections before provider capabilities or credentials are checked.
+    pub fn defaults(self: Resolver, caller: Caller) !Defaults {
+        const setting = try self.defaultModelSetting(caller);
+        return .{
+            .model = if (setting) |value| blk: {
+                const chosen = try self.model(value, null, "");
+                break :blk .{ .name = value.value, .id = chosen.id, .provider = chosen.provider };
+            } else null,
+            .access = (try self.accessSetting(.{}, .{})).value,
+        };
     }
 
     fn unknownModel(self: Resolver, setting: Text) anyerror {

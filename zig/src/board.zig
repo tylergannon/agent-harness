@@ -11,6 +11,7 @@ const private_dir: Io.File.Permissions = .fromMode(0o700);
 const private_file: Io.File.Permissions = .fromMode(0o600);
 const scratch_limit = 64 * 1024;
 const log_name = "log.jsonl";
+const scope_name = "scope.json";
 
 pub const MessageKind = enum { brief, note, question, handoff, done };
 pub const TurnOutcome = enum { not_started, refused, completed, unknown };
@@ -31,8 +32,11 @@ pub const Message = struct {
     kind: MessageKind = .note,
     reply_to: ?u64 = null,
     text: []const u8,
+    /// Written by releases that kept a directory per run. Read, never written.
     run_path: ?[]const u8 = null,
     truncated: ?bool = null,
+    /// The session whose answer this is, when a turn posted it.
+    session_id: ?[]const u8 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
@@ -40,14 +44,18 @@ pub const Message = struct {
 pub const TurnStarted = struct {
     run_id: []const u8,
     offered_through: u64,
-    events_path: []const u8,
+    /// Written by releases that kept an event log per run. Read, never written.
+    events_path: ?[]const u8 = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 pub const TurnFinished = struct {
     run_id: []const u8,
     outcome: TurnOutcome,
     committed_through: ?u64 = null,
-    run_path: []const u8,
+    /// Written by releases that kept a directory per run. Read, never written.
+    run_path: ?[]const u8 = null,
     diagnostic: ?[]const u8 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
@@ -225,10 +233,8 @@ pub const PeerSnapshot = struct {
     role: ?[]const u8 = null,
     active_run_id: ?[]const u8 = null,
     active_offered_through: ?u64 = null,
-    active_events_path: ?[]const u8 = null,
     last_run_id: ?[]const u8 = null,
     last_outcome: ?TurnOutcome = null,
-    last_run_path: ?[]const u8 = null,
     last_diagnostic: ?[]const u8 = null,
     last_failed_offer: ?u64 = null,
     last_failed_run_id: ?[]const u8 = null,
@@ -242,7 +248,6 @@ pub const PeerSnapshot = struct {
     fn clearActiveRun(self: *PeerSnapshot) void {
         self.active_run_id = null;
         self.active_offered_through = null;
-        self.active_events_path = null;
     }
 
     fn apply(self: *PeerSnapshot, record: BoardRecord) void {
@@ -256,7 +261,6 @@ pub const PeerSnapshot = struct {
                 if (!self.active) return;
                 self.active_run_id = info.run_id;
                 self.active_offered_through = info.offered_through;
-                self.active_events_path = info.events_path;
             },
             .turn_finished => |info| {
                 if (!self.active or !std.mem.eql(u8, self.active_run_id orelse return, info.run_id)) return;
@@ -264,7 +268,6 @@ pub const PeerSnapshot = struct {
                 self.clearActiveRun();
                 self.last_run_id = info.run_id;
                 self.last_outcome = info.outcome;
-                self.last_run_path = info.run_path;
                 self.last_diagnostic = info.diagnostic;
                 if (info.outcome == .completed) {
                     if (info.committed_through) |seq| self.committed_through = @max(self.committed_through, seq);
@@ -307,6 +310,10 @@ pub const FoldResult = struct {
     board_exists: bool = true,
     /// Sorted participants that posted messages on this board without ever joining as a seat.
     unseated_posters: []const UnseatedPoster = &.{},
+    /// Origin for boards written before scope metadata was added.
+    first_join_workdir: ?[]const u8 = null,
+    /// Whether a complete, nonempty log line could not be decoded.
+    corrupt: bool = false,
 
     pub fn hasParticipant(self: FoldResult, name: []const u8) bool {
         for (self.peers) |peer| {
@@ -343,6 +350,7 @@ pub const PreambleResult = struct { text: []const u8, offered_through: u64 };
 pub const Board = struct {
     boards_root: []const u8,
     name: []const u8,
+    creation_scope: ?agent.worktree.Identity = null,
 
     pub fn init(boards_root: []const u8, name: []const u8) !Board {
         try validateBoardName(name);
@@ -355,6 +363,24 @@ pub const Board = struct {
 
     pub fn logPath(self: Board, arena: Allocator) ![]const u8 {
         return std.fs.path.join(arena, &.{ self.boards_root, self.name, log_name });
+    }
+
+    /// An optional origin to record if this handle writes the first record.
+    pub fn withCreationScope(self: Board, scope: agent.worktree.Identity) Board {
+        var scoped = self;
+        scoped.creation_scope = scope;
+        return scoped;
+    }
+
+    pub fn discoveryScope(self: Board, io: Io, arena: Allocator, gpa: Allocator) !?agent.worktree.Identity {
+        const path = try std.fs.path.join(gpa, &.{ self.boards_root, self.name, scope_name });
+        defer gpa.free(path);
+        const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(scratch_limit)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer gpa.free(bytes);
+        return try Json(agent.worktree.Identity).decode(arena, bytes, null);
     }
 
     pub fn post(self: Board, io: Io, gpa: Allocator, from: []const u8, msg: Message) !u64 {
@@ -512,6 +538,18 @@ pub const Board = struct {
             .body = body,
         });
         try out.writer.writeByte('\n');
+        if (seq == 1) if (self.creation_scope) |scope| {
+            // Publish before the first record, under the same append lock. A
+            // subsequent first writer can replace it if no record was written.
+            var metadata = try dir.createFileAtomic(io, scope_name, .{ .replace = true, .permissions = private_file });
+            defer metadata.deinit(io);
+            var encoded: Io.Writer.Allocating = .init(gpa);
+            defer encoded.deinit();
+            try Json(agent.worktree.Identity).encode(&encoded.writer, scope);
+            try metadata.file.writeStreamingAll(io, encoded.written());
+            try metadata.file.sync(io);
+            try metadata.replace(io);
+        };
         try log.writePositionalAll(io, out.written(), try log.length(io));
         try log.sync(io);
         return seq;
@@ -622,12 +660,19 @@ pub const Board = struct {
         defer messages.deinit(gpa);
 
         var head: u64 = 0;
+        var first_join_workdir: ?[]const u8 = null;
+        var corrupt = false;
         var lines = completeLines(bytes);
         while (lines.next()) |line| {
-            const record = (try decodeRecord(arena, line)) orelse continue;
+            if (line.len == 0) continue;
+            const record = (try decodeRecord(arena, line)) orelse {
+                corrupt = true;
+                continue;
+            };
             head = @max(head, record.seq);
             if (record.body == .joined) {
                 const info = record.body.joined;
+                if (first_join_workdir == null) first_join_workdir = info.workdir;
                 try peers.put(gpa, record.from, .{
                     .name = record.from,
                     .active = true,
@@ -665,6 +710,8 @@ pub const Board = struct {
             .head_seq = head,
             .board_exists = true,
             .unseated_posters = try arena.dupe(UnseatedPoster, unseated.items),
+            .first_join_workdir = first_join_workdir,
+            .corrupt = corrupt,
         };
     }
 
@@ -1433,11 +1480,11 @@ test "join reserves a seat atomically and rejoin resets its run state" {
         .workdir = "/elsewhere",
     }));
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "first", .offered_through = 1, .events_path = "/e1" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "first", .outcome = .completed, .committed_through = 1, .run_path = "/r1" });
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "failed", .offered_through = 3, .events_path = "/e2" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "failed", .outcome = .unknown, .run_path = "/r2", .diagnostic = "interrupted" });
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "unfinished", .offered_through = 4, .events_path = "/e3" });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "first", .offered_through = 1 });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "first", .outcome = .completed, .committed_through = 1 });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "failed", .offered_through = 3 });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "failed", .outcome = .unknown, .diagnostic = "interrupted" });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "unfinished", .offered_through = 4 });
     const left_seq = try board.leave(io, gpa, "alice", "switching sessions");
     const left_peer = (try board.foldPeers(io, a, gpa)).peers[0];
     try testing.expect(!left_peer.active);
@@ -1448,7 +1495,7 @@ test "join reserves a seat atomically and rejoin resets its run state" {
     try testing.expectEqual(@as(u64, 3), left_peer.last_failed_offer.?);
 
     const joined_seq = try board.join(io, gpa, "alice", .{ .session_id = "session-b", .provider = "codex", .workdir = "/b" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "unfinished", .outcome = .completed, .committed_through = 4, .run_path = "/old" });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "unfinished", .outcome = .completed, .committed_through = 4 });
     const peer = (try board.foldPeers(io, a, gpa)).peers[0];
     try testing.expectEqualDeep(PeerSnapshot{
         .name = "alice",
@@ -1460,12 +1507,11 @@ test "join reserves a seat atomically and rejoin resets its run state" {
         .last_activity_ms = peer.last_activity_ms,
     }, peer);
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "new", .offered_through = 8, .events_path = "/new-events" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "unfinished", .outcome = .completed, .committed_through = 4, .run_path = "/old" });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "new", .offered_through = 8 });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "unfinished", .outcome = .completed, .committed_through = 4 });
     const running = (try board.foldPeers(io, a, gpa)).peers[0];
     try testing.expectEqualStrings("new", running.active_run_id.?);
     try testing.expectEqual(@as(u64, 8), running.active_offered_through.?);
-    try testing.expectEqualStrings("/new-events", running.active_events_path.?);
     try testing.expectEqual(@as(u64, 0), running.committed_through);
 }
 
@@ -1498,8 +1544,8 @@ test "refused turns re-offer messages and completed turns commit them" {
     try testing.expect(std.mem.indexOf(u8, first.text, "[to you] A direct handoff.") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "[to @all] A broadcast.") != null);
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "refused-run", .offered_through = offered, .events_path = "/e1" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "refused-run", .outcome = .refused, .run_path = "/r1" });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "refused-run", .offered_through = offered });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "refused-run", .outcome = .refused });
     const refused_fold = try board.foldPeers(io, a, gpa);
     try testing.expectEqualStrings("alice", refused_fold.peers[0].name);
     try testing.expectEqual(@as(u64, 0), refused_fold.peers[0].committed_through);
@@ -1508,8 +1554,8 @@ test "refused turns re-offer messages and completed turns commit them" {
     try testing.expectEqual(offered, refused.offered_through);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, refused.text, "[re-offered from run refused-run]"));
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "retry", .offered_through = offered, .events_path = "/e2" });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "retry", .outcome = .completed, .committed_through = offered, .run_path = "/r2" });
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "retry", .offered_through = offered });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "retry", .outcome = .completed, .committed_through = offered });
     const completed = (try board.foldPeers(io, a, gpa)).peers[0];
     try testing.expectEqual(offered, completed.committed_through);
     try testing.expectEqual(@as(?u64, null), completed.last_failed_offer);
