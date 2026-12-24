@@ -5332,7 +5332,6 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         .post_answer = opts.post_answer,
         .skip_failed = opts.auto,
         .tools = turn.board_tools != null,
-        .first_turn = s.joined,
         .literal_command = if (selection.transport == .codex_app_server) .{
             .executable = executable,
             .state_dir = state,
@@ -5651,7 +5650,7 @@ test "a read ends with the cursor line the skills tell peers to carry forward" {
     defer scratch.deinit();
     const arena = scratch.allocator();
     var out: Io.Writer.Allocating = .init(arena);
-    try writeRecords(arena, &out.writer, "b", "", .{ .after = 4, .for_peer = "me" }, .{ .records = &.{}, .head_seq = 9, .cursor = 9 }, false, false);
+    try writeRecords(arena, &out.writer, "agent", "b", "", .{ .after = 4, .for_peer = "me" }, .{ .records = &.{}, .head_seq = 9, .cursor = 9 }, false, false);
     try testing.expect(std.mem.indexOf(u8, out.written(), "\ncursor: 9\n") != null);
     try testing.expect(std.mem.indexOf(u8, agent.Board.conventions.cursor, "`cursor: N`") != null);
 }

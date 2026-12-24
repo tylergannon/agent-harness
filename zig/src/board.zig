@@ -502,19 +502,18 @@ pub const PreambleOptions = struct {
     /// Leave out mail at or below the last failed offer. Set for a turn the
     /// runner starts, so that mail which failed once is not offered in a loop.
     skip_failed: bool = false,
-    /// The turn that takes the seat. Board conventions are taught once, here.
-    first_turn: bool = false,
 };
 
-/// How peers behave on a board. A seated peer reads these in its first
-/// preamble. The installable peer skill carries the same lines to sessions
-/// that were not seated by this CLI, so the two never disagree.
+/// How peers behave on a board. A seated peer reads these in the preamble of
+/// its first turn. The installable peer skill carries the same lines to
+/// sessions that were not seated by this CLI, so the two never disagree.
 pub const conventions = struct {
-    pub const cite = "Refer to earlier messages as #SEQ instead of pasting them; `board read --seqs` prints any of them in full.";
+    pub const cite = "Refer to earlier messages as #SEQ instead of pasting them.";
+    pub const lookup = "`board read --seqs A,B` prints any message in full.";
     pub const cursor = "A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.";
-    pub const address = "--to NAME addresses one peer. Address only whoever must act next; leave it out only for news everyone needs.";
-    pub const mention = "An @NAME in the text shows up in that peer's reads and wakes its `board wait`. It never starts an idle peer's turn: ask the coordinator to start it.";
-    pub const commanding = [_][]const u8{ cite, cursor, address, mention };
+    pub const address = "Address only whoever must act next, with --to NAME or @NAME. Broadcast only news everyone needs.";
+    /// For a peer that runs `agent board` commands itself.
+    pub const commanding = [_][]const u8{ cite, lookup, cursor, address };
 };
 
 pub const PreambleResult = struct { text: []const u8, offered_through: u64 };
@@ -1446,8 +1445,13 @@ fn writePreambleIntro(
         try writer.writeAll(" --to <peer|all> '...' (or - for stdin)");
     }
     if (can_post) try writer.writeAll("\nWriting @name in a message wakes that peer. Write the bare name to mention a peer without waking it.");
-    if (opts.first_turn) {
-        const lines: []const []const u8 = if (opts.access == .@"read-only") &.{conventions.cite} else &conventions.commanding;
+    // No turn is on record for this seat, so this is its first.
+    const first_turn = for (fold.peers) |peer| {
+        if (std.mem.eql(u8, peer.name, peer_name)) break peer.last_run_id == null and peer.active_run_id == null;
+    } else true;
+    if (first_turn) {
+        // A peer with board tools, or without commands, has no flags to learn.
+        const lines: []const []const u8 = if (opts.tools or opts.access == .@"read-only") &.{conventions.cite} else &conventions.commanding;
         try writer.writeAll("\nBoard conventions:");
         for (lines) |line| try writer.print("\n- {s}", .{line});
     }
@@ -2292,20 +2296,26 @@ test "a mid-turn read counts when it skips nothing the seat owes" {
     try testing.expect(!readsOn(&records, verifier, 0));
 }
 
-test "only the turn that takes the seat is taught the board conventions" {
+test "a peer is taught the board conventions in its first turn only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fold: FoldResult = .{ .peers = &.{}, .messages = &.{}, .head_seq = 0 };
+    // Seated without a prompt, so the seat exists before any turn has run.
+    var alice: PeerSnapshot = .{ .name = "alice", .active = true, .joined_seq = 1, .session_id = "s", .provider = "codex", .workdir = "/" };
+    var fold: FoldResult = .{ .peers = &.{alice}, .messages = &.{}, .head_seq = 1 };
 
-    const first = (try formatPreamble(a, "swarm", "", fold, .{ .peer_name = "alice", .first_turn = true })).text;
+    const first = (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice" })).text;
     for (conventions.commanding) |line| try testing.expect(std.mem.indexOf(u8, first, line) != null);
+    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", .{ .peers = &.{}, .messages = &.{}, .head_seq = 0 }, .{ .peer_name = "alice" })).text, "Board conventions") != null);
 
-    const later = (try formatPreamble(a, "swarm", "", fold, .{ .peer_name = "alice" })).text;
-    try testing.expect(std.mem.indexOf(u8, later, "Board conventions") == null);
-    try testing.expect(std.mem.startsWith(u8, first, later));
+    // A peer with board tools, or with read-only access, learns only how to cite.
+    for ([_]PreambleOptions{ .{ .peer_name = "alice", .tools = true }, .{ .peer_name = "alice", .access = .@"read-only" } }) |opts| {
+        const text = (try formatPreamble(a, "swarm", fold, opts)).text;
+        try testing.expect(std.mem.indexOf(u8, text, "\nBoard conventions:\n- " ++ conventions.cite) != null);
+        try testing.expect(std.mem.indexOf(u8, text, conventions.cursor) == null);
+    }
 
-    // A read-only peer cannot run board commands, so it learns only how to cite.
-    const reader = (try formatPreamble(a, "swarm", "", fold, .{ .peer_name = "alice", .first_turn = true, .access = .@"read-only" })).text;
-    try testing.expect(std.mem.endsWith(u8, reader, "\nBoard conventions:\n- " ++ conventions.cite));
+    alice.last_run_id = "run_1";
+    fold.peers = &.{alice};
+    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice" })).text, "Board conventions") == null);
 }

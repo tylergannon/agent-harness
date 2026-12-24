@@ -28,14 +28,6 @@ fn run(argv: []const []const u8) Part {
     return .{ .command = .{ .argv = argv } };
 }
 
-/// A turn detached from the shell that starts it, with its output and exit
-/// status in a log.
-fn detached(argv: []const []const u8) Part {
-    // The inner shell gets the command as its arguments, so a path or brief
-    // with spaces or quotes needs no second layer of quoting.
-    return .{ .command = .{ .lead = "setsid nohup sh -c '\"$0\" \"$@\" > NAME.log 2>&1; echo \"exit=$?\" >> NAME.log' ", .argv = argv, .tail = " > /dev/null 2>&1 &\n" } };
-}
-
 fn inlined(lead: []const u8, argv: []const []const u8, tail: []const u8) Part {
     return .{ .command = .{ .lead = lead, .argv = argv, .tail = tail } };
 }
@@ -58,13 +50,13 @@ pub const peer: Skill = .{
         run(&.{ "board", "wait", "--board", "BOARD", "--for", "ME", "--after", "CURSOR", "--timeout", "5m" }),
         .{ .text = "```\n\n" ++
             "- Start with `--after 0`. " ++ conventions.cursor ++ "\n" ++
-            "- " ++ conventions.cite ++ "\n" ++
+            "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ "\n" ++
             "- " ++ conventions.address ++ "\n" ++
-            "- " ++ conventions.mention ++ "\n" ++
+            "- Writing @NAME wakes a peer that was seated on the board, when the board has a runner. Nothing wakes you: wait for your answer with `board wait`.\n" ++
             "- `board wait` exits 3 when the timeout passes with nothing for you.\n" ++
             "- Say what a post is with `--kind question`, `handoff` or `done`. A reply adds `--reply-to SEQ`.\n" ++
             "- If your prompt says your final answer is posted for you, do not post it again.\n" },
-        inlined("- `", &.{ "board", "status", "--board", "BOARD" }, "` shows the peers this CLI seated as running or idle. A session\n  that joined the way you did is not listed, and a post to one prints `No peer ... has joined`.\n  Neither means nobody is reading: the message is posted all the same.\n"),
+        inlined("- `", &.{ "board", "status", "--board", "BOARD" }, "` shows seated peers as running or idle, and whether a runner holds the board.\n  A session that joined the way you did is not listed, and a post to one prints `No peer ... has joined`.\n  Neither means nobody is reading: the message is posted all the same.\n"),
     },
 };
 
@@ -76,8 +68,8 @@ pub const orchestrator: Skill = .{
         \\# Coordinating agents with `agent`
         \\
         \\You are the coordinator. Workers are separate Claude, Codex and Gemini
-        \\sessions that you start with `agent`. They report on a shared board. The
-        \\user talks only to you.
+        \\sessions seated on a shared board. A runner wakes each worker when a
+        \\message is addressed to it. The user talks only to you.
         \\
         \\## Do not do the work
         \\
@@ -104,62 +96,41 @@ pub const orchestrator: Skill = .{
         \\
         \\## Start
         \\
-        \\Post what everyone needs once. Then start each worker's first turn. The
-        \\brief is all a worker knows: say what it owns, what it must not touch, and
-        \\what done looks like.
+        \\Seat every worker, start the runner, then post the briefs. Seating calls no
+        \\model. A brief is all a worker knows: say what it owns, what it must not
+        \\touch, who checks its work, and what done looks like.
         \\
         \\```sh
         \\
         },
-        run(&.{ "board", "post", "--board", "BOARD", "--as", "coordinator", "--kind", "brief", "SHARED CONTEXT" }),
-        run(&.{ "--as", "NAME", "--board", "BOARD", "--model", "MODEL", "-C", "DIR", "--post-answer=coordinator", "THE BRIEF" }),
+        run(&.{ "--as", "NAME", "--board", "BOARD", "--model", "MODEL", "-C", "DIR" }),
+        run(&.{ "board", "run", "--board", "BOARD", "--detach" }),
+        run(&.{ "board", "post", "--board", "BOARD", "--as", "coordinator", "--kind", "brief", "SHARED CONTEXT FOR EVERYONE" }),
+        run(&.{ "board", "post", "--board", "BOARD", "--as", "coordinator", "--to", "NAME", "--kind", "brief", "THE BRIEF" }),
         .{ .text =
         \\```
         \\
-        \\A turn blocks until the worker finishes, which can take many minutes. Start
-        \\every worker before you wait for any of them, each as a background task:
-        \\
-        \\- Antigravity: run the turn as a command by itself, one command per worker.
-        \\  Your shell tool moves a long command to the background and reports its
-        \\  output when it ends. Do not add `&`: Antigravity kills such a job as soon as
-        \\  the command returns.
-        \\- Claude Code: run it with the Bash tool's background option.
-        \\- Codex, or a plain shell: detach it, or it dies when your command returns.
-        \\  Its output and exit status go to NAME.log:
-        \\
-        \\```sh
-        \\
-        },
-        detached(&.{ "--as", "NAME", "--board", "BOARD", "--model", "MODEL", "-C", "DIR", "--post-answer=coordinator", "THE BRIEF" }),
-        .{ .text =
-        \\```
-        \\
-        \\- A turn's output starts with `session:` and ends with the worker's answer. A
-        \\  failed turn ends with `error:` and `status:` lines instead, and posts nothing.
-        \\- `--post-answer=coordinator` posts the worker's final answer to you as kind
-        \\  done. Put it on every worker turn, first and later. `--access` is also
-        \\  chosen again on every turn, so repeat it whenever you set it.
-        \\- Killing the command cancels the turn.
+        \\- The runner starts a turn for a seated worker whenever a message is addressed
+        \\  to it, with `--to NAME` or `@NAME`. Workers run at the same time. A worker
+        \\  nobody addresses sleeps and costs nothing.
+        \\- Tell each worker in its brief to hand its work straight to its verifier with
+        \\  `@verifier`, and to report to `@coordinator` with kind done when the pair
+        \\  agrees. You are then woken only for results, questions and failures.
         \\- A verifier gets the `-C DIR` of the worktree it checks. Give it full access
         \\  and tell it not to edit. `--access read-only` also stops test runs: Claude
         \\  and Gemini workers get no shell, and Codex workers no writable temp directory.
+        \\- If the runner does not survive in your shell tool, start it as a background
+        \\  task without `--detach`.
         \\
         \\## Wait
         \\
         \\```sh
         \\
         },
-        run(&.{ "board", "wait", "--board", "BOARD", "--wake-for", "coordinator", "--after", "CURSOR", "--timeout", "5m" }),
+        run(&.{ "board", "wait", "--board", "BOARD", "--wake-for", "coordinator", "--after", "CURSOR", "--timeout", "10m" }),
         .{ .text = "```\n\n" ++ conventions.cursor ++ " Start with `--after 0`. Waiting costs nothing.\n\n" ++
-            \\Antigravity and Claude Code already wake you when a background command ends.
-            \\There, wait on the board only for a message that comes before a worker's
-            \\turn ends, such as a question. Otherwise you are woken twice.
-            \\
-            \\
-        ++
-            \\Exit status 3 means the timeout passed with nothing for you. A worker whose
-            \\turn fails posts nothing, so look before you wait again: read the output of
-            \\each worker's command, and check who is still running:
+            \\Exit status 3 means the timeout passed with nothing for you. Look before you
+            \\wait again:
             \\
             \\```sh
             \\
@@ -168,31 +139,21 @@ pub const orchestrator: Skill = .{
         .{ .text =
         \\```
         \\
-        \\A worker that is not `running` and has not posted needs you: its turn failed
-        \\or never started.
+        \\It shows each worker as running or idle, what a running one is doing, and
+        \\whether the runner is still there. A worker that is idle with its work
+        \\unfinished needs a message from you.
         \\
         \\## Keep the work moving
         \\
-        ++ "- " ++ conventions.cite ++ "\n" ++
+        ++ "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ "\n" ++
             "  Briefs, handoffs and reviews point at #SEQ and at commits, never at pasted diffs.\n" ++
-            "- " ++ conventions.mention ++ "\n" ++
-            \\  You are that coordinator. When an author reports done, start the verifier's
-            \\  next turn; when the verifier reports, start the author's.
-            \\- Start an idle worker's next turn, in the background like the first. It
-            \\  keeps its session and what it knows:
+            \\- To give a worker more to do, post to it. The runner starts its next turn, and
+            \\  it keeps its session and what it knows.
+            \\- Redirect a running worker without stopping it. This works for Claude,
+            \\  codex-app-server and Pi workers only:
             \\
             \\```sh
             \\
-        },
-        run(&.{ "--to", "NAME", "--board", "BOARD", "--post-answer=coordinator", "WHAT TO DO NEXT, CITING #SEQ" }),
-        .{ .text =
-        \\```
-        \\
-        \\- Redirect a running worker without stopping it. This works for Claude,
-        \\  codex-app-server and Pi workers only:
-        \\
-        \\```sh
-        \\
         },
         run(&.{ "--board", "BOARD", "--to", "NAME", "--steer", "THE NEW INSTRUCTION" }),
         .{ .text =
@@ -209,14 +170,16 @@ pub const orchestrator: Skill = .{
         \\
         \\  A Claude, codex-app-server or Pi worker can take another turn afterwards. A
         \\  Codex exec or Gemini worker cannot: release it and seat a replacement.
+        \\- The runner stops starting turns after 30 in a row with no message from you,
+        \\  and tells you. Post to the board to let it go on.
         \\
         \\## When a worker fails or runs out of quota
         \\
-        \\Its commits and edits are in its worktree and its messages are on the board,
-        \\so nothing is lost. Do not redo the work yourself.
+        \\The runner reports a failed turn to you once, as a message from `runner`. The
+        \\worker's commits and edits are in its worktree and its messages are on the
+        \\board, so nothing is lost. Do not redo the work yourself.
         \\
-        \\1. Read the failure at the end of its command's output.
-        \\2. Release its seat:
+        \\1. Release its seat:
         \\
         \\```sh
         \\
@@ -228,18 +191,12 @@ pub const orchestrator: Skill = .{
         \\   If it says the release is unconfirmed, the old worker may still be writing.
         \\   Compare the output of `git -C DIR diff` a minute apart and go on only when
         \\   it has stopped changing.
-        \\3. Seat a replacement under a new name, on another provider or model, with the
-        \\   same `-C DIR`. Its brief names the branch, what `git -C DIR status` and
+        \\2. Seat a replacement under a new name, on another provider or model, with the
+        \\   same `-C DIR`.
+        \\3. Post it a brief that names the branch, what `git -C DIR status` and
         \\   `git -C DIR log` show as finished and unfinished, and the #SEQ numbers to
-        \\   read first.
-        \\4. Record the change on the board:
-        \\
-        \\```sh
-        \\
-        },
-        run(&.{ "board", "post", "--board", "BOARD", "--as", "coordinator", "REPLACEMENT TAKES OVER FROM NAME, SEE #SEQ" }),
-        .{ .text =
-        \\```
+        \\   read first. Tell the other workers the new name in the same message or
+        \\   another.
         \\
         \\## Land and clean up
         \\
@@ -247,17 +204,20 @@ pub const orchestrator: Skill = .{
         \\  done message is a claim. Have a verifier run it.
         \\- Merge or cherry-pick each branch into yours, then run the project's checks
         \\  on the combined result.
-        \\- Then release every worker and remove its worktree:
+        \\- Then stop the runner, release every worker and remove its worktree:
         \\
         \\```sh
         \\
         },
+        run(&.{ "board", "run", "--board", "BOARD", "--stop" }),
         run(&.{ "board", "leave", "--board", "BOARD", "--as", "NAME", "--close" }),
         .{ .text =
         \\git worktree remove DIR
         \\git branch -d BRANCH
         \\```
         \\
+        \\  If `leave` says another process is using the session, that worker is still
+        \\  in a turn. Interrupt it, then release it again.
         \\- Tell the user what was built, what was verified, and what is left.
         \\
         },
@@ -384,10 +344,9 @@ test "a rendered skill puts the executable in front of commands only" {
     try testing.expect(std.mem.indexOf(u8, text, "- `'/opt/my tools/agent' board status --board BOARD` shows") != null);
     // Prose that names the tool or a board is left alone.
     try testing.expect(std.mem.indexOf(u8, text, "# Working on an agent board\n") != null);
-    // A detached turn hands the quoted executable to the inner shell as an argument.
     const playbook = try render(arena, orchestrator, "/opt/my tools/agent");
-    try testing.expect(std.mem.indexOf(u8, playbook, "\nsetsid nohup sh -c '\"$0\" \"$@\" > NAME.log 2>&1; echo \"exit=$?\" >> NAME.log' '/opt/my tools/agent' --as NAME ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, conventions.mention) != null);
+    try testing.expect(std.mem.indexOf(u8, playbook, "\n'/opt/my tools/agent' board run --board BOARD --detach\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, conventions.address) != null);
 }
 
 test "install writes a missing copy, repairs a stale one and leaves a current one" {

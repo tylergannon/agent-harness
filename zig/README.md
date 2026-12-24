@@ -248,7 +248,7 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 - `resume:` and `resume_command` name the peer on a board turn, as in `--board parser --to reviewer`. Other turns use `--resume`.
 - After the provider has answered, a failed board write is a `warning:` line before the answer.
 
-A peer's first turn also carries four board conventions: cite `#SEQ` instead of pasting, carry the printed `cursor` forward, address only the next actor, and know that an `@mention` never starts an idle peer's turn. Later turns leave them out.
+A peer's first turn also carries the board conventions. A peer that posts with the board tools, or has read-only access, is told to cite `#SEQ` instead of pasting. A peer that runs `agent board` itself, such as a full-access Antigravity peer, is also told how to look a message up, to carry the printed `cursor` forward, and to address only whoever must act next. Later turns leave them out.
 
 ### Skills for other agents
 
@@ -267,7 +267,7 @@ $agent skill show agent-orchestrator
 
 Install leaves a current copy untouched and rewrites a stale one. When every copy is already current it prints nothing and exits with 0. Installed commands name the executable by its full path unless `agent` on `PATH` already is that executable, and a copy is `stale` once the path no longer matches. A mistake prints `error:` and `help:` and exits with 2. A peer seated with `--as` needs no skill.
 
-There is no MCP or plugin tool bridge for Antigravity. In three uncoached runs a fresh Antigravity session read the playbook, ran every step through its ordinary shell tool, never opened `--help`, and landed verified work from Claude and Codex workers. The one failure was shell-level, a `&` job that Antigravity kills, and the playbook now covers it. Revisit a bridge when [#107](https://github.com/tylergannon/agent-harness/issues/107) and [#108](https://github.com/tylergannon/agent-harness/issues/108) replace the manual steps.
+There is no MCP or plugin tool bridge for a coordinator in Antigravity. Fresh Antigravity sessions given only the playbook seated Claude and Codex workers, started the runner, waited on the board, and landed verified work through their ordinary shell tool without opening `--help`. The playbook's commands are the ones in [the runner story](docs/boards.md#10-let-the-team-run-itself).
 
 The skill text lives in [src/skill.zig](src/skill.zig) with every command as argv. `zig build check` fails when a copy under [skills/](skills/) differs from what the CLI generates, or when a command in a skill no longer parses. After changing a board command, update the skills and run `just zig-skills`.
 
