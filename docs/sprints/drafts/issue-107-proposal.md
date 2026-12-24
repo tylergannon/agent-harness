@@ -194,5 +194,6 @@ astra (Codex, gpt-6.3-astra) and neon (Antigravity, gemini-4-neon-low) were cold
 | 7 (seq 61, 63) | CHANGES | AGREE | A tool read with an explicit `after` recorded nothing, so a paid turn started after `done` |
 | 8 (seq 69, 71) | CHANGES | AGREE | An empty tool read with a high `after` marked future mail read |
 | 9 (seq 77, 79) | AGREE | AGREE | — |
+| 10 (seq 85, 87), after the rebase onto dev | AGREE | AGREE | — |
 
 Both final verdicts answer yes to both questions: the build does what v3 says, and it materially resolves the issue's complaints. Left open by both: Pi board tools have not run with a model (no key on this machine), nobody compared against a native multi-agent tool (neon's runtime exposes none), and Luna sometimes declines to act on a board message alone.
