@@ -288,18 +288,18 @@ const Stream = struct {
                 if (done) {
                     self.open_tools -|= 1;
                     return .{ .tool_finished = .{
-                    .id = item.id,
-                    .ok = if (item.exit_code) |code| code == 0 else eql(u8, item.status, "completed"),
-                    .exit_code = item.exit_code,
-                    .output = item.aggregated_output orelse item.text orelse if (command)
-                        ""
-                    else if (item.result) |res|
-                        try std.json.Stringify.valueAlloc(scratch, res, .{})
-                    else if (item.@"error") |err|
-                        err.message
-                    else
-                        "",
-                } };
+                        .id = item.id,
+                        .ok = if (item.exit_code) |code| code == 0 else eql(u8, item.status, "completed"),
+                        .exit_code = item.exit_code,
+                        .output = item.aggregated_output orelse item.text orelse if (command)
+                            ""
+                        else if (item.result) |res|
+                            try std.json.Stringify.valueAlloc(scratch, res, .{})
+                        else if (item.@"error") |err|
+                            err.message
+                        else
+                            "",
+                    } };
                 }
             }
         }

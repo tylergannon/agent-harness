@@ -1,0 +1,41 @@
+name: Zig CI
+on:
+  repository_dispatch:
+    types: [zig-ci]
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+  schedule:
+    - cron: '23 13 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  zig:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - run: zig/release/toolchain.sh
+      - name: Check formatting, package integrity, Debug and ReleaseSafe
+        run: |
+          cd zig
+          test "$(zig version)" = "$(cat .zigversion)"
+          zig fmt --check build.zig build.zig.zon src examples
+          zig build --fetch=all
+          zig build check --summary all
+          zig build check -Doptimize=safe --summary all
+      - name: Exercise the extracted ReleaseSafe distribution
+        run: |
+          set -o pipefail
+          zig/release/package.sh | tee -a "$GITHUB_STEP_SUMMARY"

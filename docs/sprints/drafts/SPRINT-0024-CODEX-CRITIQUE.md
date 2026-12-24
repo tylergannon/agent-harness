@@ -1,0 +1,29 @@
+# Sprint 0024 — CODEX critique
+
+Reviewed the Claude and Gemini drafts against `zig/zig-out/field/plan.md`, the actual AXI skill, and Tyler's latest constraints. Prefer the candidate plan's thin Codex-first slice, with the corrections below. This is a design review; no implementation or installation is qualified by it.
+
+## Claude draft
+
+- **Blocking: remove store v3 and all log deletion.** Tyler requires preservation and no migration. The proposed replacement of `runs/`, earlier answers and `events.jsonl` contradicts that requirement; #100's older acceptance text cannot override it. Filter using existing session metadata before reading runs, then derive prompt/answer excerpts from existing records. Do not add persisted scope fields as a prerequisite to discovery.
+- **Blocking: reuse delivery state, keep reads as peeks.** `PeerSnapshot.committed_through` already exists (`board.zig:235`), and completed-turn handling advances it (`board.zig:270`). The premise that there is no persisted delivery state is false. Delete the proposed `read/<peer>` store and read/wait mutations. Repeated home invocations may repeat undelivered mail; that is truthful. Count actual eligible messages after recipient filtering, not `head_seq - cursor`, which includes unrelated messages and lifecycle records.
+- **Fix worktree identity.** A path prefix alone includes nested repositories and can confuse sibling names without a component boundary. Resolve each saved cwd's actual worktree identity, caching per invocation, and compare identities. Outside Git use exact canonical directory equality. Read Git's `commondir` metadata rather than infer it from a `/worktrees/NAME` suffix; this checkout's file contains `../..`.
+- **Keep the provider boundary and ownership narrow.** Defer Claude session-file discovery, PID checks and Antigravity until Codex works. Do not delete presence records as a side effect of home reads. Cedar's proposed lane is `scope.zig` and `inspect.zig`; store, board protocol, presence merge, home assembly and Codex translation are not additions to that lane.
+- **Retain the useful parts.** Shared scope resolution, filtering before run reads, native ID exposure, lock-based harness activity and recent continuations fit the candidate. Avoid making exact machine-wide hidden counts mandatory just to offer wider discovery. Showing busy work should use the current prompt when available, not always the first prompt.
+
+## Gemini draft
+
+- **Retain** native lifecycle verification, separate presence snapshots, bounded context, explicit installation, path repair and the distinction between installation and observed reporting.
+- **Fix installation evidence.** Files existing and an executable resolving do not prove native installation. Query the supported Codex plugin list. Separate installation, native trust evidence (or unknown), and last observed report time. A historical report does not establish current trust or readiness after an update.
+- **Use the agreed receiver.** `<absolute exe> plugin hook codex` reads the native event from stdin; the coordinator owns normalization. Verify response envelopes and event semantics on the installed version before asserting that every Stop means idle or prompt injection is guaranteed in desktop Codex. Avoid a blanket rule that all malformed input succeeds silently: distinguish missing optional metadata from rejected required identity and expose failures through the native nonblocking hook contract.
+- **Simplify deduplication.** Preserve existing `CodingConfig` isolation. Correlate provider plus native ID; an inherited environment marker alone must not suppress a genuine app session. Add no second suppression mechanism without an observed need. Arena-owned input can be borrowed through encoding; do not duplicate every field defensively.
+- **Close the open scope questions.** No automatic queueing, PID-based liveness machinery, or inferred board enrollment. Use last-reported state/time and local active seats. A deterministic Codex handle names the session; it does not authorize board membership. Home/mail reads remain peeks against existing delivery state.
+
+## Candidate plan and ownership
+
+The candidate preserves logs, scopes discovery, uses native installation and leaves desktop proof mandatory. Make its no-migration rule explicit. Before implementation, specify how native prompt/turn observations associate with an existing board seat and delivery lifecycle; printing hook output alone must not invent a completed-turn acknowledgement. Include a direct observation that peeking twice leaves the delivery cursor unchanged.
+
+Confirmed proposed ownership: **reed — `zig/src/plugin.zig`, native installation/status and executable-path repair only**. The coordinator owns hook normalization, presence, home, main, integration decisions and actual installations. Cedar owns scope/discovery; Iris examines later-adapter constraints. These are future assignments, not authorization to edit sources now.
+
+Board reconciliation: the coordinator confirmed unchanged history/JSON, nearest-worktree resolution, and scoped inspection with aligned current-prompt activity. I accept the proposed `plugin.run(init, state, install, last_report_ms, diagnostic) !void` interface, owning install/status stdout; the coordinator supplies argument handling and reporting time. The coordinator reports an isolated native-install trial with repeat-refresh support; that is useful packaging evidence, not desktop qualification.
+
+Native installation, repeated setup, trust review, live reporting, desktop context injection and board reply need separate real observations. Retain the candidate's fresh-agent exploration and candid interview. CLI success and unit tests do not substitute for desktop proof; leave that acceptance open if it cannot be observed.

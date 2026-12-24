@@ -1,9 +1,10 @@
 //! Read-only discovery of saved sessions, catalog models and configured roles.
 //!
 //! Nothing here waits for a session's `owner.lock`, so a running turn never
-//! blocks a reader. A session with an unresolved run has its lock probed, which
-//! tells a running turn from one whose process is gone. The store replaces its JSON files atomically, so each
-//! read sees one whole checkpoint. A listing is not a snapshot across files.
+//! blocks a reader. A session with a pending turn has its lock probed, which
+//! tells a running turn from one whose process is gone. The store replaces its
+//! files atomically, so each read sees one whole checkpoint. A listing reads
+//! one `session.json` per session and is not a snapshot across sessions.
 const std = @import("std");
 const agent = @import("agent");
 const store = @import("store.zig");
@@ -12,8 +13,9 @@ const Catalog = @import("catalog.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Json = agent.codec.Json;
+const Filter = agent.worktree.Filter;
 
-pub const SessionState = enum { open, closing, closed };
+pub const SessionState = store.State;
 
 /// `interrupted` means that the latest turn was stopped before it ended.
 pub const Status = enum { running, idle, interrupted, closed };
@@ -27,11 +29,15 @@ pub const SessionSummary = struct {
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
     workdir: []const u8,
+    /// The top of the worktree that `workdir` is in, or `workdir` outside Git.
+    worktree: []const u8,
+    /// The Git common directory shared by the repository's worktrees.
+    repo: ?[]const u8 = null,
+    /// The ID of a turn that has not settled.
     pending: ?[]const u8 = null,
     native_bound: bool,
-    /// When the first run started.
     created_ms: ?i64 = null,
-    /// The last run activity of a closed session. The store does not record
+    /// When the last turn of a closed session ended. The store does not record
     /// when the session itself was closed.
     closed_ms: ?i64 = null,
 
@@ -54,34 +60,74 @@ pub const SessionTable = struct { sessions: []const SessionRow };
 /// The same sessions in the same order: `list` for JSON, `table` for text.
 pub const Sessions = struct { list: SessionList, table: SessionTable };
 
-pub const RunSummary = struct {
-    id: []const u8,
-    forked_from: ?[]const u8 = null,
+/// The latest turn. `ended_ms` and `outcome` are null while it has not settled.
+pub const TurnSummary = struct {
+    run_id: []const u8,
     access: agent.Access,
     started_ms: i64,
-    finished_ms: ?i64 = null,
+    ended_ms: ?i64 = null,
+    outcome: ?store.Outcome = null,
     diagnostic: ?[]const u8 = null,
-    /// The provider's own last error message.
+    /// The provider's own failure message.
     detail: ?[]const u8 = null,
-    output_bytes: usize = 0,
-    has_output: bool = false,
-    storage_warning: bool = false,
-    prompt: []const u8,
-    output: ?[]const u8 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
+/// What a running turn was last seen doing, from its advisory `progress.json`.
+pub const Progress = store.Progress;
+
 pub const SessionInspection = struct {
     status: Status,
+    /// Present while a turn runs and its advisory progress file can be read.
+    progress: ?Progress = null,
     session: SessionSummary,
     provider_home: []const u8,
     native_id: ?[]const u8 = null,
     session_total: ?agent.Tokens = null,
-    run_count: usize,
-    latest_run: ?RunSummary = null,
+    forked_from: ?[]const u8 = null,
+    /// Finished turns.
+    turn_count: usize,
+    /// The first prompt.
+    asked: ?[]const u8 = null,
+    latest_turn: ?TurnSummary = null,
+    /// The latest answer in full, when the latest turn completed with one.
+    answer: ?[]const u8 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
+};
+
+/// One session as the home view lists it.
+pub const HomeSession = struct {
+    id: []const u8,
+    provider: Catalog.Route,
+    model: ?[]const u8,
+    /// Absolute.
+    workdir: []const u8,
+    status: Status,
+    /// The access of the latest turn, which a resume command repeats.
+    access: agent.Access,
+    /// The first prompt on one line, shortened. Null for a session that never ran.
+    asked: ?[]const u8,
+    /// How the latest finished turn ended: the first line of its answer, or
+    /// else the provider's failure message, or else the outcome's name.
+    ended: ?[]const u8,
+    /// When the latest turn ended, or when the running one started.
+    active_ms: ?i64,
+    /// Open, bound to a provider conversation, and with nothing pending.
+    resumable: bool,
+};
+
+pub const HomeSessions = struct {
+    /// All local bindings, including sessions outside the preview.
+    native_ids: std.EnumArray(store.Provider, std.StringHashMapUnmanaged(void)) = .initFill(.empty),
+    /// Sessions whose turn lock is held, newest first.
+    running: []const HomeSession,
+    /// Idle sessions that can take another turn, newest first, at most `limit`.
+    resumable: []const HomeSession,
+    resumable_total: usize,
+    /// Sessions that are closed or closing.
+    closed: usize,
 };
 
 pub const ModelMember = struct {
@@ -137,80 +183,198 @@ pub const RoleRow = struct {
 
 pub const RoleTable = struct { roles: []const RoleRow };
 
-/// Sessions under `state_root`, most recently active first. Sessions that never
-/// ran come last. The result belongs to `arena`.
-pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8) !Sessions {
-    const sessions = try openSessions(io, gpa, state_root) orelse
-        return .{ .list = .{ .sessions = &.{} }, .table = .{ .sessions = &.{} } };
+const Entry = struct {
+    session: store.Session,
+    status: Status,
+    active_ms: ?i64,
+
+    fn before(_: void, a: Entry, b: Entry) bool {
+        // Every real timestamp sorts above the stand-in for "never ran".
+        const a_ms = a.active_ms orelse std.math.minInt(i64);
+        const b_ms = b.active_ms orelse std.math.minInt(i64);
+        if (a_ms != b_ms) return a_ms > b_ms;
+        return std.mem.lessThan(u8, a.session.id, b.session.id);
+    }
+};
+
+/// The sessions under `state_root` that `filter` admits, most recently active
+/// first. Sessions that never ran come last. Only `session.json` is read for
+/// each. A missing store has no sessions.
+fn collect(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, filter: Filter) ![]const Entry {
+    const sessions = try openSessions(io, gpa, state_root) orelse return &.{};
     defer sessions.close(io);
-    var reader: Reader = .init(io, gpa);
-    defer reader.deinit();
-
-    const Entry = struct {
-        summary: SessionSummary,
-        status: Status,
-        last_active_ms: ?i64,
-
-        fn before(_: void, a: @This(), b: @This()) bool {
-            // Every real timestamp sorts above the stand-in for "never ran".
-            const a_ms = a.last_active_ms orelse std.math.minInt(i64);
-            const b_ms = b.last_active_ms orelse std.math.minInt(i64);
-            if (a_ms != b_ms) return a_ms > b_ms;
-            return std.mem.lessThan(u8, a.summary.id, b.summary.id);
-        }
-    };
     var entries: std.ArrayList(Entry) = .empty;
-    defer entries.deinit(gpa);
-
     var iterator = sessions.iterate();
     while (try iterator.next(io)) |item| {
         if (item.kind != .directory) continue;
         // One damaged session must not hide the healthy ones.
-        const entry = for ([_]bool{ false, true }) |again| {
-            const dir, const session = reader.open(sessions, item.name) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
-                else => break null,
-            } orelse break null;
-            defer dir.close(io);
-            var summary = try summarize(arena, session);
-            const activity = try reader.runs(dir, null);
-            summary.created_ms = activity.first_started_ms;
-            if (summary.state == .closed) summary.closed_ms = activity.last_active_ms;
-            const status = reader.status(dir, summary, activity, again) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
-                else => break null,
-            } orelse continue;
-            break Entry{ .summary = summary, .status = status, .last_active_ms = activity.last_active_ms };
-        } else null;
-        try entries.append(gpa, entry orelse continue);
+        const dir = sessions.openDir(io, item.name, .{ .follow_symlinks = false }) catch continue;
+        defer dir.close(io);
+        const entry = readEntry(io, gpa, arena, dir, item.name) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
+        if (filter.admits(entry.session.scope)) try entries.append(arena, entry);
     }
-
     std.mem.sort(Entry, entries.items, {}, Entry.before);
-    const summaries = try arena.alloc(SessionSummary, entries.items.len);
-    const rows = try arena.alloc(SessionRow, entries.items.len);
-    for (summaries, rows, entries.items) |*summary, *row, entry| {
-        summary.* = entry.summary;
+    return entries.items;
+}
+
+/// A session and whether its turn is running. The strings belong to `arena`.
+fn readEntry(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir, id: []const u8) !Entry {
+    // Read again if a turn ends in the meantime, so that the status and the
+    // checkpoint belong together.
+    for ([_]bool{ false, true }) |again| {
+        const session = (try store.load(io, gpa, arena, dir, id)).session;
+        const status = try statusOf(io, gpa, dir, session, again) orelse continue;
+        const last: ?store.Turn = if (session.turns.len > 0) session.turns[session.turns.len - 1] else null;
+        const active_ms: ?i64 = if (session.pending) |pending|
+            pending.started_ms
+        else if (last) |turn|
+            turn.ended_ms
+        else if (session.created_ms != 0) session.created_ms else null;
+        return .{ .session = session, .status = status, .active_ms = active_ms };
+    }
+    unreachable;
+}
+
+/// Whether a turn is in progress comes from the lock, which the kernel frees
+/// however its process ends. Null means that the turn ended after `session`
+/// was read, so it has to be read again. The second reading, with `again` set,
+/// always has an answer: a turn that is still pending then belongs to a process
+/// that died.
+fn statusOf(io: Io, gpa: Allocator, dir: Io.Dir, session: store.Session, again: bool) !?Status {
+    if (session.state != .open) return .closed;
+    if (session.pending == null) {
+        const stopped = session.turns.len > 0 and session.turns[session.turns.len - 1].outcome == .interrupted;
+        return if (stopped) .interrupted else .idle;
+    }
+    const lock = try dir.openFile(io, "owner.lock", .{ .follow_symlinks = false });
+    defer lock.close(io);
+    if (!try lock.tryLock(io, .shared)) return .running;
+    if (again) return .interrupted;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const settled = (try store.load(io, gpa, scratch.allocator(), dir, session.id)).session;
+    return if (settled.pending != null) .interrupted else null;
+}
+
+fn route(transport: store.Transport) Catalog.Route {
+    return switch (transport) {
+        .codex_exec => .codex,
+        .codex_app_server => .@"codex-app-server",
+        .claude => .claude,
+        .agy => .agy,
+        .pi => .pi,
+    };
+}
+
+fn summarize(session: store.Session) SessionSummary {
+    const selection = session.selection;
+    const closed = session.state == .closed and session.turns.len > 0;
+    return .{
+        .id = session.id,
+        .state = session.state,
+        .release = session.release,
+        .provider = selection.provider,
+        .transport = selection.transport,
+        .model = selection.model,
+        .effort = selection.effort,
+        .workdir = selection.workdir,
+        .worktree = session.scope.root,
+        .repo = session.scope.repo,
+        .pending = if (session.pending) |pending| pending.run_id else null,
+        .native_bound = session.nativeId() != null,
+        .created_ms = if (session.created_ms != 0) session.created_ms else null,
+        .closed_ms = if (closed) session.turns[session.turns.len - 1].ended_ms else null,
+    };
+}
+
+/// The sessions that `filter` admits. The result belongs to `arena`.
+pub fn listSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, filter: Filter) !Sessions {
+    const entries = try collect(io, gpa, arena, state_root, filter);
+    const summaries = try arena.alloc(SessionSummary, entries.len);
+    const rows = try arena.alloc(SessionRow, entries.len);
+    for (summaries, rows, entries) |*summary, *row, entry| {
+        summary.* = summarize(entry.session);
         row.* = .{
-            .id = entry.summary.id,
+            .id = summary.id,
             .status = entry.status,
-            .provider = switch (entry.summary.transport) {
-                .codex_exec => .codex,
-                .codex_app_server => .@"codex-app-server",
-                .claude => .claude,
-                .agy => .agy,
-                .pi => .pi,
-            },
-            .model = entry.summary.model,
-            .created = try formatTime(arena, entry.summary.created_ms),
-            .workdir = entry.summary.workdir,
+            .provider = route(summary.transport),
+            .model = summary.model,
+            .created = try formatTime(arena, summary.created_ms),
+            .workdir = summary.workdir,
         };
     }
     return .{ .list = .{ .sessions = summaries }, .table = .{ .sessions = rows } };
 }
 
-/// One session and its latest run. The result belongs to `arena`.
+/// What the home view shows of the sessions that `filter` admits. A missing
+/// store has none. The result belongs to `arena`.
+pub fn homeSessions(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, filter: Filter, limit: usize) !HomeSessions {
+    const entries = try collect(io, gpa, arena, state_root, filter);
+    var running: std.ArrayList(HomeSession) = .empty;
+    var resumable: std.ArrayList(HomeSession) = .empty;
+    var home: HomeSessions = .{ .running = &.{}, .resumable = &.{}, .resumable_total = 0, .closed = 0 };
+    for (entries) |entry| {
+        const session = entry.session;
+        const last: ?store.Turn = if (session.turns.len > 0) session.turns[session.turns.len - 1] else null;
+        if (session.nativeId()) |id| try home.native_ids.getPtr(session.selection.provider).put(arena, id, {});
+        const can_resume = session.state == .open and session.nativeId() != null and session.pending == null;
+        const list = switch (entry.status) {
+            .closed => {
+                home.closed += 1;
+                continue;
+            },
+            .running => &running,
+            .idle, .interrupted => list: {
+                if (!can_resume) continue;
+                home.resumable_total += 1;
+                if (resumable.items.len == limit) continue;
+                break :list &resumable;
+            },
+        };
+        try list.append(arena, .{
+            .id = session.id,
+            .provider = route(session.selection.transport),
+            .model = session.selection.model,
+            .workdir = session.selection.workdir,
+            .status = entry.status,
+            .access = if (session.pending) |pending| pending.access else if (last) |turn| turn.access else .full,
+            .asked = if (session.asked.len != 0) try preview(arena, session.asked) else null,
+            .ended = if (entry.status == .running) null else if (last) |turn|
+                if (turn.outcome == .completed and session.answer_head != null)
+                    session.answer_head
+                else if (turn.detail orelse turn.error_name) |said|
+                    try preview(arena, said)
+                else
+                    @tagName(turn.outcome)
+            else
+                null,
+            .active_ms = entry.active_ms,
+            .resumable = can_resume,
+        });
+    }
+    home.running = running.items;
+    home.resumable = resumable.items;
+    return home;
+}
+
+/// Whether a session's turn is running, by its lock. Null when the session
+/// cannot be read.
+pub fn sessionStatus(io: Io, gpa: Allocator, state_root: []const u8, id: []const u8) !?Status {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const info = inspectSession(io, gpa, scratch.allocator(), state_root, id) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
+    return info.status;
+}
+
+/// One session, its latest turn and its latest answer. The result belongs to `arena`.
 pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, id: []const u8) !SessionInspection {
-    if (!validSessionId(id)) return error.InvalidSessionId;
+    if (!store.validSessionId(id)) return error.InvalidSessionId;
     const sessions = try openSessions(io, gpa, state_root) orelse return error.SessionNotFound;
     defer sessions.close(io);
     const dir = sessions.openDir(io, id, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -218,12 +382,61 @@ pub fn inspectSession(io: Io, gpa: Allocator, arena: Allocator, state_root: []co
         else => return err,
     };
     defer dir.close(io);
-    var reader: Reader = .init(io, gpa);
-    defer reader.deinit();
 
     // Read again if a turn ends in the meantime, so that the status and the
     // answer belong together.
-    return try reader.inspect(arena, dir, id, false) orelse (try reader.inspect(arena, dir, id, true)).?;
+    for ([_]bool{ false, true }) |again| {
+        const loaded = store.load(io, gpa, arena, dir, id) catch |err| switch (err) {
+            error.FileNotFound => return error.SessionNotFound,
+            else => return err,
+        };
+        const session = loaded.session;
+        const status = try statusOf(io, gpa, dir, session, again) orelse continue;
+        const last: ?store.Turn = if (session.turns.len > 0) session.turns[session.turns.len - 1] else null;
+        const settled = if (session.pending) |pending| if (last) |turn| std.mem.eql(u8, turn.run_id, pending.run_id) else false else true;
+        return .{
+            .status = status,
+            .progress = if (status == .running) try store.readProgress(io, gpa, arena, dir) else null,
+            .session = summarize(session),
+            .provider_home = session.selection.provider_home,
+            .native_id = session.nativeId(),
+            .session_total = session.session_total,
+            .forked_from = session.forked_from,
+            .turn_count = session.turns.len,
+            .asked = if (session.asked.len != 0) session.asked else null,
+            .latest_turn = if (!settled) .{
+                .run_id = session.pending.?.run_id,
+                .access = session.pending.?.access,
+                .started_ms = session.pending.?.started_ms,
+            } else if (last) |turn| .{
+                .run_id = turn.run_id,
+                .access = turn.access,
+                .started_ms = turn.started_ms,
+                .ended_ms = turn.ended_ms,
+                .outcome = turn.outcome,
+                .diagnostic = turn.error_name,
+                .detail = turn.detail,
+            } else null,
+            .answer = if (session.answered()) try loaded.answer(io, arena, dir) else null,
+        };
+    }
+    unreachable;
+}
+
+const max_preview = 200;
+
+/// `text` on one line, shortened to fit a list.
+fn preview(arena: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
+    while (words.next()) |word| {
+        if (out.items.len != 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, word);
+        if (out.items.len > max_preview) break;
+    }
+    if (out.items.len <= max_preview) return out.items;
+    const kept = agent.Board.truncateUtf8Prefix(out.items, max_preview);
+    return std.fmt.allocPrint(arena, "{s}…", .{kept});
 }
 
 /// Every catalog family in catalog order. Aliases are borrowed from `cfg`.
@@ -336,280 +549,6 @@ fn openSessions(io: Io, gpa: Allocator, state_root: []const u8) !?Io.Dir {
     };
 }
 
-/// The same shape `store.zig` accepts.
-fn validSessionId(id: []const u8) bool {
-    const prefix = "session_";
-    if (id.len != prefix.len + 32 or !std.mem.startsWith(u8, id, prefix)) return false;
-    for (id[prefix.len..]) |c| if (!std.ascii.isHex(c)) return false;
-    return true;
-}
-
-fn dupeOptional(arena: Allocator, value: ?[]const u8) !?[]const u8 {
-    return if (value) |text| try arena.dupe(u8, text) else null;
-}
-
-/// Copies what a summary keeps. Run times are filled in by the caller.
-fn summarize(arena: Allocator, session: store.Session) !SessionSummary {
-    const selection = session.selection;
-    return .{
-        .id = try arena.dupe(u8, session.id),
-        .state = switch (session.state) {
-            .open => .open,
-            .closing => .closing,
-            .closed => .closed,
-        },
-        .release = session.release,
-        .provider = selection.provider,
-        .transport = selection.transport,
-        .model = try dupeOptional(arena, selection.model),
-        .effort = selection.effort,
-        .workdir = try arena.dupe(u8, selection.workdir),
-        .pending = try dupeOptional(arena, session.pending),
-        .native_bound = session.nativeId() != null,
-    };
-}
-
-/// `store.Run` as any release has written it. Early records lack
-/// `diagnostic_details` and `usage.models`, and the codec only lets an optional
-/// field be absent.
-const SavedRun = struct {
-    version: u8,
-    id: []const u8,
-    session_id: []const u8,
-    forked_from: ?[]const u8 = null,
-    selection: store.Selection,
-    prompt: []const u8,
-    access: agent.Access,
-    idle_timeout_ms: ?i64 = null,
-    schema_path: ?[]const u8 = null,
-    started_ms: i64,
-    finished_ms: ?i64 = null,
-    output: ?[]const u8 = null,
-    diagnostic: ?[]const u8 = null,
-    diagnostic_details: ?[]const []const u8 = null,
-    usage: struct {
-        models: ?[]const LegacyModelUsage = null,
-        turn: ?agent.Tokens = null,
-        session_total: ?agent.Tokens = null,
-
-        pub const json_schema = .{ .require_nullable_fields = false };
-    },
-    storage_warning: bool,
-    preamble: ?[]const u8 = null,
-    board: ?[]const u8 = null,
-    peer: ?[]const u8 = null,
-
-    const LegacyModelUsage = struct {
-        model: []const u8,
-        tokens: agent.Tokens,
-        cost_usd: ?f64 = null,
-
-        pub const json_schema = .{ .require_nullable_fields = false };
-    };
-
-    pub const json_schema = .{ .require_nullable_fields = false };
-
-    comptime {
-        for (@typeInfo(store.Run).@"struct".field_names) |name| {
-            if (!@hasField(SavedRun, name)) @compileError("SavedRun lacks store.Run." ++ name);
-        }
-    }
-};
-
-fn wasStopped(diagnostic: ?[]const u8) bool {
-    const name = diagnostic orelse return false;
-    for ([_]anyerror{ error.TurnInterrupted, error.Cancelled, error.Canceled }) |err| {
-        if (std.mem.eql(u8, name, @errorName(err))) return true;
-    }
-    return false;
-}
-
-const Activity = struct {
-    count: usize = 0,
-    first_started_ms: ?i64 = null,
-    last_active_ms: ?i64 = null,
-    last_started_ms: ?i64 = null,
-    /// The run that started last was stopped by a signal or an interrupt.
-    stopped: bool = false,
-    /// The run that started last has not recorded how it ended.
-    unfinished: bool = false,
-};
-
-/// The newest run seen so far. Its strings live in `arena`, which is reset when
-/// a newer run replaces it.
-const Latest = struct {
-    arena: std.heap.ArenaAllocator,
-    run: ?RunSummary = null,
-
-    fn offer(self: *Latest, run: SavedRun) !void {
-        if (self.run) |best| {
-            if (run.started_ms < best.started_ms) return;
-            if (run.started_ms == best.started_ms and !std.mem.lessThan(u8, best.id, run.id)) return;
-        }
-        self.run = null;
-        _ = self.arena.reset(.{ .retain_with_limit = 64 * 1024 });
-        const arena = self.arena.allocator();
-        self.run = .{
-            .id = try arena.dupe(u8, run.id),
-            .forked_from = try dupeOptional(arena, run.forked_from),
-            .access = run.access,
-            .started_ms = run.started_ms,
-            .finished_ms = run.finished_ms,
-            .diagnostic = try dupeOptional(arena, run.diagnostic),
-            .detail = if (run.diagnostic_details) |details| (if (details.len > 0) try arena.dupe(u8, details[details.len - 1]) else null) else null,
-            .output_bytes = if (run.output) |output| output.len else 0,
-            .has_output = run.output != null,
-            .storage_warning = run.storage_warning,
-            .prompt = try arena.dupe(u8, run.prompt),
-            .output = try dupeOptional(arena, run.output),
-        };
-    }
-};
-
-/// Decodes one saved file at a time. Each result is valid until the next read.
-const Reader = struct {
-    io: Io,
-    gpa: Allocator,
-    scratch: std.heap.ArenaAllocator,
-    run_workspace: Json(SavedRun).Workspace,
-
-    fn init(io: Io, gpa: Allocator) Reader {
-        const Workspace = Json(SavedRun).Workspace;
-        return .{
-            .io = io,
-            .gpa = gpa,
-            .scratch = .init(gpa),
-            .run_workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{},
-        };
-    }
-
-    fn deinit(self: *Reader) void {
-        self.run_workspace.deinit();
-        self.scratch.deinit();
-    }
-
-    /// The whole file, which the caller frees, with `scratch` cleared to decode
-    /// it into. Null when `name` does not exist in `dir`.
-    fn readFile(self: *Reader, dir: Io.Dir, name: []const u8) !?[]u8 {
-        const bytes = dir.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        return bytes;
-    }
-
-    /// A session directory, which the caller closes, and its checkpoint. Null
-    /// when `session` is.
-    fn open(self: *Reader, sessions: Io.Dir, id: []const u8) !?struct { Io.Dir, store.Session } {
-        const dir = try sessions.openDir(self.io, id, .{ .follow_symlinks = false });
-        errdefer dir.close(self.io);
-        const saved = try self.session(dir, id) orelse {
-            dir.close(self.io);
-            return null;
-        };
-        return .{ dir, saved };
-    }
-
-    /// Null for a directory whose first checkpoint has not been written.
-    fn session(self: *Reader, dir: Io.Dir, id: []const u8) !?store.Session {
-        const bytes = try self.readFile(dir, "session.json") orelse return null;
-        defer self.gpa.free(bytes);
-        const saved = try store.decodeSession(self.scratch.allocator(), self.gpa, bytes);
-        if (!std.mem.eql(u8, id, saved.id)) return error.InvalidSession;
-        return saved;
-    }
-
-    /// Null for a run directory without a record yet.
-    fn run(self: *Reader, dir: Io.Dir) !?SavedRun {
-        const bytes = try self.readFile(dir, "run.json") orelse return null;
-        defer self.gpa.free(bytes);
-        return try Json(SavedRun).decodeWithWorkspace(self.scratch.allocator(), &self.run_workspace, bytes, null);
-    }
-
-    fn openRun(self: *Reader, runs_dir: Io.Dir, name: []const u8) !?SavedRun {
-        const dir = try runs_dir.openDir(self.io, name, .{ .follow_symlinks = false });
-        defer dir.close(self.io);
-        return self.run(dir);
-    }
-
-    /// Whether a turn is in progress comes from the lock, which the kernel
-    /// frees however its process ends. Null means that the turn ended after
-    /// `summary` and `activity` were read, so they have to be read again. The
-    /// second reading, with `again` set, always has an answer: a run that still
-    /// has no end then belongs to a process that died as it started.
-    fn status(self: *Reader, dir: Io.Dir, summary: SessionSummary, activity: Activity, again: bool) !?Status {
-        if (summary.state != .open) return .closed;
-        // A turn saves its run before it marks the session.
-        if (summary.pending == null and !activity.unfinished) return if (activity.stopped) .interrupted else .idle;
-        const lock = try dir.openFile(self.io, "owner.lock", .{ .follow_symlinks = false });
-        defer lock.close(self.io);
-        if (!try lock.tryLock(self.io, .shared)) return .running;
-        const settled = try self.session(dir, summary.id) orelse return error.InvalidSession;
-        return if (settled.pending != null or again) .interrupted else null;
-    }
-
-    /// Null when the session has to be read again. See `status`.
-    fn inspect(self: *Reader, arena: Allocator, dir: Io.Dir, id: []const u8, again: bool) !?SessionInspection {
-        const saved = try self.session(dir, id) orelse return error.SessionNotFound;
-        var info: SessionInspection = .{
-            .status = .idle,
-            .session = try summarize(arena, saved),
-            .provider_home = try arena.dupe(u8, saved.selection.provider_home),
-            .native_id = try dupeOptional(arena, saved.nativeId()),
-            .session_total = saved.session_total,
-            .run_count = 0,
-        };
-        var latest: Latest = .{ .arena = .init(self.gpa) };
-        defer latest.arena.deinit();
-        const activity = try self.runs(dir, &latest);
-        info.status = try self.status(dir, info.session, activity, again) orelse return null;
-        info.session.created_ms = activity.first_started_ms;
-        if (info.session.state == .closed) info.session.closed_ms = activity.last_active_ms;
-        info.run_count = activity.count;
-        if (latest.run) |last| {
-            var owned = last;
-            owned.id = try arena.dupe(u8, last.id);
-            owned.forked_from = try dupeOptional(arena, last.forked_from);
-            owned.diagnostic = try dupeOptional(arena, last.diagnostic);
-            owned.detail = try dupeOptional(arena, last.detail);
-            owned.prompt = try arena.dupe(u8, last.prompt);
-            owned.output = try dupeOptional(arena, last.output);
-            info.latest_run = owned;
-        }
-        return info;
-    }
-
-    fn runs(self: *Reader, session_dir: Io.Dir, latest: ?*Latest) !Activity {
-        var activity: Activity = .{};
-        const dir = session_dir.openDir(self.io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return activity,
-            else => return err,
-        };
-        defer dir.close(self.io);
-        var iterator = dir.iterate();
-        while (try iterator.next(self.io)) |item| {
-            if (item.kind != .directory) continue;
-            // One damaged run must not hide the rest of the session.
-            const saved = self.openRun(dir, item.name) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |e| return e,
-                else => continue,
-            } orelse continue;
-            const active_ms = saved.finished_ms orelse saved.started_ms;
-            activity.count += 1;
-            activity.first_started_ms = @min(saved.started_ms, activity.first_started_ms orelse saved.started_ms);
-            activity.last_active_ms = @max(active_ms, activity.last_active_ms orelse active_ms);
-            if (saved.started_ms >= activity.last_started_ms orelse saved.started_ms) {
-                activity.last_started_ms = saved.started_ms;
-                activity.stopped = wasStopped(saved.diagnostic);
-                activity.unfinished = saved.finished_ms == null;
-            }
-            if (latest) |best| try best.offer(saved);
-        }
-        return activity;
-    }
-};
-
 const testing = std.testing;
 const test_selection: store.Selection = .{
     .provider = .claude,
@@ -634,409 +573,220 @@ fn encoded(arena: Allocator, value: anytype) ![]const u8 {
     return out.written();
 }
 
-fn writeJson(arena: Allocator, dir: Io.Dir, path: []const u8, value: anytype) !void {
-    try dir.createDirPath(testing.io, std.fs.path.dirname(path).?);
-    try dir.writeFile(testing.io, .{ .sub_path = path, .data = try encoded(arena, value) });
-}
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    scratch: std.heap.ArenaAllocator,
+    state: []const u8 = "",
+    root: []const u8 = "",
+
+    fn init(self: *Fixture) !void {
+        self.* = .{ .tmp = testing.tmpDir(.{}), .scratch = .init(testing.allocator) };
+        const arena = self.scratch.allocator();
+        self.state = try self.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        self.root = try std.fs.path.join(arena, &.{ self.state, "zig/sessions" });
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.scratch.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// A session in `scope` that has finished one turn.
+    fn finished(self: *Fixture, scope: agent.worktree.Identity, prompt: []const u8, answer: []const u8) ![]const u8 {
+        const arena = self.scratch.allocator();
+        var selection = test_selection;
+        selection.workdir = scope.root;
+        var owner = try store.Owner.create(testing.io, arena, self.root, selection);
+        defer owner.deinit();
+        owner.session.scope = scope;
+        var attempt = try owner.begin(arena, .{ .prompt = prompt, .access = .workspace }, null);
+        try attempt.bind("01234567-89ab-cdef-0123-456789abcdef");
+        try attempt.finish(.{ .output = answer, .usage = .{} });
+        return owner.session.id;
+    }
+};
 
 test "reading succeeds while a turn holds the session lock" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.scratch.allocator();
 
-    var owner = try store.Owner.create(io, arena, root, test_selection);
+    var owner = try store.Owner.create(io, arena, f.root, test_selection);
     defer owner.deinit();
     const id = owner.session.id;
-    var first = try owner.begin(arena, .{ .prompt = "first", .access = .full }, null);
-    defer first.dir.close(io);
+    var first = try owner.begin(arena, .{ .prompt = "Write\n  fib.py", .access = .workspace }, null);
     try first.bind("01234567-89ab-cdef-0123-456789abcdef");
 
     // The lock is really held: the store's own reader is refused.
-    try testing.expectError(error.SessionBusy, store.Owner.open(io, arena, gpa, root, id));
+    try testing.expectError(error.SessionBusy, store.Owner.open(io, arena, gpa, f.root, id));
 
-    const running = try inspectSession(io, gpa, arena, state, id);
+    const running = try inspectSession(io, gpa, arena, f.state, id);
     try testing.expectEqual(Status.running, running.status);
-    try testing.expectEqual(Status.running, (try listSessions(io, gpa, arena, state)).table.sessions[0].status);
-    try testing.expectEqualStrings(first.run.id, running.session.pending.?);
-    try testing.expectEqualStrings(first.run.id, running.latest_run.?.id);
-    try testing.expect(running.latest_run.?.finished_ms == null);
-    try testing.expect(!running.latest_run.?.has_output);
+    try testing.expectEqual(Status.running, (try listSessions(io, gpa, arena, f.state, .all)).table.sessions[0].status);
+    try testing.expectEqual(Status.running, (try sessionStatus(io, gpa, f.state, id)).?);
+    try testing.expectEqualStrings(first.pending.run_id, running.session.pending.?);
+    try testing.expectEqualStrings(first.pending.run_id, running.latest_turn.?.run_id);
+    try testing.expect(running.latest_turn.?.ended_ms == null and running.answer == null);
+    var home = try homeSessions(io, gpa, arena, f.state, .all, 5);
+    try testing.expectEqual(1, home.running.len);
+    try testing.expectEqual(0, home.resumable.len);
+    try testing.expectEqualStrings("Write fib.py", home.running[0].asked.?);
+    try testing.expect(home.running[0].ended == null);
+    try testing.expectEqual(agent.Access.workspace, home.running[0].access);
 
-    try first.finish(.{ .output = "done", .usage = .{ .session_total = .{
+    try first.finish(.{ .output = "Wrote fib.py.\nIt prints ten numbers.", .usage = .{ .session_total = .{
         .input = 3,
         .output = 4,
         .reasoning = 1,
         .cache = .{ .read = 2, .write = 0 },
     } } });
 
-    const list = (try listSessions(io, gpa, arena, state)).list;
+    const list = (try listSessions(io, gpa, arena, f.state, .all)).list;
     try testing.expectEqual(1, list.sessions.len);
     const summary = list.sessions[0];
     try testing.expectEqualStrings(id, summary.id);
     try testing.expectEqual(SessionState.open, summary.state);
-    try testing.expect(summary.native_bound);
-    try testing.expect(summary.pending == null);
-    try testing.expectEqual(first.run.started_ms, summary.created_ms.?);
-    try testing.expect(summary.closed_ms == null);
+    try testing.expect(summary.native_bound and summary.pending == null and summary.closed_ms == null);
+    try testing.expectEqual(owner.session.created_ms, summary.created_ms.?);
+    try testing.expectEqualStrings("/project", summary.worktree);
 
-    const info = try inspectSession(io, gpa, arena, state, id);
-    try testing.expectEqual(SessionState.open, info.session.state);
-    try testing.expect(info.session.native_bound);
+    const info = try inspectSession(io, gpa, arena, f.state, id);
+    try testing.expectEqual(Status.idle, info.status);
     try testing.expectEqualStrings("01234567-89ab-cdef-0123-456789abcdef", info.native_id.?);
     try testing.expectEqualStrings("/account", info.provider_home);
     try testing.expectEqual(3, info.session_total.?.input);
-    try testing.expectEqual(1, info.run_count);
-    try testing.expectEqual(4, info.latest_run.?.output_bytes);
-    try testing.expect(info.latest_run.?.has_output);
-    try testing.expectEqual(first.run.started_ms, info.session.created_ms.?);
+    try testing.expectEqual(1, info.turn_count);
+    try testing.expectEqualStrings("Write\n  fib.py", info.asked.?);
+    try testing.expectEqual(store.Outcome.completed, info.latest_turn.?.outcome.?);
+    try testing.expectEqualStrings("Wrote fib.py.\nIt prints ten numbers.", info.answer.?);
+
+    home = try homeSessions(io, gpa, arena, f.state, .all, 5);
+    try testing.expectEqual(0, home.running.len);
+    try testing.expectEqual(1, home.resumable.len);
+    try testing.expectEqualStrings("Wrote fib.py. …", home.resumable[0].ended.?);
+    try testing.expect(home.resumable[0].resumable);
+    try testing.expectEqual(info.latest_turn.?.ended_ms.?, home.resumable[0].active_ms.?);
+
+    var second = try owner.begin(arena, .{ .prompt = "Run it again", .access = .workspace }, null);
+    home = try homeSessions(io, gpa, arena, f.state, .all, 5);
+    try testing.expectEqual(1, home.running.len);
+    try testing.expect(home.running[0].ended == null);
+    try second.finish(.{ .output = "Done", .usage = .{} });
 }
 
-test "run history sets the order, the times and the latest run" {
+test "a failed turn shows its failure, and a turn whose process died is interrupted" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.scratch.allocator();
 
-    const Fixture = struct { id: []const u8, state: @FieldType(store.Session, "state") };
-    const never_ran = "session_" ++ @as([32]u8, @splat('0'));
-    const older = "session_" ++ @as([32]u8, @splat('1'));
-    const newer_b = "session_" ++ @as([32]u8, @splat('b'));
-    const newer_a = "session_" ++ @as([32]u8, @splat('a'));
-    for ([_]Fixture{
-        .{ .id = never_ran, .state = .open },
-        .{ .id = older, .state = .open },
-        .{ .id = newer_b, .state = .open },
-        .{ .id = newer_a, .state = .closed },
-    }) |fixture| {
-        const path = try std.fmt.allocPrint(arena, "zig/sessions/{s}/session.json", .{fixture.id});
-        try writeJson(arena, tmp.dir, path, store.Session{ .id = fixture.id, .selection = test_selection, .continuation = .init(.claude, null), .state = fixture.state });
+    const failed = try f.finished(.{ .root = "/project" }, "Review it", "Looks fine.");
+    {
+        var owner = try store.Owner.open(io, arena, gpa, f.root, failed);
+        defer owner.deinit();
+        var attempt = try owner.begin(arena, .{ .prompt = "Again", .access = .full }, null);
+        attempt.detail = "You have hit\nyour usage limit.";
+        try attempt.fail(error.ClaudeFailed, .{ .refused = null });
     }
-    const Saved = struct { session: []const u8, run: []const u8, started: i64, finished: ?i64 };
-    for ([_]Saved{
-        .{ .session = older, .run = "run_1", .started = 100, .finished = 200 },
-        .{ .session = newer_b, .run = "run_1", .started = 400, .finished = 900 },
-        .{ .session = newer_a, .run = "run_1", .started = 300, .finished = 900 },
-        .{ .session = newer_a, .run = "run_3", .started = 500, .finished = null },
-        .{ .session = newer_a, .run = "run_2", .started = 500, .finished = 600 },
-    }) |saved| {
-        const path = try std.fmt.allocPrint(arena, "zig/sessions/{s}/runs/{s}/run.json", .{ saved.session, saved.run });
-        try writeJson(arena, tmp.dir, path, store.Run{
-            .id = saved.run,
-            .session_id = saved.session,
-            .forked_from = null,
-            .selection = test_selection,
-            .prompt = "prompt",
-            .access = .full,
-            .idle_timeout_ms = null,
-            .schema_path = null,
-            .started_ms = saved.started,
-            .finished_ms = saved.finished,
-        });
-    }
-    // Neither a stray file nor a directory without a checkpoint is a session.
-    try tmp.dir.writeFile(io, .{ .sub_path = "zig/sessions/notes", .data = "" });
-    try tmp.dir.createDirPath(io, "zig/sessions/session_" ++ @as([32]u8, @splat('f')));
-    try tmp.dir.createDirPath(io, "zig/sessions/" ++ older ++ "/runs/run_unwritten");
+    const info = try inspectSession(io, gpa, arena, f.state, failed);
+    try testing.expectEqual(Status.idle, info.status);
+    try testing.expectEqual(2, info.turn_count);
+    try testing.expectEqualStrings("ClaudeFailed", info.latest_turn.?.diagnostic.?);
+    // The earlier answer is not how the session last ended.
+    try testing.expect(info.answer == null);
+    try testing.expectEqualStrings("Review it", info.asked.?);
 
-    const list = (try listSessions(io, gpa, arena, state)).list;
-    try testing.expectEqual(4, list.sessions.len);
-    for (list.sessions, [_][]const u8{ newer_a, newer_b, older, never_ran }) |summary, id| {
-        try testing.expectEqualStrings(id, summary.id);
+    const dead = try f.finished(.{ .root = "/project" }, "Start", "Started.");
+    {
+        var owner = try store.Owner.open(io, arena, gpa, f.root, dead);
+        defer owner.deinit();
+        _ = try owner.begin(arena, .{ .prompt = "Continue", .access = .full }, null);
     }
-    try testing.expectEqual(300, list.sessions[0].created_ms.?);
-    try testing.expectEqual(900, list.sessions[0].closed_ms.?);
-    try testing.expect(list.sessions[1].closed_ms == null);
-    try testing.expect(list.sessions[3].created_ms == null);
+    try testing.expectEqual(Status.interrupted, (try sessionStatus(io, gpa, f.state, dead)).?);
+    try testing.expect((try inspectSession(io, gpa, arena, f.state, dead)).latest_turn.?.outcome == null);
 
-    const info = try inspectSession(io, gpa, arena, state, newer_a);
-    try testing.expectEqual(3, info.run_count);
-    try testing.expectEqualStrings("run_3", info.latest_run.?.id);
-    try testing.expectEqual(900, info.session.closed_ms.?);
+    const home = try homeSessions(io, gpa, arena, f.state, .all, 5);
+    try testing.expectEqual(0, home.running.len);
+    // The dead turn left its session pending, so only the other can be resumed.
+    try testing.expectEqual(1, home.resumable.len);
+    try testing.expectEqualStrings(failed, home.resumable[0].id);
+    try testing.expectEqualStrings("You have hit your usage limit.", home.resumable[0].ended.?);
+    try testing.expectEqual(agent.Access.full, home.resumable[0].access);
 }
 
-test "a run saved before diagnostic details and model usage still reads" {
+test "sessions are listed by worktree, by repository or all together" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const id = "session_" ++ @as([32]u8, @splat('0'));
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.scratch.allocator();
 
-    try writeJson(arena, tmp.dir, "zig/sessions/" ++ id ++ "/session.json", store.Session{ .id = id, .selection = test_selection, .continuation = .init(.claude, null) });
-    try tmp.dir.createDirPath(io, "zig/sessions/" ++ id ++ "/runs/run_1");
-    try tmp.dir.writeFile(io, .{ .sub_path = "zig/sessions/" ++ id ++ "/runs/run_1/run.json", .data =
-        \\{"version":1,"id":"run_1","session_id":"s","forked_from":null,
-        \\"selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":null,"effort":null},
-        \\"prompt":"hi","access":"full","idle_timeout_ms":600000,"schema_path":null,"started_ms":5,"finished_ms":6,
-        \\"output":"ok","diagnostic":null,"usage":{"turn":null,"session_total":null},"storage_warning":false}
-    });
+    const main: agent.worktree.Identity = .{ .root = "/repo", .repo = "/repo/.git" };
+    const side: agent.worktree.Identity = .{ .root = "/repo-side", .repo = "/repo/.git" };
+    const other: agent.worktree.Identity = .{ .root = "/other", .repo = "/other/.git" };
+    const plain: agent.worktree.Identity = .{ .root = "/plain" };
+    const in_main = try f.finished(main, "a", "A");
+    const in_side = try f.finished(side, "b", "B");
+    _ = try f.finished(other, "c", "C");
+    const in_plain = try f.finished(plain, "d", "D");
+    const closed = try f.finished(main, "e", "E");
+    {
+        var owner = try store.Owner.open(io, arena, gpa, f.root, closed);
+        defer owner.deinit();
+        try owner.retire(gpa, null);
+    }
 
-    const info = try inspectSession(io, gpa, arena, state, id);
-    try testing.expectEqual(2, info.latest_run.?.output_bytes);
+    const here = (try listSessions(io, gpa, arena, f.state, .{ .worktree = main })).list.sessions;
+    try testing.expectEqual(2, here.len);
+    for (here) |session| try testing.expectEqualStrings("/repo", session.worktree);
+    const project = (try listSessions(io, gpa, arena, f.state, .{ .repo = main })).table.sessions;
+    try testing.expectEqual(3, project.len);
+    try testing.expectEqual(5, (try listSessions(io, gpa, arena, f.state, .all)).list.sessions.len);
+    const directory = (try listSessions(io, gpa, arena, f.state, .{ .worktree = plain })).list.sessions;
+    try testing.expectEqual(1, directory.len);
+    try testing.expectEqualStrings(in_plain, directory[0].id);
+    try testing.expectEqual(0, (try listSessions(io, gpa, arena, f.state, .{ .worktree = .{ .root = "/plain/sub" } })).list.sessions.len);
+
+    const home = try homeSessions(io, gpa, arena, f.state, .{ .worktree = main }, 5);
+    try testing.expectEqual(1, home.resumable.len);
+    try testing.expectEqualStrings(in_main, home.resumable[0].id);
+    try testing.expectEqual(1, home.closed);
+    const sibling = try homeSessions(io, gpa, arena, f.state, .{ .worktree = side }, 5);
+    try testing.expectEqualStrings(in_side, sibling.resumable[0].id);
+    try testing.expectEqual(0, sibling.closed);
+    // The limit shortens the list and not the count.
+    const everything = try homeSessions(io, gpa, arena, f.state, .all, 2);
+    try testing.expectEqual(2, everything.resumable.len);
+    try testing.expectEqual(4, everything.resumable_total);
 }
 
-test "a damaged session is left out of the listing but still reported by inspect" {
+test "a damaged session is left out of the listing but still reported by status" {
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const healthy = "session_" ++ @as([32]u8, @splat('0'));
-    const corrupt = "session_" ++ @as([32]u8, @splat('1'));
-    const mismatched = "session_" ++ @as([32]u8, @splat('2'));
-    const unreadable = "session_" ++ @as([32]u8, @splat('3'));
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.scratch.allocator();
 
-    const saved: store.Session = .{ .id = healthy, .selection = test_selection, .continuation = .init(.claude, null) };
-    try writeJson(arena, tmp.dir, "zig/sessions/" ++ healthy ++ "/session.json", saved);
-    try writeJson(arena, tmp.dir, "zig/sessions/" ++ mismatched ++ "/session.json", saved);
-    try tmp.dir.createDirPath(io, "zig/sessions/" ++ corrupt);
-    try tmp.dir.writeFile(io, .{ .sub_path = "zig/sessions/" ++ corrupt ++ "/session.json", .data = "{BROKEN JSON" });
-    // A directory where the file belongs cannot be read, whoever runs the test.
-    try tmp.dir.createDirPath(io, "zig/sessions/" ++ unreadable ++ "/session.json");
+    const healthy = try f.finished(.{ .root = "/project" }, "a", "A");
+    const damaged = "session_" ++ @as([32]u8, @splat('d'));
+    try f.tmp.dir.createDirPath(io, "zig/sessions/" ++ damaged);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "zig/sessions/" ++ damaged ++ "/session.json", .data = "{" });
+    // A directory whose first checkpoint has not been written yet.
+    try f.tmp.dir.createDirPath(io, "zig/sessions/session_" ++ @as([32]u8, @splat('e')));
 
-    const list = (try listSessions(io, gpa, arena, state)).list;
-    try testing.expectEqual(1, list.sessions.len);
-    try testing.expectEqualStrings(healthy, list.sessions[0].id);
-    try testing.expectError(error.InvalidSession, inspectSession(io, gpa, arena, state, mismatched));
-    if (inspectSession(io, gpa, arena, state, corrupt)) |_| return error.TestUnexpectedResult else |_| {}
-}
-
-test "sessions saved by either version read, whatever their transport" {
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const uuid = "01234567-89ab-cdef-0123-456789abcdef";
-
-    const Case = struct {
-        digit: u8,
-        transport: store.Transport,
-        native: ?[]const u8,
-        harness_args: ?[]const []const u8 = null,
-        json: []const u8,
-    };
-    const cases = [_]Case{
-        .{ .digit = '0', .transport = .codex_exec, .native = uuid, .harness_args = &.{ "--color", "never" }, .json =
-        \\{"version":1,"id":"ID","selection":{"provider":"codex","transport":"codex_exec","provider_home":"/account","workdir":"/project","model":"m","effort":null,"harness_args":["--color","never"]},"native_id":"01234567-89ab-cdef-0123-456789abcdef","session_total":null,"pending":null,"state":"open","release":"none"}
-        },
-        .{ .digit = '1', .transport = .claude, .native = null, .json =
-        \\{"version":1,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"native_id":null,"session_total":null,"pending":null,"state":"closed","release":"local"}
-        },
-        .{ .digit = '2', .transport = .claude, .native = uuid, .json =
-        \\{"version":2,"id":"ID","selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":"m","effort":"high"},"continuation":{"type":"claude","session_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
-        },
-        .{ .digit = '3', .transport = .agy, .native = "conv/opaque:7", .harness_args = &.{"--native-flag"}, .json =
-        \\{"version":2,"id":"ID","selection":{"provider":"agy","transport":"agy","provider_home":"/account","workdir":"/project","model":"gemini-helium-low","effort":null,"harness_args":["--native-flag"]},"continuation":{"type":"agy","conversation_id":"conv/opaque:7"},"session_total":null,"pending":null,"state":"open","release":"none"}
-        },
-        .{ .digit = '4', .transport = .codex_app_server, .native = uuid, .json =
-        \\{"version":2,"id":"ID","selection":{"provider":"codex","transport":"codex_app_server","provider_home":"/account","workdir":"/project","model":"m","effort":"low"},"continuation":{"type":"codex_app_server","thread_id":"01234567-89ab-cdef-0123-456789abcdef"},"session_total":null,"pending":null,"state":"open","release":"none"}
-        },
-    };
-    for (cases) |case| {
-        const digits: [32]u8 = @splat(case.digit);
-        const id = try std.fmt.allocPrint(arena, "session_{s}", .{&digits});
-        const dir = try std.fs.path.join(arena, &.{ "zig/sessions", id });
-        try tmp.dir.createDirPath(io, dir);
-        try tmp.dir.writeFile(io, .{
-            .sub_path = try std.fs.path.join(arena, &.{ dir, "session.json" }),
-            .data = try std.mem.replaceOwned(u8, arena, case.json, "ID", id),
-        });
-    }
-
-    const list = (try listSessions(io, gpa, arena, state)).list;
-    try testing.expectEqual(cases.len, list.sessions.len);
-    // None has run, so the listing is in ID order.
-    for (cases, list.sessions) |case, summary| {
-        try testing.expectEqual(case.digit, summary.id[summary.id.len - 1]);
-        try testing.expectEqual(case.transport, summary.transport);
-        try testing.expectEqual(case.native != null, summary.native_bound);
-        const info = try inspectSession(io, gpa, arena, state, summary.id);
-        try testing.expectEqual(case.transport, info.session.transport);
-        try testing.expectEqualDeep(case.native, info.native_id);
-        const saved = try store.readSessionSnapshot(io, gpa, arena, state, summary.id);
-        try testing.expectEqualDeep(case.harness_args, saved.selection.harness_args);
-    }
-}
-
-test "a damaged run is skipped and the healthy run still counts" {
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
-
-    var owner = try store.Owner.create(io, arena, root, test_selection);
-    defer owner.deinit();
-    var healthy = try owner.begin(arena, .{ .prompt = "first", .access = .full }, null);
-    defer healthy.dir.close(io);
-    try healthy.finish(.{ .output = "done", .usage = .{} });
-    try owner.dir.createDirPath(io, "runs/run_broken");
-    try owner.dir.writeFile(io, .{ .sub_path = "runs/run_broken/run.json", .data = "{BROKEN RUN" });
-    // A directory where the file belongs cannot be read, whoever runs the test.
-    try owner.dir.createDirPath(io, "runs/run_unreadable/run.json");
-
-    const list = (try listSessions(io, gpa, arena, state)).list;
-    try testing.expectEqual(1, list.sessions.len);
-    try testing.expectEqual(healthy.run.started_ms, list.sessions[0].created_ms.?);
-    const info = try inspectSession(io, gpa, arena, state, owner.session.id);
-    try testing.expectEqual(1, info.run_count);
-    try testing.expectEqualStrings(healthy.run.id, info.latest_run.?.id);
-}
-
-test "runs preserve optional board metadata and harness args with other nulls explicit" {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    var run: store.Run = .{
-        .id = "run_1",
-        .session_id = "s",
-        .forked_from = null,
-        .selection = test_selection,
-        .prompt = "hi",
-        .access = .full,
-        .idle_timeout_ms = null,
-        .schema_path = null,
-        .started_ms = 5,
-    };
-
-    const bare = try encoded(arena, run);
-    for ([_][]const u8{ "\"output\":null", "\"diagnostic\":null", "\"finished_ms\":null" }) |text| {
-        try expectContains(bare, text);
-    }
-    for ([_][]const u8{ "\"preamble\"", "\"board\"", "\"peer\"", "\"harness_args\"" }) |key| {
-        try testing.expect(std.mem.find(u8, bare, key) == null);
-    }
-
-    run.preamble = "You are a peer.";
-    run.board = "/boards/one";
-    run.peer = "critic";
-    run.selection.harness_args = &.{ "--color", "never" };
-    const full = try encoded(arena, run);
-
-    var workspace: Json(store.Run).Workspace = if (@hasDecl(Json(store.Run).Workspace, "init")) .init(testing.allocator) else .{};
-    defer workspace.deinit();
-    var saved_workspace: Json(SavedRun).Workspace = if (@hasDecl(Json(SavedRun).Workspace, "init")) .init(testing.allocator) else .{};
-    defer saved_workspace.deinit();
-    for ([_][]const u8{ bare, full }, [_]bool{ false, true }) |json, with_args| {
-        const decoded = try Json(store.Run).decodeWithWorkspace(arena, &workspace, json, null);
-        try testing.expectEqualStrings(json, try encoded(arena, decoded));
-        const saved = try Json(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
-        const expected = if (with_args) run.selection.harness_args else null;
-        try testing.expectEqualDeep(expected, decoded.selection.harness_args);
-        try testing.expectEqualDeep(expected, saved.selection.harness_args);
-        inline for (.{ "preamble", "board", "peer" }) |name| {
-            if (with_args) {
-                try testing.expectEqualStrings(@field(run, name).?, @field(decoded, name).?);
-                try testing.expectEqualStrings(@field(run, name).?, @field(saved, name).?);
-            } else {
-                try testing.expect(@field(decoded, name) == null);
-                try testing.expect(@field(saved, name) == null);
-            }
-        }
-    }
-
-    // A v1 record as written before the board fields existed and while usage.models existed.
-    const v1 =
-        \\{"version":1,"id":"run_1","session_id":"s","forked_from":null,
-        \\"selection":{"provider":"claude","transport":"claude","provider_home":"/account","workdir":"/project","model":null,"effort":null},
-        \\"prompt":"hi","access":"full","idle_timeout_ms":null,"schema_path":null,"started_ms":5,"finished_ms":null,
-        \\"output":null,"diagnostic":null,"diagnostic_details":[],"usage":{"models":[],"turn":null,"session_total":null},"storage_warning":false}
-    ;
-    const v1_with_args = try std.mem.replaceOwned(u8, arena, v1, "\"effort\":null", "\"effort\":null,\"harness_args\":[\"--color\",\"never\"]");
-    for ([_][]const u8{ v1, v1_with_args }, [_]bool{ false, true }) |json, with_args| {
-        const expected = if (with_args) run.selection.harness_args else null;
-        const old_saved = try Json(SavedRun).decodeWithWorkspace(arena, &saved_workspace, json, null);
-        try testing.expect(old_saved.preamble == null and old_saved.board == null and old_saved.peer == null);
-        try testing.expectEqualDeep(expected, old_saved.selection.harness_args);
-
-        const without_models = try std.mem.replaceOwned(u8, arena, json, "\"models\":[],", "");
-        const old = try Json(store.Run).decodeWithWorkspace(arena, &workspace, without_models, null);
-        try testing.expect(old.preamble == null and old.board == null and old.peer == null);
-        try testing.expectEqualDeep(expected, old.selection.harness_args);
-    }
-}
-
-test "a run records the board metadata it began with" {
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
-
-    var owner = try store.Owner.create(io, arena, root, test_selection);
-    defer owner.deinit();
-    var reader: Reader = .init(io, gpa);
-    defer reader.deinit();
-
-    var joined = try owner.beginWithMeta(arena, .{ .prompt = "first", .access = .full }, null, .{
-        .preamble = "You are a peer.",
-        .board = "/boards/one",
-        .peer = "critic",
-    });
-    defer joined.dir.close(io);
-    const with = (try reader.run(joined.dir)).?;
-    try testing.expectEqualStrings("You are a peer.", with.preamble.?);
-    try testing.expectEqualStrings("/boards/one", with.board.?);
-    try testing.expectEqualStrings("critic", with.peer.?);
-
-    var plain = try owner.begin(arena, .{ .prompt = "second", .access = .full }, null);
-    defer plain.dir.close(io);
-    const without = (try reader.run(plain.dir)).?;
-    try testing.expect(without.preamble == null and without.board == null and without.peer == null);
-}
-
-test "a session snapshot reads while the session lock is held" {
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
-
-    var owner = try store.Owner.create(io, arena, root, test_selection);
-    defer owner.deinit();
-    const id = owner.session.id;
-    var attempt = try owner.begin(arena, .{ .prompt = "first", .access = .full }, null);
-    defer attempt.dir.close(io);
-    try attempt.bind("01234567-89ab-cdef-0123-456789abcdef");
-    try testing.expectError(error.SessionBusy, store.Owner.open(io, arena, gpa, root, id));
-
-    const snapshot = try store.readSessionSnapshot(io, gpa, arena, state, id);
-    try testing.expectEqualStrings(id, snapshot.id);
-    try testing.expectEqualStrings(attempt.run.id, snapshot.pending.?);
-    try testing.expectEqualStrings("01234567-89ab-cdef-0123-456789abcdef", snapshot.nativeId().?);
-    try testing.expectError(error.InvalidSessionId, store.readSessionSnapshot(io, gpa, arena, state, "../evil"));
+    const list = (try listSessions(io, gpa, arena, f.state, .all)).list.sessions;
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqualStrings(healthy, list[0].id);
+    if (inspectSession(io, gpa, arena, f.state, damaged)) |_| return error.TestUnexpectedResult else |err| try testing.expect(err != error.SessionNotFound);
+    try testing.expect(try sessionStatus(io, gpa, f.state, damaged) == null);
+    try testing.expectError(error.SessionNotFound, inspectSession(io, gpa, arena, f.state, "session_" ++ @as([32]u8, @splat('e'))));
 }
 
 test "a missing store, an unknown session and a bad ID are distinct" {
@@ -1050,7 +800,9 @@ test "a missing store, an unknown session and a bad ID are distinct" {
     const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const id = "session_" ++ @as([32]u8, @splat('0'));
 
-    try testing.expectEqual(0, (try listSessions(io, gpa, arena, state)).list.sessions.len);
+    try testing.expectEqual(0, (try listSessions(io, gpa, arena, state, .all)).list.sessions.len);
+    const home = try homeSessions(io, gpa, arena, state, .all, 5);
+    try testing.expect(home.running.len == 0 and home.resumable.len == 0 and home.closed == 0);
     try testing.expectError(error.SessionNotFound, inspectSession(io, gpa, arena, state, id));
     try tmp.dir.createDirPath(io, "zig/sessions");
     try testing.expectError(error.SessionNotFound, inspectSession(io, gpa, arena, state, id));
@@ -1105,6 +857,7 @@ const sample_session: SessionSummary = .{
     .transport = .claude,
     .model = "claude-fable-5-2",
     .workdir = "/project",
+    .worktree = "/project",
     .native_bound = true,
     .created_ms = 0,
     .closed_ms = 86_401_000,
@@ -1113,8 +866,9 @@ const sample_inspection: SessionInspection = .{
     .status = .closed,
     .session = sample_session,
     .provider_home = "/account",
-    .run_count = 1,
-    .latest_run = .{ .id = "run_1", .access = .@"read-only", .started_ms = 0, .diagnostic = "ClaudeFailed", .prompt = "Review it." },
+    .turn_count = 1,
+    .asked = "Review it.",
+    .latest_turn = .{ .run_id = "run_1", .access = .@"read-only", .started_ms = 0, .ended_ms = 1, .outcome = .failed, .diagnostic = "ClaudeFailed" },
 };
 const sample_models: ModelList = .{ .families = &.{
     .{
@@ -1137,7 +891,7 @@ test "discovery results encode and decode through the codec" {
 
     inline for (.{
         .{ SessionList{ .sessions = &.{sample_session} }, "{\"sessions\":[{\"id\":\"session_" },
-        .{ sample_inspection, "\"latest_run\":{\"id\":\"run_1\"" },
+        .{ sample_inspection, "\"latest_turn\":{\"run_id\":\"run_1\"" },
         .{ sample_models, "\"id\":\"claude-fable-5-2\"" },
         .{ sample_roles, "\"has_tool_filters\":true" },
     }) |case| {
@@ -1179,4 +933,32 @@ test "lists print as tables, with nulls keeping the columns" {
     out.clearRetainingCapacity();
     try writeTable(&out.writer, try roleTable(arena, sample_roles));
     try testing.expectEqualStrings("roles[1]{name,model,effort,access}:\n  reader,null,null,read-only\n", out.written());
+}
+
+test "inspectSession reads progress.json only while the turn lock is held" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const sessions_root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
+
+    var owner = try store.Owner.create(io, arena, sessions_root, test_selection);
+    const id = owner.session.id;
+    _ = try owner.begin(arena, .{ .prompt = "build it", .access = .full }, null);
+    try store.writeProgress(io, owner.dir, .{ .last_event_ms = 42_000, .doing = "running Bash: zig build" });
+
+    const running = try inspectSession(io, gpa, arena, state, id);
+    try testing.expectEqual(Status.running, running.status);
+    try testing.expectEqual(@as(i64, 42_000), running.progress.?.last_event_ms);
+    try testing.expectEqualStrings("running Bash: zig build", running.progress.?.doing.?);
+
+    // Simulate a crash leaving a stale progress.json behind after the lock drops.
+    owner.deinit();
+    const dead = try inspectSession(io, gpa, arena, state, id);
+    try testing.expectEqual(Status.interrupted, dead.status);
+    try testing.expect(dead.progress == null);
 }

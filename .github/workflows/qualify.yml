@@ -26,7 +26,16 @@ jobs:
           test "$dev" = "$CANDIDATE"
           echo "sha=$dev" >> "$GITHUB_OUTPUT"
 
+  zig:
+    if: github.event.client_payload.implementation != 'rust'
+    needs: candidate
+    uses: $/.github/workflows/zig-ci.yml
+    with:
+      candidate: ${{ needs.candidate.outputs.sha }}
+    permissions:
+      contents: read
   ci:
+    if: github.event.client_payload.implementation == 'rust'
     needs: candidate
     uses: $/.github/workflows/ci.yml
     with:

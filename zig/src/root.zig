@@ -11,6 +11,7 @@ pub const secret = @import("secret.zig");
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 pub const worktree = @import("worktree.zig");
+pub const seat_worktree = @import("seat_worktree.zig");
 pub const Steering = control_impl.Steering;
 const control_impl = @import("control.zig");
 
@@ -111,7 +112,7 @@ pub const ToolResult = struct {
 
 pub const PartKind = enum { text, reasoning, tool_input };
 
-/// The unified event stream shared by providers, `--events`, and `events.jsonl`.
+/// The unified event stream shared by providers and `--events`.
 /// Slices are borrowed until onEvent returns. Copy only what you keep.
 pub const Event = union(enum) {
     run_started: struct {
@@ -119,8 +120,6 @@ pub const Event = union(enum) {
         session_id: []const u8,
         run_id: []const u8,
         session_path: []const u8,
-        run_path: []const u8,
-        events_path: []const u8,
         access: Access,
         resume_command: []const u8,
     },
@@ -238,6 +237,8 @@ test {
     _ = @import("agy.zig");
     _ = @import("process.zig");
     _ = @import("board.zig");
+    _ = @import("worktree.zig");
+    _ = @import("seat_worktree.zig");
     _ = @import("ws.zig");
     _ = @import("control.zig");
     _ = @import("pi_http.zig");

@@ -1,0 +1,36 @@
+name: Stage Zig archives
+run-name: Stage Zig ${{ github.event.client_payload.sha }}
+on:
+  repository_dispatch:
+    types: [zig-stage]
+
+permissions: {}
+
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.event.client_payload.sha == github.sha
+    permissions:
+      contents: write # Only this owner-dispatched job uploads to an existing draft.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: zig/release/toolchain.sh
+      - run: |
+          set -o pipefail
+          zig/release/package.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload only to this main revision's Zig draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon)
+          tag="zig/v$version"
+          gh release view "$tag" --json isDraft,targetCommitish |
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release upload "$tag" zig/zig-out/release/*.tar.gz

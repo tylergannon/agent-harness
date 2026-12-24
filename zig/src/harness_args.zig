@@ -70,17 +70,17 @@ pub fn split(arena: std.mem.Allocator, raw: []const u8, diagnostic: *?[]const u8
 }
 
 const codex_reserved = std.StaticStringMap(void).initComptime(.{
-    .{"json"},                                   .{"skip-git-repo-check"}, .{"C"},       .{"cd"},
-    .{"sandbox"},                                .{"s"},                   .{"a"},       .{"ask-for-approval"},
-    .{"dangerously-bypass-approvals-and-sandbox"}, .{"model"},             .{"m"},       .{"output-schema"},
+    .{"json"},                                     .{"skip-git-repo-check"}, .{"C"}, .{"cd"},
+    .{"sandbox"},                                  .{"s"},                   .{"a"}, .{"ask-for-approval"},
+    .{"dangerously-bypass-approvals-and-sandbox"}, .{"model"},               .{"m"}, .{"output-schema"},
 });
 
 const agy_reserved = std.StaticStringMap(void).initComptime(.{
-    .{"conversation"},  .{"new-project"},     .{"resume"},                       .{"r"},
-    .{"continue"},      .{"c"},               .{"output-format"},                .{"input-format"},
-    .{"sandbox"},       .{"permission-mode"}, .{"dangerously-skip-permissions"}, .{"model"},
-    .{"m"},             .{"effort"},          .{"json-schema"},                  .{"print"},
-    .{"p"},             .{"prompt"},          .{"print-timeout"},                .{"settings"},
+    .{"conversation"}, .{"new-project"},     .{"resume"},                       .{"r"},
+    .{"continue"},     .{"c"},               .{"output-format"},                .{"input-format"},
+    .{"sandbox"},      .{"permission-mode"}, .{"dangerously-skip-permissions"}, .{"model"},
+    .{"m"},            .{"effort"},          .{"json-schema"},                  .{"print"},
+    .{"p"},            .{"prompt"},          .{"print-timeout"},                .{"settings"},
     .{"agent"},
 });
 
