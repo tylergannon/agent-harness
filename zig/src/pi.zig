@@ -107,7 +107,10 @@ pub const Pi = struct {
         const arena = arena_state.allocator();
         const schema_json = if (turn.schema_path) |path| try readSchemaJson(io, gpa, arena, path) else null;
         const instructions = if (schema_json) |schema| try schemaInstructions(arena, schema) else null;
-        const tool_defs = try tool_set.toolDefs(arena);
+        const tool_defs = if (turn.board_tools == null)
+            try tool_set.toolDefs(arena)
+        else
+            try std.mem.concat(arena, pi_http.ToolDef, &.{ try tool_set.toolDefs(arena), &pi_tools.board_tool_defs });
         // One client for the whole turn, so the CA bundle is scanned once.
         var client: std.http.Client = .{ .allocator = gpa, .io = io };
         defer client.deinit();
@@ -362,6 +365,14 @@ const Loop = struct {
         const Worker = struct {
             fn run(loop: *const Loop, tools: pi_tools.ToolSet, c: pi_history.ToolCall, cancel: *const agent.Cancel, finished: *Io.Event, output: @TypeOf(sink)) anyerror!pi_tools.ExecutionResult {
                 defer finished.set(loop.io);
+                // A seat's board tools work under any access: they touch the board alone.
+                if (loop.turn.board_tools) |seat| {
+                    var scratch: std.heap.ArenaAllocator = .init(loop.gpa);
+                    defer scratch.deinit();
+                    const board: agent.Board.SeatTools = .{ .io = loop.io, .gpa = loop.gpa, .board = try .init(seat.boards_root, seat.board), .peer = seat.peer };
+                    if (try board.call(scratch.allocator(), c.name, c.arguments)) |reply|
+                        return .{ .ok = !reply.failed, .output = try loop.gpa.dupe(u8, reply.text) };
+                }
                 return pi_tools.execute(loop.io, loop.gpa, loop.pi.workdir, loop.turn.access, tools, c.id, c.name, c.arguments, loop.turn.idle_timeout, cancel, loop.tool_env, output);
             }
         };

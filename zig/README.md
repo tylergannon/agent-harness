@@ -224,12 +224,17 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 | `board post TEXT` or `board post -` | Post a message, optionally `--to` a peer, with a `--kind` and `--reply-to` |
 | `board read` | Print matching messages. `--all-events` adds joins, turns and departures |
 | `board wait` | Block until a message matches. Without `--after`, wait returns at once if any message already matches. Exits with **3** when `--timeout` expires |
-| `board status` | Show each peer as `running`, `idle`, `interrupted`, `closed` or `left` |
+| `board status` | Show each peer as `running`, `idle`, `interrupted`, `closed` or `left`, what a running peer is doing, and whether a runner holds the board |
+| `board run` | Wake seated peers when mail is addressed to them. `--detach` runs it in the background, `--stop` ends it, `--max-turns N` bounds a runaway team |
 | `board leave` | Give up a seat so that its name can be used again. `--close` closes its session first |
 
-`agent board --help` lists every option. Only `post` and `leave` take the board's append lock, and only `leave --close` takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone.
+`agent board --help` lists every option. Only `post` and `leave` take the board's append lock, and only `leave --close` takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.
 
-- `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. Access is chosen again on every turn here too.
+- `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. A seat remembers the `--access` and `--role` it joined with, and a later turn that names neither keeps them.
+- With no prompt, `--as NAME` seats a peer without calling a model, and `--to NAME` has the peer act on the unread mail addressed to it, or exit 0 when there is none. `--detach` starts a board turn in the background and prints `peer`, `session`, `run` and `state` (`running`, `idle`, `busy` or `failed`).
+- A message is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. With no `--to`, a post goes to the first peer its text names with `@`, or else to everyone.
+- `agent board run --board B` wakes each seated peer that has unread mail addressed to it and is not in a turn. See [the stories](docs/boards.md#10-let-the-team-run-itself).
+- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. They work under read-only access on Claude, both Codex routes, Antigravity and Pi. A full-access Antigravity peer uses the commands instead.
 - The provider receives a preamble with its teammates and unread messages, followed by your prompt. The session records your prompt without the preamble. Messages count as read only after a completed turn. A failed turn offers them again.
 - `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. A shortened answer names the `agent status` command that prints it whole, and `run_finished` carries its `posted_seq`.
 - If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.
@@ -277,7 +282,7 @@ Zig runs Claude Code, Codex exec, the Codex app-server, Antigravity (`agy`) and 
 
 Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
 
-Antigravity supports `full` and `read-only`. `full` skips permission prompts. `read-only` allows file reads and denies writes, commands, MCP and URL access through agy's permission settings. `agy` takes the prompt as a command argument, so a prompt over 120 KiB, including a board preamble, fails with `PromptTooLarge`. Name a file path in the prompt instead.
+Antigravity supports `full` and `read-only`. `full` skips permission prompts. `read-only` allows file reads and denies writes, commands, MCP and URL access through agy's permission settings. A read-only board peer is allowed one MCP server, its own board tools. `agy` takes the prompt as a command argument, so a prompt over 120 KiB, including a board preamble, fails with `PromptTooLarge`. Name a file path in the prompt instead.
 
 ### Role tool filters
 

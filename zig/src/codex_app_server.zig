@@ -313,8 +313,38 @@ const CodingConfig = struct {
     plugins: agent.codec.Map(DisabledPlugin) = .{},
 
     /// Codex requires a transport even for a disabled server. This placeholder
-    /// avoids sending back configured commands or credentials.
-    const DisabledServer = struct { command: []const u8 = "false", enabled: bool = false };
+    /// avoids sending back configured commands or credentials. The one server
+    /// that is ever enabled is the seat's own board.
+    const DisabledServer = struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        command: []const u8 = "false",
+        args: ?[]const []const u8 = null,
+        enabled: bool = false,
+        tools: ?agent.codec.Map(ToolPolicy) = null,
+    };
+    /// A turn never waits for approval, so a tool that needs one is refused.
+    const ToolPolicy = struct { approval_mode: []const u8 = "approve" };
+
+    /// Adds the seat's board tools to what the thread may use.
+    fn withBoardTools(self: CodingConfig, arena: Allocator, tools: agent.BoardTools) !CodingConfig {
+        const Entry = agent.codec.Map(DisabledServer).Entry;
+        var policies: [agent.BoardTools.names.len]agent.codec.Map(ToolPolicy).Entry = undefined;
+        for (&policies, agent.BoardTools.names) |*policy, name| policy.* = .{ .key = name, .value = .{} };
+        var servers: std.ArrayList(Entry) = .empty;
+        for (self.mcp_servers.entries) |entry| {
+            if (!eql(u8, entry.key, agent.BoardTools.server)) try servers.append(arena, entry);
+        }
+        try servers.append(arena, .{ .key = agent.BoardTools.server, .value = .{
+            .command = tools.command[0],
+            .args = tools.command[1..],
+            .enabled = true,
+            .tools = .{ .entries = try arena.dupe(agent.codec.Map(ToolPolicy).Entry, &policies) },
+        } });
+        var result = self;
+        result.mcp_servers = .{ .entries = servers.items };
+        return result;
+    }
     const DisabledPlugin = struct { enabled: bool = false };
 
     /// The parts of config/read that name what to disable.
@@ -760,6 +790,7 @@ const Run = struct {
         const cancel = self.turn.cancel;
         const ConfigParams = struct { cwd: []const u8 };
         self.config = try .init(self.arena, try self.conn.expect(CodingConfig.Effective, self.arena, "config/read", ConfigParams{ .cwd = self.workdir }, end, cancel));
+        if (self.turn.board_tools) |tools| self.config = try self.config.withBoardTools(self.arena, tools);
 
         const reply = switch (harness.session) {
             .fresh => reply: {
