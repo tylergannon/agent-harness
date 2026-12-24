@@ -34,6 +34,12 @@ zig-check: zig-pin
     cd zig && zig fmt --check build.zig build.zig.zon src examples
     cd zig && zig build check --summary all && zig build check -Doptimize=safe --summary all
 
+# Rewrite the committed skills from the CLI's own guidance.
+zig-skills: zig-pin
+    cd zig && zig build && for name in agent-boards-peer agent-orchestrator; do \
+        zig-out/bin/agent skill show "$name" > "skills/$name/SKILL.md"; \
+    done
+
 # Build and exercise the same optimized executable a user would install.
 dist-smoke: zig-pin
     zig/release/package.sh

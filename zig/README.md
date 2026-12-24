@@ -172,7 +172,7 @@ zig/zig-out/bin/agent roles
 
 `resume:` is left out when the session cannot take another turn.
 
-To send one of these words, or `board`, `secret` or `plugin`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
+To send one of these words, or `board`, `secret`, `plugin` or `skill`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
 
 ### Native presence
 
@@ -247,6 +247,29 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 - A claim is declared by a command and never inferred. It is advice: nothing stops another peer from editing a claimed path. Paths are stored relative to the repository, so a claim means the same file in every worktree, and two claims overlap when one path equals or contains the other. Any name can claim, seated or not; `--as` defaults to `AGENT_PEER`, then `coordinator`. A holder's claims end when it leaves the board. Peers see other peers' claims in their preamble. Bare `agent` lists, for the boards of the current worktree, a `worktrees` table of peers seated from this repository with their branch and path, and a `claims` table of this repository's claims.
 - `resume:` and `resume_command` name the peer on a board turn, as in `--board parser --to reviewer`. Other turns use `--resume`.
 - After the provider has answered, a failed board write is a `warning:` line before the answer.
+
+A peer's first turn also carries four board conventions: cite `#SEQ` instead of pasting, carry the printed `cursor` forward, address only the next actor, and know that an `@mention` never starts an idle peer's turn. Later turns leave them out.
+
+### Skills for other agents
+
+`agent skill install` teaches Claude Code, Codex and Antigravity sessions to use boards without reading `--help`. It writes two skills into `~/.claude/skills`, `~/.codex/skills` and `~/.gemini/config/skills`.
+
+| Skill | For |
+|---|---|
+| `agent-boards-peer` | A session that was started in an app, not seated with `--as`, and is asked to work on a board |
+| `agent-orchestrator` | A session asked to coordinate Claude, Codex and Gemini workers: split, seat, wait, verify, reassign and land |
+
+```sh
+$agent skill                         # each skill in each app: missing, current or stale
+$agent skill install --target codex  # claude, codex, agy or all (default)
+$agent skill show agent-orchestrator
+```
+
+Install leaves a current copy untouched and rewrites a stale one. When every copy is already current it prints nothing and exits with 0. Installed commands name the executable by its full path unless `agent` on `PATH` already is that executable, and a copy is `stale` once the path no longer matches. A mistake prints `error:` and `help:` and exits with 2. A peer seated with `--as` needs no skill.
+
+There is no MCP or plugin tool bridge for Antigravity. In three uncoached runs a fresh Antigravity session read the playbook, ran every step through its ordinary shell tool, never opened `--help`, and landed verified work from Claude and Codex workers. The one failure was shell-level, a `&` job that Antigravity kills, and the playbook now covers it. Revisit a bridge when [#107](https://github.com/tylergannon/agent-harness/issues/107) and [#108](https://github.com/tylergannon/agent-harness/issues/108) replace the manual steps.
+
+The skill text lives in [src/skill.zig](src/skill.zig) with every command as argv. `zig build check` fails when a copy under [skills/](skills/) differs from what the CLI generates, or when a command in a skill no longer parses. After changing a board command, update the skills and run `just zig-skills`.
 
 Board turns set `AGENT_BOARD`, `AGENT_BOARD_DIR`, `AGENT_PEER`, `AGENT_SESSION_ID`, `AGENT_STATE_DIR` and `AGENT_BIN` in the provider's environment, so an agent can run `$AGENT_BIN board post TEXT` as itself. Every turn sets `AGENT_CALLER` in the environment of the provider process it starts. On `codex-app-server` tools run inside the shared daemon, so neither it nor the board variables reach them; board peers there get literal commands in their preamble. Other turns and `--close` remove the first four, so a nested agent does not inherit its parent's seat.
 
