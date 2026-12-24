@@ -6,7 +6,10 @@ const Json = agent.codec.Json;
 const eql = std.mem.eql;
 const escaped = std.ascii.hexEscape;
 
-const version = "agent 0.1.0-dev (zig)\n";
+const build_options = @import("build_options");
+const version = "agent " ++ build_options.version ++
+    (if (build_options.revision.len == 0) "" else "-dev+g" ++ build_options.revision) ++
+    " (zig " ++ @tagName(@import("builtin").mode) ++ ")\n";
 const help =
     \\Run one Codex, Claude Code, Antigravity (agy) or Pi turn and keep the session
     \\for later.

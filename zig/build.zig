@@ -16,6 +16,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     cli.addImport("agent", agent);
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    options.addOption([]const u8, "revision", b.option([]const u8, "revision", "Development build Git revision") orelse "");
+    cli.addOptions("build_options", options);
     cli.addAnonymousImport("catalog", .{ .root_source_file = b.path("../catalog/models.json") });
     const exe = b.addExecutable(.{ .name = "agent", .root_module = cli });
     b.installArtifact(exe);
