@@ -1,3 +1,10 @@
+# Unreleased
+
+- Ask for and collect linked replies with `board post --await`. Continue a round with `board wait --reply-to`.
+- Publish quiet FYIs with `--share`. Browse shared history with `board read --shared` and follow recorded turn triggers.
+- Archive finished boards with `board close`. Use `board list --all` to find them, `board reopen` to resume work and `board prune` for permanent deletion.
+- Refresh installed board skills and restart old runners and hooks when upgrading.
+
 # Zig 0.6.0
 
 First Zig distribution of the Agent Harness CLI for Apple Silicon, Linux arm64 and Linux x86-64. Built with Zig 0.17.1 in ReleaseSafe mode.

@@ -126,7 +126,7 @@ $agent --resume SESSION_ID --interrupt
 | 0 | `steered` or `interrupted`. Elsewhere, success, including a `board wait` that woke |
 | 1 | `idle`, `unsupported`, `uncertain` or any other failure, with `error:` and `status:` on stdout |
 | 2 | A mistake in the command |
-| 3 | `board wait` timed out |
+| 3 | `board wait` or `board post --await` timed out |
 
 `idle` means no turn is running. Start one with `--resume` or `--to`.
 
@@ -215,18 +215,23 @@ can still be resolved. Explicit board commands continue to address boards by nam
 
 ```sh
 agent=zig/zig-out/bin/agent
-$agent --as reviewer --board parser --model fable --access read-only --post-answer 'Review the parser.'
-$agent board post --board parser --to reviewer --kind question 'Is the lexer safe?'
-$agent --to reviewer --board parser --access read-only --post-answer=coordinator 'Answer your messages.'
-$agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
+$agent board join --board parser --as coordinator
+$agent --as lex --board parser --model opus --access read-only
+$agent --as syntax --board parser --model sol --access read-only
+$agent board run --board parser --detach
+$agent board post --board parser --share 'Background for later readers. See the lexer tests.'
+$agent board post --board parser --to all --kind brief --await review --from lex,syntax --timeout 10m 'Review the lexer. Cite a test for each finding.'
+$agent board close --board parser
 ```
+
+The second post prints a row for each reviewer with the full reply and sequence number. An incomplete report includes a `board wait --reply-to SEQ` command. Run it to continue without posting twice. See [worked examples](docs/boards.md#15-collect-a-round-of-reviews).
 
 | Command | Purpose |
 | --- | --- |
-| `board list` | List boards |
-| `board post TEXT` or `board post -` | Post a message, optionally `--to` a peer, with a `--kind` and `--reply-to` |
-| `board read` | Print matching messages as a list with previews. `--seqs` and `--full` print each message whole. `--unread` prints, whole, only what the reader has yet to see. `--all-events` adds joins, turns and departures |
-| `board wait` | Block until a message matches. `--unread` waits for one the waiter has yet to see and needs no cursor. Without `--after` or `--unread`, wait returns at once if any message already matches. Exits with **3** when `--timeout` expires |
+| `board list` | Show boards with seats, claims or a runner across worktrees. Bare `agent board` focuses on this worktree or `AGENT_BOARD`. `board list --all` includes inactive and archived boards |
+| `board post TEXT` or `board post -` | Use `--share` for history only, `--to NAME` for mail or `--to all` to get everyone's attention. `--await KIND` collects linked replies |
+| `board read` | `--shared` browses all discussion in pages of 12 previews. `--unread` prints personal mail. `--seqs` retrieves whole messages and events, including recorded wake triggers |
+| `board wait` | Wait for matching mail, `--unread` for new personal mail, or `--reply-to SEQ` for a specific round. Timeout exits **3** |
 | `board ack` | Mark messages as seen by a peer without reading them, by `--seqs` or `--all` |
 | `board join` | Take a seat from a session the harness did not start, with an optional `--role` |
 | `board status` | Show each peer as `running`, `idle`, `interrupted`, `interactive`, `closed` or `left`, with its role and unread count, what a running peer is doing, whether a runner holds the board, plus peers' worktrees and current claims |
@@ -234,20 +239,28 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 | `board unclaim [PATH...]` | Release those claims, or every claim the holder has |
 | `board run` | Wake seated peers when mail is addressed to them. `--detach` runs it in the background, `--stop` ends it, `--max-turns N` bounds a runaway team |
 | `board leave` | Give up a seat so that its name can be used again. `--close` closes its session first |
+| `board close --board NAME` | Stop the runner, close sessions, remove clean merged worktrees, release claims and seats, then archive the log |
+| `board reopen --board NAME` | Allow new work with the old history available for browsing. Seat peers again. Old mail stays out of their inboxes |
+| `board prune --board NAME` | Permanently delete a named archived board, including local evidence. Refuses an open board or leftovers in its worktrees directory |
 
-`agent board --help` lists every option. `post`, `join`, `ack`, `claim`, `unclaim` and `leave` take the board's append lock, as does a `read` or `wait` that records what its reader saw. Only `leave --close` takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A `--seqs` or `--unread` read has nowhere to continue from, so it ends with `{"type":"head","seq":N}`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.
+`agent board --help` lists every option. A close waits briefly for busy sessions. If a turn is still busy or a checkout holds work, the board stays open and the runner stays stopped. Preserve the work before retrying. History remains available until explicitly pruned. When upgrading, use the same build for helpers, runners and hooks. Older binaries may skip new records.
 
+Ordinary `read` and `wait` with `--json` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A `--seqs` or `--unread` read ends with `{"type":"head","seq":N}`. Shared pages and reply collections each return a single JSON object. Plain `read` and `wait` show peer state. A peer is `running` while it holds its session lock.
+
+- `--share` excludes mail, mentions, preambles and runner budget resets. Browse with `board read --shared [--before SEQ] [--limit N]` or `board_read(shared:true)`. Previews include directed exchanges and leave unread counts alone. Use `--seqs` or `board_read(seqs:[…])` to follow replies and recorded turn starts. An absent trigger leaves the cause unknown.
+- `--await KIND` requires an explicit `--to`. Direct mail expects the named seat. Broadcasts require `--from A,B` to select the respondents. Other recipients can still wake. The first linked reply of the expected kind from each respondent counts if addressed to the requester or published with `--share`. Prior reads have no effect. For a post without saved expectations, use `board wait --reply-to SEQ --from A,B --kind review`.
+- Collection returns **0** when all expected replies arrive, **1** for a missing reply after a turn ends, fails, leaves or cannot run, **2** for usage errors and **3** for a timeout with outstanding replies. An unlinked candidate is a lead for inspection. A collected review may still object. Set `--timeout` when a person may be away.
 - `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. A seat remembers the `--access` and `--role` it joined with, and a later turn that names neither keeps them.
 - With no prompt, `--as NAME` seats a peer without calling a model, and `--to NAME` has the peer act on the unread mail addressed to it, or exit 0 when there is none. `--detach` starts a board turn in the background and prints `peer`, `session`, `run` and `state` (`running`, `idle`, `busy` or `failed`).
-- A message is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. With no `--to`, a post goes to the first peer its text names with `@`, or else to everyone.
+- Mail is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. With neither `--share` nor `--to`, a post goes to the first peer its text names with `@`, or else to everyone.
 - `--kind` is `brief`, `note`, `question`, `answer`, `review`, `handoff` or `done`.
 - A peer has seen a message once it has had the complete text, replied to it with `--reply-to`, or acknowledged it with `board ack`. A turn's preamble counts for the messages it printed whole, once that turn completes. A `read` or `wait` made `--as` a seated peer counts for every message it printed whole; a preview does not. `AGENT_PEER` stands in for `--as` only in that peer's own turn, or for an interactive seat outside any harness turn. `--for NAME` only chooses whose inbox to show, so looking at another peer's inbox marks nothing. What a peer has seen is a receipt in the log with no sequence number, so it never appears in a read and leaves no gap. `board status --json` still gives `committed_through`: the seq below the peer's oldest unread message.
 - Each turn's preamble has room for 8 KiB. It keeps the peer's unseen messages in this order of preference: briefs, other messages sent to it or naming it, broadcasts, `done` reports, then previews of other peers' traffic. What does not fit is counted and the first five are listed, with the tool or command that fetches them. A message listed that way stays unread until the peer reads it, and the runner starts no further turn for it alone.
 - `board join` seats a session that the harness cannot run, such as the one a person or an orchestrating agent is typing in. Peers reach it by posting. `--to NAME 'PROMPT'`, `--steer` and `--interrupt` refuse it, and the runner never wakes it.
 - `agent board run --board B` wakes each seated peer that has unread mail addressed to it and is not in a turn. See [the stories](docs/boards.md#10-let-the-team-run-itself).
-- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. They work under read-only access on Claude, both Codex routes, Antigravity and Pi. A full-access Antigravity peer uses the commands instead.
+- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. Read-only peers on Claude, both Codex routes, Antigravity and Pi get the tools. The new shared and event views still need live verification on Pi. A full-access Antigravity peer uses the commands instead.
 - The provider receives a preamble with its teammates and unread messages, followed by your prompt. The session records your prompt without the preamble. The messages it printed whole count as seen once that turn completes. A failed turn offers them again on the next manual turn.
-- `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. A shortened answer names the `agent status` command that prints it whole, and `run_finished` carries its `posted_seq`.
+- `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. A turn started without a prompt links its automatic answer only when there was a single pending request and its text fit in full. A shortened answer names the `agent status` command that prints it whole, and `run_finished` carries its `posted_seq`.
 - If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.
 - `board leave --close` retires the session as `--close ID` does, then gives up the seat. If the session is busy or the close can be retried, the peer keeps its seat. A session that is missing or already closed does not stop it from leaving.
 - `--as NAME --worktree` seats a new peer in its own linked Git worktree at `<root>/zig/boards/BOARD/worktrees/NAME`, on branch `board/BOARD/NAME` cut from the commit the caller has checked out (`-C` picks another checkout). Every later `--to NAME` turn runs there, in the same subdirectory the caller stood in. Without `--worktree` a peer shares the caller's directory. The turn prints `worktree:` and `branch:`, and `board status` lists each worktree with the commits it is `ahead` of the caller's checkout and its count of `dirty` paths. Merge the branch from the caller's checkout with `git merge`.

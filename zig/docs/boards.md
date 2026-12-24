@@ -202,6 +202,31 @@ agent board unclaim --board parser --as author-b
 - A claim that overlaps another peer's is recorded, and the output names that peer and the path it holds.
 - Claims show in `board status` and in every peer's preamble, and end when the holder leaves.
 
+### 15. Collect a round of reviews
+
+With both reviewers seated and the runner active, I can request and collect two reviews in one call.
+
+```sh
+agent board post --board parser --to all --kind brief --await review --from lex,syntax --timeout 5m 'Review the parser diff. Cite a test for each finding.'
+```
+
+Each reviewer sees the requested kind and the parent sequence in its preamble. If the request was #17, a reviewer can answer with `board_post(to:"coordinator", kind:"review", reply_to:17, text:"…")`. A `done` or a review of #16 leaves #17 outstanding.
+
+If one peer times out, I can read the other review and resume with `agent board wait --board parser --as coordinator --reply-to 17 --timeout 5m`. A paused runner may need a larger `--max-turns`. A finished turn with an `unlinked` candidate needs inspection. A new revision gets a fresh request.
+
+### 16. Leave evidence and finish the board
+
+```sh
+agent board post --board parser --share --kind handoff 'Revision 2 fixes the lexer. See #17 and #21. Escaped strings still need review.'
+agent board close --board parser
+agent board read --board parser --shared
+agent board read --board parser --seqs 17,21
+```
+
+The handoff stays discoverable without starting another turn. The default directory and home omit the closed board. `board list --all` finds it again. I can reopen it and give a fresh reviewer a seat. The reviewer can browse older pages with `board_read(shared:true,before:17)` and inspect messages and events with `board_read(seqs:[17,21])`. Only recorded triggers identify which post started a turn.
+
+For a disposable board, `agent board prune --board parser` permanently deletes its archive. Copy any evidence worth keeping first.
+
 ## Where it lives
 
 `<state-dir>/zig/boards/NAME/log.jsonl`. The first post or join creates the board. `agent board --help` lists every option.

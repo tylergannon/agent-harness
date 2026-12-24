@@ -25,6 +25,9 @@ pub const Info = struct {
     max_turns: u32,
     /// The budget is spent and a wake is waiting for an outside message.
     paused: bool = false,
+    /// Compare with the current external message before treating a pause as live.
+    paused_at: ?u64 = null,
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 pub const Options = struct {
@@ -102,8 +105,6 @@ const Runner = struct {
     noticed: std.StringHashMapUnmanaged(u64) = .empty,
     /// Failed runs already reported.
     reported_runs: std.StringHashMapUnmanaged(void) = .empty,
-    /// The outside message for which the budget notice was posted.
-    paused_at: ?u64 = null,
 
     fn deinit(self: *Runner) void {
         var names = self.noticed.keyIterator();
@@ -138,10 +139,10 @@ const Runner = struct {
 
     /// Notices go to the coordinator and name peers without `@`, so that a
     /// notice never wakes anyone.
-    fn notify(self: *Runner, arena: Allocator, comptime fmt: []const u8, args: anytype) void {
+    fn notify(self: *Runner, arena: Allocator, blocked: ?[]const u8, parent: ?u64, comptime fmt: []const u8, args: anytype) void {
         const text = std.fmt.allocPrint(arena, fmt, args) catch return;
         self.say("notice: {s}", .{text});
-        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .to = "coordinator", .text = text }) catch |err|
+        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .to = "coordinator", .blocked_peer = blocked, .reply_to = parent, .text = text }) catch |err|
             self.say("could not post the notice ({s})", .{@errorName(err)});
     }
 
@@ -201,7 +202,7 @@ const Runner = struct {
             if (!peer.active or peer.harness == null) continue;
             if (peer.last_failed_run_id) |run| if (!self.reported_runs.contains(run)) {
                 try self.reported_runs.put(self.gpa, try self.gpa.dupe(u8, run), {});
-                self.notify(arena, "{s}'s turn {s} did not complete ({t}). Mail to {s}{s} was not handled and will not be offered again automatically. {s}", .{
+                self.notify(arena, null, null, "{s}'s turn {s} did not complete ({t}). Mail to {s}{s} was not handled and will not be offered again automatically. {s}", .{
                     peer.name, run, peer.last_outcome orelse .unknown, peer.name, try unhandled(arena, fold, peer), peer.last_diagnostic orelse "",
                 });
             };
@@ -209,22 +210,21 @@ const Runner = struct {
                 .none => {},
                 .blocked => |b| if (b.seq > self.noticedThrough(peer.name)) {
                     try self.markNoticed(peer.name, b.seq);
-                    self.notify(arena, "{s} has unread mail (seq {d}) but cannot be woken: {s}. Free the name with: agent board leave --board {s} --as {s}, then seat it again with --as.", .{
+                    self.notify(arena, peer.name, b.seq, "{s} has unread mail (seq {d}) but cannot be woken: {s}. Free the name with: agent board leave --board {s} --as {s}, then seat it again with --as.", .{
                         peer.name, b.seq, b.why, self.opts.board.name, peer.name,
                     });
                 },
                 .wake => |seq| if (seq > self.noticedThrough(peer.name)) try wakes.append(arena, .{ .name = peer.name, .seq = seq }),
             }
         }
-        if (wakes.items.len == 0) return;
 
         const used = autoTurnsSince(fold, external);
-        if (used + wakes.items.len > self.opts.max_turns) {
-            if (self.paused_at == null or self.paused_at.? != external) {
-                self.paused_at = external;
+        if (wakes.items.len != 0 and used + wakes.items.len > self.opts.max_turns) {
+            if (self.info.paused_at == null or self.info.paused_at.? != external) {
+                self.info.paused_at = external;
                 self.info.paused = true;
                 self.saveInfo();
-                self.notify(arena, "Paused: the team has taken {d} of {d} automatic turns since seq {d} and {d} more are due. Peers stay asleep until a message arrives from outside the team. To raise the limit, stop this runner with: agent board run --board {s} --stop and start one with --max-turns N.", .{
+                self.notify(arena, null, null, "Paused: the team has taken {d} of {d} automatic turns since seq {d} and {d} more are due. Peers stay asleep until a message arrives from outside the team. To raise the limit, stop this runner with: agent board run --board {s} --stop and start one with --max-turns N.", .{
                     used, self.opts.max_turns, external, wakes.items.len, self.opts.board.name,
                 });
             }
@@ -232,7 +232,7 @@ const Runner = struct {
         }
         if (self.info.paused) {
             self.info.paused = false;
-            self.paused_at = null;
+            self.info.paused_at = null;
             self.saveInfo();
         }
         for (wakes.items) |target| {
@@ -246,7 +246,7 @@ const Runner = struct {
                 .idle, .busy => {},
                 .failed => {
                     try self.markNoticed(target.name, target.seq);
-                    self.notify(arena, "Could not start a turn for {s} on its mail through seq {d}: {s} It will not be retried until newer mail arrives for {s}.", .{
+                    self.notify(arena, target.name, target.seq, "Could not start a turn for {s} on its mail through seq {d}: {s} It will not be retried until newer mail arrives for {s}.", .{
                         target.name, target.seq, admission.detail orelse "no reason given.", target.name,
                     });
                 },
@@ -303,6 +303,9 @@ pub fn start(io: Io, gpa: Allocator, opts: Options) !Active {
     const lock = try dir.createFile(io, lock_name, .{ .truncate = false, .read = true, .permissions = .fromMode(0o600) });
     errdefer lock.close(io);
     if (!try lock.tryLock(io, .exclusive)) return error.RunnerActive;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    if ((try opts.board.foldPeers(io, scratch.allocator(), gpa)).archived) return error.BoardClosed;
     var active: Active = .{ .lock = lock, .runner = .{
         .io = io,
         .gpa = gpa,

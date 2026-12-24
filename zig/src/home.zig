@@ -199,7 +199,7 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
         }) orelse continue;
 
         if (viewer.app) |app| {
-            const after = app.after(name);
+            const after = @max(app.after(name), snapshot.fold.history_through);
             const cursor = try appendInbox(arena, &result, help, commands, name, .{
                 .app = .{
                     .handle = handle.?,
@@ -263,7 +263,8 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
                 false;
             _ = try appendInbox(arena, &result, help, commands, name, .{ .seat = .{ .of = peer, .during_turn = running } }, snapshot.fold.messages, now);
         }
-        try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
+        if (open.items.len != 0 or snapshot.fold.claims.len != 0 or (try @import("runner.zig").probe(io, temporary, board)) != null)
+            try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
         // Peers seated from this repository work elsewhere, so their sessions
         // are not in this worktree's lists. This is where to find their work.
         // A seat keeps its worktree until it leaves, whatever became of its session.
@@ -291,11 +292,17 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
     return result;
 }
 
+/// Use the same scope and legacy workdir fallback as the session dashboard.
+pub fn localBoard(board: Board.Board, io: Io, arena: Allocator, gpa: Allocator, scope: Identity) !?Board.FoldResult {
+    const snapshot = try readBoard(board, io, arena, gpa, scope, false) orelse return null;
+    return snapshot.fold;
+}
+
 fn readBoard(board: Board.Board, io: Io, arena: Allocator, gpa: Allocator, scope: Identity, watched: bool) !?struct { fold: Board.FoldResult, owned: bool } {
     const saved = try board.discoveryScope(io, arena, gpa);
     if (saved) |origin| if (!watched and !sameScope(scope, origin)) return null;
     const fold = try board.foldPeers(io, arena, gpa);
-    if (fold.head_seq == 0 or fold.corrupt) return null;
+    if (fold.head_seq == 0 or fold.corrupt or fold.archived) return null;
     const origin: ?Identity = if (saved) |identity| identity else if (fold.first_join_workdir) |workdir|
         agent.worktree.resolve(io, arena, workdir) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => null,
@@ -344,6 +351,7 @@ const Inbox = union(enum) {
                 if (record.seq <= app.after or eql(u8, record.from, app.handle)) return false;
                 if (app.seat) |seat| if (seat.hasSeen(record.seq)) return false;
                 const msg = record.body.message;
+                if (msg.share == true) return false;
                 const addressed = if (msg.to) |to| eql(u8, to, app.handle) else app.broadcasts;
                 return addressed or agent.Board.mentionsPeer(msg.text, app.handle);
             },
@@ -607,6 +615,9 @@ test "damaged board metadata and logs do not hide a healthy board" {
     try f.tmp.dir.deleteFile(io, "zig/boards/unreadable-log/log.jsonl");
     try f.tmp.dir.createDirPath(io, "zig/boards/unreadable-log/log.jsonl");
 
+    var owner = try f.join(try f.board("good"), "worker", "repo");
+    defer owner.deinit();
+    _ = try (try f.board("inactive")).post(io, gpa, "planner", .{ .text = "No remaining seats" });
     const home = try f.boards("repo", .{});
     try testing.expectEqual(1, home.rows.items.len);
     try testing.expectEqualStrings("good", home.rows.items[0].name);

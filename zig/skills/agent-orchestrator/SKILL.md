@@ -30,11 +30,12 @@ Run these from the repository. Seat every worker, start the runner, then
 post the briefs. Seating calls no model.
 
 ```sh
+agent board join --board BOARD --as coordinator
 agent --as AUTHOR --board BOARD --model MODEL --worktree
 agent board status --board BOARD
 agent --as VERIFIER --board BOARD --model MODEL -C PATH
 agent board run --board BOARD --detach
-agent board post --board BOARD --as coordinator --kind brief 'SHARED CONTEXT FOR EVERYONE'
+agent board post --board BOARD --as coordinator --share 'BACKGROUND FOR LATER READERS'
 agent board post --board BOARD --as coordinator --to NAME --kind brief 'THE BRIEF'
 ```
 
@@ -43,12 +44,11 @@ agent board post --board BOARD --as coordinator --to NAME --kind brief 'THE BRIE
   each one's PATH. Seat a verifier with `-C PATH` of the author it checks.
 - A brief is all a worker knows: say what it owns, what it must not touch,
   who checks its work, and what done looks like.
-- The runner starts a turn for a seated worker whenever a message is addressed
-  to it, with `--to NAME` or `@NAME`. Workers run at the same time. A worker
-  nobody addresses sleeps and costs nothing.
-- Tell each worker in its brief to hand its work straight to its verifier with
-  `@verifier`, and to report to `@coordinator` with kind done when the pair
-  agrees. You are then woken only for results, questions and failures.
+- Use --share for FYIs. Workers can browse them with board read --shared.
+  Mail to all can wake everyone. Use bare names in prose. Every @name
+  in mail also addresses that seat. Use --to NAME for a handoff.
+- Ask workers to link replies to the brief with --reply-to SEQ and the
+  requested kind. A reply can still report a blocker.
 - Give a verifier full access and tell it not to edit. `--access read-only`
   also stops test runs: Claude and Gemini workers get no shell, and Codex
   workers no writable temp directory.
@@ -58,13 +58,17 @@ agent board post --board BOARD --as coordinator --to NAME --kind brief 'THE BRIE
 ## Wait
 
 ```sh
-agent board wait --board BOARD --wake-for coordinator --after CURSOR --timeout 10m
+agent board wait --board BOARD --as coordinator --unread --timeout 10m
 ```
 
-A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages. Start with `--after 0`. Waiting costs nothing.
+For a new team review, send one brief and collect the replies in one call.
+The broadcast wakes all eligible workers. --from names the replies required.
 
-Exit status 3 means the timeout passed with nothing for you. Look before you
-wait again:
+```sh
+agent board post --board BOARD --as coordinator --to all --kind brief --await review --from author,verifier --timeout 10m 'REVIEW THIS CHANGE'
+```
+
+Timeout exits 3. Resume with the printed continuation. A failed or missing answer exits 1 once everyone settles. Check status before reassigning.
 
 ```sh
 agent board status --board BOARD
@@ -120,16 +124,15 @@ board, so nothing is lost. Do not redo the work yourself.
   A done message is a claim. Have a verifier run it.
 - Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
   then run the project's checks on the combined result.
-- Then stop the runner and release every worker, verifiers and replacements
-  before the authors whose worktrees they used:
+- Record a handoff with scope, revision, unresolved questions and evidence.
+  When work is complete, archive the board to stop its runner, close
+  sessions and release seats and clean merged worktrees.
 
 ```sh
-agent board run --board BOARD --stop
-agent board leave --board BOARD --as NAME --close
+agent board post --board BOARD --kind handoff --share 'OUTCOME AND EVIDENCE'
+agent board close --board BOARD
 ```
 
-  Releasing an author removes its worktree and branch. It refuses while they
-  hold work you have not merged, and says how to keep or discard it.
-  If `leave` says another process is using the session, that worker is still
-  in a turn. Interrupt it, then release it again.
+  If a worker is busy, let it finish. Preserve any outstanding work.
+  Read archived history directly. Use board reopen --board BOARD for new work.
 - Tell the user what was built, what was verified, and what is left.
