@@ -1,6 +1,7 @@
 # Agent Harness
 
-[![CI on main](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml)
+[![Zig CI](https://github.com/tylergannon/agent-harness/actions/workflows/zig-ci.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/zig-ci.yml)
+[![Rust CI on main](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/ci.yml)
 [![Security checks on main](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/security.yml)
 [![CodeQL on main](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/tylergannon/agent-harness/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/tylergannon/agent-harness/badge)](https://scorecard.dev/viewer/?uri=github.com/tylergannon/agent-harness)
@@ -13,7 +14,7 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
-| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.1.0-dev](zig/build.zig.zon) |
+| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.6.0](zig/build.zig.zon) |
 | Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Yes |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
@@ -103,43 +104,23 @@ target/release/agent --close SESSION_ID
 
 Run `agent --help` for working-directory selection, session forking, live steering, and structured output. For Rust integrations, see the [library](crates/agent-harness) and the [embedding example](consumers/downstream). The public API provides turn events, cancellation, and session ownership.
 
-### Development
+## Development
 
-Target `dev` for normal PRs and local installs. Run `just install-hooks` once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees, then use `just worktree-new`, `just pr-open`, `just pr-merge`, and `just sync-dev-ff` (or `just install-dev` when Rust files changed) for ordinary work. The following commands and promotion checks apply to Rust. Once the exact `dev` head is qualified, squash-merge its reviewed promotion PR into `main`. See the [branch policy](AGENTS.md#pull-requests-and-promotions).
+Zig is the default development CLI. Start from the [branch policy](AGENTS.md#pull-requests-and-promotions). Run `just install-hooks` once, then `just worktree-new`, `just pr-open` and `just pr-merge` for ordinary changes.
 
 ```sh
-git switch dev
+# In the clean root dev checkout
 just install-dev
 agent --version
+just check
+just dist-smoke
 ```
 
-From a clean root checkout, `just install-dev` fast-forwards to `origin/dev`, installs `agent` and `codex-supervisor` in `~/.local/bin`, and verifies both builds. Each install embeds its UTC build time and Git revision, for example `agent 0.1.0-dev.20261212T031706Z+g3622dd72dddb`. Plain Cargo builds keep the package version.
+`just install-dev` fast-forwards to origin/dev and atomically installs the pinned Zig Debug build in `~/.local/bin/agent` with its Git revision. `just zig-install` installs a clean topic checkout. Neither changes provider trust, session data or the Rust supervisor. Use `just sync-dev-ff` for changes outside Zig and the shared catalog.
 
-To keep development sessions separate, set `AGENT_STATE_DIR="$HOME/.agent-dev"` for development runs.
+`just check` checks formatting and runs Debug and ReleaseSafe tests. `just dist-smoke` builds a native ReleaseSafe archive and exercises its extracted CLI in a disposable home. See [Zig distribution and live qualification](zig/release/README.md) and the [changelog](zig/CHANGELOG.md) for migration and release details.
 
-Use `just check` for formatting, strict Clippy, and locked workspace tests. To qualify a release candidate, use a clean checkout of the exact remote `dev` head on the trusted macOS provider host.
-
-```sh
-just qualify "$(git rev-parse HEAD)"
-```
-
-The host needs the pinned Rust toolchain, Just, Python 3, jq, the macOS allocator tools, an owner-authenticated GitHub CLI, and working logins for all five routes including the configured Pi router. The recipe dispatches the protected workflow on `main` and checks its results against the candidate SHA. Provider credentials stay on the local host. The dispatch workflow must already be installed on the default branch for GitHub to accept the event.
-
-| Promotion check | Required result |
-| --- | --- |
-| Hosted CI and binaries | Linux x86_64, Linux arm64 and macOS arm64 pass `just check`. A changed vendored Pi workspace passes its own tests. On each target, the optimized executable creates a fresh config, selects the expected transport, starts a fixture session, resumes it and closes it. The job summary records the binary SHA-256. |
-| Security | RustSec passes for both lockfiles, Gitleaks passes for the candidate history, and zizmor passes for the workflows. Both CodeQL analyses complete for the exact SHA. New open alerts and all open high or critical security alerts on `dev` require disposition before promotion. OpenSSF Scorecard remains a scheduled review of repository practices. |
-| Live behavior | The local release executable reads a random value, recalls it after the file is removed, preserves native session identity, and closes on Codex CLI, Codex app-server, Claude, Antigravity and Pi. An unavailable provider leaves the candidate pending. |
-| Resource use | Twelve synthetic Pi start/resume/close cycles share one process. A change in post-close descriptor or thread count, a rise of more than 1 MiB in each successive three-cycle RSS median after warmup, or an allocator leak fails the run. The report records three startup RSS samples and post-close RSS. Review a reproducible jump against the last qualified main measurement from the same host before merging. The [earlier measurements](docs/sprints/SPRINT-0009.md#memory-and-lifetime) provide context for the first run. |
-
-The recipe prints the path to a short report in the repository’s shared Git directory. Include it in the promotion PR. Verify that its SHA is still the PR head before squash-merging. If the head changes, qualify again. After merging, verify that the squash commit has the candidate’s tree and run `just sync-dev` from a clean `dev` checkout. It dispatches the protected `sync-dev` workflow on `main` to realign `origin/dev` when its tree matches `main`, resets local `dev`, and verifies that all three refs match. If pending work arrived, preserve it on a topic branch and restore it through a PR after the reset.
-
-An owner can dispatch CI and security checks on the new `main` revision. A release requires passing checks and triaged security findings for its exact commit, plus verification of the binaries that will be published.
-
-```sh
-gh api repos/tylergannon/agent-harness/dispatches -f event_type=ci
-gh api repos/tylergannon/agent-harness/dispatches -f event_type=security
-```
+Rust retains `just rust-check`, `just rust-dist-smoke`, `just rust-smoke live`, `just rust-resources`, and `just qualify SHA rust` on its trusted Mac. `just rust-install-dev` explicitly switches PATH back to the Rust CLI and matching supervisor. [Go](go/README.md) has its own build and release.
 
 ## Security
 

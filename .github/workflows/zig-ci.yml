@@ -1,11 +1,7 @@
 name: Zig CI
 on:
-  pull_request:
-    branches: [dev]
-    paths: ['zig/**', 'catalog/**', 'crates/agent-cli/tests/fixtures/codex', 'Justfile', '.github/workflows/zig-*.yml']
-  push:
-    branches: [dev, main]
-    paths: ['zig/**', 'catalog/**', 'crates/agent-cli/tests/fixtures/codex', 'Justfile', '.github/workflows/zig-*.yml']
+  repository_dispatch:
+    types: [zig-ci]
   workflow_call:
     inputs:
       candidate:

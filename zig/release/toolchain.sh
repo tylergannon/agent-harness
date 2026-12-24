@@ -12,6 +12,12 @@ esac
 cd "$RUNNER_TEMP"
 name=zig-$target-$version
 curl -fsSL --retry 3 "https://ziglang.org/download/$version/$name.tar.xz" -o "$name.tar.xz"
-echo "$digest  $name.tar.xz" | shasum -a 256 -c -
+python3 - "$name.tar.xz" "$digest" <<'PYTHON'
+import hashlib, sys
+with open(sys.argv[1], 'rb') as archive:
+    if hashlib.sha256(archive.read()).hexdigest() != sys.argv[2]:
+        sys.exit('Zig compiler checksum mismatch')
+PYTHON
 tar xf "$name.tar.xz"
 echo "$PWD/$name" >> "$GITHUB_PATH"
+echo "$PWD/$name"

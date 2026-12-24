@@ -11,7 +11,8 @@ esac
 out=$PWD/zig/zig-out/release
 (cd zig && zig build -Doptimize=safe -Dcpu=baseline --prefix "$out")
 archive="$out/agent_${version}_$platform.tar.gz"
-cp zig/zig-pkg/codec-*/LICENSE "$out/bin/LICENSE-codec"
+codec=$(sed -n 's/.*\.hash = "\(codec-[^"]*\)".*/\1/p' zig/build.zig.zon)
+cp "zig/zig-pkg/$codec/LICENSE" "$out/bin/LICENSE-codec"
 tar czf "$archive" -C "$out/bin" agent LICENSE-codec
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -21,5 +22,5 @@ python3 - "$archive" "$tmp/agent" <<'PY'
 import hashlib, sys
 for path in sys.argv[1:]:
     with open(path, 'rb') as f:
-        print(hashlib.sha256(f.read()).hexdigest(), path)
+        print("agent SHA-256" if path.endswith("/agent") else "archive SHA-256", hashlib.sha256(f.read()).hexdigest())
 PY
