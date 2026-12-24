@@ -1,0 +1,82 @@
+name: PR checks
+run-name: Check PR ${{ github.event.client_payload.number }} at ${{ github.event.client_payload.sha }}
+on:
+  repository_dispatch:
+    types: [check-pr]
+
+permissions: {}
+
+jobs:
+  admit:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+      statuses: write # Record the pending status without running PR code.
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+      base: ${{ steps.head.outputs.base }}
+    steps:
+      - id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.client_payload.number }}
+          SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          [[ $PR =~ ^[0-9]+$ && $SHA =~ ^[0-9a-f]{40}$ ]]
+          data=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg sha "$SHA" '.state=="open" and .head.sha==$sha and .base.ref=="main"' <<<"$data"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "base=$(jq -r .base.sha <<<"$data")" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f context='PR checks' -f state=pending \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  check:
+    needs: admit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.admit.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the affected implementations
+        env:
+          BASE: ${{ needs.admit.outputs.base }}
+        run: |
+          set -euo pipefail
+          git diff --check "$BASE...HEAD"
+          changed() { ! git diff --quiet "$BASE...HEAD" -- "$@"; }
+          if changed .github/workflows; then
+            git diff --diff-filter=ACMR --name-only -z "$BASE...HEAD" -- .github/workflows/ |
+              xargs -0 -r go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck="" --
+          fi
+          if changed zig catalog Justfile crates/agent-cli/tests/fixtures/codex; then
+            export PATH="$(zig/release/toolchain.sh):$PATH"
+            (cd zig && zig fmt --check build.zig build.zig.zon src examples && zig build check --summary all)
+          fi
+          if changed go catalog Justfile; then
+            (cd go && go run ./internal/modelcataloggen check .. && go vet ./... && go test ./...)
+          fi
+          if changed crates consumers third_party/pi-rust Cargo.toml Cargo.lock rust-toolchain.toml catalog Justfile; then
+            cargo fmt --all --check
+            cargo check --workspace --locked
+          fi
+
+  report:
+    needs: [admit, check]
+    if: always() && needs.admit.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write # Separate clean runner, no checkout or PR output.
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.admit.outputs.sha }}
+          STATE: ${{ needs.check.result == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f context='PR checks' -f state="$STATE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
