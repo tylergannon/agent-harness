@@ -13,7 +13,7 @@ const scratch_limit = 64 * 1024;
 const log_name = "log.jsonl";
 const scope_name = "scope.json";
 
-pub const MessageKind = enum { brief, note, question, handoff, done };
+pub const MessageKind = enum { brief, note, question, answer, review, handoff, done };
 pub const TurnOutcome = enum { not_started, refused, completed, unknown };
 
 /// A linked Git worktree that belongs to one seat.
@@ -29,8 +29,10 @@ pub const Worktree = struct {
 };
 
 pub const Joined = struct {
-    session_id: []const u8,
-    provider: []const u8,
+    /// Null, with `provider`, for an interactive seat: one that `board join`
+    /// gave to a person or an outside orchestrator, which no harness session backs.
+    session_id: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
@@ -59,11 +61,17 @@ pub const Message = struct {
 
 pub const TurnStarted = struct {
     run_id: []const u8,
-    offered_through: u64,
+    /// Written by releases that tracked reading with one cursor. Read, never written.
+    offered_through: ?u64 = null,
     /// Written by releases that kept an event log per run. Read, never written.
     events_path: ?[]const u8 = null,
     /// The board's runner started the turn. Counted against its budget.
     auto: ?bool = null,
+    /// What the preamble delivered: owed messages whole, and the other
+    /// traffic it showed. Seen once the turn completes.
+    offered: ?[]const u64 = null,
+    /// Owed messages the preamble showed only in part.
+    stubbed: ?[]const u64 = null,
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
@@ -103,9 +111,14 @@ pub const Unclaimed = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-/// A peer read its own mail through this sequence number while its turn ran.
+/// A seat has had the whole body of each message in `seqs`. Stored with seq 0:
+/// a receipt is not a board event, so it takes no number and no read returns it.
 pub const Seen = struct {
-    through: u64,
+    /// Written by releases that tracked reading with one cursor. Read, never written.
+    through: ?u64 = null,
+    seqs: ?[]const u64 = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
 pub const Body = union(enum) {
@@ -218,6 +231,8 @@ pub const BoardRecord = struct {
 
 pub const CursorNotice = union(enum) {
     cursor: struct { seq: u64 },
+    /// Ends a read that moves no cursor: where the board stands.
+    head: struct { seq: u64 },
 };
 
 fn nameStart(c: u8) bool {
@@ -294,6 +309,13 @@ pub const ReadFilter = struct {
     limit: ?usize = null,
     last: ?usize = null,
     seqs: ?[]const u64 = null,
+    /// Only what the seat `for_peer` owes and has not seen.
+    unread: bool = false,
+    /// With `unread`: the seat's turn is running, so what its preamble
+    /// delivered is left out too. The caller knows whether the session is alive.
+    during_turn: bool = false,
+    /// Filled in by `Board.read` and `Board.wait`.
+    unread_of: ?PeerSnapshot = null,
 
     fn normalized(self: ReadFilter) !ReadFilter {
         var result = self;
@@ -307,12 +329,17 @@ pub const ReadFilter = struct {
             for (wanted) |seq| if (seq == record.seq) return true;
             return false;
         }
-        if (record.seq <= self.after) return false;
+        if (record.seq <= self.after or record.body == .seen) return false;
         if (self.from) |from| if (!std.mem.eql(u8, record.from, from)) return false;
         if (record.body != .message) return self.all_events and self.kind == null and self.for_peer == null;
 
         const message = record.body.message;
         if (self.kind) |kind| if (message.kind != kind) return false;
+        if (self.unread) {
+            // No seat, nothing unread: an unseated name has no reading to remember.
+            const seat = self.unread_of orelse return false;
+            return seat.owes(record, self.during_turn);
+        }
         if (self.for_peer) |peer| return addressedTo(record, peer);
         return true;
     }
@@ -358,9 +385,8 @@ pub const PeerSnapshot = struct {
     name: []const u8,
     active: bool,
     joined_seq: u64,
-    session_id: []const u8,
-    provider: []const u8,
-    model: ?[]const u8 = null,
+    /// Null for an interactive seat, which no harness session backs.
+    harness: ?Harness = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
     worktree: ?Worktree = null,
@@ -368,52 +394,107 @@ pub const PeerSnapshot = struct {
     active_run_id: ?[]const u8 = null,
     /// When the running turn started. Posts move `last_activity_ms`, not this.
     active_started_ms: ?i64 = null,
+    /// Only a log from before `offered` sets this.
     active_offered_through: ?u64 = null,
+    /// What the running turn's preamble delivered, pending its outcome.
+    active_offered: []const u64 = &.{},
+    active_stubbed: []const u64 = &.{},
     last_run_id: ?[]const u8 = null,
     last_outcome: ?TurnOutcome = null,
     last_diagnostic: ?[]const u8 = null,
+    /// Only a log from before `offered` sets this.
     last_failed_offer: ?u64 = null,
+    /// The last turn that did not complete, and what its preamble had shown.
     last_failed_run_id: ?[]const u8 = null,
+    last_failed_seqs: []const u64 = &.{},
+    /// Everything at or below this is seen. Only logs from before `seqs` move it.
     committed_through: u64 = 0,
+    /// Sorted. Messages seen above `committed_through`.
+    seen: []const u64 = &.{},
+    /// Sorted. Messages a turn already tried to deliver that are still not
+    /// seen. It only shrinks by the seat seeing them.
+    held: []const u64 = &.{},
     left_seq: ?u64 = null,
     left_reason: ?[]const u8 = null,
     last_activity_ms: i64 = 0,
     last_post_seq: ?u64 = null,
     last_post_text: ?[]const u8 = null,
 
+    pub const Harness = struct {
+        session_id: []const u8,
+        provider: []const u8,
+        model: ?[]const u8 = null,
+    };
+
+    /// The seat has had the complete message, replied to it or acknowledged it.
+    pub fn hasSeen(self: PeerSnapshot, seq: u64) bool {
+        return seq <= self.committed_through or containsSeq(self.seen, seq);
+    }
+
+    /// The running turn's preamble delivered it, so the turn need not read it again.
+    pub fn offeredNow(self: PeerSnapshot, seq: u64) bool {
+        return seq <= (self.active_offered_through orelse 0) or containsSeq(self.active_offered, seq);
+    }
+
+    /// A turn already tried to deliver it, so it starts no automatic turn.
+    pub fn isHeld(self: PeerSnapshot, seq: u64) bool {
+        return seq <= (self.last_failed_offer orelse 0) or containsSeq(self.held, seq);
+    }
+
+    /// True when `record` is mail this seat still has to read. `during_turn`
+    /// says its turn is running, which also leaves out what the preamble delivered.
+    pub fn owes(self: PeerSnapshot, record: BoardRecord, during_turn: bool) bool {
+        if (!owedTo(record, self.name, self.joined_seq) or self.hasSeen(record.seq)) return false;
+        return !(during_turn and self.offeredNow(record.seq));
+    }
+
     fn clearActiveRun(self: *PeerSnapshot) void {
         self.active_run_id = null;
         self.active_offered_through = null;
+        self.active_offered = &.{};
+        self.active_stubbed = &.{};
         self.active_started_ms = null;
     }
 
-    fn apply(self: *PeerSnapshot, record: BoardRecord) void {
+    /// `tally` collects what this record shows the seat has seen or been held from.
+    fn apply(self: *PeerSnapshot, arena: Allocator, gpa: Allocator, tally: *Tally, record: BoardRecord) !void {
         switch (record.body) {
             .joined => unreachable,
             .message => |m| {
                 self.last_post_seq = record.seq;
                 self.last_post_text = m.text;
+                // Answering a message is having read it.
+                if (m.reply_to) |target| if (self.active and target < record.seq) try tally.seen.append(gpa, target);
             },
             .turn_started => |info| {
                 if (!self.active) return;
                 self.active_run_id = info.run_id;
                 self.active_offered_through = info.offered_through;
+                self.active_offered = info.offered orelse &.{};
+                self.active_stubbed = info.stubbed orelse &.{};
                 self.active_started_ms = record.ts_ms;
             },
             .turn_finished => |info| {
                 if (!self.active or !std.mem.eql(u8, self.active_run_id orelse return, info.run_id)) return;
-                const offered = self.active_offered_through;
+                const offered_through = self.active_offered_through;
+                const offered = self.active_offered;
+                const stubbed = self.active_stubbed;
                 self.clearActiveRun();
                 self.last_run_id = info.run_id;
                 self.last_outcome = info.outcome;
                 self.last_diagnostic = info.diagnostic;
                 if (info.outcome == .completed) {
                     if (info.committed_through) |seq| self.committed_through = @max(self.committed_through, seq);
+                    try tally.seen.appendSlice(gpa, offered);
+                    try tally.held.appendSlice(gpa, stubbed);
                     self.last_failed_offer = null;
                     self.last_failed_run_id = null;
+                    self.last_failed_seqs = &.{};
                 } else {
-                    self.last_failed_offer = offered;
+                    self.last_failed_offer = offered_through;
                     self.last_failed_run_id = info.run_id;
+                    self.last_failed_seqs = try std.mem.concat(arena, u64, &.{ offered, stubbed });
+                    try tally.held.appendSlice(gpa, self.last_failed_seqs);
                 }
             },
             .left => |info| {
@@ -424,7 +505,11 @@ pub const PeerSnapshot = struct {
             },
             .claimed, .unclaimed => {},
             .seen => |info| {
-                if (self.active) self.committed_through = @max(self.committed_through, info.through);
+                if (!self.active) return;
+                if (info.through) |through| self.committed_through = @max(self.committed_through, through);
+                if (info.seqs) |seqs| try tally.seen.appendSlice(gpa, seqs);
+                // A receipt is not activity anyone would look for.
+                return;
             },
         }
         self.last_activity_ms = record.ts_ms;
@@ -434,6 +519,45 @@ pub const PeerSnapshot = struct {
         return nameLessThan({}, a.name, b.name);
     }
 };
+
+/// What one seat has seen and been held from, while its log is folded.
+const Tally = struct {
+    seen: std.ArrayList(u64) = .empty,
+    held: std.ArrayList(u64) = .empty,
+
+    fn reset(self: *Tally) void {
+        self.seen.clearRetainingCapacity();
+        self.held.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Tally, gpa: Allocator) void {
+        self.seen.deinit(gpa);
+        self.held.deinit(gpa);
+    }
+};
+
+fn containsSeq(sorted: []const u64, seq: u64) bool {
+    return std.sort.binarySearch(u64, sorted, seq, struct {
+        fn order(want: u64, have: u64) std.math.Order {
+            return std.math.order(want, have);
+        }
+    }.order) != null;
+}
+
+/// Sorted, without repeats, and without anything `drop` says to leave out.
+fn sortedSet(arena: Allocator, items: []u64, snapshot: PeerSnapshot, comptime drop: fn (PeerSnapshot, u64) bool) ![]const u64 {
+    std.mem.sort(u64, items, {}, std.sort.asc(u64));
+    var out: std.ArrayList(u64) = .empty;
+    for (items) |seq| {
+        if (out.items.len != 0 and out.items[out.items.len - 1] == seq) continue;
+        if (!drop(snapshot, seq)) try out.append(arena, seq);
+    }
+    return out.items;
+}
+
+fn belowFloor(snapshot: PeerSnapshot, seq: u64) bool {
+    return seq <= snapshot.committed_through;
+}
 
 pub const UnseatedPoster = struct {
     name: []const u8,
@@ -464,6 +588,42 @@ pub const FoldResult = struct {
     /// the runner: the last word from outside the team.
     last_external: u64 = 0,
 
+    /// The seat `name` holds now, if it holds one.
+    pub fn seat(self: FoldResult, name: []const u8) ?PeerSnapshot {
+        for (self.peers) |peer| {
+            if (peer.active and std.mem.eql(u8, peer.name, name)) return peer;
+        }
+        return null;
+    }
+
+    /// The mail `of` still has to read, oldest first. This is the one
+    /// definition of unread: every reader and the runner go through it.
+    pub fn unread(self: FoldResult, arena: Allocator, of: PeerSnapshot, during_turn: bool) ![]const BoardRecord {
+        var out: std.ArrayList(BoardRecord) = .empty;
+        for (self.messages) |record| {
+            if (of.owes(record, during_turn)) try out.append(arena, record);
+        }
+        return out.items;
+    }
+
+    /// The newest unread mail that may start an automatic turn for `of`, or null.
+    pub fn wakes(self: FoldResult, of: PeerSnapshot) ?u64 {
+        var newest: ?u64 = null;
+        for (self.messages) |record| {
+            if (of.owes(record, false) and !of.isHeld(record.seq)) newest = record.seq;
+        }
+        return newest;
+    }
+
+    /// The messages that answer `seq`, oldest first.
+    pub fn replies(self: FoldResult, arena: Allocator, seq: u64) ![]const BoardRecord {
+        var out: std.ArrayList(BoardRecord) = .empty;
+        for (self.messages) |record| {
+            if (record.body.message.reply_to == seq) try out.append(arena, record);
+        }
+        return out.items;
+    }
+
     pub fn hasParticipant(self: FoldResult, name: []const u8) bool {
         for (self.peers) |peer| {
             if (std.mem.eql(u8, peer.name, name)) return true;
@@ -483,9 +643,11 @@ pub const PostAnswer = union(enum) {
     peer: []const u8,
 };
 
+/// How a peer runs this harness: the resolved program and, away from the
+/// default, its state root.
 pub const LiteralCommand = struct {
     executable: []const u8,
-    state_dir: []const u8,
+    state_dir: ?[]const u8 = null,
 };
 
 pub const PreambleOptions = struct {
@@ -495,12 +657,12 @@ pub const PreambleOptions = struct {
     access: agent.Access = .full,
     post_answer: ?PostAnswer = null,
     max_bytes: usize = 8 * 1024,
-    /// When set (e.g. codex-app-server), emit literal commands with no env vars.
-    literal_command: ?LiteralCommand = null,
+    /// Every command the preamble prints starts with this, so it runs as pasted.
+    command: LiteralCommand,
     /// The peer has the board_post and board_read tools this turn.
     tools: bool = false,
-    /// Leave out mail at or below the last failed offer. Set for a turn the
-    /// runner starts, so that mail which failed once is not offered in a loop.
+    /// Leave out held mail. Set for a turn the runner starts, so that mail a
+    /// turn already failed to deliver is not offered in a loop.
     skip_failed: bool = false,
 };
 
@@ -516,7 +678,13 @@ pub const conventions = struct {
     pub const commanding = [_][]const u8{ cite, lookup, cursor, address };
 };
 
-pub const PreambleResult = struct { text: []const u8, offered_through: u64 };
+pub const PreambleResult = struct {
+    text: []const u8,
+    /// Owed messages delivered whole, and the other traffic shown.
+    offered: []const u64,
+    /// Owed messages shown only in part.
+    stubbed: []const u64 = &.{},
+};
 
 pub const Board = struct {
     boards_root: []const u8,
@@ -575,8 +743,11 @@ pub const Board = struct {
         return self.appendRecord(io, gpa, peer, .{ .turn_finished = info });
     }
 
-    pub fn recordSeen(self: Board, io: Io, gpa: Allocator, peer: []const u8, through: u64) !u64 {
-        return self.appendRecord(io, gpa, peer, .{ .seen = .{ .through = through } });
+    /// Records that the seat `peer` took at `joined_seq` has had the whole
+    /// body of each message in `seqs`. A later holder of the name is someone
+    /// else, so this fails with `SeatChanged` rather than speak for it.
+    pub fn markSeen(self: Board, io: Io, gpa: Allocator, peer: []const u8, joined_seq: u64, seqs: []const u64) !void {
+        _ = try self.appendChecked(io, gpa, peer, .{ .seen = .{ .seqs = seqs } }, joined_seq);
     }
 
     pub fn leave(self: Board, io: Io, gpa: Allocator, peer: []const u8, reason: ?[]const u8) !u64 {
@@ -639,13 +810,19 @@ pub const Board = struct {
     }
 
     fn appendRecord(self: Board, io: Io, gpa: Allocator, from: []const u8, body: Body) !u64 {
+        return self.appendChecked(io, gpa, from, body, null);
+    }
+
+    /// With `seat`, appends only while `from` still holds the seat it took at that seq.
+    fn appendChecked(self: Board, io: Io, gpa: Allocator, from: []const u8, body: Body, seat: ?u64) !u64 {
         try validatePeerName(from);
         const log = (try LockedLog.open(self, io, gpa, .create)).?;
         defer log.close(io, gpa);
         const bytes = log.bytes;
 
         var max_seq: u64 = 0;
-        var active = false;
+        // The seq at which `from` took the seat it holds now.
+        var held: ?u64 = null;
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
         var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -655,24 +832,27 @@ pub const Board = struct {
             if (try decodeRecord(scratch.allocator(), line)) |record| {
                 max_seq = @max(max_seq, record.seq);
                 // Membership projects onto just the join and leave events for this seat.
-                if (body == .joined and std.mem.eql(u8, record.from, from)) switch (record.body) {
-                    .joined => active = true,
-                    .left => active = false,
+                if (std.mem.eql(u8, record.from, from)) switch (record.body) {
+                    .joined => held = record.seq,
+                    .left => held = null,
                     else => {},
                 };
             } else {
                 max_seq = @max(max_seq, fallbackSequence(line));
             }
         }
-        if (active) return error.PeerAlreadyJoined;
-        const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
+        if (body == .joined and held != null) return error.PeerAlreadyJoined;
+        if (seat) |expected| if (held != expected) return error.SeatChanged;
+        // A receipt takes no number, so the numbers other readers see have no gaps.
+        const seq = if (body == .seen) 0 else std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
         if (seq == 1) try self.publishScope(io, gpa, log.dir);
         try log.append(io, gpa, seq, from, body);
         return seq;
     }
 
     pub fn read(self: Board, io: Io, arena: Allocator, gpa: Allocator, filter: ReadFilter) !ReadResult {
-        const normalized = try filter.normalized();
+        var normalized = try filter.normalized();
+        if (normalized.unread) normalized.unread_of = (try self.foldPeers(io, arena, gpa)).seat(normalized.for_peer orelse @panic("an unread filter needs for_peer"));
         const loaded = try self.loadLogOptional(io, gpa);
         const bytes = loaded orelse return .{
             .records = &.{},
@@ -727,7 +907,12 @@ pub const Board = struct {
                             last_head = probe.head_seq;
                             if (probe.matched) return try scanRead(arena, gpa, bytes, filter);
                         } else {
-                            const result = try scanRead(arena, gpa, bytes, filter);
+                            // The fold lives only for this scan; a long wait keeps none of them.
+                            var fold_arena: std.heap.ArenaAllocator = .init(gpa);
+                            defer fold_arena.deinit();
+                            var effective = filter;
+                            if (filter.unread) effective.unread_of = (try self.foldPeers(io, fold_arena.allocator(), gpa)).seat(filter.for_peer orelse @panic("an unread filter needs for_peer"));
+                            const result = try scanRead(arena, gpa, bytes, effective);
                             last_head = result.head_seq;
                             if (result.records.len != 0) return result;
                         }
@@ -778,6 +963,11 @@ pub const Board = struct {
         defer claims.items.deinit(gpa);
         var auto_starts: std.ArrayList(u64) = .empty;
         defer auto_starts.deinit(gpa);
+        var tallies: std.StringArrayHashMapUnmanaged(Tally) = .empty;
+        defer {
+            for (tallies.values()) |*tally| tally.deinit(gpa);
+            tallies.deinit(gpa);
+        }
 
         var head: u64 = 0;
         var first_join_workdir: ?[]const u8 = null;
@@ -799,19 +989,25 @@ pub const Board = struct {
                     .name = record.from,
                     .active = true,
                     .joined_seq = record.seq,
-                    .session_id = info.session_id,
-                    .provider = info.provider,
-                    .model = info.model,
+                    .harness = if (info.session_id) |session_id| .{
+                        .session_id = session_id,
+                        .provider = info.provider orelse "unknown",
+                        .model = info.model,
+                    } else null,
                     .workdir = info.workdir,
                     .role = info.role,
                     .worktree = info.worktree,
                     .access = info.access,
                     .last_activity_ms = record.ts_ms,
                 });
+                // A new holder of the name has seen nothing.
+                const tally = try tallies.getOrPut(gpa, record.from);
+                if (tally.found_existing) tally.value_ptr.reset() else tally.value_ptr.* = .{};
             } else {
                 if (record.body == .message) {
                     // Judged as of this record: leaving or rejoining later changes nothing.
-                    const seated = if (peers.get(record.from)) |peer| peer.active else false;
+                    // An interactive seat is someone outside the team the runner drives.
+                    const seated = if (peers.get(record.from)) |peer| peer.active and peer.harness != null else false;
                     if (!seated and !std.mem.eql(u8, record.from, runner_name)) last_external = record.seq;
                     try messages.append(gpa, record);
                     try posters.put(gpa, record.from, .{
@@ -821,8 +1017,13 @@ pub const Board = struct {
                     });
                 }
                 if (record.body == .turn_started and record.body.turn_started.auto == true) try auto_starts.append(gpa, record.seq);
-                if (peers.getPtr(record.from)) |peer| peer.apply(record);
+                if (peers.getPtr(record.from)) |peer| try peer.apply(arena, gpa, tallies.getPtr(record.from).?, record);
             }
+        }
+        for (peers.values()) |*peer| {
+            const tally = tallies.getPtr(peer.name).?;
+            peer.seen = try sortedSet(arena, tally.seen.items, peer.*, belowFloor);
+            peer.held = try sortedSet(arena, tally.held.items, peer.*, PeerSnapshot.hasSeen);
         }
         const sorted = try arena.dupe(PeerSnapshot, peers.values());
         std.mem.sort(PeerSnapshot, sorted, {}, PeerSnapshot.lessThan);
@@ -919,9 +1120,12 @@ pub const Board = struct {
         defer scratch.deinit();
         const tmp = scratch.allocator();
         const fold = try self.foldPeers(io, tmp, gpa);
-        var result = try formatPreamble(tmp, self.name, fold, opts);
-        result.text = try arena.dupe(u8, result.text);
-        return result;
+        const result = try formatPreamble(tmp, self.name, fold, opts);
+        return .{
+            .text = try arena.dupe(u8, result.text),
+            .offered = try arena.dupe(u64, result.offered),
+            .stubbed = try arena.dupe(u64, result.stubbed),
+        };
     }
 };
 
@@ -1167,16 +1371,39 @@ pub fn truncateUtf8Prefix(text: []const u8, max_bytes: usize) []const u8 {
 const other_peer_max_bytes = 512;
 const max_preamble_claims = 12;
 
-fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
+const stub_preview_bytes = 96;
+const max_stubs = 5;
+
+fn shellSafe(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '_', '-', '+', ':', '@', '%', ',' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
+    if (shellSafe(text)) return text;
     return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "'\\''")});
 }
 
-fn formatAgentCmd(arena: Allocator, literal: ?LiteralCommand) ![]const u8 {
-    const cmd = literal orelse return "$AGENT_BIN";
-    return std.fmt.allocPrint(arena, "{s} --state-dir {s}", .{
-        try shellQuote(arena, cmd.executable),
-        try shellQuote(arena, cmd.state_dir),
-    });
+/// The harness and, away from the default, its state root.
+pub fn formatAgentCmd(arena: Allocator, cmd: LiteralCommand) ![]const u8 {
+    const executable = try shellQuote(arena, cmd.executable);
+    const state = cmd.state_dir orelse return executable;
+    return std.fmt.allocPrint(arena, "{s} --state-dir {s}", .{ executable, try shellQuote(arena, state) });
+}
+
+/// One line with no line breaks, at most `max_bytes` of `text`.
+fn previewLine(arena: Allocator, text: []const u8, max_bytes: usize) ![]const u8 {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    const prefix = truncateUtf8Prefix(trimmed, max_bytes);
+    const out = try arena.dupe(u8, prefix);
+    for (out) |*c| {
+        if (c.* == '\n' or c.* == '\r' or c.* == '\t') c.* = ' ';
+    }
+    return if (prefix.len < trimmed.len) std.fmt.allocPrint(arena, "{s}…", .{out}) else out;
 }
 
 /// True when `record` is a message that `peer` has to act on: sent to it, sent
@@ -1214,27 +1441,6 @@ pub fn owedTo(record: BoardRecord, peer: []const u8, joined_seq: u64) bool {
     return record.seq > joined_seq or message.to != null or mentionsPeer(message.text, peer);
 }
 
-/// True when a read by the seat's running turn that starts above `after`
-/// skips nothing the seat owes: everything up to `after` was committed, was
-/// offered to this turn, or was never owed by it.
-pub fn readsOn(messages: []const BoardRecord, peer: PeerSnapshot, after: u64) bool {
-    if (peer.active_run_id == null) return false;
-    const behind = @max(peer.committed_through, peer.active_offered_through orelse 0);
-    for (messages) |record| {
-        if (record.seq > behind and record.seq <= after and owedTo(record, peer.name, peer.joined_seq)) return false;
-    }
-    return true;
-}
-
-/// The newest message the seat owes an answer to above `floor`, or null.
-pub fn newestAddressed(messages: []const BoardRecord, peer: []const u8, floor: u64, joined_seq: u64) ?u64 {
-    var newest: ?u64 = null;
-    for (messages) |record| {
-        if (record.seq > floor and owedTo(record, peer, joined_seq)) newest = @max(newest orelse 0, record.seq);
-    }
-    return newest;
-}
-
 fn writeLinePrefix(writer: *Io.Writer, record: BoardRecord, peer_name: []const u8, failed_run: ?[]const u8) !void {
     const message = record.body.message;
     const direct = if (message.to) |to| std.mem.eql(u8, to, peer_name) else false;
@@ -1246,100 +1452,157 @@ fn writeLinePrefix(writer: *Io.Writer, record: BoardRecord, peer_name: []const u
     try writer.writeByte(' ');
 }
 
-/// How a peer is told to fetch what did not fit.
+/// How a peer is told to fetch what did not fit. Null `seq` asks for all of it.
 fn readHint(arena: Allocator, opts: PreambleOptions, board_name: []const u8, peer_name: []const u8, agent_cmd: []const u8, seq: ?u64) ![]const u8 {
-    if (opts.tools) return if (seq) |n|
-        std.fmt.allocPrint(arena, " Read it in full with the board_read tool (seqs: [{d}]).", .{n})
-    else
-        " Read them now with the board_read tool.";
+    // The tool with no arguments returns unread mail whole, on every provider.
+    if (opts.tools) return if (seq != null) " Read it in full with the board_read tool." else " Read them now with the board_read tool.";
     if (opts.access == .@"read-only") return "";
     return if (seq) |n|
-        std.fmt.allocPrint(arena, " Read it in full with: {s} board read --board {s} --seqs {d}", .{ agent_cmd, board_name, n })
+        std.fmt.allocPrint(arena, " Read all of it: {s} board read --board {s} --as {s} --seqs {d}", .{ agent_cmd, board_name, peer_name, n })
     else
-        std.fmt.allocPrint(arena, " Read them now with: {s} board read --board {s} --for {s}", .{ agent_cmd, board_name, peer_name });
+        std.fmt.allocPrint(arena, " Read them: {s} board read --board {s} --as {s} --unread", .{ agent_cmd, board_name, peer_name });
+}
+
+/// One unread message owed to the peer, as the preamble may print it.
+const Owed = struct {
+    seq: u64,
+    /// Lower is delivered first.
+    tier: u8,
+    prefix: []const u8,
+    text: []const u8,
+    stub: []const u8,
+    selected: bool = false,
+
+    fn len(self: Owed) usize {
+        return self.prefix.len + self.text.len;
+    }
+
+    fn bySeq(_: void, a: Owed, b: Owed) bool {
+        return a.seq < b.seq;
+    }
+
+    /// The current assignment first, and the newest of each sort before older ones.
+    fn byPriority(_: void, a: Owed, b: Owed) bool {
+        return if (a.tier != b.tier) a.tier < b.tier else a.seq > b.seq;
+    }
+};
+
+/// A brief for the peer, then other mail that names it, then broadcasts, then reports.
+fn preambleTier(message: Message, named: bool) u8 {
+    if (message.kind == .brief) return 0;
+    if (message.kind == .done) return 3;
+    return if (named) 1 else 2;
+}
+
+fn overflowLine(arena: Allocator, count: usize, hint: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "\n[{d} unread {s} not shown in full.{s}]", .{ count, if (count == 1) "message was" else "messages were", hint });
 }
 
 /// Formats an existing snapshot without reading the board.
 ///
-/// The peer's unread addressed messages come first and in order. The cursor
-/// returned covers every addressed message up to it, so a completed turn never
-/// meets the same mail again. Other traffic follows, shortened, when room is
-/// left, and never holds the cursor back.
+/// The peer's unread mail competes for the budget by priority: a brief for
+/// it, then other mail that names it, then broadcasts, then done reports.
+/// What is printed whole is `offered`; the rest is `stubbed`, listed in part
+/// and counted. Other traffic follows, shortened, when everything owed fit.
 pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult, opts: PreambleOptions) !PreambleResult {
     const peer_name = try normalizePeerName(opts.peer_name);
-    const agent_cmd = try formatAgentCmd(arena, opts.literal_command);
+    const agent_cmd = try formatAgentCmd(arena, opts.command);
+    const peer: PeerSnapshot = fold.seat(peer_name) orelse .{ .name = peer_name, .active = true, .joined_seq = 0, .workdir = "" };
 
-    var peer: ?PeerSnapshot = null;
-    for (fold.peers) |candidate| {
-        if (std.mem.eql(u8, candidate.name, peer_name)) peer = candidate;
-    }
-    const committed = if (peer) |p| p.committed_through else 0;
-    const failed_offer = if (peer) |p| p.last_failed_offer orelse 0 else 0;
-    const joined_seq = if (peer) |p| p.joined_seq else 0;
-    // An automatic turn starts above the mail that already failed once.
-    const floor = if (opts.skip_failed) @max(committed, failed_offer) else committed;
-
-    var mine: std.ArrayList(BoardRecord) = .empty;
+    var mine: std.ArrayList(Owed) = .empty;
     var others: std.ArrayList(BoardRecord) = .empty;
     for (fold.messages) |record| {
-        if (record.body != .message or record.seq <= floor or std.mem.eql(u8, record.from, peer_name)) continue;
-        try (if (owedTo(record, peer_name, joined_seq)) &mine else &others).append(arena, record);
-    }
-    const by_seq = struct {
-        fn lessThan(_: void, a: BoardRecord, b: BoardRecord) bool {
-            return a.seq < b.seq;
+        if (std.mem.eql(u8, record.from, peer_name) or peer.hasSeen(record.seq)) continue;
+        if (!owedTo(record, peer_name, peer.joined_seq)) {
+            try others.append(arena, record);
+            continue;
         }
-    }.lessThan;
-    std.mem.sort(BoardRecord, mine.items, {}, by_seq);
-    std.mem.sort(BoardRecord, others.items, {}, by_seq);
+        // An automatic turn starts above the mail a turn already failed to deliver.
+        if (opts.skip_failed and peer.isHeld(record.seq)) continue;
+        const message = record.body.message;
+        const named = (if (message.to) |to| std.mem.eql(u8, to, peer_name) else false) or mentionsPeer(message.text, peer_name);
+        var prefix: Io.Writer.Allocating = .init(arena);
+        const failed_run = if (containsSeq(peer.last_failed_seqs, record.seq) or record.seq <= (peer.last_failed_offer orelse 0)) peer.last_failed_run_id else null;
+        try writeLinePrefix(&prefix.writer, record, peer_name, failed_run);
+        try mine.append(arena, .{
+            .seq = record.seq,
+            .tier = preambleTier(message, named),
+            .prefix = try prefix.toOwnedSlice(),
+            .text = message.text,
+            .stub = try std.fmt.allocPrint(arena, "\n  seq {d} @{s} [{t}] {s}", .{
+                record.seq, record.from, message.kind, try previewLine(arena, message.text, stub_preview_bytes),
+            }),
+        });
+    }
 
     var out: Io.Writer.Allocating = .init(arena);
     try writePreambleIntro(&out.writer, board_name, fold, peer_name, opts, agent_cmd);
+    var offered: std.ArrayList(u64) = .empty;
+    var stubbed: std.ArrayList(u64) = .empty;
     if (mine.items.len == 0 and others.items.len == 0) {
-        if (fold.head_seq > 0) try out.writer.print("\nUnread messages: none (caught up through seq {d}).", .{fold.head_seq});
+        if (fold.messages.len > 0) try out.writer.writeAll("\nUnread messages: none.");
         out.writer.end = truncateUtf8Prefix(out.written(), opts.max_bytes).len;
-        return .{ .text = try out.toOwnedSlice(), .offered_through = floor };
+        return .{ .text = try out.toOwnedSlice(), .offered = &.{} };
     }
 
-    var offered = floor;
     var complete = true;
     if (mine.items.len != 0) {
         try out.writer.print("\nUnread messages addressed to you ({d}):", .{mine.items.len});
-        for (mine.items, 0..) |record, index| {
-            var line: Io.Writer.Allocating = .init(arena);
-            const failed_run = if (record.seq <= failed_offer) (if (peer) |p| p.last_failed_run_id else null) else null;
-            try writeLinePrefix(&line.writer, record, peer_name, failed_run);
-            const text = record.body.message.text;
-            const left = mine.items.len - index - 1;
-            // Room kept for saying how many did not fit.
-            const reserve: usize = if (left == 0) 0 else 200;
-            const used = out.written().len + line.written().len;
-            if (used + text.len + reserve <= opts.max_bytes) {
-                try out.writer.writeAll(line.written());
-                try out.writer.writeAll(text);
-                offered = record.seq;
-                continue;
-            }
+        var total: usize = 0;
+        for (mine.items) |line| total += line.len();
+        var budget = opts.max_bytes -| out.written().len;
+        // The one message that is cut short, when even the first cannot fit.
+        var cut_seq: ?u64 = null;
+        if (total <= budget) {
+            for (mine.items) |*line| line.selected = true;
+        } else {
             complete = false;
-            if (index == 0) {
-                // The first always goes in, so that a turn always moves the cursor.
-                const hint = try readHint(arena, opts, board_name, peer_name, agent_cmd, record.seq);
-                const tail = try std.fmt.allocPrint(arena, "\n[seq {d} is cut short here.{s}]", .{ record.seq, hint });
-                const room = opts.max_bytes -| (used + tail.len + reserve);
-                try out.writer.writeAll(line.written());
-                try out.writer.writeAll(truncateUtf8Prefix(text, room));
-                try out.writer.writeAll(tail);
-                offered = record.seq;
-                if (left == 0) break;
+            std.mem.sort(Owed, mine.items, {}, Owed.byPriority);
+            // The count is not known yet, so reserve the closing line at its widest.
+            const all_hint = try readHint(arena, opts, board_name, peer_name, agent_cmd, null);
+            budget -|= (try overflowLine(arena, mine.items.len, all_hint)).len;
+            if (mine.items[0].len() > budget) {
+                cut_seq = mine.items[0].seq;
+            } else for (mine.items) |*line| {
+                if (line.len() > budget) continue;
+                line.selected = true;
+                budget -= line.len();
+            }
+        }
+
+        std.mem.sort(Owed, mine.items, {}, Owed.bySeq);
+        for (mine.items) |line| {
+            if (!line.selected) {
+                try stubbed.append(arena, line.seq);
                 continue;
             }
-            const omitted = mine.items.len - index;
-            const hint = try readHint(arena, opts, board_name, peer_name, agent_cmd, null);
-            const closing = try std.fmt.allocPrint(arena, "\n[{d} more addressed to you (seq {d}-{d}) did not fit.{s} They are offered again on your next turn.]", .{
-                omitted, record.seq, mine.items[mine.items.len - 1].seq, hint,
-            });
-            if (out.written().len + closing.len <= opts.max_bytes) try out.writer.writeAll(closing);
-            break;
+            try out.writer.writeAll(line.prefix);
+            try out.writer.writeAll(line.text);
+            try offered.append(arena, line.seq);
+        }
+        const omitted = stubbed.items.len - @intFromBool(cut_seq != null);
+        const closing = if (omitted == 0) "" else try overflowLine(arena, omitted, try readHint(arena, opts, board_name, peer_name, agent_cmd, null));
+        if (cut_seq) |seq| for (mine.items) |line| {
+            if (line.seq != seq) continue;
+            const tail = try std.fmt.allocPrint(arena, "\n[seq {d} is cut short here.{s}]", .{ seq, try readHint(arena, opts, board_name, peer_name, agent_cmd, seq) });
+            const room = opts.max_bytes -| (out.written().len + line.prefix.len + tail.len + closing.len);
+            try out.writer.writeAll(line.prefix);
+            try out.writer.writeAll(truncateUtf8Prefix(line.text, room));
+            try out.writer.writeAll(tail);
+        };
+        if (omitted != 0) {
+            const header = "\nNot shown:";
+            std.mem.sort(Owed, mine.items, {}, Owed.byPriority);
+            var stubs: usize = 0;
+            for (mine.items) |line| {
+                if (line.selected or line.seq == cut_seq) continue;
+                const lead: usize = if (stubs == 0) header.len else 0;
+                if (stubs == max_stubs or out.written().len + lead + line.stub.len + closing.len > opts.max_bytes) break;
+                if (stubs == 0) try out.writer.writeAll(header);
+                try out.writer.writeAll(line.stub);
+                stubs += 1;
+            }
+            try out.writer.writeAll(closing);
         }
     }
     if (complete and others.items.len != 0) {
@@ -1353,19 +1616,16 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult
                 try line.writer.print("{s} [truncated — see seq {d}]", .{ truncateUtf8Prefix(text, other_peer_max_bytes), record.seq });
             } else try line.writer.writeAll(text);
             const need = line.written().len + if (wrote_header) 0 else header.len;
-            if (out.written().len + need > opts.max_bytes) {
-                complete = false;
-                break;
-            }
+            if (out.written().len + need > opts.max_bytes) break;
             if (!wrote_header) try out.writer.writeAll(header);
             wrote_header = true;
             try out.writer.writeAll(line.written());
+            // Background that was shown once does not come back.
+            try offered.append(arena, record.seq);
         }
     }
-    // Everything unread was shown, so nothing below the head is left to offer.
-    if (complete) offered = @max(offered, fold.head_seq);
     if (out.written().len > opts.max_bytes) out.writer.end = truncateUtf8Prefix(out.written(), opts.max_bytes).len;
-    return .{ .text = try out.toOwnedSlice(), .offered_through = offered };
+    return .{ .text = try out.toOwnedSlice(), .offered = offered.items, .stubbed = stubbed.items };
 }
 
 fn writePreambleIntro(
@@ -1383,13 +1643,16 @@ fn writePreambleIntro(
         if (std.mem.eql(u8, peer.name, peer_name)) continue;
         if (!peer.active) continue;
         try writer.writeAll(if (teammates) ", " else " ");
-        try writer.print("@{s} ({s}", .{ peer.name, peer.provider });
-        if (peer.model) |model| try writer.print("/{s}", .{model});
+        try writer.print("@{s} (", .{peer.name});
+        if (peer.harness) |harness| {
+            try writer.writeAll(harness.provider);
+            if (harness.model) |model| try writer.print("/{s}", .{model});
+        } else try writer.writeAll("interactive");
         if (peer.role) |role| try writer.print(", {s}", .{role});
         try writer.writeByte(')');
         teammates = true;
     }
-    if (!teammates) try writer.writeAll(" none");
+    if (!teammates) try writer.writeAll(" none yet");
     var other_posters = false;
     for (fold.unseated_posters) |poster| {
         if (std.mem.eql(u8, poster.name, peer_name)) continue;
@@ -1438,11 +1701,9 @@ fn writePreambleIntro(
         try writer.writeAll("\nPost with the board_post tool (to: a peer name, or all) and read with the board_read tool.");
         if (opts.access == .@"read-only") try writer.writeAll(" Your read-only access covers files and commands, not the board: you may post.");
     } else if (opts.access != .@"read-only") {
-        try writer.print("\nRead/post: {s} board read --board {s} --for {s} | {s} board post --board {s}", .{
-            agent_cmd, board_name, peer_name, agent_cmd, board_name,
-        });
-        if (opts.literal_command != null) try writer.print(" --as {s}", .{peer_name});
-        try writer.writeAll(" --to <peer|all> '...' (or - for stdin)");
+        try writer.print("\nRead new messages: {s} board read --board {s} --as {s} --unread", .{ agent_cmd, board_name, peer_name });
+        try writer.print("\nWait for one: {s} board wait --board {s} --as {s} --unread --timeout 5m", .{ agent_cmd, board_name, peer_name });
+        try writer.print("\nPost: {s} board post --board {s} --as {s} --to <peer|all> [--reply-to SEQ] '...' (or - for stdin)", .{ agent_cmd, board_name, peer_name });
     }
     if (can_post) try writer.writeAll("\nWriting @name in a message wakes that peer. Write the bare name to mention a peer without waking it.");
     // No turn is on record for this seat, so this is its first.
@@ -1483,11 +1744,14 @@ pub const SeatTools = struct {
     gpa: Allocator,
     board: Board,
     peer: []const u8,
+    /// Names that get mail without a seat: native apps linked to this worktree.
+    apps: []const []const u8 = &.{},
 
     pub const post_name = "board_post";
     pub const read_name = "board_read";
     pub const post_description = "Post a message to your team's board. `to` is a teammate's name, or `all` for everyone. Writing @name inside the text also wakes that teammate; write the bare name to mention one without waking it.";
-    pub const read_description = "Read board messages addressed to you that you have not seen yet, oldest first. Pass `seqs` to read specific messages in full, whoever they were for.";
+    pub const read_description = "Read board messages addressed to you that you have not seen yet, oldest first and in full. Pass `seqs` to read specific messages in full, whoever they were for.";
+    pub const kinds = "brief, note, question, answer, review, handoff, done";
     const read_budget = 24 * 1024;
 
     fn usage(text: []const u8) ToolReply {
@@ -1518,7 +1782,7 @@ pub const SeatTools = struct {
         if (std.mem.trim(u8, args.text, &std.ascii.whitespace).len == 0) return usage("`text` is empty.");
         const to = normalizeRecipient(args.to) catch return usage("`to` is not a peer name. Use a teammate's name, or all.");
         const kind: MessageKind = if (args.kind) |word|
-            std.meta.stringToEnum(MessageKind, word) orelse return usage("`kind` is one of brief, note, question, handoff, done.")
+            std.meta.stringToEnum(MessageKind, word) orelse return usage("`kind` is one of " ++ kinds ++ ".")
         else
             .note;
         if (args.reply_to) |seq| if (seq == 0) return usage("`reply_to` is a positive seq.");
@@ -1528,7 +1792,10 @@ pub const SeatTools = struct {
         try out.writer.print("Posted seq {d} to {s} ({t}).", .{ seq, to orelse "all", kind });
         if (to) |name| {
             const fold = try self.board.foldPeers(self.io, arena, self.gpa);
-            if (!fold.hasParticipant(name)) {
+            const app = for (self.apps) |handle| {
+                if (std.mem.eql(u8, handle, name)) break true;
+            } else false;
+            if (!app and !fold.hasParticipant(name)) {
                 try out.writer.print(" Nobody named {s} has joined or posted on this board, so it may go unread. Teammates:", .{name});
                 for (fold.peers) |peer| {
                     if (peer.active) try out.writer.print(" {s}", .{peer.name});
@@ -1540,48 +1807,45 @@ pub const SeatTools = struct {
         return .{ .text = try out.toOwnedSlice() };
     }
 
+    /// A tool call comes from the seat's own running turn, so what the
+    /// preamble delivered is left out, and every body returned here is whole.
     pub fn read(self: SeatTools, arena: Allocator, args: ReadArgs) !ToolReply {
         const fold = try self.board.foldPeers(self.io, arena, self.gpa);
-        const me: ?PeerSnapshot = for (fold.peers) |peer| {
-            if (peer.active and std.mem.eql(u8, peer.name, self.peer)) break peer;
-        } else null;
-        const cursor = if (me) |peer| peer.committed_through else 0;
-
+        const me = fold.seat(self.peer);
         var out: Io.Writer.Allocating = .init(arena);
+        var shown: std.ArrayList(u64) = .empty;
+        defer if (me) |seat| if (shown.items.len != 0) {
+            // The answer is already written; a board that cannot be appended to is not its failure.
+            self.board.markSeen(self.io, self.gpa, self.peer, seat.joined_seq, shown.items) catch {};
+        };
+
         if (args.seqs) |wanted| {
-            var found: usize = 0;
             for (fold.messages) |record| {
                 if (std.mem.indexOfScalar(u64, wanted, record.seq) == null) continue;
-                found += 1;
+                try shown.append(arena, record.seq);
                 try writeToolMessage(&out.writer, record, self.peer);
             }
-            if (found == 0) try out.writer.writeAll("None of those seqs is a message on this board.");
+            if (shown.items.len == 0) try out.writer.writeAll("None of those seqs is a message on this board.");
             return .{ .text = try out.toOwnedSlice() };
         }
 
-        const after = args.after orelse cursor;
-        var last: u64 = after;
-        var shown: usize = 0;
+        const seat = me orelse return .{ .text = "You hold no seat on this board, so nothing is addressed to you yet." };
+        const after = args.after orelse 0;
         var left: usize = 0;
-        for (fold.messages) |record| {
-            if (record.seq <= after or !owedTo(record, self.peer, if (me) |peer| peer.joined_seq else 0)) continue;
-            if (left != 0 or (shown != 0 and out.written().len + record.body.message.text.len > read_budget)) {
+        for (try fold.unread(arena, seat, true)) |record| {
+            if (record.seq <= after) continue;
+            if (left != 0 or (shown.items.len != 0 and out.written().len + record.body.message.text.len > read_budget)) {
                 left += 1;
                 continue;
             }
             try writeToolMessage(&out.writer, record, self.peer);
-            last = record.seq;
-            shown += 1;
+            try shown.append(arena, record.seq);
         }
-        if (shown == 0) {
-            try out.writer.print("Nothing new for you above seq {d}. Board head is seq {d}.", .{ after, fold.head_seq });
+        if (shown.items.len == 0) {
+            try out.writer.print("Nothing unread for you. Board head is seq {d}.", .{fold.head_seq});
         } else if (left != 0) {
-            try out.writer.print("{d} more for you above seq {d}. Call board_read again.", .{ left, last });
-        } else try out.writer.print("That is everything for you through seq {d}.", .{last});
-        // An empty page has shown nothing, whatever `after` was.
-        if (me) |peer| if (shown != 0 and last > cursor and readsOn(fold.messages, peer, after)) {
-            _ = self.board.recordSeen(self.io, self.gpa, self.peer, last) catch {};
-        };
+            try out.writer.print("{d} more unread for you. Call board_read again.", .{left});
+        } else try out.writer.writeAll("That is everything unread for you.");
         return .{ .text = try out.toOwnedSlice() };
     }
 };
@@ -1797,8 +2061,7 @@ test "join reserves a seat atomically and rejoin resets its run state" {
         .name = "alice",
         .active = true,
         .joined_seq = joined_seq,
-        .session_id = "session-b",
-        .provider = "codex",
+        .harness = .{ .session_id = "session-b", .provider = "codex" },
         .workdir = "/b",
         .last_activity_ms = peer.last_activity_ms,
     }, peer);
@@ -1811,7 +2074,7 @@ test "join reserves a seat atomically and rejoin resets its run state" {
     try testing.expectEqual(@as(u64, 0), running.committed_through);
 }
 
-test "refused turns re-offer messages and completed turns commit them" {
+test "a seat has seen what it had whole, and mail a turn failed to deliver is held" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1820,169 +2083,152 @@ test "refused turns re-offer messages and completed turns commit them" {
     defer scratch.deinit();
     const a = scratch.allocator();
     const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "swarm");
-    _ = try board.join(io, gpa, "alice", test_join);
-    _ = try board.join(io, gpa, "bob", .{
-        .session_id = "session-b",
-        .provider = "claude",
-        .model = "fable",
-        .workdir = "/b",
-        .role = "reviewer",
-    });
-    _ = try board.post(io, gpa, "bob", .{ .to = "alice", .text = "A direct handoff." });
-    const offered = try board.post(io, gpa, "coordinator", .{ .text = "A broadcast." });
-    const opts: PreambleOptions = .{ .peer_name = "@alice", .access = .@"read-only", .post_answer = .{ .peer = "bob" } };
 
-    const first = try board.buildPreamble(io, a, gpa, opts);
-    try testing.expectEqual(offered, first.offered_through);
-    try testing.expect(std.mem.indexOf(u8, first.text, "@bob (claude/fable, reviewer)") != null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to @bob by the harness.") != null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "$AGENT_BIN") == null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "[to you] A direct handoff.") != null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "[to @all] A broadcast.") != null);
+    const early = try board.post(io, gpa, "coordinator", .{ .text = "posted before anyone sat down" });
+    const joined = try board.join(io, gpa, "alice", test_join);
+    const direct = try board.post(io, gpa, "coordinator", .{ .to = "alice", .text = "for alice" });
+    const everyone = try board.post(io, gpa, "coordinator", .{ .text = "for everyone" });
+    const brief = try board.post(io, gpa, "bob", .{ .to = "alice", .kind = .brief, .text = "do this" });
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "refused-run", .offered_through = offered });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "refused-run", .outcome = .refused });
-    const refused_fold = try board.foldPeers(io, a, gpa);
-    try testing.expectEqualStrings("alice", refused_fold.peers[0].name);
-    try testing.expectEqual(@as(u64, 0), refused_fold.peers[0].committed_through);
-    try testing.expectEqual(offered, refused_fold.peers[0].last_failed_offer.?);
-    const refused = try board.buildPreamble(io, a, gpa, opts);
-    // Everything unread was shown, so the offer runs to the head of the log.
-    try testing.expectEqual(refused_fold.head_seq, refused.offered_through);
-    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, refused.text, "[re-offered from run refused-run]"));
+    // What a turn is told it was given outlives the fold it was built from.
+    const built = try board.buildPreamble(io, a, gpa, .{ .peer_name = "alice", .command = .{ .executable = "agent" } });
+    try testing.expectEqualSlices(u64, &.{ direct, everyone, brief, early }, built.offered);
+    try testing.expectEqual(@as(usize, 0), built.stubbed.len);
 
-    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "retry", .offered_through = offered });
-    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "retry", .outcome = .completed, .committed_through = offered });
-    const completed = (try board.foldPeers(io, a, gpa)).peers[0];
-    try testing.expectEqual(offered, completed.committed_through);
-    try testing.expectEqual(@as(?u64, null), completed.last_failed_offer);
-    try testing.expectEqualStrings("retry", completed.last_run_id.?);
-    const committed = try board.buildPreamble(io, a, gpa, opts);
-    try testing.expectEqual(offered, committed.offered_through);
-    try testing.expect(std.mem.indexOf(u8, committed.text, "Unread messages addressed to you") == null);
+    // A broadcast from before the seat is background, not mail.
+    var fold = try board.foldPeers(io, a, gpa);
 
-    const oversized = try a.alloc(u8, 10 * 1024);
-    var offset: usize = 0;
-    while (offset < oversized.len) : (offset += "😀".len) {
-        @memcpy(oversized[offset..][0.."😀".len], "😀");
-    }
-    const big_seq = try board.post(io, gpa, "bob", .{ .text = oversized });
-    const big = try board.buildPreamble(io, a, gpa, opts);
-    try testing.expectEqual(big_seq, big.offered_through);
-    try testing.expect(big.text.len <= opts.max_bytes);
-    try testing.expect(std.unicode.utf8ValidateSlice(big.text));
-    const pointer = try std.fmt.allocPrint(a, "\n[seq {d} is cut short here.]", .{big_seq});
-    try testing.expect(std.mem.endsWith(u8, big.text, pointer));
-    try testing.expect(std.mem.count(u8, big.text, "😀") > 1000);
+    var alice = fold.seat("alice").?;
+    try testing.expectEqual(@as(usize, 3), (try fold.unread(a, alice, false)).len);
+    try testing.expect(!alice.owes(fold.messages[0], false));
+    try testing.expectEqual(early, fold.messages[0].seq);
+
+    // A running turn has what its preamble delivered whole, and only that.
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "r1", .offered = &.{direct}, .stubbed = &.{everyone} });
+    fold = try board.foldPeers(io, a, gpa);
+    alice = fold.seat("alice").?;
+    try testing.expectEqual(@as(usize, 2), (try fold.unread(a, alice, true)).len);
+    try testing.expectEqual(@as(usize, 3), (try fold.unread(a, alice, false)).len);
+
+    // A turn that does not complete has seen nothing. What it was shown is held.
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "r1", .outcome = .unknown });
+    fold = try board.foldPeers(io, a, gpa);
+    alice = fold.seat("alice").?;
+    try testing.expectEqual(@as(usize, 3), (try fold.unread(a, alice, false)).len);
+    try testing.expectEqualSlices(u64, &.{ direct, everyone }, alice.held);
+    try testing.expectEqualSlices(u64, &.{ direct, everyone }, alice.last_failed_seqs);
+    try testing.expectEqual(brief, fold.wakes(alice).?);
+
+    // A turn that completes has seen what it was given whole. Its stub stays held.
+    _ = try board.recordTurnStarted(io, gpa, "alice", .{ .run_id = "r2", .offered = &.{direct}, .stubbed = &.{everyone} });
+    _ = try board.recordTurnFinished(io, gpa, "alice", .{ .run_id = "r2", .outcome = .completed });
+    const reply = try board.post(io, gpa, "alice", .{ .to = "bob", .kind = .answer, .reply_to = brief, .text = "done" });
+    fold = try board.foldPeers(io, a, gpa);
+    alice = fold.seat("alice").?;
+    try testing.expect(alice.hasSeen(direct) and alice.hasSeen(brief));
+    try testing.expectEqualSlices(u64, &.{everyone}, alice.held);
+    try testing.expectEqual(@as(?[]const u8, null), alice.last_failed_run_id);
+    // Held mail is still unread, and starts no automatic turn.
+    try testing.expectEqual(@as(usize, 1), (try fold.unread(a, alice, false)).len);
+    try testing.expectEqual(@as(?u64, null), fold.wakes(alice));
+    try testing.expectEqual(reply, (try fold.replies(a, brief))[0].seq);
+
+    // A receipt takes no sequence number and no read returns it.
+    try board.markSeen(io, gpa, "alice", joined, &.{everyone});
+    fold = try board.foldPeers(io, a, gpa);
+    alice = fold.seat("alice").?;
+    try testing.expectEqual(reply, fold.head_seq);
+    try testing.expectEqual(@as(usize, 0), (try fold.unread(a, alice, false)).len);
+    try testing.expectEqual(@as(usize, 0), alice.held.len);
+    for ((try board.read(io, a, gpa, .{ .all_events = true })).records) |record| try testing.expect(record.body != .seen);
+    const mine = try board.read(io, a, gpa, .{ .for_peer = "alice", .unread = true });
+    try testing.expectEqual(@as(usize, 0), mine.records.len);
+
+    // A later holder of the name has seen nothing, and nobody speaks for it.
+    _ = try board.leave(io, gpa, "alice", null);
+    _ = try board.join(io, gpa, "alice", .{ .workdir = "/interactive" });
+    try testing.expectError(error.SeatChanged, board.markSeen(io, gpa, "alice", joined, &.{direct}));
+    fold = try board.foldPeers(io, a, gpa);
+    alice = fold.seat("alice").?;
+    try testing.expectEqual(@as(?PeerSnapshot.Harness, null), alice.harness);
+    const again = try fold.unread(a, alice, false);
+    try testing.expectEqual(@as(usize, 2), again.len);
+    try testing.expectEqual(direct, again[0].seq);
+    try testing.expectEqual(brief, again[1].seq);
+
+    // A post from an interactive seat is still a word from outside the team.
+    const outside = try board.post(io, gpa, "alice", .{ .text = "carry on" });
+    try testing.expectEqual(outside, (try board.foldPeers(io, a, gpa)).last_external);
 }
 
-test "preamble offers addressed mail first and its cursor never skips any" {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+test "the preamble delivers the brief whole, lists what it leaves out and prints commands that run as pasted" {
+    const gpa = testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
+    const msg = struct {
+        fn at(seq: u64, from: []const u8, to: ?[]const u8, kind: MessageKind, text: []const u8) BoardRecord {
+            return .{ .seq = seq, .ts_ms = 1, .from = from, .body = .{ .message = .{ .to = to, .kind = kind, .text = text } } };
+        }
+    }.at;
+    const report = try a.alloc(u8, 6000);
+    @memset(report, 'r');
+    const assignment = try a.alloc(u8, 2000);
+    @memset(assignment, 'b');
     const records = [_]BoardRecord{
-        .{ .seq = 6, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .text = "broadcast" } } },
-        .{ .seq = 3, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .text = "before" } } },
-        .{ .seq = 4, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "charlie", .text = "about alice, for charlie" } } },
-        .{ .seq = 5, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "alice", .text = "direct" } } },
-        .{ .seq = 7, .ts_ms = 1, .from = "alice", .body = .{ .message = .{ .text = "my own text" } } },
-        .{ .seq = 8, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "charlie", .text = "ask @alice" } } },
+        msg(2, "auditor", null, .done, report),
+        msg(3, "bob", "carol", .note, "between others"),
+        msg(4, "coordinator", "alice", .brief, assignment),
+        msg(5, "bob", null, .question, "can @alice confirm?"),
     };
-    const fold: FoldResult = .{ .peers = &.{}, .messages = &records, .head_seq = 8 };
+    const alice: PeerSnapshot = .{ .name = "alice", .active = true, .joined_seq = 1, .harness = .{ .session_id = "s", .provider = "pi" }, .workdir = "/w" };
+    const fold: FoldResult = .{ .peers = &.{alice}, .messages = &records, .head_seq = 5 };
+    const command: LiteralCommand = .{ .executable = "/opt/my tools/agent", .state_dir = "/tmp/st" };
 
-    const full = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .post_answer = .broadcast });
-    try testing.expectEqual(@as(u64, 8), full.offered_through);
-    try testing.expect(std.mem.indexOf(u8, full.text, "Unread messages addressed to you (4):" ++
-        "\nseq 3 @bob [to @all] before\nseq 5 @bob [to you] direct\nseq 6 @bob [to @all] broadcast\nseq 8 @bob [to @charlie] ask @alice") != null);
-    try testing.expect(std.mem.endsWith(u8, full.text, "\nOther board traffic, not addressed to you:\nseq 4 @bob [to @charlie] about alice, for charlie"));
-    try testing.expect(std.mem.indexOf(u8, full.text, "my own text") == null);
-    try testing.expect(std.mem.indexOf(u8, full.text, "auto-posted to @all") != null);
-    try testing.expect(std.mem.indexOf(u8, full.text, "$AGENT_BIN board post") != null);
-    try testing.expect(std.mem.indexOf(u8, full.text, "Writing @name in a message wakes that peer.") != null);
+    // The report came first and is three times the brief, and the brief still arrives whole.
+    const turn = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = command, .max_bytes = 4096 });
+    try testing.expect(turn.text.len <= 4096);
+    try testing.expectEqualSlices(u64, &.{ 4, 5 }, turn.offered);
+    try testing.expectEqualSlices(u64, &.{2}, turn.stubbed);
+    try testing.expect(std.mem.find(u8, turn.text, assignment) != null);
+    try testing.expect(std.mem.find(u8, turn.text, "Unread messages addressed to you (3):") != null);
+    try testing.expect(std.mem.find(u8, turn.text, "\nNot shown:\n  seq 2 @auditor [done] rrrr") != null);
+    try testing.expect(std.mem.find(u8, turn.text, "[1 unread message was not shown in full. Read them: '/opt/my tools/agent' --state-dir /tmp/st board read --board swarm --as alice --unread]") != null);
+    try testing.expect(std.mem.find(u8, turn.text, "\nWait for one: '/opt/my tools/agent' --state-dir /tmp/st board wait --board swarm --as alice --unread --timeout 5m") != null);
+    // Other peers' traffic waits until everything owed has fit.
+    try testing.expect(std.mem.find(u8, turn.text, "between others") == null);
 
-    // Too small for the last addressed message: the cursor stops before it.
-    var intro: Io.Writer.Allocating = .init(a);
-    try writePreambleIntro(&intro.writer, "swarm", fold, "alice", .{ .peer_name = "alice" }, "$AGENT_BIN");
-    const tight = try formatPreamble(a, "swarm", fold, .{
-        .peer_name = "alice",
-        .max_bytes = intro.written().len + "\nUnread messages addressed to you (4):".len + "\nseq 3 @bob [to @all] before\nseq 5 @bob [to you] direct".len + 200 + 20,
-    });
-    try testing.expectEqual(@as(u64, 5), tight.offered_through);
-    try testing.expect(tight.text.len <= intro.written().len + 500);
-    try testing.expect(std.mem.indexOf(u8, tight.text, "[2 more addressed to you (seq 6-8) did not fit.") != null);
-    try testing.expect(std.mem.indexOf(u8, tight.text, "Other board traffic") == null);
+    // A peer with the board tools is pointed at them, and one that can do neither is not sent to a command.
+    const tools = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = command, .max_bytes = 4096, .tools = true, .access = .@"read-only" });
+    try testing.expect(std.mem.find(u8, tools.text, "Read them now with the board_read tool.]") != null);
+    const sandboxed = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = command, .max_bytes = 4096, .access = .@"read-only" });
+    try testing.expect(std.mem.find(u8, sandboxed.text, "board read") == null);
 
-    const read_only = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .access = .@"read-only", .post_answer = .broadcast });
-    try testing.expect(std.mem.indexOf(u8, read_only.text, "\nDo NOT run agent board post (read-only sandbox); your final answer will be auto-posted to the board (@all) by the harness.") != null);
-    try testing.expect(std.mem.indexOf(u8, read_only.text, "$AGENT_BIN") == null);
+    // With room for everything, the rest of the board follows, and showing it once is enough.
+    const roomy = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = .{ .executable = "agent" }, .max_bytes = 16 * 1024 });
 
-    const with_tools = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .access = .@"read-only", .tools = true });
-    try testing.expect(std.mem.indexOf(u8, with_tools.text, "\nPost with the board_post tool (to: a peer name, or all) and read with the board_read tool.") != null);
-    try testing.expect(std.mem.indexOf(u8, with_tools.text, "Do NOT run") == null);
-}
+    try testing.expectEqualSlices(u64, &.{ 2, 4, 5, 3 }, roomy.offered);
+    try testing.expectEqual(@as(usize, 0), roomy.stubbed.len);
+    try testing.expect(std.mem.find(u8, roomy.text, "\nRead new messages: agent board read --board swarm --as alice --unread") != null);
+    try testing.expect(std.mem.find(u8, roomy.text, "Other board traffic, not addressed to you:\nseq 3 @bob [to @carol] between others") != null);
 
-test "preamble shortens other traffic, cuts an oversized first message and skips mail that failed" {
-    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer scratch.deinit();
-    const a = scratch.allocator();
+    // A message too large for any turn is cut short, and that is not having had it.
+    const huge = try a.alloc(u8, 9000);
+    @memset(huge, 'h');
+    const one = [_]BoardRecord{msg(2, "coordinator", "alice", .brief, huge)};
+    const cut = try formatPreamble(a, "swarm", .{ .peers = &.{alice}, .messages = &one, .head_seq = 2 }, .{ .peer_name = "alice", .command = .{ .executable = "agent" }, .max_bytes = 4096 });
+    try testing.expect(cut.text.len <= 4096);
+    try testing.expectEqual(@as(usize, 0), cut.offered.len);
+    try testing.expectEqualSlices(u64, &.{2}, cut.stubbed);
+    try testing.expect(std.mem.find(u8, cut.text, "[seq 2 is cut short here. Read all of it: agent board read --board swarm --as alice --seqs 2]") != null);
 
-    const foreign_blob = try a.alloc(u8, 12_000);
-    @memset(foreign_blob, 'z');
-    const foreign = [_]BoardRecord{
-        .{ .seq = 2, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "charlie", .text = foreign_blob } } },
-        .{ .seq = 3, .ts_ms = 1, .from = "bob", .body = .{ .message = .{ .to = "alice", .text = "Direct task for alice." } } },
-    };
-    const shortened = try formatPreamble(a, "t3", .{
-        .peers = &.{},
-        .messages = &foreign,
-        .head_seq = 3,
-        .unseated_posters = &.{.{ .name = "bob", .last_post_seq = 3, .last_post_text = "Direct task for alice." }},
-    }, .{ .peer_name = "alice" });
-    try testing.expect(shortened.text.len <= 8 * 1024);
-    try testing.expectEqual(@as(u64, 3), shortened.offered_through);
-    try testing.expect(std.mem.indexOf(u8, shortened.text, "Direct task for alice.") != null);
-    try testing.expect(std.mem.indexOf(u8, shortened.text, "[truncated — see seq 2]") != null);
-    try testing.expectEqual(@as(usize, 512), std.mem.count(u8, shortened.text, "z"));
-    try testing.expect(std.mem.indexOf(u8, shortened.text, "Other posters: @bob") != null);
-
-    var many = try a.alloc(BoardRecord, 30);
-    const pad = try a.alloc(u8, 600);
-    @memset(pad, 'x');
-    for (0..30) |idx| {
-        many[idx] = .{ .seq = idx + 1, .ts_ms = 1, .from = "coord", .body = .{ .message = .{
-            .to = "rev",
-            .text = try std.fmt.allocPrint(a, "finding {d}: {s}", .{ idx + 1, pad }),
-        } } };
-    }
-    const many_fold: FoldResult = .{ .peers = &.{}, .messages = many, .head_seq = 30 };
-    const overflow = try formatPreamble(a, "pre1", many_fold, .{
-        .peer_name = "rev",
-        .literal_command = .{ .executable = "/opt/bin/agent", .state_dir = "/tmp/st" },
-    });
-    try testing.expect(overflow.text.len <= 8 * 1024);
-    try testing.expect(std.mem.indexOf(u8, overflow.text, "$AGENT_BIN") == null);
-    try testing.expect(std.mem.indexOf(u8, overflow.text, "'/opt/bin/agent' --state-dir '/tmp/st' board post --board pre1 --as rev") != null);
-    const shown = overflow.offered_through;
-    try testing.expect(shown > 0 and shown < 30);
-    try testing.expect(std.mem.endsWith(u8, overflow.text, try std.fmt.allocPrint(
-        a,
-        "[{d} more addressed to you (seq {d}-30) did not fit. Read them now with: '/opt/bin/agent' --state-dir '/tmp/st' board read --board pre1 --for rev They are offered again on your next turn.]",
-        .{ 30 - shown, shown + 1 },
-    )));
-
-    const with_tools = try formatPreamble(a, "pre1", many_fold, .{ .peer_name = "rev", .access = .@"read-only", .tools = true });
-    try testing.expect(std.mem.endsWith(u8, with_tools.text, "did not fit. Read them now with the board_read tool. They are offered again on your next turn.]"));
-    const read_only = try formatPreamble(a, "pre1", many_fold, .{ .peer_name = "rev", .access = .@"read-only" });
-    try testing.expect(std.mem.endsWith(u8, read_only.text, "did not fit. They are offered again on your next turn.]"));
-
-    // A turn the runner starts leaves out what failed before. A manual turn offers it again.
-    const rev: PeerSnapshot = .{ .name = "rev", .active = true, .joined_seq = 1, .session_id = "s", .provider = "claude", .workdir = "/", .last_failed_offer = 29, .last_failed_run_id = "run_9" };
-    const failed_fold: FoldResult = .{ .peers = &.{rev}, .messages = many, .head_seq = 30 };
-    const auto = try formatPreamble(a, "pre1", failed_fold, .{ .peer_name = "rev", .skip_failed = true });
-    try testing.expectEqual(@as(u64, 30), auto.offered_through);
-    try testing.expect(std.mem.indexOf(u8, auto.text, "addressed to you (1):\nseq 30 ") != null);
-    const manual = try formatPreamble(a, "pre1", failed_fold, .{ .peer_name = "rev" });
-    try testing.expect(std.mem.indexOf(u8, manual.text, "seq 1 @coord [to you] [re-offered from run run_9] finding 1:") != null);
+    // A turn the runner starts leaves out what a turn already failed to deliver.
+    var held = alice;
+    held.held = &.{2};
+    const auto = try formatPreamble(a, "swarm", .{ .peers = &.{held}, .messages = &records, .head_seq = 5 }, .{ .peer_name = "alice", .command = command, .max_bytes = 4096, .skip_failed = true });
+    try testing.expectEqualSlices(u64, &.{ 4, 5 }, auto.offered[0..2]);
+    try testing.expectEqual(@as(usize, 0), auto.stubbed.len);
+    try testing.expect(std.mem.find(u8, auto.text, "seq 2 @auditor") == null);
 }
 
 test "read filters messages without hiding the head and never needs the append lock" {
@@ -2277,39 +2523,21 @@ test "claims overlap by path component, release on unclaim and leave, and stay p
     try testing.expectEqual(@as(usize, 0), (try board.foldPeers(io, a, gpa)).claims.len);
 }
 
-test "a mid-turn read counts when it skips nothing the seat owes" {
-    const msg = struct {
-        fn at(seq: u64, from: []const u8, to: ?[]const u8) BoardRecord {
-            return .{ .seq = seq, .ts_ms = 1, .from = from, .body = .{ .message = .{ .to = to, .text = "x" } } };
-        }
-    }.at;
-    const records = [_]BoardRecord{ msg(6, "author", "verifier"), msg(9, "verifier", "author"), msg(11, "author", "verifier"), msg(12, "author", "verifier") };
-    var verifier: PeerSnapshot = .{ .name = "verifier", .active = true, .joined_seq = 2, .session_id = "s", .provider = "codex", .workdir = "/", .active_run_id = "run_1", .active_offered_through = 6 };
-    // Seq 6 was in this turn's preamble and 7 to 9 hold nothing for the verifier.
-    try testing.expect(readsOn(&records, verifier, 9));
-    try testing.expect(readsOn(&records, verifier, 0));
-    // Starting above 11 would skip it.
-    try testing.expect(!readsOn(&records, verifier, 11));
-    verifier.active_offered_through = 0;
-    try testing.expect(!readsOn(&records, verifier, 9));
-    verifier.active_run_id = null;
-    try testing.expect(!readsOn(&records, verifier, 0));
-}
-
 test "a peer is taught the board conventions in its first turn only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const cmd: LiteralCommand = .{ .executable = "agent" };
     // Seated without a prompt, so the seat exists before any turn has run.
-    var alice: PeerSnapshot = .{ .name = "alice", .active = true, .joined_seq = 1, .session_id = "s", .provider = "codex", .workdir = "/" };
+    var alice: PeerSnapshot = .{ .name = "alice", .active = true, .joined_seq = 1, .harness = .{ .session_id = "s", .provider = "codex" }, .workdir = "/" };
     var fold: FoldResult = .{ .peers = &.{alice}, .messages = &.{}, .head_seq = 1 };
 
-    const first = (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice" })).text;
+    const first = (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = cmd })).text;
     for (conventions.commanding) |line| try testing.expect(std.mem.indexOf(u8, first, line) != null);
-    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", .{ .peers = &.{}, .messages = &.{}, .head_seq = 0 }, .{ .peer_name = "alice" })).text, "Board conventions") != null);
+    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", .{ .peers = &.{}, .messages = &.{}, .head_seq = 0 }, .{ .peer_name = "alice", .command = cmd })).text, "Board conventions") != null);
 
     // A peer with board tools, or with read-only access, learns only how to cite.
-    for ([_]PreambleOptions{ .{ .peer_name = "alice", .tools = true }, .{ .peer_name = "alice", .access = .@"read-only" } }) |opts| {
+    for ([_]PreambleOptions{ .{ .peer_name = "alice", .command = cmd, .tools = true }, .{ .peer_name = "alice", .command = cmd, .access = .@"read-only" } }) |opts| {
         const text = (try formatPreamble(a, "swarm", fold, opts)).text;
         try testing.expect(std.mem.indexOf(u8, text, "\nBoard conventions:\n- " ++ conventions.cite) != null);
         try testing.expect(std.mem.indexOf(u8, text, conventions.cursor) == null);
@@ -2317,5 +2545,5 @@ test "a peer is taught the board conventions in its first turn only" {
 
     alice.last_run_id = "run_1";
     fold.peers = &.{alice};
-    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice" })).text, "Board conventions") == null);
+    try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = cmd })).text, "Board conventions") == null);
 }

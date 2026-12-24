@@ -56,9 +56,10 @@ pub const SeatState = enum { free, busy, dead, closed };
 
 /// Pure: what to do for `peer` given the fold and its session's state.
 pub fn judge(fold: Board.FoldResult, peer: Board.PeerSnapshot, state: SeatState) Verdict {
-    if (!peer.active) return .none;
-    const floor = @max(peer.committed_through, peer.last_failed_offer orelse 0);
-    const newest = Board.newestAddressed(fold.messages, peer.name, floor, peer.joined_seq) orelse return .none;
+    // An interactive seat has no session a runner could give a turn to.
+    if (!peer.active or peer.harness == null) return .none;
+    // Unread mail that no turn has already tried and failed to deliver.
+    const newest = fold.wakes(peer) orelse return .none;
     return switch (state) {
         .busy => .none,
         .dead => .{ .blocked = .{ .seq = newest, .why = "its last turn was stopped or died, so its session cannot continue" } },
@@ -68,6 +69,19 @@ pub fn judge(fold: Board.FoldResult, peer: Board.PeerSnapshot, state: SeatState)
         else
             .{ .wake = newest },
     };
+}
+
+/// ` (seq 5, 9)`: the mail the peer's failed turn was shown and still has not
+/// seen. Empty when it has since read all of it.
+fn unhandled(arena: Allocator, fold: Board.FoldResult, peer: Board.PeerSnapshot) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    for (fold.messages) |record| {
+        const shown = record.seq <= (peer.last_failed_offer orelse 0) or std.mem.indexOfScalar(u64, peer.last_failed_seqs, record.seq) != null;
+        if (!shown or !peer.owes(record, false)) continue;
+        try out.writer.print("{s}{d}", .{ if (out.written().len == 0) " (seq " else ", ", record.seq });
+    }
+    if (out.written().len != 0) try out.writer.writeByte(')');
+    return out.written();
 }
 
 pub fn autoTurnsSince(fold: Board.FoldResult, seq: u64) u32 {
@@ -146,7 +160,8 @@ const Runner = struct {
     }
 
     fn seatState(self: *Runner, arena: Allocator, peer: Board.PeerSnapshot) SeatState {
-        const info = inspect.inspectSession(self.io, self.gpa, arena, self.opts.state, peer.session_id) catch return .closed;
+        const harness = peer.harness orelse return .closed;
+        const info = inspect.inspectSession(self.io, self.gpa, arena, self.opts.state, harness.session_id) catch return .closed;
         return switch (info.status) {
             .idle => .free,
             .running => .busy,
@@ -183,11 +198,11 @@ const Runner = struct {
         const external = fold.last_external;
         var wakes: std.ArrayList(struct { name: []const u8, seq: u64 }) = .empty;
         for (fold.peers) |peer| {
-            if (!peer.active) continue;
+            if (!peer.active or peer.harness == null) continue;
             if (peer.last_failed_run_id) |run| if (!self.reported_runs.contains(run)) {
                 try self.reported_runs.put(self.gpa, try self.gpa.dupe(u8, run), {});
-                self.notify(arena, "{s}'s turn {s} did not complete ({t}). Mail to {s} through seq {d} was not handled and will not be offered again automatically. {s}", .{
-                    peer.name, run, peer.last_outcome orelse .unknown, peer.name, peer.last_failed_offer orelse 0, peer.last_diagnostic orelse "",
+                self.notify(arena, "{s}'s turn {s} did not complete ({t}). Mail to {s}{s} was not handled and will not be offered again automatically. {s}", .{
+                    peer.name, run, peer.last_outcome orelse .unknown, peer.name, try unhandled(arena, fold, peer), peer.last_diagnostic orelse "",
                 });
             };
             switch (judge(fold, peer, self.seatState(arena, peer))) {
@@ -323,7 +338,7 @@ fn message(seq: u64, from: []const u8, to: ?[]const u8, text: []const u8) Board.
 }
 
 test "a seat is woken for its own unread mail and never for mail that failed" {
-    const base: Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .session_id = "s", .provider = "claude", .workdir = "/", .access = .full };
+    const base: Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .harness = .{ .session_id = "s", .provider = "claude" }, .workdir = "/", .access = .full };
     const records = [_]Board.BoardRecord{
         message(2, "coordinator", "bob", "for bob, about amy"),
         message(3, "coordinator", "bob", "ask @amy"),
@@ -340,6 +355,12 @@ test "a seat is woken for its own unread mail and never for mail that failed" {
     var failed = base;
     failed.last_failed_offer = 3;
     try testing.expect(judge(fold, failed, .free) == .none);
+    var held = base;
+    held.held = &.{3};
+    try testing.expect(judge(fold, held, .free) == .none);
+    var interactive = base;
+    interactive.harness = null;
+    try testing.expect(judge(fold, interactive, .free) == .none);
     var old = base;
     old.access = null;
     try testing.expect(judge(fold, old, .free) == .blocked);
@@ -349,7 +370,7 @@ test "a seat is woken for its own unread mail and never for mail that failed" {
 }
 
 test "the budget counts runner turns since the last message from outside the team" {
-    const amy: Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .session_id = "s", .provider = "claude", .workdir = "/" };
+    const amy: Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .harness = .{ .session_id = "s", .provider = "claude" }, .workdir = "/" };
     const records = [_]Board.BoardRecord{
         message(2, "coordinator", "amy", "go"),
         message(5, "amy", "coordinator", "done"),

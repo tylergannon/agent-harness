@@ -149,8 +149,13 @@ const Viewer = struct {
         return (self.peer != null or self.session != null) and eql(u8, self.board orelse name, name);
     }
 
+    /// By name, by session, or by both when both are given. An interactive
+    /// seat has no session, so a viewer that inherited one is not it.
     fn matches(self: Viewer, seat: Board.PeerSnapshot) bool {
-        return eql(u8, self.peer orelse seat.name, seat.name) and eql(u8, self.session orelse seat.session_id, seat.session_id);
+        if (!eql(u8, self.peer orelse seat.name, seat.name)) return false;
+        const session = self.session orelse return true;
+        const harness = seat.harness orelse return false;
+        return eql(u8, session, harness.session_id);
     }
 };
 
@@ -196,10 +201,13 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
         if (viewer.app) |app| {
             const after = app.after(name);
             const cursor = try appendInbox(arena, &result, help, commands, name, .{
-                .recipient = handle.?,
-                .after = after,
-                .broadcasts = eql(u8, viewer.board orelse "", name),
-                .delivery = true,
+                .app = .{
+                    .handle = handle.?,
+                    .after = after,
+                    .broadcasts = eql(u8, viewer.board orelse "", name),
+                    // An app that also took a seat is not told again about what the seat has seen.
+                    .seat = snapshot.fold.seat(handle.?),
+                },
             }, snapshot.fold.messages, now);
             if (cursor != after) {
                 for (cursors.items) |*saved| {
@@ -214,31 +222,46 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
         var open: std.ArrayList(Board.PeerSnapshot) = .empty;
         for (snapshot.fold.peers) |peer| {
             if (!peer.active) continue;
-            const session = Store.readSessionSnapshot(io, gpa, temporary, state, peer.session_id) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |fatal| return fatal,
-                else => continue,
+            const here = if (peer.harness) |harness| here: {
+                const session = Store.readSessionSnapshot(io, gpa, temporary, state, harness.session_id) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => |fatal| return fatal,
+                    else => continue,
+                };
+                if (session.state != .open) continue;
+                break :here sameScope(scope, session.scope);
+            } else here: {
+                // An interactive seat has no session to be closed. It is a peer until it leaves.
+                const origin = agent.worktree.resolve(io, temporary, peer.workdir) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => |fatal| return fatal,
+                    else => break :here false,
+                };
+                break :here sameScope(scope, origin);
             };
-            if (session.state != .open) continue;
             try open.append(temporary, peer);
-            if (watched and viewer.matches(peer) and (snapshot.owned or sameScope(scope, session.scope))) own_seat = peer;
+            if (watched and viewer.matches(peer) and (snapshot.owned or here)) own_seat = peer;
         }
         if (!snapshot.owned and own_seat == null) continue;
 
         for (open.items) |peer| {
-            const is_viewer = if (own_seat) |seat| eql(u8, seat.session_id, peer.session_id) else false;
-            const entry = try result.peers.getOrPut(arena, peer.session_id);
-            if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, peer.session_id);
+            // Only a harness seat is a session that home can list, run or resume.
+            const harness = peer.harness orelse continue;
+            const is_viewer = if (own_seat) |seat| eql(u8, seat.name, peer.name) else false;
+            const entry = try result.peers.getOrPut(arena, harness.session_id);
+            if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, harness.session_id);
             if (!entry.found_existing or is_viewer)
                 entry.value_ptr.* = .{ .board = name, .peer = try arena.dupe(u8, peer.name), .viewer = is_viewer };
         }
         if (own_seat) |peer| {
-            if (result.you == null) result.you = try std.fmt.allocPrint(arena, "{s} peer {s} on {s}", .{ peer.provider, peer.name, name });
-            _ = try appendInbox(arena, &result, help, commands, name, .{
-                .recipient = peer.name,
-                .after = peer.committed_through,
-                .broadcasts = true,
-                .delivery = false,
-            }, snapshot.fold.messages, now);
+            if (result.you == null) result.you = try std.fmt.allocPrint(arena, "{s} peer {s} on {s}", .{
+                if (peer.harness) |harness| harness.provider else "interactive", peer.name, name,
+            });
+            // The same set `board read --as NAME --unread` returns at this moment:
+            // a running turn's preamble already delivered what it offered.
+            const running = if (peer.harness) |harness|
+                (inspect.sessionStatus(io, gpa, state, harness.session_id) catch null) == .running
+            else
+                false;
+            _ = try appendInbox(arena, &result, help, commands, name, .{ .seat = .{ .of = peer, .during_turn = running } }, snapshot.fold.messages, now);
         }
         try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
         // Peers seated from this repository work elsewhere, so their sessions
@@ -295,32 +318,54 @@ fn sameScope(a: Identity, b: Identity) bool {
     return eql(u8, a.root, b.root) and if (a.repo) |repo| eql(u8, repo, b.repo orelse return false) else b.repo == null;
 }
 
-const Inbox = struct {
-    recipient: Text,
-    after: u64,
-    broadcasts: bool,
-    delivery: bool,
+/// Whose mail home is looking at. The two keep reading differently: a seat
+/// has a seen set on the board, an app has a private cursor of what its hook emitted.
+const Inbox = union(enum) {
+    seat: struct { of: Board.PeerSnapshot, during_turn: bool },
+    app: struct {
+        handle: Text,
+        after: u64,
+        /// Only when the hook's environment selects this board.
+        broadcasts: bool,
+        seat: ?Board.PeerSnapshot,
+    },
+
+    fn recipient(self: Inbox) Text {
+        return switch (self) {
+            .seat => |seat| seat.of.name,
+            .app => |app| app.handle,
+        };
+    }
 
     fn accepts(self: Inbox, record: agent.Board.BoardRecord) bool {
-        if (record.seq <= self.after or eql(u8, record.from, self.recipient)) return false;
-        const msg = record.body.message;
-        const addressed = if (msg.to) |to| eql(u8, to, self.recipient) else self.broadcasts;
-        return addressed or agent.Board.mentionsPeer(msg.text, self.recipient);
+        switch (self) {
+            .seat => |seat| return seat.of.owes(record, seat.during_turn),
+            .app => |app| {
+                if (record.seq <= app.after or eql(u8, record.from, app.handle)) return false;
+                if (app.seat) |seat| if (seat.hasSeen(record.seq)) return false;
+                const msg = record.body.message;
+                const addressed = if (msg.to) |to| eql(u8, to, app.handle) else app.broadcasts;
+                return addressed or agent.Board.mentionsPeer(msg.text, app.handle);
+            },
+        }
     }
 };
 
-// Home is a read-only peek. Native delivery drains the oldest messages
-// first so advancing the cursor cannot skip an earlier unread message.
+// Home is a read-only peek and writes no receipt. Native delivery drains the
+// oldest messages first so advancing the cursor cannot skip an earlier unread message.
 fn appendInbox(arena: Allocator, local: *LocalBoards, help: *std.ArrayList(Help), commands: Commands, board: Text, inbox: Inbox, records: []const Board.BoardRecord, now: i64) !u64 {
     const room = 5 - local.messages.items.len;
     const start = local.messages.items.len;
-    var cursor = inbox.after;
+    const delivery = inbox == .app;
+    const after = if (delivery) inbox.app.after else 0;
+    const name = inbox.recipient();
+    var cursor = after;
     var count: usize = 0;
     for (records) |record| {
         if (inbox.accepts(record)) count += 1;
     }
     local.unread += count;
-    var skip = if (inbox.delivery) 0 else count -| room;
+    var skip = if (delivery) 0 else count -| room;
     for (records) |record| {
         if (local.messages.items.len - start == room) break;
         if (!inbox.accepts(record)) continue;
@@ -329,20 +374,23 @@ fn appendInbox(arena: Allocator, local: *LocalBoards, help: *std.ArrayList(Help)
             continue;
         }
         const message = record.body.message;
-        const preview = Board.truncateUtf8Prefix(message.text, if (inbox.delivery) 220 else 1200);
+        const preview = Board.truncateUtf8Prefix(message.text, if (delivery) 220 else 1200);
         try local.messages.append(arena, .{
             .board = board,
             .seq = record.seq,
             .from = try arena.dupe(u8, record.from),
             .age = try age(arena, now, record.ts_ms),
-            .text = if (preview.len == message.text.len) try arena.dupe(u8, preview) else try std.fmt.allocPrint(arena, "{s}… ({d} bytes, {s} board read{s} --board {s} --seqs {d})", .{ preview, message.text.len, commands.exe, commands.state_flag, board, record.seq }),
+            .text = if (preview.len == message.text.len) try arena.dupe(u8, preview) else try std.fmt.allocPrint(arena, "{s}… ({d} bytes, {s} board read{s} --board {s} --as {s} --seqs {d})", .{ preview, message.text.len, commands.exe, commands.state_flag, board, name, record.seq }),
         });
         cursor = record.seq;
     }
-    if (count > room) try commands.add(arena, help, " board read", " --board {s} --for {s} --after {d}", .{ board, inbox.recipient, if (inbox.delivery) cursor else inbox.after });
+    if (count > room) switch (inbox) {
+        .seat => try commands.add(arena, help, " board read", " --board {s} --as {s} --unread", .{ board, name }),
+        .app => try commands.add(arena, help, " board read", " --board {s} --for {s} --after {d}", .{ board, name, cursor }),
+    };
     if (local.messages.items.len != start) {
         const latest = local.messages.items[local.messages.items.len - 1];
-        try commands.add(arena, help, " board post", " --board {s} --as {s} --to {s} --reply-to {d} 'TEXT'", .{ board, inbox.recipient, latest.from, latest.seq });
+        try commands.add(arena, help, " board post", " --board {s} --as {s} --to {s} --reply-to {d} 'TEXT'", .{ board, name, latest.from, latest.seq });
     }
     return cursor;
 }

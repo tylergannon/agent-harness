@@ -53,10 +53,14 @@ pub const BoardTools = struct {
     command: []const []const u8,
     /// The same seat, for a provider that runs its tools itself.
     boards_root: []const u8,
+
     board: []const u8,
     peer: []const u8,
+    /// Native sessions that get this board's mail without a seat, as the turn began.
+    apps: []const []const u8 = &.{},
 
     pub const server = "agent_board";
+
     pub const names = [_][]const u8{ "board_post", "board_read" };
 
     /// `{"command":…,"args":[…]}`, the shape Claude and Antigravity both read.

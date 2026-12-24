@@ -44,7 +44,7 @@ pub const board_tool_defs = [_]Definition{
             .properties = .{ .entries = &.{
                 string("to", "A peer name, or all."),
                 string("text", "The message."),
-                string("kind", "brief, note (default), question, handoff or done. Use done for a final result."),
+                string("kind", "brief, note (default), question, answer, review, handoff or done. Use answer with reply_to for a reply, review for findings and done for a final result."),
                 integer("reply_to", "The seq this answers."),
             } },
             .required = &.{ "to", "text" },

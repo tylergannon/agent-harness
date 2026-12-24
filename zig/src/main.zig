@@ -171,10 +171,13 @@ const board_help =
     \\  list                                 List boards with message and peer counts
     \\  post [--as NAME] [--to NAME|all] [--kind KIND] [--reply-to SEQ] TEXT|-
     \\                                       Post a message (single-quote or use - for stdin)
-    \\  read [--after SEQ | --last N | --seqs A,B-C] [--for NAME] [--from NAME] [--kind KIND] [--all-events] [--limit N] [--full]
-    \\                                       Read messages (default limit 50, body cap 1200B; --seqs returns full)
-    \\  wait [--after SEQ] [--for NAME | --wake-for NAME] [--from NAME] [--kind KIND] [--timeout TIME] [--full]
+    \\  read [--as NAME] [--unread | --after SEQ | --last N | --seqs A,B-C] [--for NAME] [--from NAME] [--kind KIND] [--all-events] [--limit N] [--full]
+    \\                                       Read messages (list: limit 50, 1200B previews; --seqs and --full print whole bodies)
+    \\  wait [--as NAME] [--unread | --after SEQ] [--for NAME | --wake-for NAME] [--from NAME] [--kind KIND] [--timeout TIME] [--full]
     \\                                       Block until a matching message arrives
+    \\  ack --as NAME (--seqs A,B-C | --all) Mark messages as seen without reading them
+    \\  join --as NAME [--role ROLE] [--workdir DIR]
+    \\                                       Take a seat from a session the harness did not start
     \\  status                               Show peers, what running ones are doing, the runner, worktrees and claims
     \\  run [--max-turns N] [--detach] [--stop]
     \\                                       Wake seated peers when mail is addressed to them
@@ -187,9 +190,12 @@ const board_help =
     \\A message is addressed to a peer by --to, by --to all, or by @NAME anywhere in
     \\its text. Write the bare name to mention a peer without addressing it. With no
     \\--to, a message goes to the first peer it names with @, or else to everyone.
-    \\KIND is brief, note (default), question, handoff or done.
+    \\KIND is brief, note (default), question, answer, review, handoff or done.
     \\--board defaults to AGENT_BOARD, --as to AGENT_PEER (post: then coordinator),
     \\and --state-dir to AGENT_STATE_DIR.
+    \\A read or wait made --as a seated peer marks what it printed in full as seen;
+    \\read --unread then returns only what that peer has yet to see, and
+    \\wait --unread blocks until there is something.
     \\Without --after, wait returns at once if any message already matches.
     \\wait exits with 3 on timeout (units s, m, h). Usage errors exit with 2.
     \\
@@ -225,8 +231,9 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\Flags:
         \\  --board NAME      Target board (default: $AGENT_BOARD)
         \\  --as NAME         Sender name (default: $AGENT_PEER, then coordinator)
-        \\  --to NAME|all     Recipient peer, or all (default: all)
-        \\  --kind KIND       brief, note (default), question, handoff, or done
+        \\  --to NAME|all     Recipient peer, or all. Default: the @NAME the message
+        \\                    starts with, then all
+        \\  --kind KIND       brief, note (default), question, answer, review, handoff, or done
         \\  --reply-to SEQ    Sequence number this message replies to (>= 1)
         \\  --json            Print the stored BoardRecord JSON line
         \\  --state-dir DIR   State root (default: $AGENT_STATE_DIR, then ~/.agent)
@@ -240,17 +247,21 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\Usage: agent board read [options]
         \\
         \\Read messages from a board and print the next --after cursor.
-        \\Default text output caps at 50 messages and truncates long bodies at 1200 bytes;
-        \\pass --full or --seqs for complete bodies. --json is always lossless JSONL + cursor.
+        \\The list view caps at 50 messages and shows 1200-byte previews. --full and
+        \\--seqs print each message whole, as a header line and then its text.
+        \\--json is always lossless JSONL + cursor (--seqs: + head).
+        \\Read --as a seated peer, every message printed whole is marked seen for it.
         \\
         \\Flags:
         \\  --board NAME      Target board (default: $AGENT_BOARD)
+        \\  --as NAME         Who is reading (default: $AGENT_PEER)
+        \\  --unread          Only messages for the reader that it has yet to see
         \\  --after SEQ       Only records with seq > SEQ (default: 0)
         \\  --last N          Return only the last N matching messages (oldest-first)
         \\  --seqs A,B-C      Read exact sequence numbers/ranges, untruncated by default
         \\  --for NAME        Inbox for NAME: direct to NAME, @all, or inline @NAME mentions
         \\  --from NAME       Only records sent by NAME
-        \\  --kind KIND       Filter by brief, note, question, handoff, or done
+        \\  --kind KIND       Filter by brief, note, question, answer, review, handoff, or done
         \\  --all-events      Include joined, turn_started, turn_finished, and left events
         \\  --limit N         Return at most N records (cursor stops at the Nth record)
         \\  --full            Disable default 50-record limit and 1200-byte body truncation
@@ -258,6 +269,7 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\  --state-dir DIR   State root (default: $AGENT_STATE_DIR, then ~/.agent)
         \\
         \\Examples:
+        \\  agent board read --board parser --as reviewer --unread
         \\  agent board read --board parser --for reviewer --after 4
         \\  agent board read --board parser --last 10
         \\  agent board read --board parser --seqs 4,6-8
@@ -272,19 +284,63 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\
         \\Flags:
         \\  --board NAME      Target board (default: $AGENT_BOARD)
+        \\  --as NAME         Who is waiting (default: $AGENT_PEER)
+        \\  --unread          Wake when the waiter has a message it has yet to see, and
+        \\                    return those. Needs no --after; with one, only later messages count
         \\  --after SEQ       Only records with seq > SEQ (default: 0)
         \\  --for NAME        Wake and return only messages for NAME (direct, @all, or @NAME)
         \\  --wake-for NAME   Wake on messages for NAME, but return ALL messages since --after
         \\  --from NAME       Only records sent by NAME
-        \\  --kind KIND       Filter by brief, note, question, handoff, or done
+        \\  --kind KIND       Filter by brief, note, question, answer, review, handoff, or done
         \\  --timeout TIME    Stop waiting after TIME (units: s, m, h; default: none)
         \\  --full            Disable 1200-byte body truncation in text output
         \\  --json            Print JSONL records followed by {"type":"cursor","seq":N}
         \\  --state-dir DIR   State root (default: $AGENT_STATE_DIR, then ~/.agent)
         \\
         \\Examples:
+        \\  agent board wait --board parser --as reviewer --unread --timeout 10m
         \\  agent board wait --board parser --wake-for reviewer --after 7 --timeout 10m
         \\  agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
+        \\
+        ,
+        .ack =>
+        \\Usage: agent board ack [options]
+        \\
+        \\Mark messages as seen by a seated peer without reading them, so they are
+        \\not offered to it again. Reading a message whole or replying to it already
+        \\does this.
+        \\
+        \\Flags:
+        \\  --board NAME      Target board (default: $AGENT_BOARD)
+        \\  --as NAME         Peer name (default: $AGENT_PEER)
+        \\  --seqs A,B-C      Sequence numbers or ranges to mark
+        \\  --all             Mark every unread message for the peer
+        \\  --json            Print {"board","peer","acked":[...],"unread":N}
+        \\  --state-dir DIR   State root (default: $AGENT_STATE_DIR, then ~/.agent)
+        \\
+        \\Examples:
+        \\  agent board ack --board parser --as reviewer --seqs 4,6-8
+        \\  agent board ack --board parser --as reviewer --all
+        \\
+        ,
+        .join =>
+        \\Usage: agent board join [options]
+        \\
+        \\Take a seat on a board from a session the harness did not start, such as
+        \\the one you are typing in. The seat shows as interactive. Other peers reach
+        \\it by posting; it cannot be given a turn with --to. Joining a name you
+        \\already hold changes nothing.
+        \\
+        \\Flags:
+        \\  --board NAME      Target board (default: $AGENT_BOARD)
+        \\  --as NAME         Seat name (default: $AGENT_PEER)
+        \\  --role ROLE       What this seat does, shown to teammates
+        \\  --workdir DIR     Where this seat works (default: the current directory)
+        \\  --json            Print the joined BoardRecord JSON line
+        \\  --state-dir DIR   State root (default: $AGENT_STATE_DIR, then ~/.agent)
+        \\
+        \\Examples:
+        \\  agent board join --board parser --as coordinator --role coordinator
         \\
         ,
         .status =>
@@ -292,7 +348,8 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
         \\
         \\Show head seq, message count, the runner, seated peer states and unseated
         \\posters on a board. A running peer shows how long its turn has run and its
-        \\last step. States: running, idle, interrupted, closed, left.
+        \\last step. States: running, idle, interrupted, interactive, closed, left.
+        \\Each peer shows its role and how many messages it has yet to read.
         \\Peers seated with --worktree are listed with their branch, path, commits
         \\not yet merged (ahead) and uncommitted paths (dirty). Declared claims are
         \\listed by holder.
@@ -715,16 +772,20 @@ fn programName(init: std.process.Init, argv0: []const u8) ![]const u8 {
     return formatShellArg(arena, invokedPath(init) catch argv0);
 }
 
+/// Whether `state` is the root a command uses when it names none.
+fn defaultState(init: std.process.Init, state: []const u8) !bool {
+    const arena = init.arena.allocator();
+    const home = Config.nonempty(init.environ_map.get("HOME")) orelse return false;
+    const default = resolvePath(init.io, arena, try std.fs.path.join(arena, &.{ home, ".agent" })) catch return false;
+    return eql(u8, default, state);
+}
+
 /// The command that gives a session its next turn, ready to copy once PROMPT is
 /// replaced. It names the state root only when that is not the default one.
 fn resumeLine(init: std.process.Init, state: []const u8, target: []const u8, access: agent.Access) ![]const u8 {
     const arena = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(arena);
-    const default: ?[]const u8 = if (Config.nonempty(init.environ_map.get("HOME"))) |home|
-        resolvePath(init.io, arena, try std.fs.path.join(arena, &.{ home, ".agent" })) catch null
-    else
-        null;
-    const elsewhere = default == null or !eql(u8, default.?, state);
+    const elsewhere = !try defaultState(init, state);
     return std.fmt.allocPrint(arena, "{s}{s} {s} --access {t} 'PROMPT'", .{
         try programName(init, argv[0]),
         try formatStateDirFlag(arena, if (elsewhere) state else null),
@@ -1425,7 +1486,7 @@ fn boardName(arena: Allocator, source: []const u8, name: []const u8, diagnostic:
 
 const name_rule = "Use up to 48 lowercase letters, digits, _ or -, starting with a letter or digit.";
 
-const BoardVerb = enum { home, help, list, post, read, wait, status, claim, unclaim, leave, run, mcp };
+const BoardVerb = enum { home, help, list, post, read, wait, ack, join, status, claim, unclaim, leave, run, mcp };
 
 const BoardOption = enum {
     @"--state-dir",
@@ -1451,20 +1512,28 @@ const BoardOption = enum {
     @"--max-turns",
     @"--detach",
     @"--stop",
+    @"--unread",
+    @"--all",
+    @"--role",
+    @"--workdir",
 
     fn appliesTo(self: BoardOption, verb: BoardVerb) bool {
         return switch (self) {
             .@"--state-dir", .@"--json" => true,
             .@"--board" => verb != .list,
-            .@"--as" => verb == .post or verb == .leave or verb == .claim or verb == .unclaim or verb == .mcp,
+            .@"--as" => verb != .list and verb != .status and verb != .run,
             .@"--to", .@"--reply-to" => verb == .post,
             .@"--kind" => verb == .post or verb == .read or verb == .wait,
             .@"--after", .@"--for", .@"--from" => verb == .read or verb == .wait,
-            .@"--all-events", .@"--limit", .@"--last", .@"--seqs" => verb == .read,
+            .@"--all-events", .@"--limit", .@"--last" => verb == .read,
+            .@"--unread" => verb == .read or verb == .wait,
+            .@"--seqs" => verb == .read or verb == .ack,
             .@"--full" => verb == .read or verb == .wait,
             .@"--timeout", .@"--wake-for" => verb == .wait,
             .@"--reason", .@"--close", .@"--force" => verb == .leave,
             .@"--max-turns", .@"--detach", .@"--stop" => verb == .run,
+            .@"--all" => verb == .ack,
+            .@"--role", .@"--workdir" => verb == .join,
         };
     }
 
@@ -1472,8 +1541,10 @@ const BoardOption = enum {
         return switch (verb) {
             .list => "--state-dir, --json",
             .post => "--board, --as, --to, --kind, --reply-to, --json, --state-dir",
-            .read => "--board, --after, --last, --seqs, --for, --from, --kind, --all-events, --limit, --full, --json, --state-dir",
-            .wait => "--board, --after, --for, --wake-for, --from, --kind, --timeout, --full, --json, --state-dir",
+            .read => "--board, --as, --unread, --after, --last, --seqs, --for, --from, --kind, --all-events, --limit, --full, --json, --state-dir",
+            .wait => "--board, --as, --unread, --after, --for, --wake-for, --from, --kind, --timeout, --full, --json, --state-dir",
+            .ack => "--board, --as, --seqs, --all, --json, --state-dir",
+            .join => "--board, --as, --role, --workdir, --json, --state-dir",
             .status => "--board, --json, --state-dir",
             .claim, .unclaim => "--board, --as, --json, --state-dir",
             .leave => "--board, --as, --reason, --close, --force, --json, --state-dir",
@@ -1486,16 +1557,20 @@ const BoardOption = enum {
     fn ownerVerbs(self: BoardOption) []const u8 {
         return switch (self) {
             .@"--state-dir", .@"--json" => "all board commands",
-            .@"--board" => "post, read, wait, status, claim, unclaim, leave, run",
-            .@"--as" => "post, claim, unclaim, leave",
+            .@"--board" => "post, read, wait, ack, join, status, claim, unclaim, leave, run",
+            .@"--as" => "post, read, wait, ack, join, claim, unclaim, leave",
             .@"--to", .@"--reply-to" => "post",
             .@"--kind" => "post, read, wait",
             .@"--after", .@"--for", .@"--from" => "read, wait",
-            .@"--all-events", .@"--limit", .@"--last", .@"--seqs" => "read",
+            .@"--all-events", .@"--limit", .@"--last" => "read",
+            .@"--unread" => "read, wait",
+            .@"--seqs" => "read, ack",
             .@"--full" => "read, wait",
             .@"--timeout", .@"--wake-for" => "wait",
             .@"--reason", .@"--close", .@"--force" => "leave",
             .@"--max-turns", .@"--detach", .@"--stop" => "run",
+            .@"--all" => "ack",
+            .@"--role", .@"--workdir" => "join",
         };
     }
 };
@@ -1520,7 +1595,6 @@ fn boardUnknownFlagHint(name: []const u8) ?[]const u8 {
 }
 
 fn boardUnknownVerbHint(raw: []const u8) []const u8 {
-    if (eql(u8, raw, "join")) return "join a board by starting a turn with --as: agent --as <name> --board <board> '<prompt>'";
     if (eql(u8, raw, "peers") or eql(u8, raw, "who") or eql(u8, raw, "members")) return "use 'agent board status --board <board>' to inspect peers";
     if (eql(u8, raw, "send") or eql(u8, raw, "write") or eql(u8, raw, "say")) return "use 'agent board post --board <board> '<message>''";
     if (eql(u8, raw, "ls") or eql(u8, raw, "boards")) return "use 'agent board list'";
@@ -1530,7 +1604,7 @@ fn boardUnknownVerbHint(raw: []const u8) []const u8 {
         return "use 'agent board leave --board <board> --as <name>'";
     if (eql(u8, raw, "release") or eql(u8, raw, "claims") or eql(u8, raw, "own"))
         return "use 'agent board claim --board <board> --as <name> PATH...', 'agent board unclaim', or 'agent board status' to list claims";
-    return "valid board commands: list, post, read, wait, status, claim, unclaim, leave, run (or run 'agent board' for live overview; to send a prompt use 'agent -- PROMPT')";
+    return "valid board commands: list, post, read, wait, ack, join, status, claim, unclaim, leave, run (or run 'agent board' for live overview; to send a prompt use 'agent -- PROMPT')";
 }
 
 fn argvHasJson(argv: []const [:0]const u8) bool {
@@ -1586,13 +1660,13 @@ const BoardCommand = struct {
     board: ?[]const u8 = null,
     as: ?[]const u8 = null,
     to: ?[]const u8 = null,
+    /// `--to` was given, so `to` is the sender's choice even when it is everyone.
+    to_given: bool = false,
     reply_to: ?u64 = null,
     text: ?union(enum) { literal: []const u8, stdin } = null,
     /// `kind` also classifies a posted message.
     filter: agent.Board.ReadFilter = .{},
     after_explicit: bool = false,
-    /// `--to` was written, so a null `to` means everyone.
-    to_given: bool = false,
     max_turns: ?u32 = null,
     detach: bool = false,
     stop: bool = false,
@@ -1606,6 +1680,10 @@ const BoardCommand = struct {
     force: bool = false,
     /// What `claim` and `unclaim` name, as typed.
     paths: []const []const u8 = &.{},
+    /// Acknowledge everything unread.
+    all: bool = false,
+    role: ?[]const u8 = null,
+    workdir: ?[]const u8 = null,
 
     fn makeError(arena: Allocator, argv: []const [:0]const u8, already_json: bool, err: anyerror, message: []const u8, help_text: []const u8) !BoardCommand {
         return .{
@@ -1632,7 +1710,7 @@ const BoardCommand = struct {
                 }
             } else "<command>";
             const msg = try std.fmt.allocPrint(arena, "option '{f}' cannot appear before the board subcommand", .{escaped(argv[0], .lower)});
-            const hint = try std.fmt.allocPrint(arena, "put the subcommand first: agent board {s} {s} ... (commands: list, post, read, wait, status, claim, unclaim, leave, run)", .{ guessed_verb, argv[0] });
+            const hint = try std.fmt.allocPrint(arena, "put the subcommand first: agent board {s} {s} ... (commands: list, post, read, wait, ack, join, status, claim, unclaim, leave, run)", .{ guessed_verb, argv[0] });
             return makeError(arena, argv, false, error.UnexpectedArgument, msg, hint);
         }
         const verb = std.meta.stringToEnum(BoardVerb, argv[0]) orelse {
@@ -1703,6 +1781,8 @@ const BoardCommand = struct {
                 .@"--force" => &self.force,
                 .@"--detach" => &self.detach,
                 .@"--stop" => &self.stop,
+                .@"--unread" => &self.filter.unread,
+                .@"--all" => &self.all,
                 else => null,
             };
             if (switched) |on| {
@@ -1720,7 +1800,13 @@ const BoardCommand = struct {
                 return makeError(arena, argv, self.json, err, diag orelse "missing option value", hint);
             };
             switch (option) {
-                .@"--json", .@"--all-events", .@"--full", .@"--close", .@"--force", .@"--detach", .@"--stop" => unreachable,
+                .@"--json", .@"--all-events", .@"--full", .@"--close", .@"--force", .@"--detach", .@"--stop", .@"--unread", .@"--all" => unreachable,
+                .@"--role" => {
+                    if (!std.unicode.utf8ValidateSlice(value) or std.mem.findAny(u8, value, "\r\n") != null)
+                        return makeError(arena, argv, self.json, error.InvalidReason, "--role is not one line of UTF-8 text", "pass a short role such as coordinator or reviewer");
+                    self.role = value;
+                },
+                .@"--workdir" => self.workdir = value,
                 .@"--state-dir" => self.state_dir = value,
                 .@"--board" => self.board = boardName(arena, name, value, &diag) catch |err|
                     return makeError(arena, argv, self.json, err, diag orelse "invalid board name", name_rule),
@@ -1739,7 +1825,7 @@ const BoardCommand = struct {
                     return makeError(arena, argv, self.json, err, diag orelse "invalid peer name", name_rule ++ " The name all is reserved."),
                 .@"--kind" => self.filter.kind = std.meta.stringToEnum(agent.Board.MessageKind, value) orelse {
                     const msg = try std.fmt.allocPrint(arena, "unknown message kind '{f}'", .{escaped(value, .lower)});
-                    return makeError(arena, argv, self.json, error.InvalidMessageKind, msg, "valid kinds: brief, note (default), question, handoff, done");
+                    return makeError(arena, argv, self.json, error.InvalidMessageKind, msg, "valid kinds: brief, note (default), question, answer, review, handoff, done");
                 },
                 .@"--reply-to" => {
                     const seq = count(u64, arena, name, value, &diag) catch |err|
@@ -1801,14 +1887,24 @@ const BoardCommand = struct {
         if (verb == .leave and self.force and !self.close) {
             return makeError(arena, argv, self.json, error.UnexpectedArgument, "--force applies to --close on 'board leave'", "run: agent board leave --board <name> --as <peer> --close --force");
         }
+        if (verb == .ack and (self.filter.seqs != null) == self.all) {
+            return makeError(
+                arena,
+                argv,
+                self.json,
+                error.UnexpectedArgument,
+                "board ack needs exactly one of --seqs and --all",
+                "run: agent board ack --board <name> --as <peer> --seqs 4,6-8 (or --all)",
+            );
+        }
         if (verb == .read) {
-            if (self.filter.seqs != null and (self.after_explicit or self.filter.last != null or self.filter.limit != null)) {
+            if (self.filter.seqs != null and (self.after_explicit or self.filter.last != null or self.filter.limit != null or self.filter.unread)) {
                 return makeError(
                     arena,
                     argv,
                     self.json,
                     error.UnexpectedArgument,
-                    "--seqs cannot be combined with --after, --last, or --limit",
+                    "--seqs cannot be combined with --after, --last, --limit, or --unread",
                     "use --seqs A,B-C on its own for targeted lookup, or --after/--last/--limit for sequential reads",
                 );
             }
@@ -1822,6 +1918,26 @@ const BoardCommand = struct {
                     "use --last N to tail the most recent N matches, or --after SEQ [--limit N] for forward pagination",
                 );
             }
+        }
+        if (verb == .read and self.filter.seqs != null and (self.filter.for_peer != null or self.filter.from != null or self.filter.kind != null)) {
+            return makeError(
+                arena,
+                argv,
+                self.json,
+                error.UnexpectedArgument,
+                "--seqs names exact messages, so it cannot be combined with --for, --from, or --kind",
+                "use --seqs A,B-C on its own, or filter a sequential read with --after",
+            );
+        }
+        if (verb == .wait and self.filter.unread and self.wake_for != null) {
+            return makeError(
+                arena,
+                argv,
+                self.json,
+                error.UnexpectedArgument,
+                "--unread already waits for your own unseen messages, so it cannot be combined with --wake-for",
+                "run: agent board wait --board <name> --as <peer> --unread --timeout 5m",
+            );
         }
         if (verb == .wait and self.wake_for != null and self.filter.for_peer != null) {
             return makeError(
@@ -2911,9 +3027,10 @@ const BoardListToon = struct {
 const BoardStatusPeerRow = struct {
     name: []const u8,
     state: PeerState,
-    provider: []const u8,
+    provider: ?[]const u8,
     model: ?[]const u8,
-    committed: u64,
+    role: ?[]const u8,
+    unread: usize,
     /// For a running peer: how long its turn has run and what it last did.
     activity: ?[]const u8,
     last_post: ?[]const u8,
@@ -3003,6 +3120,9 @@ const BoardMessageRow = struct {
     to: ?[]const u8,
     kind: []const u8,
     reply_to: ?u64,
+    /// The first later message that replies to this one, as `#12`, `#12 +2`
+    /// when more follow, or `you #12` when the reader wrote it.
+    replied: ?[]const u8 = null,
     text: []const u8,
 };
 
@@ -3014,9 +3134,20 @@ const BoardReadToon = struct {
     messages: ?[]const BoardMessageRow = null,
     missing_seqs: ?[]const u64 = null,
     showing: ?[]const u8 = null,
-    cursor: u64,
+    /// Absent after a targeted read, which has nowhere to continue from.
+    cursor: ?u64 = null,
     head_seq: ?u64 = null,
     help: ?[]const []const u8 = null,
+};
+
+/// What comes before the message blocks of a detail read.
+const BoardDetailHead = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    board: []const u8,
+    note: ?[]const u8 = null,
+    missing_seqs: ?[]const u64 = null,
+    showing: ?[]const u8 = null,
 };
 
 const BoardWaitTimeoutToon = struct {
@@ -3024,7 +3155,7 @@ const BoardWaitTimeoutToon = struct {
 
     wait: []const u8,
     board: []const u8,
-    cursor: u64,
+    cursor: ?u64 = null,
     head_seq: ?u64 = null,
     help: []const u8,
 };
@@ -3032,13 +3163,37 @@ const BoardWaitTimeoutToon = struct {
 const BoardPostToon = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
-    posted: []const u8,
     seq: u64,
-    board: []const u8,
-    from: []const u8,
+    /// Only when the sender was not named and the default was used.
+    from: ?[]const u8 = null,
     to: []const u8,
     kind: agent.Board.MessageKind,
     reply_to: ?u64 = null,
+    /// Messages waiting for the sender, when it has a seat and there are any.
+    unread: ?usize = null,
+    note: ?[]const u8 = null,
+};
+
+const BoardAckToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    board: []const u8,
+    peer: []const u8,
+    acked: []const u64,
+    unread: usize,
+    note: ?[]const u8 = null,
+};
+
+const BoardJoinToon = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    board: []const u8,
+    peer: []const u8,
+    state: PeerState = .interactive,
+    role: ?[]const u8 = null,
+    workdir: []const u8,
+    seq: u64,
+    note: ?[]const u8 = null,
 };
 
 const BoardLeaveStatus = enum { left, already_left, not_seated };
@@ -3105,19 +3260,13 @@ fn formatActivePeers(arena: Allocator, peers: []const agent.Board.PeerSnapshot) 
 // Native handles can receive direct mail before their first post. Match
 // the same local board membership that the hook uses to collect mail.
 fn receivesAppMail(init: std.process.Init, state: []const u8, name: []const u8, fold: agent.Board.FoldResult, target: []const u8) !bool {
-    const split = std.mem.indexOfScalar(u8, target, '-') orelse return false;
-    const provider = std.meta.stringToEnum(store.Provider, target[0..split]) orelse return false;
-    const id = target[split + 1 ..];
-    _ = agent.nativeId(id) catch return false;
     const arena = init.arena.allocator();
-    const reports = try presence.Store.init(init.io, arena, state);
-    const report = try reports.get(provider, id) orelse return false;
-    if (report.status == .ended) return false;
     const root = try std.fs.path.join(arena, &.{ state, "zig/boards" });
     const board = try agent.Board.Board.init(root, name);
-    const origin = try board.discoveryScope(init.io, arena, init.gpa) orelse
-        try agent.worktree.resolve(init.io, arena, fold.first_join_workdir orelse return false);
-    return presence.isLocal(init.io, arena, origin, report.workdir);
+    for (try presence.receivers(init.io, arena, init.gpa, state, board, fold)) |handle| {
+        if (eql(u8, handle, target)) return true;
+    }
+    return false;
 }
 
 fn warnUnknownRecipient(
@@ -3192,7 +3341,7 @@ fn writeBoardList(
     gpa: Allocator,
     writer: *Io.Writer,
     state: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
     boards_root: []const u8,
     json: bool,
 ) !void {
@@ -3202,24 +3351,33 @@ fn writeBoardList(
         return toonLine(writer, BoardListToon{
             .boards = &.{},
             .note = try std.fmt.allocPrint(arena, "0 boards found under '{s}'", .{state}),
-            .help = try std.fmt.allocPrint(arena, "run `agent board post{s} --board <name> '<message>'` to create a board", .{state_flag}),
+            .help = try std.fmt.allocPrint(arena, "run `{s} board post --board <name> '<message>'` to create a board", .{cli}),
         });
     }
     const rows = try collectBoardListRows(io, arena, gpa, boards_root, boards);
     return toonLine(writer, BoardListToon{
         .boards = rows,
-        .help = try std.fmt.allocPrint(arena, "run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`", .{ state_flag, state_flag }),
+        .help = try std.fmt.allocPrint(arena, "run `{s} board read --board <name>` or `{s} board status --board <name>`", .{ cli, cli }),
     });
 }
 
-fn formatFilterFlags(arena: Allocator, filter: agent.Board.ReadFilter, wake_for: ?[]const u8, include_all_events: bool) ![]const u8 {
+/// The flags that make a follow-up command read as the same reader with the same filter.
+/// An unread read keeps its lower bound here; a sequential one gets its next
+/// `--after` from the caller.
+fn formatFilterFlags(arena: Allocator, reader: ?[]const u8, filter: agent.Board.ReadFilter, wake_for: ?[]const u8, include_all_events: bool) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
+    if (reader) |name| try out.writer.print(" --as {s}", .{name});
     if (wake_for) |peer| try out.writer.print(" --wake-for {s}", .{peer});
-    if (filter.for_peer) |peer| try out.writer.print(" --for {s}", .{peer});
+    if (filter.unread) try out.writer.writeAll(" --unread") else if (filter.for_peer) |peer| try out.writer.print(" --for {s}", .{peer});
     if (filter.from) |from| try out.writer.print(" --from {s}", .{from});
     if (filter.kind) |kind| try out.writer.print(" --kind {t}", .{kind});
     if (include_all_events and filter.all_events) try out.writer.writeAll(" --all-events");
     return out.toOwnedSlice();
+}
+
+/// The lower bound of a read, when it has one.
+fn formatAfterFlag(arena: Allocator, after: u64) ![]const u8 {
+    return if (after == 0) "" else std.fmt.allocPrint(arena, " --after {d}", .{after});
 }
 
 fn formatInlinePreview(arena: Allocator, text: []const u8, max_bytes: usize) ![]const u8 {
@@ -3247,7 +3405,7 @@ fn writeBoardHome(
     arena: Allocator,
     writer: *Io.Writer,
     state: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
     boards_root: []const u8,
 ) !void {
     const io = init.io;
@@ -3259,15 +3417,15 @@ fn writeBoardHome(
         if (agent.Board.Board.init(boards_root, env_board)) |board| {
             const status = try boardStatus(io, arena, gpa, state, board);
             const hints = try arena.dupe([]const u8, &.{
-                try std.fmt.allocPrint(arena, "Run `agent board read{s} --board {s}` to read messages", .{ state_flag, board.name }),
-                try std.fmt.allocPrint(arena, "Run `agent board post{s} --board {s} --to <peer|all> '<message>'` to post", .{ state_flag, board.name }),
+                try std.fmt.allocPrint(arena, "Run `{s} board read --board {s}` to read messages", .{ cli, board.name }),
+                try std.fmt.allocPrint(arena, "Run `{s} board post --board {s} --to <peer|all> '<message>'` to post", .{ cli, board.name }),
                 "Run `agent board --help` for all commands",
             });
             inline for (.{ BoardRepoClaimRow, BoardClaimRow }) |ClaimRow| {
                 if (claimsSpanRepos(status.wire.claims) == @hasField(ClaimRow, "repo")) return toonLine(writer, BoardHomeToonOf(BoardStatusToonOf(ClaimRow)){
                     .bin = bin_display,
                     .description = description,
-                    .board = try buildBoardStatusToon(ClaimRow, arena, status, state_flag),
+                    .board = try buildBoardStatusToon(ClaimRow, arena, status, cli),
                     .help = hints,
                 });
             }
@@ -3277,7 +3435,7 @@ fn writeBoardHome(
     const boards = try agent.Board.listBoards(io, arena, gpa, boards_root);
     if (boards.len == 0) {
         const hints = try arena.dupe([]const u8, &.{
-            try std.fmt.allocPrint(arena, "run `agent board post{s} --board <name> '<message>'` to create a board", .{state_flag}),
+            try std.fmt.allocPrint(arena, "run `{s} board post --board <name> '<message>'` to create a board", .{cli}),
             "run `agent board --help` for all commands",
         });
         return toonLine(writer, BoardHomeToon{
@@ -3290,7 +3448,7 @@ fn writeBoardHome(
     }
     const rows = try collectBoardListRows(io, arena, gpa, boards_root, boards);
     const hints = try arena.dupe([]const u8, &.{
-        try std.fmt.allocPrint(arena, "run `agent board read{s} --board <name>` or `agent board status{s} --board <name>`", .{ state_flag, state_flag }),
+        try std.fmt.allocPrint(arena, "run `{s} board read --board <name>` or `{s} board status --board <name>`", .{ cli, cli }),
         "run `agent board --help` for all commands",
     });
     return toonLine(writer, BoardHomeToon{
@@ -3305,22 +3463,26 @@ fn writeBoardWaitTimeout(
     arena: Allocator,
     writer: *Io.Writer,
     board_name: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
     filter: agent.Board.ReadFilter,
     wake_for: ?[]const u8,
     result: agent.Board.ReadResult,
     json: bool,
+    scene: BoardScene,
 ) !void {
     if (json) return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
-    const flags = try formatFilterFlags(arena, filter, wake_for, false);
+    const flags = try formatFilterFlags(arena, scene.self_name, filter, wake_for, false);
     return toonLine(writer, BoardWaitTimeoutToon{
         .wait = "timed out (0 matching messages arrived)",
         .board = board_name,
-        .cursor = result.cursor,
+        .cursor = if (filter.unread) null else result.cursor,
         .head_seq = if (wake_for != null and result.head_seq > result.cursor) result.head_seq else null,
-        .help = try std.fmt.allocPrint(arena, "run `agent board wait{s} --board {s}{s} --after {d} --timeout <duration>` to keep waiting", .{
-            state_flag, board_name, flags, result.cursor,
-        }),
+        .help = if (filter.unread)
+            try std.fmt.allocPrint(arena, "run `{s} board wait --board {s}{s}{s} --timeout <duration>` to keep waiting", .{ cli, board_name, flags, try formatAfterFlag(arena, filter.after) })
+        else
+            try std.fmt.allocPrint(arena, "run `{s} board wait --board {s}{s} --after {d} --timeout <duration>` to keep waiting", .{
+                cli, board_name, flags, result.cursor,
+            }),
     });
 }
 
@@ -3348,7 +3510,6 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
     }
 
     const explicit_state_dir = cmd.state_dir orelse opts.state_dir;
-    const state_flag = try formatStateDirFlag(arena, explicit_state_dir);
     const state = stateRoot(init, explicit_state_dir) catch |err| {
         const msg = explainError(arena, diagnostic.*, err);
         writeBoardUsageError(writer, json, msg, "pass --state-dir <dir> or set AGENT_STATE_DIR") catch {};
@@ -3356,16 +3517,21 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         return error.BoardUsage;
     };
     const boards_root = try std.fs.path.join(arena, &.{ state, "zig/boards" });
+    // How every command this prints starts: this program, on this state root.
+    const cli = try std.fmt.allocPrint(arena, "{s}{s}", .{
+        try programName(init, (try init.minimal.args.toSlice(arena))[0]),
+        try formatStateDirFlag(arena, if (try defaultState(init, state)) null else state),
+    });
 
     if (cmd.verb == .home) {
         if (json) {
-            writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, true) catch |err| {
+            writeBoardList(io, arena, gpa, writer, state, cli, boards_root, true) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
             return;
         }
-        writeBoardHome(init, arena, writer, state, state_flag, boards_root) catch |err| {
+        writeBoardHome(init, arena, writer, state, cli, boards_root) catch |err| {
             if (isBrokenPipe(&stdout, err)) return;
             return err;
         };
@@ -3373,7 +3539,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
     }
 
     if (cmd.verb == .list) {
-        writeBoardList(io, arena, gpa, writer, state, state_flag, boards_root, json) catch |err| {
+        writeBoardList(io, arena, gpa, writer, state, cli, boards_root, json) catch |err| {
             if (isBrokenPipe(&stdout, err)) return;
             return err;
         };
@@ -3393,12 +3559,15 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
         (if (eql(u8, name, board.name)) Config.nonempty(init.environ_map.get("AGENT_SESSION_ID")) else null)
     else
         null;
+    const in_session = Config.nonempty(init.environ_map.get("AGENT_SESSION_ID")) != null;
     const self_name: ?[]const u8 = cmd.as orelse if (inherited_peer) |raw| peerName(arena, "AGENT_PEER", raw, diagnostic) catch |err| {
         const msg = diagnostic.* orelse explainError(arena, null, err);
         writeBoardUsageError(writer, json, msg, name_rule ++ " The name all is reserved.") catch {};
         output.reported = true;
         return error.BoardUsage;
     } else null;
+
+    const caller: Caller = .{ .name = self_name, .explicit = cmd.as != null, .seat_session = seat_session, .in_session = in_session };
 
     switch (cmd.verb) {
         .home, .help, .list => unreachable,
@@ -3417,7 +3586,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 output.reported = true;
                 return error.BoardUsage;
             }
-            const fold = if (cmd.to != null or cmd.reply_to != null) try board.foldPeers(io, arena, gpa) else null;
+            const fold = try board.foldPeers(io, arena, gpa);
             const from = self_name orelse "coordinator";
             const kind = cmd.filter.kind orelse .note;
             // With no --to, a message that names a peer goes to the first one named.
@@ -3425,13 +3594,12 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             const message: agent.Board.Message = .{ .to = to, .kind = kind, .reply_to = cmd.reply_to, .text = raw_text };
             const scope = try agent.worktree.resolve(io, arena, ".");
             const seq = try board.withCreationScope(scope).post(io, gpa, from, message);
-            if (fold) |snapshot| {
-                if (cmd.to) |target| warnUnknownRecipient(init, state, output, board.name, snapshot, target, "The message was posted.");
-                if (cmd.reply_to) |reply| if (reply > snapshot.head_seq) {
-                    const warn = try std.fmt.allocPrint(arena, "Sequence #{d} does not exist yet on board {s} (head seq {d}). The message was posted.", .{ reply, board.name, snapshot.head_seq });
-                    output.emit(.{ .diagnostic = .{ .message = warn } }) catch {};
-                };
-            }
+            // Whoever the message ended up addressed to, named by flag or in the text.
+            if (to) |target| warnUnknownRecipient(init, state, output, board.name, fold, target, "The message was posted.");
+            if (cmd.reply_to) |reply| if (reply > fold.head_seq) {
+                const warn = try std.fmt.allocPrint(arena, "Sequence #{d} does not exist yet on board {s} (head seq {d}). The message was posted.", .{ reply, board.name, fold.head_seq });
+                output.emit(.{ .diagnostic = .{ .message = warn } }) catch {};
+            };
             if (json) {
                 store.line(writer, postedRecord(io, arena, gpa, board, seq) orelse agent.Board.BoardRecord{
                     .seq = seq,
@@ -3444,19 +3612,19 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 };
                 return;
             }
-            const to_label = to orelse "all";
-            const summary = if (cmd.reply_to) |reply|
-                try std.fmt.allocPrint(arena, "Posted seq {d} from {s} -> @{s} on {s} ({t}, reply #{d})", .{ seq, from, to_label, board.name, kind, reply })
-            else
-                try std.fmt.allocPrint(arena, "Posted seq {d} from {s} -> @{s} on {s} ({t})", .{ seq, from, to_label, board.name, kind });
             toonLine(writer, BoardPostToon{
-                .posted = summary,
                 .seq = seq,
-                .board = board.name,
-                .from = from,
-                .to = to_label,
+                .from = if (self_name == null) "coordinator (default; pass --as NAME to post as someone else)" else null,
+                .to = to orelse "all",
                 .kind = kind,
                 .reply_to = cmd.reply_to,
+                .unread = unread: {
+                    // Taken after the post, so a message that crossed this one is counted.
+                    const now = try board.foldPeers(io, arena, gpa);
+                    const count = (try now.unread(arena, now.seat(from) orelse break :unread null, true)).len;
+                    break :unread if (count == 0) null else count;
+                },
+                .note = if (to) |target| try idlePeerNote(init.io, init.gpa, arena, state, cli, board, fold, target, from) else null,
             }) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
@@ -3464,42 +3632,161 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             return;
         },
         .read => {
-            var effective_filter = cmd.filter;
-            const effective_full = cmd.full or effective_filter.seqs != null;
+            var effective_filter = unreadFilter(cmd.filter, self_name) catch |err| {
+                writeBoardUsageError(writer, json, unreadFilterMessage(err), "pass --as <name> or set AGENT_PEER, and drop --for") catch {};
+                output.reported = true;
+                return error.BoardUsage;
+            };
+            // What a reader asks for by number, or has yet to see, it gets whole.
+            const effective_full = cmd.full or effective_filter.seqs != null or effective_filter.unread;
             if (!json and !effective_full and effective_filter.limit == null and effective_filter.last == null) {
                 effective_filter.limit = default_board_read_limit;
             }
+            const scene = try boardScene(io, arena, gpa, state, board, caller);
+            effective_filter.during_turn = scene.running;
             const result = try board.read(io, arena, gpa, effective_filter);
-            noteSeen(io, arena, gpa, board, seat_session, effective_filter, null, result);
-            writeRecords(arena, writer, try invokedCommand(init), board.name, state_flag, effective_filter, result, json, effective_full) catch |err| {
+            writeRecords(arena, writer, board.name, cli, effective_filter, result, json, effective_full, scene) catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
+            if (scene.seat) |seat| scene.markDelivered(io, gpa, arena, board, seat.joined_seq, result.records, json or effective_full);
             if (!json) writePeerLine(io, arena, gpa, writer, state, board);
             return;
         },
         .wait => {
+            var filter = unreadFilter(cmd.filter, self_name) catch |err| {
+                writeBoardUsageError(writer, json, unreadFilterMessage(err), "pass --as <name> or set AGENT_PEER, and drop --for") catch {};
+                output.reported = true;
+                return error.BoardUsage;
+            };
+            // The seat that started waiting. A later holder of the name is someone else.
+            const waiting_seat: ?u64 = if (self_name) |name|
+                if ((try board.foldPeers(io, arena, gpa)).seat(name)) |seat| seat.joined_seq else null
+            else
+                null;
             var signals: Signals = .{};
             try signals.install();
             defer signals.restore();
-            const result = board.wait(io, arena, gpa, .{
-                .filter = cmd.filter,
-                .wake_for = cmd.wake_for,
-                .timeout = cmd.timeout,
-            }, &signals.cancel) catch |err| switch (err) {
-                error.Cancelled => return fail(arena, diagnostic, err, "Stopped waiting.", .{}),
-                else => return err,
+            // While a running turn's preamble is what hides a message, the wait
+            // looks again every little while: a turn that dies appends nothing.
+            const look: Io.Duration = .fromSeconds(2);
+            var left = cmd.timeout;
+            const result = while (true) {
+                filter.during_turn = filter.unread and (try boardScene(io, arena, gpa, state, board, caller)).running;
+                const slice = if (!filter.during_turn) left else if (left) |all| @as(Io.Duration, .{ .nanoseconds = @min(all.nanoseconds, look.nanoseconds) }) else look;
+                const found = board.wait(io, arena, gpa, .{
+                    .filter = filter,
+                    .wake_for = cmd.wake_for,
+                    .timeout = slice,
+                }, &signals.cancel) catch |err| switch (err) {
+                    error.Cancelled => return fail(arena, diagnostic, err, "Stopped waiting.", .{}),
+                    else => return err,
+                };
+                if (!found.timed_out or !filter.during_turn) break found;
+                if (left) |*all| {
+                    all.nanoseconds -= slice.?.nanoseconds;
+                    if (all.nanoseconds <= 0) break found;
+                }
             };
+            // Taken after the wait, so the seat is the one the reader acts as.
+            const scene = try boardScene(io, arena, gpa, state, board, caller);
+
             if (result.timed_out) {
-                writeBoardWaitTimeout(arena, writer, board.name, state_flag, cmd.filter, cmd.wake_for, result, json) catch |err| {
+                writeBoardWaitTimeout(arena, writer, board.name, cli, filter, cmd.wake_for, result, json, scene) catch |err| {
                     if (!isBrokenPipe(&stdout, err)) return err;
                 };
                 if (!json) writePeerLine(io, arena, gpa, writer, state, board);
                 output.reported = true;
                 return error.WaitTimeout;
             }
-            noteSeen(io, arena, gpa, board, seat_session, cmd.filter, cmd.wake_for, result);
-            writeRecords(arena, writer, try invokedCommand(init), board.name, state_flag, cmd.filter, result, json, cmd.full) catch |err| {
+            const whole = cmd.full or filter.unread;
+            writeRecords(arena, writer, board.name, cli, filter, result, json, whole, scene) catch |err| {
+                if (isBrokenPipe(&stdout, err)) return;
+                return err;
+            };
+            if (waiting_seat) |joined_seq| scene.markDelivered(io, gpa, arena, board, joined_seq, result.records, json or whole);
+            if (!json) writePeerLine(io, arena, gpa, writer, state, board);
+            return;
+        },
+        .ack => {
+            const name = self_name orelse {
+                writeBoardUsageError(writer, json, "board ack requires a peer name", "pass --as <name> or set AGENT_PEER") catch {};
+                output.reported = true;
+                return error.BoardUsage;
+            };
+            const fold = try board.foldPeers(io, arena, gpa);
+            const seat = fold.seat(name) orelse {
+                const msg = try std.fmt.allocPrint(arena, "@{s} has no seat on board {s}, so it has nothing to acknowledge", .{ name, board.name });
+                const hint = try std.fmt.allocPrint(arena, "take a seat first: {s} board join --board {s} --as {s}", .{ cli, board.name, name });
+                writeBoardUsageError(writer, json, msg, hint) catch {};
+                output.reported = true;
+                return error.BoardUsage;
+            };
+            const unread = try fold.unread(arena, seat, false);
+            var acked: std.ArrayList(u64) = .empty;
+            for (unread) |record| {
+                const wanted = if (cmd.filter.seqs) |seqs| std.mem.findScalar(u64, seqs, record.seq) != null else true;
+                if (wanted) try acked.append(arena, record.seq);
+            }
+            // An explicit acknowledgement that cannot be kept is an error.
+            if (acked.items.len > 0) try board.markSeen(io, gpa, name, seat.joined_seq, acked.items);
+            const write_res = if (json)
+                store.line(writer, BoardAckToon{ .board = board.name, .peer = name, .acked = acked.items, .unread = unread.len - acked.items.len })
+            else
+                toonLine(writer, BoardAckToon{
+                    .board = board.name,
+                    .peer = name,
+                    .acked = acked.items,
+                    .unread = unread.len - acked.items.len,
+                    .note = if (acked.items.len == 0) "nothing to acknowledge: none of these is an unread message for you" else null,
+                });
+            write_res catch |err| {
+                if (isBrokenPipe(&stdout, err)) return;
+                return err;
+            };
+            return;
+        },
+        .join => {
+            const name = self_name orelse {
+                writeBoardUsageError(writer, json, "board join requires a seat name", "pass --as <name> or set AGENT_PEER") catch {};
+                output.reported = true;
+                return error.BoardUsage;
+            };
+            const fold = try board.foldPeers(io, arena, gpa);
+            var note: ?[]const u8 = null;
+            const record: agent.Board.BoardRecord = if (fold.seat(name)) |held| existing: {
+                if (held.harness != null) {
+                    const msg = try std.fmt.allocPrint(arena, "@{s} on board {s} is held by a harness session", .{ name, board.name });
+                    const hint = try std.fmt.allocPrint(arena, "choose another name, or free it: {s} board leave --board {s} --as {s}", .{ cli, board.name, name });
+                    writeBoardUsageError(writer, json, msg, hint) catch {};
+                    output.reported = true;
+                    return error.BoardUsage;
+                }
+                note = "already seated; nothing changed (leave and join again to change role or workdir)";
+                // The record that took the seat, as it was stored.
+                break :existing postedRecord(io, arena, gpa, board, held.joined_seq) orelse return error.BoardRecordMissing;
+            } else joined: {
+                const info: agent.Board.Joined = .{
+                    .workdir = if (cmd.workdir) |dir| try resolvePath(io, arena, dir) else try std.process.currentPathAlloc(io, arena),
+                    .role = cmd.role,
+                };
+                const seq = board.join(io, gpa, name, info) catch |err| {
+                    const msg = try std.fmt.allocPrint(arena, "cannot join board {s} as @{s} ({s})", .{ board.name, name, @errorName(err) });
+                    writeBoardUsageError(writer, json, msg, "run 'agent board status' to see who holds the seat") catch {};
+                    output.reported = true;
+                    return error.BoardUsage;
+                };
+                break :joined postedRecord(io, arena, gpa, board, seq) orelse return error.BoardRecordMissing;
+            };
+            const write_res = if (json) store.line(writer, record) else toonLine(writer, BoardJoinToon{
+                .board = board.name,
+                .peer = name,
+                .role = record.body.joined.role,
+                .workdir = record.body.joined.workdir,
+                .seq = record.seq,
+                .note = note,
+            });
+            write_res catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
             };
@@ -3507,14 +3794,14 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
             return;
         },
         .run => return boardRun(init, output, cmd, state, board, json, writer, diagnostic),
-        .mcp => return board_mcp.run(io, gpa, board, self_name orelse {
+        .mcp => return board_mcp.run(io, gpa, state, board, self_name orelse {
             writeBoardUsageError(writer, json, "board mcp requires a peer name", "pass --as <name>; the harness starts this server for a seated peer") catch {};
             output.reported = true;
             return error.BoardUsage;
         }),
         .status => {
             const status = try boardStatus(io, arena, gpa, state, board);
-            const write_res = if (json) store.line(writer, status.wire) else formatStatus(arena, writer, status, state_flag);
+            const write_res = if (json) store.line(writer, status.wire) else formatStatus(arena, writer, status, cli);
             write_res catch |err| {
                 if (isBrokenPipe(&stdout, err)) return;
                 return err;
@@ -3579,7 +3866,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 if (candidate.active and eql(u8, candidate.name, name)) break candidate;
             } else null;
             const owned: ?agent.Board.Worktree = if (peer) |seated| seated.worktree else null;
-            const leave_command = try std.fmt.allocPrint(arena, "agent board leave{s} --board {s} --as {s} --close", .{ state_flag, board.name, name });
+            const leave_command = try std.fmt.allocPrint(arena, "{s} board leave --board {s} --as {s} --close", .{ cli, board.name, name });
             if (owned) |worktree| {
                 if (!cmd.close) {
                     const msg = try std.fmt.allocPrint(arena, "@{s} has its own worktree at {s}, and leaving without --close would orphan it", .{ name, worktree.path });
@@ -3590,10 +3877,11 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 // Holding the session means no turn can add work between
                 // the look and the removal. A busy session keeps the seat.
                 const sessions = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
-                var owner: ?store.Owner = store.Owner.open(io, arena, gpa, sessions, peer.?.session_id) catch |err| switch (err) {
+                var owner: ?store.Owner = if (peer.?.harness) |harness| store.Owner.open(io, arena, gpa, sessions, harness.session_id) catch |err| switch (err) {
                     error.FileNotFound => null,
                     else => return err,
-                };
+                } else null;
+
                 defer if (owner) |*held| held.deinit();
                 if (!cmd.force) if (try worktreeHolds(io, arena, worktree, name)) |held| {
                     writeBoardUsageError(writer, json, held, try worktreeRecovery(io, arena, worktree, leave_command)) catch {};
@@ -3736,10 +4024,12 @@ fn worktreeRecovery(io: Io, arena: Allocator, owned: agent.Board.Worktree, leave
 fn closePeer(init: std.process.Init, output: Output, state: []const u8, board: agent.Board.Board, name: []const u8, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const fold = try board.foldPeers(init.io, arena, init.gpa);
-    const id = for (fold.peers) |peer| {
-        if (peer.active and eql(u8, peer.name, name)) break peer.session_id;
-    } else {
+    const seat = fold.seat(name) orelse {
         const message = try std.fmt.allocPrint(arena, "No active peer @{s} on board {s}, so there is no session to close.", .{ name, board.name });
+        return output.emit(.{ .diagnostic = .{ .message = message } });
+    };
+    const id = if (seat.harness) |harness| harness.session_id else {
+        const message = try std.fmt.allocPrint(arena, "@{s} is an interactive seat, so there is no session to close.", .{name});
         return output.emit(.{ .diagnostic = .{ .message = message } });
     };
     const root = try std.fs.path.join(arena, &.{ state, "zig/sessions" });
@@ -3876,27 +4166,201 @@ fn postedRecord(io: Io, arena: Allocator, gpa: Allocator, board: agent.Board.Boa
 fn writeRecords(
     arena: Allocator,
     writer: *Io.Writer,
-    exe: []const u8,
     board_name: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
     filter: agent.Board.ReadFilter,
     result: agent.Board.ReadResult,
     json: bool,
     full: bool,
+    scene: BoardScene,
 ) !void {
     if (json) {
         for (result.records) |record| try store.line(writer, record);
-        return store.line(writer, agent.Board.CursorNotice{ .cursor = .{ .seq = result.cursor } });
+        // A targeted read has no next page, so it reports the head and no cursor.
+        const notice: agent.Board.CursorNotice = if (filter.seqs != null)
+            .{ .head = .{ .seq = result.head_seq } }
+        else
+            .{ .cursor = .{ .seq = result.cursor } };
+        return store.line(writer, notice);
     }
-    const doc = try buildBoardReadToon(arena, exe, board_name, state_flag, filter, result, full);
-    return toonLine(writer, doc);
+    var doc = try buildBoardReadToon(arena, board_name, cli, scene.self_name, filter, result, full);
+
+    if (filter.seqs != null) {
+        doc.cursor = null;
+        doc.head_seq = result.head_seq;
+    }
+    // An unread reader never continues from a position, unless a page was cut short.
+    if (filter.unread and doc.showing == null) {
+        doc.cursor = null;
+        doc.head_seq = null;
+    }
+    if (filter.unread and scene.seat == null) {
+        const hint = try std.fmt.allocPrint(arena, "@{s} has no seat on this board, so nothing it reads is remembered; run `{s} board join --board {s} --as {s}`", .{
+            filter.for_peer.?, cli, board_name, filter.for_peer.?,
+        });
+        var hints: std.ArrayList([]const u8) = .empty;
+        if (doc.help) |items| try hints.appendSlice(arena, items);
+        try hints.append(arena, hint);
+        doc.help = try hints.toOwnedSlice(arena);
+    }
+    const rows = doc.messages orelse &.{};
+    for (@constCast(rows), result.records) |*row, record| {
+        if (record.body == .message) row.replied = try scene.repliedMark(arena, record.seq);
+    }
+    if (!full) return toonLine(writer, doc);
+
+    // Detail view: each message whole, under one line that says what it is.
+    try toonLine(writer, BoardDetailHead{
+        .board = doc.board,
+
+        .note = doc.note,
+        .missing_seqs = doc.missing_seqs,
+        .showing = doc.showing,
+    });
+    for (rows, result.records) |row, record| {
+        try writer.print("\n--- #{d} {s}", .{ row.seq, row.from });
+        if (record.body == .message) try writer.print(" -> {s}", .{row.to orelse "all"});
+        try writer.print(" | {s}", .{row.kind});
+        if (row.reply_to) |reply| try writer.print(" | reply #{d}", .{reply});
+        if (row.replied) |mark| try writer.print(" | replied {s}", .{mark});
+        if (try inspect.formatTime(arena, record.ts_ms)) |time| try writer.print(" | {s}", .{time});
+        try writer.print("\n{s}\n", .{row.text});
+    }
+    if (doc.cursor == null and doc.head_seq == null and doc.help == null) return writer.flush();
+    if (rows.len != 0) try writer.writeByte('\n');
+    if (doc.cursor) |cursor| try writer.print("cursor: {d}\n", .{cursor});
+    if (doc.head_seq) |head| try writer.print("head_seq: {d}\n", .{head});
+    if (doc.help) |hints| return toonLine(writer, struct { help: []const []const u8 }{ .help = hints });
+    return writer.flush();
+}
+
+/// `--unread` is the reader's own inbox, so it needs the reader's name.
+fn unreadFilter(filter: agent.Board.ReadFilter, self_name: ?[]const u8) error{ UnreadWithoutReader, UnreadForAnother }!agent.Board.ReadFilter {
+    if (!filter.unread) return filter;
+    const me = self_name orelse return error.UnreadWithoutReader;
+    if (filter.for_peer) |peer| if (!eql(u8, peer, me)) return error.UnreadForAnother;
+    var own = filter;
+    own.for_peer = me;
+    return own;
+}
+
+fn unreadFilterMessage(err: error{ UnreadWithoutReader, UnreadForAnother }) []const u8 {
+    return switch (err) {
+        error.UnreadWithoutReader => "--unread needs to know whose unread messages to use",
+        error.UnreadForAnother => "--unread is your own inbox, so --for must name you",
+    };
+}
+
+/// Who is running a board command, as far as its arguments and environment say.
+const Caller = struct {
+    name: ?[]const u8,
+    /// `--as` was written, which is always meant.
+    explicit: bool,
+    /// The session whose turn on this board is running this command.
+    seat_session: ?[]const u8,
+    /// Some harness session's environment was inherited, on whatever board.
+    in_session: bool,
+};
+
+/// What a board command knows about its caller and the other seats.
+const BoardScene = struct {
+    fold: agent.Board.FoldResult,
+    self_name: ?[]const u8,
+    /// The caller's seat, when it holds one.
+    seat: ?agent.Board.PeerSnapshot,
+    /// The caller is that seat's own reader, so what it is shown whole it has
+    /// seen. Anyone else looking at the same inbox only looks.
+    reader: bool,
+    /// The seat's turn is running now, so its preamble has delivered what it offered.
+    running: bool,
+
+    /// Records that the caller's seat has now had these messages. `whole` says
+    /// every body was printed in full. The read has already succeeded, so a
+    /// board that cannot be written, as in a read-only sandbox, is not an error.
+    ///
+    /// `joined_seq` is the seat that asked. The board checks it under its lock,
+    /// so a seat that took the name meanwhile is never spoken for.
+    fn markDelivered(self: BoardScene, io: Io, gpa: Allocator, arena: Allocator, board: agent.Board.Board, joined_seq: u64, records: []const agent.Board.BoardRecord, whole: bool) void {
+        const seat = self.seat orelse return;
+        if (!self.reader) return;
+        var seqs: std.ArrayList(u64) = .empty;
+        for (records) |record| {
+            if (!seat.owes(record, false)) continue;
+            if (!whole and record.body.message.text.len > default_board_preview_bytes) continue;
+            seqs.append(arena, record.seq) catch return;
+        }
+        if (seqs.items.len == 0) return;
+        board.markSeen(io, gpa, seat.name, joined_seq, seqs.items) catch {};
+    }
+
+    fn repliedMark(self: BoardScene, arena: Allocator, seq: u64) !?[]const u8 {
+        const replies = try self.fold.replies(arena, seq);
+        if (replies.len == 0) return null;
+        // A reply from an earlier holder of this name is not the reader's.
+        const since = if (self.seat) |seat| seat.joined_seq else 0;
+        const mine: ?u64 = if (self.self_name) |me| for (replies) |reply| {
+            if (reply.seq > since and eql(u8, reply.from, me)) break reply.seq;
+        } else null else null;
+        var out: Io.Writer.Allocating = .init(arena);
+        try out.writer.print("{s}#{d}", .{ if (mine != null) "you " else "", mine orelse replies[0].seq });
+        if (replies.len > 1) try out.writer.print(" +{d}", .{replies.len - 1});
+        return try out.toOwnedSlice();
+    }
+};
+
+fn boardScene(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, board: agent.Board.Board, caller: Caller) !BoardScene {
+    const fold = try board.foldPeers(io, arena, gpa);
+    const seat = if (caller.name) |name| fold.seat(name) else null;
+    const harness = if (seat) |held| held.harness else null;
+    return .{
+        .fold = fold,
+        .self_name = caller.name,
+        .seat = seat,
+        .reader = seat != null and (caller.explicit or if (harness) |h|
+            eql(u8, caller.seat_session orelse "", h.session_id)
+        else
+            // An interactive seat has no session. A name a harness turn passed down is not it.
+            !caller.in_session),
+        .running = if (harness) |h| (inspect.sessionStatus(io, gpa, state, h.session_id) catch null) == .running else false,
+    };
+}
+
+/// For a message sent to a seated harness peer that is not working: the
+/// command that gives it a turn, with its seat's access. A peer that cannot
+/// write the board answers through the harness instead. Nothing when a runner
+/// is on the board, since it wakes the peer itself.
+fn idlePeerNote(
+    io: Io,
+    gpa: Allocator,
+    arena: Allocator,
+    state: []const u8,
+    cli: []const u8,
+    board: agent.Board.Board,
+    fold: agent.Board.FoldResult,
+    target: []const u8,
+    from: []const u8,
+) !?[]const u8 {
+    const peer = fold.seat(target) orelse return null;
+    const harness = peer.harness orelse return null;
+    if ((runner.probe(io, arena, board) catch null) != null) return null;
+    const info = inspect.inspectSession(io, gpa, arena, state, harness.session_id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (info.status != .idle) return null;
+    // A seat that has never had a turn still has the access it was seated with.
+    const access = peer.access orelse if (info.latest_turn) |turn| turn.access else return null;
+    const answer = if (access == .@"read-only") try std.fmt.allocPrint(arena, " --post-answer={s}", .{from}) else "";
+    return try std.fmt.allocPrint(arena, "@{s} is idle and will not see this until its next turn. Wake it: {s} --board {s} --to {s} --access {t}{s}", .{
+        target, cli, board.name, target, access, answer,
+    });
 }
 
 fn buildBoardReadToon(
     arena: Allocator,
-    exe: []const u8,
     board_name: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
+    reader: ?[]const u8,
     filter: agent.Board.ReadFilter,
     result: agent.Board.ReadResult,
     full: bool,
@@ -3909,7 +4373,7 @@ fn buildBoardReadToon(
                 .messages = &.{},
                 .cursor = result.cursor,
                 .help = try arena.dupe([]const u8, &.{
-                    try std.fmt.allocPrint(arena, "run `{s} board post{s} --board {s} '<message>'` to start this board", .{ exe, state_flag, board_name }),
+                    try std.fmt.allocPrint(arena, "run `{s} board post --board {s} '<message>'` to start this board", .{ cli, board_name }),
                 }),
             };
         }
@@ -3932,6 +4396,21 @@ fn buildBoardReadToon(
                 .head_seq = result.head_seq,
             };
         }
+        if (filter.unread) {
+            return .{
+                .board = board_name,
+                .note = try std.fmt.allocPrint(arena, "0 {s}unread messages for @{s}", .{
+                    if (filter.from != null or filter.kind != null or filter.after != 0) "matching " else "", filter.for_peer.?,
+                }),
+                .messages = &.{},
+                // The same reader and the same filter, so waiting delivers nothing the read left out.
+                .help = try arena.dupe([]const u8, &.{
+                    try std.fmt.allocPrint(arena, "run `{s} board wait --board {s}{s}{s} --timeout 5m` to block until one arrives", .{
+                        cli, board_name, try formatFilterFlags(arena, filter.for_peer, filter, null, false), try formatAfterFlag(arena, filter.after),
+                    }),
+                }),
+            };
+        }
         if (filter.after > result.head_seq) {
             return .{
                 .board = board_name,
@@ -3940,7 +4419,7 @@ fn buildBoardReadToon(
                 .cursor = result.cursor,
                 .head_seq = result.head_seq,
                 .help = try arena.dupe([]const u8, &.{
-                    try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s}` from start or pass --after {d}", .{ exe, state_flag, board_name, result.head_seq }),
+                    try std.fmt.allocPrint(arena, "run `{s} board read --board {s}` from start or pass --after {d}", .{ cli, board_name, result.head_seq }),
                 }),
             };
         }
@@ -3974,7 +4453,7 @@ fn buildBoardReadToon(
     var truncated_seqs: std.ArrayList(u64) = .empty;
     defer truncated_seqs.deinit(arena);
     for (rows, result.records) |*row, record| {
-        const built = try buildBoardMessageRow(arena, exe, board_name, state_flag, record, full);
+        const built = try buildBoardMessageRow(arena, board_name, cli, reader, record, full);
         row.* = built.row;
         if (built.truncated) try truncated_seqs.append(arena, record.seq);
     }
@@ -4005,13 +4484,13 @@ fn buildBoardReadToon(
     } else if (result.total_matches > result.records.len) {
         const remaining = result.total_matches - result.records.len;
         const noun = if (remaining == 1) "message" else "messages";
-        const flags = try formatFilterFlags(arena, filter, null, true);
+        const flags = try formatFilterFlags(arena, reader, filter, null, true);
         showing = try std.fmt.allocPrint(arena, "{d} of {d} matching ({d} more)", .{
             result.records.len, result.total_matches, remaining,
         });
         head_seq = result.head_seq;
-        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s}{s} --after {d}` for remaining {d} {s}", .{
-            exe, state_flag, board_name, flags, result.cursor, remaining, noun,
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read --board {s}{s} --after {d}` for remaining {d} {s}", .{
+            cli, board_name, flags, result.cursor, remaining, noun,
         }));
     }
 
@@ -4021,8 +4500,8 @@ fn buildBoardReadToon(
         for (truncated_seqs.items[0..shown_n], 0..) |seq, idx| {
             try seq_buf.writer.print("{s}{d}", .{ if (idx == 0) "" else ",", seq });
         }
-        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read{s} --board {s} --seqs {s}` (or add --full) to see all {d} complete message bodies", .{
-            exe, state_flag, board_name, seq_buf.written(), truncated_seqs.items.len,
+        try help_items.append(arena, try std.fmt.allocPrint(arena, "run `{s} board read --board {s}{s} --seqs {s}` (or add --full) to see all {d} complete message bodies", .{
+            cli, board_name, try formatFilterFlags(arena, reader, .{}, null, false), seq_buf.written(), truncated_seqs.items.len,
         }));
     }
 
@@ -4039,9 +4518,9 @@ fn buildBoardReadToon(
 
 fn buildBoardMessageRow(
     arena: Allocator,
-    exe: []const u8,
     board_name: []const u8,
-    state_flag: []const u8,
+    cli: []const u8,
+    reader: ?[]const u8,
     record: agent.Board.BoardRecord,
     full: bool,
 ) !struct { row: BoardMessageRow, truncated: bool } {
@@ -4050,12 +4529,12 @@ fn buildBoardMessageRow(
             const truncated = !full and m.text.len > default_board_preview_bytes;
             var out: Io.Writer.Allocating = .init(arena);
             if (truncated) {
-                try out.writer.print("{s}... (truncated, {d} bytes; run: {s} board read{s} --board {s} --seqs {d})", .{
+                try out.writer.print("{s}... (truncated, {d} bytes; run: {s} board read --board {s}{s} --seqs {d})", .{
                     agent.Board.truncateUtf8Prefix(m.text, default_board_preview_bytes),
                     m.text.len,
-                    exe,
-                    state_flag,
+                    cli,
                     board_name,
+                    try formatFilterFlags(arena, reader, .{}, null, false),
                     record.seq,
                 });
             } else {
@@ -4063,7 +4542,7 @@ fn buildBoardMessageRow(
             }
             if (m.truncated == true) {
                 if (m.session_id) |id|
-                    try out.writer.print(" [answer truncated at 16 KiB; full answer: agent status{s} {s}]", .{ state_flag, id })
+                    try out.writer.print(" [answer truncated at 16 KiB; full answer: {s} status {s}]", .{ cli, id })
                 else
                     try out.writer.writeAll(" [answer truncated at 16 KiB]");
             }
@@ -4086,7 +4565,10 @@ fn buildBoardMessageRow(
                 .to = null,
                 .kind = "joined",
                 .reply_to = null,
-                .text = try std.fmt.allocPrint(arena, "{s}/{s}, {s}", .{ j.provider, j.model orelse "default", j.session_id }),
+                .text = if (j.session_id) |id|
+                    try std.fmt.allocPrint(arena, "{s}/{s}, {s}", .{ j.provider orelse "unknown", j.model orelse "default", id })
+                else
+                    try std.fmt.allocPrint(arena, "interactive{s}{s}", .{ if (j.role != null) ", " else "", j.role orelse "" }),
             },
             .truncated = false,
         },
@@ -4145,33 +4627,37 @@ fn buildBoardMessageRow(
             },
             .truncated = false,
         },
-        .seen => |seen| return .{
-            .row = .{
-                .seq = record.seq,
-                .from = record.from,
-                .to = null,
-                .kind = "seen",
-                .reply_to = null,
-                .text = try std.fmt.allocPrint(arena, "through {d}", .{seen.through}),
-            },
-            .truncated = false,
+        .seen => |seen| {
+            var out: Io.Writer.Allocating = .init(arena);
+            // No read returns a receipt; this keeps the switch total.
+            if (seen.through) |through| try out.writer.print("through {d}", .{through});
+            for (seen.seqs orelse &.{}) |seq| try out.writer.print("{s}#{d}", .{ if (out.written().len == 0) "" else " ", seq });
+            return .{
+                .row = .{ .seq = record.seq, .from = record.from, .to = null, .kind = "seen", .reply_to = null, .text = try out.toOwnedSlice() },
+                .truncated = false,
+            };
         },
     }
 }
 
 /// `interrupted` is a turn that was stopped, or whose process is gone.
-const PeerState = enum { running, idle, interrupted, closed, left };
+/// `interactive` is a seat no harness session backs.
+const PeerState = enum { running, idle, interrupted, interactive, closed, left };
 
 const PeerStatus = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
     name: []const u8,
     state: PeerState,
-    session_id: []const u8,
-    provider: []const u8,
+    /// Absent, with `provider`, for an interactive seat.
+    session_id: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     role: ?[]const u8 = null,
     access: ?agent.Access = null,
+    /// Messages for this peer that it has yet to see.
+    unread: usize = 0,
+    /// One below the peer's first unread message.
     committed_through: u64,
     active_run_id: ?[]const u8 = null,
     /// When the running turn started.
@@ -4219,6 +4705,7 @@ const BoardStatus = struct {
 /// lock. Null when the session cannot be read.
 fn derivePeerState(peer: agent.Board.PeerSnapshot, session: ?inspect.Status) PeerState {
     if (!peer.active) return .left;
+    if (peer.harness == null) return .interactive;
     return switch (session orelse return .closed) {
         .running => .running,
         .idle => .idle,
@@ -4252,21 +4739,23 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
     const peers = try arena.alloc(PeerStatus, fold.peers.len);
     const peer_posts = try arena.alloc(PeerPostMeta, fold.peers.len);
     for (peers, peer_posts, fold.peers) |*status, *post_meta, peer| {
-        const info: ?inspect.SessionInspection = inspect.inspectSession(io, gpa, arena, state, peer.session_id) catch |err| switch (err) {
+        const info: ?inspect.SessionInspection = if (peer.harness) |harness| inspect.inspectSession(io, gpa, arena, state, harness.session_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
-        };
+        } else null;
         const peer_state = derivePeerState(peer, if (info) |i| i.status else null);
         const progress = if (peer_state == .running) info.?.progress else null;
+        const unread = if (peer.active) try fold.unread(arena, peer, false) else &.{};
         status.* = .{
             .name = peer.name,
             .state = peer_state,
-            .session_id = peer.session_id,
-            .provider = peer.provider,
-            .model = peer.model,
+            .session_id = if (peer.harness) |harness| harness.session_id else null,
+            .provider = if (peer.harness) |harness| harness.provider else null,
+            .model = if (peer.harness) |harness| harness.model else null,
             .role = peer.role,
             .access = peer.access,
-            .committed_through = peer.committed_through,
+            .unread = unread.len,
+            .committed_through = if (unread.len > 0) unread[0].seq - 1 else fold.head_seq,
             .active_run_id = peer.active_run_id,
             .turn_started_ms = if (peer_state == .running) peer.active_started_ms else null,
             .last_event_ms = if (progress) |p| p.last_event_ms else null,
@@ -4322,13 +4811,13 @@ fn boardStatus(io: Io, arena: Allocator, gpa: Allocator, state: []const u8, boar
     };
 }
 
-fn buildBoardStatusToon(comptime ClaimRow: type, arena: Allocator, view: BoardStatusView, state_flag: []const u8) !BoardStatusToonOf(ClaimRow) {
+fn buildBoardStatusToon(comptime ClaimRow: type, arena: Allocator, view: BoardStatusView, cli: []const u8) !BoardStatusToonOf(ClaimRow) {
     const status = view.wire;
     if (!view.board_exists) {
         return .{
             .board = status.board,
             .exists = false,
-            .help = try std.fmt.allocPrint(arena, "run `agent board post{s} --board {s} '<message>'` to create it", .{ state_flag, status.board }),
+            .help = try std.fmt.allocPrint(arena, "run `{s} board post --board {s} '<message>'` to create it", .{ cli, status.board }),
         };
     }
     var active: usize = 0;
@@ -4343,7 +4832,8 @@ fn buildBoardStatusToon(comptime ClaimRow: type, arena: Allocator, view: BoardSt
                 .state = peer.state,
                 .provider = peer.provider,
                 .model = peer.model,
-                .committed = peer.committed_through,
+                .role = peer.role,
+                .unread = peer.unread,
                 .activity = try peerActivity(arena, peer, status.now_ms),
                 .last_post = if (post_meta.last_post_seq) |seq|
                     try std.fmt.allocPrint(arena, "#{d} {s}", .{ seq, post_meta.last_post_preview orelse "" })
@@ -4405,7 +4895,7 @@ fn buildBoardStatusToon(comptime ClaimRow: type, arena: Allocator, view: BoardSt
         else
             null,
         .help = if (worktree_rows.items.len > 0)
-            try std.fmt.allocPrint(arena, "merge a peer's work from the checkout it was seated in with `git merge <branch>`, then run `agent board leave{s} --board {s} --as <peer> --close` to remove its worktree and branch", .{ state_flag, status.board })
+            try std.fmt.allocPrint(arena, "merge a peer's work from the checkout it was seated in with `git merge <branch>`, then run `{s} board leave --board {s} --as <peer> --close` to remove its worktree and branch", .{ cli, status.board })
         else
             null,
     };
@@ -4449,27 +4939,6 @@ fn writePeerLine(io: Io, arena: Allocator, gpa: Allocator, writer: *Io.Writer, s
     if (line.len == 0) return;
     writer.print("peers: {s}\n", .{line}) catch return;
     writer.flush() catch {};
-}
-
-/// A seat that reads its own mail in the middle of its turn has that mail
-/// behind it. Only an unfiltered read that skips nothing the seat owes counts. `seat_session` is the
-/// session whose turn on this board is running this command; anyone else
-/// reading the same inbox only looks.
-fn noteSeen(io: Io, arena: Allocator, gpa: Allocator, board: agent.Board.Board, seat_session: ?[]const u8, filter: agent.Board.ReadFilter, wake_for: ?[]const u8, result: agent.Board.ReadResult) void {
-    const session = seat_session orelse return;
-    const inbox = wake_for orelse filter.for_peer orelse return;
-    const me = agent.Board.normalizePeerName(inbox) catch return;
-    if (filter.from != null or filter.kind != null or filter.seqs != null or filter.last != null) return;
-    if (result.records.len == 0 or result.records.len < result.total_matches) return;
-    const fold = board.foldPeers(io, arena, gpa) catch return;
-    for (fold.peers) |peer| {
-        if (!peer.active or !eql(u8, peer.name, me)) continue;
-        if (!eql(u8, peer.session_id, session)) return;
-        if (!agent.Board.readsOn(fold.messages, peer, filter.after)) return;
-        const through = result.records[result.records.len - 1].seq;
-        if (through > peer.committed_through) _ = board.recordSeen(io, gpa, me, through) catch {};
-        return;
-    }
 }
 
 fn boardRun(init: std.process.Init, output: *Output, cmd: BoardCommand, state: []const u8, board: agent.Board.Board, json: bool, writer: *Io.Writer, diagnostic: *?[]const u8) !void {
@@ -4525,9 +4994,9 @@ fn boardRun(init: std.process.Init, output: *Output, cmd: BoardCommand, state: [
     try active.loop();
 }
 
-fn formatStatus(arena: Allocator, writer: *Io.Writer, view: BoardStatusView, state_flag: []const u8) !void {
-    if (claimsSpanRepos(view.wire.claims)) return toonLine(writer, try buildBoardStatusToon(BoardRepoClaimRow, arena, view, state_flag));
-    return toonLine(writer, try buildBoardStatusToon(BoardClaimRow, arena, view, state_flag));
+fn formatStatus(arena: Allocator, writer: *Io.Writer, view: BoardStatusView, cli: []const u8) !void {
+    if (claimsSpanRepos(view.wire.claims)) return toonLine(writer, try buildBoardStatusToon(BoardRepoClaimRow, arena, view, cli));
+    return toonLine(writer, try buildBoardStatusToon(BoardClaimRow, arena, view, cli));
 }
 
 /// The named peer that a turn runs as.
@@ -4559,7 +5028,9 @@ const Seat = struct {
         for (fold.peers) |peer| {
             if (!peer.active) continue;
             if (eql(u8, peer.name, name)) {
-                seat.session_id = peer.session_id;
+                const harness = peer.harness orelse
+                    return fail(arena, diagnostic, error.InteractiveSeat, "@{s} on board {s} is an interactive seat, which the harness cannot run. Reach it with agent board post --board {s} --to {s} 'MESSAGE'.", .{ name, board.name, board.name, name });
+                seat.session_id = harness.session_id;
                 seat.worktree = peer.worktree;
                 seat.access = peer.access;
                 seat.role = peer.role;
@@ -5058,7 +5529,8 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         const fold = try s.board.foldPeers(io, arena, init.gpa);
         for (fold.peers) |peer| {
             if (!peer.active or !eql(u8, peer.name, s.name)) continue;
-            const receipt: dispatch.Admission = .{ .peer = s.name, .session = peer.session_id, .state = if (peer.active_run_id == null) .idle else .running, .detail = "already seated" };
+            const harness = peer.harness orelse continue;
+            const receipt: dispatch.Admission = .{ .peer = s.name, .session = harness.session_id, .state = if (peer.active_run_id == null) .idle else .running, .detail = "already seated" };
             if (output.admission != null) return output.admit(receipt);
             return dispatch.writeReceipt(output.stdout, opts.json, receipt);
         }
@@ -5192,11 +5664,14 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         const me: agent.Board.PeerSnapshot = for (fold.peers) |peer| {
             if (peer.active and eql(u8, peer.name, s.name)) break peer;
         } else return fail(arena, diagnostic, error.PeerNotFound, "@{s} left board {s} before this turn could start.", .{ s.name, s.board.name });
-        if (!eql(u8, me.session_id, source.?.session.id))
+        const session_id = if (me.harness) |harness| harness.session_id else "";
+        if (!eql(u8, session_id, source.?.session.id))
             return fail(arena, diagnostic, error.PeerNotFound, "The seat @{s} on board {s} was taken by another session before this turn could start. Retry.", .{ s.name, s.board.name });
-        const floor = if (opts.auto) @max(me.committed_through, me.last_failed_offer orelse 0) else me.committed_through;
-        if (agent.Board.newestAddressed(fold.messages, s.name, floor, me.joined_seq) == null) {
-            const receipt: dispatch.Admission = .{ .peer = s.name, .session = me.session_id, .state = .idle, .detail = "nothing unread" };
+        // An automatic turn does not start for mail a turn already failed to deliver.
+        const pending = if (opts.auto) fold.wakes(me) != null else (try fold.unread(arena, me, false)).len != 0;
+        if (!pending) {
+            const receipt: dispatch.Admission = .{ .peer = s.name, .session = session_id, .state = .idle, .detail = "nothing unread" };
+
             if (output.admission != null) return output.admit(receipt);
             return dispatch.writeReceipt(output.stdout, opts.json, receipt);
         }
@@ -5304,7 +5779,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             .command = try arena.dupe([]const u8, &.{ executable, "board", "mcp", "--board", s.board.name, "--as", s.name, "--state-dir", state }),
             .boards_root = s.board.boards_root,
             .board = s.board.name,
+
             .peer = s.name,
+            .apps = presence.receivers(io, arena, init.gpa, state, s.board, try s.board.foldPeers(io, arena, init.gpa)) catch &.{},
         };
     };
     const resume_command = try handoffFor(arena, executable, state, seat, owner.session.id, turn.access);
@@ -5332,10 +5809,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         .post_answer = opts.post_answer,
         .skip_failed = opts.auto,
         .tools = turn.board_tools != null,
-        .literal_command = if (selection.transport == .codex_app_server) .{
-            .executable = executable,
-            .state_dir = state,
-        } else null,
+        .command = .{ .executable = executable, .state_dir = if (try defaultState(init, state)) null else state },
     }) else null;
     // Install signal handlers before admitting the run so a signal arriving
     // right after admission still records how the turn ended.
@@ -5384,8 +5858,9 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
         }
         if (seat) |s| _ = s.board.recordTurnStarted(io, init.gpa, s.name, .{
             .run_id = attempt.pending.run_id,
-            .offered_through = preamble.?.offered_through,
             .auto = if (opts.auto) true else null,
+            .offered = preamble.?.offered,
+            .stubbed = preamble.?.stubbed,
         }) catch |err| {
             attempt.fail(err, .not_started) catch {};
             diagnostic.* = try std.fmt.allocPrint(arena, "Cannot record the turn on board {s} ({s}). The provider was not started.", .{ s.board.name, @errorName(err) });
@@ -5424,7 +5899,6 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
             s.finish(arena, output, .{
                 .run_id = attempt.pending.run_id,
                 .outcome = .completed,
-                .committed_through = preamble.?.offered_through,
             });
         }
     }
@@ -5650,7 +6124,9 @@ test "a read ends with the cursor line the skills tell peers to carry forward" {
     defer scratch.deinit();
     const arena = scratch.allocator();
     var out: Io.Writer.Allocating = .init(arena);
-    try writeRecords(arena, &out.writer, "agent", "b", "", .{ .after = 4, .for_peer = "me" }, .{ .records = &.{}, .head_seq = 9, .cursor = 9 }, false, false);
+    const scene: BoardScene = .{ .fold = .{ .peers = &.{}, .messages = &.{}, .head_seq = 9 }, .self_name = null, .seat = null, .reader = false, .running = false };
+    try writeRecords(arena, &out.writer, "b", "agent", .{ .after = 4, .for_peer = "me" }, .{ .records = &.{}, .head_seq = 9, .cursor = 9 }, false, false, scene);
+
     try testing.expect(std.mem.indexOf(u8, out.written(), "\ncursor: 9\n") != null);
     try testing.expect(std.mem.indexOf(u8, agent.Board.conventions.cursor, "`cursor: N`") != null);
 }
@@ -5832,8 +6308,16 @@ test "board commands parse and reject options that do not apply" {
     try testing.expect(std.mem.indexOf(u8, since_err.help, "--after") != null);
     const peers_err = (try parseForTest(arena, &.{ "board", "peers" }, &diagnostic)).board_command.?.usage_error.?;
     try testing.expect(std.mem.indexOf(u8, peers_err.help, "board status") != null);
-    const join_err = (try parseForTest(arena, &.{ "board", "join" }, &diagnostic)).board_command.?.usage_error.?;
-    try testing.expect(std.mem.indexOf(u8, join_err.help, "--as") != null);
+    const join = (try parseForTest(arena, &.{ "board", "join", "--board", "b", "--as", "@me", "--role", "coordinator" }, &diagnostic)).board_command.?;
+    try testing.expectEqual(BoardVerb.join, join.verb);
+    try testing.expectEqualStrings("me", join.as.?);
+    try testing.expectEqualStrings("coordinator", join.role.?);
+    const reader = (try parseForTest(arena, &.{ "board", "read", "--board", "b", "--as", "me", "--unread" }, &diagnostic)).board_command.?;
+    try testing.expect(reader.filter.unread and reader.usage_error == null);
+    const to_everyone = (try parseForTest(arena, &.{ "board", "post", "--board", "b", "--to", "all", "@bob hi" }, &diagnostic)).board_command.?;
+    try testing.expect(to_everyone.to_given and to_everyone.to == null);
+    const ack_err = (try parseForTest(arena, &.{ "board", "ack", "--board", "b", "--as", "me" }, &diagnostic)).board_command.?.usage_error.?;
+    try testing.expect(std.mem.indexOf(u8, ack_err.help, "--all") != null);
 }
 
 test "board turns take one seat and explain conflicts" {
@@ -5910,7 +6394,7 @@ test "a provider sees only its own board seat" {
 
 test "peer state follows the seat and the session's lock" {
     const testing = std.testing;
-    const seated: agent.Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .session_id = "s", .provider = "codex", .workdir = "/w" };
+    const seated: agent.Board.PeerSnapshot = .{ .name = "amy", .active = true, .joined_seq = 1, .harness = .{ .session_id = "s", .provider = "codex" }, .workdir = "/w" };
     var running_peer = seated;
     running_peer.active_run_id = "run_1";
     var left_peer = seated;
@@ -5924,6 +6408,7 @@ test "peer state follows the seat and the session's lock" {
         .{ .running, running_peer, .running },
         // The board still names a run, but nothing holds the session's lock.
         .{ .interrupted, running_peer, .interrupted },
+        .{ .interactive, .{ .name = "you", .active = true, .joined_seq = 2, .workdir = "/w" }, null },
     }) |case| try testing.expectEqual(case[0], derivePeerState(case[1], case[2]));
 }
 
@@ -6214,6 +6699,8 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
                     .state = .idle,
                     .provider = "claude",
                     .model = "claude-sonnet-5-6",
+                    .role = "builder",
+                    .unread = 1,
                     .committed_through = 4,
                     .last_activity_ms = 100,
                     .session_id = "s1",
@@ -6252,9 +6739,9 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
         \\messages: 3
         \\active_peers: 2
         \\runner: "active (pid 4242, max-turns 30)"
-        \\peers[2]{name,state,provider,model,committed,activity,last_post}:
-        \\  worker,idle,claude,claude-sonnet-5-6,4,null,"#4 Done, ready for review"
-        \\  auditor,running,agy,null,2,"3m12s, 8s ago: running Bash: zig build",null
+        \\peers[2]{name,state,provider,model,role,unread,activity,last_post}:
+        \\  worker,idle,claude,claude-sonnet-5-6,builder,1,null,"#4 Done, ready for review"
+        \\  auditor,running,agy,null,null,0,"3m12s, 8s ago: running Bash: zig build",null
         \\posters[1]{name,last_seq,preview}:
         \\  coordinator,1,"Start task, then report"
         \\
@@ -6276,7 +6763,7 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
         },
     };
     const wanted_seqs = [_]u64{ 1, 2, 99 };
-    const read_doc = try buildBoardReadToon(arena, "agent", "collab", " --state-dir /tmp/st", .{ .seqs = &wanted_seqs }, .{
+    const read_doc = try buildBoardReadToon(arena, "collab", "agent --state-dir /tmp/st", "worker", .{ .seqs = &wanted_seqs }, .{
         .board_exists = true,
         .records = &read_records,
         .total_matches = 2,
@@ -6288,9 +6775,9 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
     try toonLine(&read_out.writer, read_doc);
     try testing.expectEqualStrings(
         \\board: collab
-        \\messages[2]{seq,from,to,kind,reply_to,text}:
-        \\  1,coordinator,all,brief,null,"Line 1\nLine 2, with comma"
-        \\  2,worker,coordinator,done,1,All good
+        \\messages[2]{seq,from,to,kind,reply_to,replied,text}:
+        \\  1,coordinator,all,brief,null,null,"Line 1\nLine 2, with comma"
+        \\  2,worker,coordinator,done,1,null,All good
         \\missing_seqs[1]: 99
         \\cursor: 2
         \\
@@ -6326,18 +6813,11 @@ test "agent board TOON views encode canonically via codec.Toon and round-trip vi
     try toonLine(&wait_out.writer, wait_doc);
     try testing.expect(std.mem.find(u8, wait_out.written(), "cursor: 0\nhead_seq: 2\n") != null);
 
-    const post_doc: BoardPostToon = .{
-        .posted = "Posted seq 2 from coordinator -> @worker on collab (note)",
-        .seq = 2,
-        .board = "collab",
-        .from = "coordinator",
-        .to = "worker",
-        .kind = .note,
-    };
+    const post_doc: BoardPostToon = .{ .seq = 2, .to = "worker", .kind = .answer, .reply_to = 1 };
     try expectJsonRoundTrip(BoardPostToon, arena, post_doc);
     var post_out: Io.Writer.Allocating = .init(arena);
     try toonLine(&post_out.writer, post_doc);
-    try testing.expect(std.mem.find(u8, post_out.written(), "Posted seq 2 from coordinator -> @worker on collab (note)") != null);
+    try testing.expectEqualStrings("seq: 2\nto: worker\nkind: answer\nreply_to: 1\n", post_out.written());
 
     const leave_doc: BoardLeaveToon = .{ .status = .left, .board = "collab", .peer = "worker", .seq = 6, .reason = "done" };
     try expectJsonRoundTrip(BoardLeaveToon, arena, leave_doc);
