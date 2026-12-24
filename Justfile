@@ -3,8 +3,17 @@ set positional-arguments
 default:
     @just --list
 
-# Fast feedback in the active checkout.
+# Default checks also run from the protected workflow during the first Zig promotion.
 check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ${GITHUB_ACTIONS:-} == true && $(zig version 2>/dev/null || true) != "$(cat zig/.zigversion)" ]]; then
+        toolchain=$(zig/release/toolchain.sh)
+        export PATH="$toolchain:$PATH"
+    fi
+    just zig-check
+
+rust-check:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     cargo test --workspace --locked
@@ -22,27 +31,31 @@ zig-watch: zig-pin
 
 # Build and test Zig in Debug and ReleaseSafe.
 zig-check: zig-pin
-    cd zig && zig build check --summary all && zig build check -Doptimize=ReleaseSafe --summary all
+    cd zig && zig fmt --check build.zig build.zig.zon src examples
+    cd zig && zig build check --summary all && zig build check -Doptimize=safe --summary all
 
 # Build and exercise the same optimized executable a user would install.
-dist-smoke: (smoke "fixture")
+dist-smoke: zig-pin
+    zig/release/package.sh
+
+rust-dist-smoke: (rust-smoke "fixture")
 
 [private]
-release-bin:
+rust-release-bin:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release --locked -p agent-cli --bin agent --message-format=json-render-diagnostics |
         jq -ers '[.[] | select(.reason=="compiler-artifact" and .target.name=="agent" and .executable!=null) | .executable] | if length==1 then .[0] else error("missing optimized agent") end'
 
 # 'live' uses the operator's provider logins. 'fixture' uses only the scripted Codex CLI.
-smoke mode:
+rust-smoke mode:
     #!/usr/bin/env python3
     import json, os, pathlib, re, secrets, shutil, subprocess, sys, tempfile
     mode = sys.argv[1]
     if mode not in ('live', 'fixture'):
         sys.exit("expected live or fixture")
     root = pathlib.Path.cwd()
-    agent = pathlib.Path(subprocess.check_output(['just', 'release-bin'], text=True).strip())
+    agent = pathlib.Path(subprocess.check_output(['just', 'rust-release-bin'], text=True).strip())
     with tempfile.TemporaryDirectory(prefix='agent-rc-') as tmp:
         base = pathlib.Path(tmp).resolve()
         work = base / 'work'
@@ -118,11 +131,11 @@ smoke mode:
     print(f"{agent.name} SHA-256 {hashlib.sha256(agent.read_bytes()).hexdigest()}")
 
 # Measure startup and run repeated Pi sessions in one process under the allocator checker.
-resources:
+rust-resources:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ $(uname -s) == Darwin ]] || { echo 'Run the resource gate on macOS.' >&2; exit 1; }
-    agent=$(just release-bin)
+    agent=$(just rust-release-bin)
     for sample in 1 2 3; do
         /usr/bin/time -l "$agent" --explain --provider codex --model sol 2>&1 >/dev/null | awk '/maximum resident set size/{print "Startup peak RSS (bytes):", $1; seen=1} END{exit !seen}'
     done
@@ -348,18 +361,18 @@ pr-merge pr="": verify-hooks
         exit 1
     fi
 
-    rust_changed=0
+    zig_changed=0
     while IFS= read -r changed_path; do
         case "$changed_path" in
-            crates/*|consumers/*|third_party/pi-rust/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|catalog/*)
-                rust_changed=1
+            zig/*|catalog/*)
+                zig_changed=1
                 break
                 ;;
         esac
     done <<EOF
     $(git diff-tree --no-commit-id --name-only -r "$merge_oid")
     EOF
-    if [ "$rust_changed" -eq 1 ]; then
+    if [ "$zig_changed" -eq 1 ]; then
         next_sync="just install-dev"
     else
         next_sync="just sync-dev-ff"
@@ -380,7 +393,7 @@ pr-merge pr="": verify-hooks
         echo "Cleanup:     git branch -D $head_ref"
     fi
 
-# Fast-forward the clean root dev checkout to origin/dev without rebuilding Rust.
+# Fast-forward the clean root dev checkout to origin/dev without rebuilding.
 sync-dev-ff: verify-hooks
     #!/bin/sh
     set -eu
@@ -401,28 +414,31 @@ sync-dev-ff: verify-hooks
     fi
     echo "Local dev fast-forwarded to origin/dev ($(git rev-parse --short HEAD))."
 
-# Fast-forward the root dev checkout and install its Rust executables on PATH.
-install-dev: verify-hooks
+# Install the exact clean dev tip atomically. Keep provider hooks and the Rust supervisor intact.
+install-dev: sync-dev-ff
+    just zig-install
+
+zig-install: zig-pin
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [[ -z $(git status --porcelain) ]] || { echo "Commit your changes before installing." >&2; exit 1; }
+    revision=$(git rev-parse --short=12 HEAD)
+    (cd zig && zig build -Doptimize=debug -Drevision="$revision")
+    bin="$HOME/.local/bin"
+    mkdir -p "$bin"
+    tmp=$(mktemp "$bin/.agent.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    install -m755 zig/zig-out/bin/agent "$tmp"
+    "$tmp" --version | grep -F -- "-dev+g$revision (zig debug)"
+    mv -f "$tmp" "$bin/agent"
+    [[ $(command -v agent) == "$bin/agent" ]] || { echo "$bin/agent is shadowed on PATH." >&2; exit 1; }
+    cmp zig/zig-out/bin/agent "$(command -v agent)"
+    agent --version
+
+# Explicitly switch back to the Rust CLI and matching supervisor.
+rust-install-dev: sync-dev-ff
     #!/bin/sh
     set -eu
-
-    if [ "$(git branch --show-current)" != dev ] || [ -n "$(git status --porcelain)" ]; then
-        echo "Run this from the clean root checkout on dev." >&2
-        exit 1
-    fi
-
-    git fetch origin dev --prune
-    ahead=$(git rev-list --count origin/dev..HEAD)
-    if [ "$ahead" -ne 0 ]; then
-        echo "Local dev has $ahead commit(s) not on origin/dev. Move them to a topic branch and open a PR." >&2
-        exit 1
-    fi
-    git merge --ff-only origin/dev
-    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/dev)" ]; then
-        echo "Local dev does not match origin/dev." >&2
-        exit 1
-    fi
-
     revision=$(git rev-parse --short=12 HEAD)
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     build="$stamp+g$revision"
@@ -511,7 +527,7 @@ sync-dev: verify-hooks
     echo "Synced HEAD, origin/dev, and origin/main to $main."
 
 # Qualify the exact dev head using protected workflows and trusted local provider logins.
-qualify sha:
+qualify sha implementation="zig":
     #!/usr/bin/env bash
     set -euo pipefail
     repo=tylergannon/agent-harness
@@ -526,12 +542,17 @@ qualify sha:
     base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
     git merge-base --is-ancestor "$base" "$candidate" ||
         { echo 'Candidate must include the current main commit.' >&2; exit 1; }
-    command -v leaks >/dev/null || { echo 'Run on the trusted macOS provider host.' >&2; exit 1; }
+    implementation="$2"
+    case "$implementation" in
+        zig) just zig-pin ;;
+        rust) command -v leaks >/dev/null || { echo 'Run on the trusted macOS provider host.' >&2; exit 1; } ;;
+        *) echo 'Expected zig or rust.' >&2; exit 1 ;;
+    esac
     gh api "repos/$repo/contents/.github/workflows/qualify.yml?ref=$base" --silent ||
         { echo 'Install the qualification workflow on main before the first dispatch.' >&2; exit 1; }
     request=$(uuidgen)
     title="Qualify $candidate ($request)"
-    gh api "repos/$repo/dispatches" -f event_type=qualify -f "client_payload[candidate]=$candidate" -f "client_payload[request]=$request"
+    gh api "repos/$repo/dispatches" -f event_type=qualify -f "client_payload[implementation]=$implementation" -f "client_payload[candidate]=$candidate" -f "client_payload[request]=$request"
     run_id=
     for ((i=0; i<60; i++)); do
         run_id=$(gh run list -R "$repo" -w qualify.yml -e repository_dispatch --limit 40 --json databaseId,displayTitle |
@@ -548,16 +569,29 @@ qualify sha:
     trap 'rm -f "$report"' EXIT
     printf 'Candidate %s\nMain baseline %s\nHosted checks %s\n' "$candidate" "$base" "$url" > "$report"
 
-    just dist-smoke | tee -a "$report"
-    just smoke live | tee -a "$report"
-    just resources | tee /dev/stderr | awk '/^(Startup peak RSS|Pi post-close RSS)|0 leaks for 0 total leaked bytes/{print}' >> "$report"
+    echo "Implementation $implementation" >> "$report"
+    if [[ $implementation == zig ]]; then
+        just dist-smoke | tee -a "$report"
+        echo "Record live provider evidence separately before promotion." | tee -a "$report"
+    else
+        just rust-dist-smoke | tee -a "$report"
+        just rust-smoke live | tee -a "$report"
+        just rust-resources | tee /dev/stderr | awk '/^(Startup peak RSS|Pi post-close RSS)|0 leaks for 0 total leaked bytes/{print}' >> "$report"
+    fi
     gh run watch -R "$repo" "$run_id" --exit-status --compact --interval 15
     [[ $(gh run view -R "$repo" "$run_id" --json headSha --jq .headSha) == "$base" ]] ||
         { echo 'Hosted workflow ran from a different main revision.' >&2; exit 1; }
     # Admission, three native CI targets, four security jobs and both CodeQL analyses.
     # A successful workflow can contain skipped jobs.
+    # The initial main revision invokes the same Just targets through ci / rust.
+    prefix="ci / rust"
+    if [[ $implementation == zig ]] && gh api "repos/$repo/contents/.github/workflows/zig-ci.yml?ref=$base" --silent 2>/dev/null; then
+        prefix="zig / zig"
+    fi
     gh api --paginate --slurp "repos/$repo/actions/runs/$run_id/jobs?per_page=100" |
-        jq -e '[.[].jobs[]] | length == 10 and all(.conclusion == "success")' >/dev/null
+        jq -e --arg prefix "$prefix" '[.[].jobs[] | select(.conclusion=="success") | .name] as $jobs |
+          ($jobs | length == 10) and (["ubuntu-latest","ubuntu-24.04-arm","macos-latest"] |
+          all(. as $os | $jobs | index($prefix + " (" + $os + ")") != null))' >/dev/null
     scans="repos/$repo/code-scanning"
     gh api --paginate --slurp "$scans/analyses?ref=refs/heads/dev&tool_name=CodeQL&per_page=100" |
         jq -e --arg sha "$candidate" '[.[][] | select(.commit_sha==$sha and (.error==null or .error=="")) | .category] | contains(["/language:rust","/language:actions"])' >/dev/null
@@ -577,6 +611,11 @@ qualify sha:
     [[ $(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) == "$base" ]] ||
         { echo 'Main changed during qualification.' >&2; exit 1; }
     tree=$(git rev-parse "$candidate^{tree}")
+    if [[ $implementation == zig ]]; then
+        mv "$report" "$records/zig-$tree.txt"
+        echo "Zig automated qualification passed. Attach live evidence and $records/zig-$tree.txt before promotion."
+        exit 0
+    fi
     prior_report="$records/$(git rev-parse "$base^{tree}").txt"
     if [[ -f $prior_report ]]; then
         echo "Last qualified main on this host ($base):" | tee -a "$report"
@@ -597,3 +636,18 @@ catalog-check:
 # Refresh the shared snapshot and all its consumers together.
 catalog-refresh:
     cd go && GOWORK=off go run ./internal/modelcataloggen refresh ..
+
+# Prepare an unpublished release on an already qualified and promoted main tree.
+zig-stage:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sha=$(git rev-parse HEAD)
+    tree=$(git rev-parse 'HEAD^{tree}')
+    [[ -z $(git status --porcelain) ]]
+    [[ $(gh api repos/tylergannon/agent-harness/git/ref/heads/main --jq .object.sha) == "$sha" ]]
+    record="$(git rev-parse --path-format=absolute --git-common-dir)/qualification/zig-$tree.txt"
+    test -s "$record" || { echo "Missing qualification record $record" >&2; exit 1; }
+    version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon)
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    gh release create "zig/v$version" --target "$sha" --draft --title "Agent Harness Zig $version" --notes-file zig/CHANGELOG.md
+    gh api repos/tylergannon/agent-harness/dispatches -f event_type=zig-stage -f "client_payload[sha]=$sha"

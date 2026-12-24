@@ -9,7 +9,7 @@
 
 ## Current task: Zig implementation
 
-The Go implementation is the only one we can really claim to work correctly.
+Zig is the default CLI for development and qualification. Demonstrate each capability on its actual provider.
 
 Our current task is to develop the behavior in Zig.  Seek inspiration from the Go and Rust versions,
 which each have correct behavior in many respects.  No cargo-culting: quirks and idiosyncrasies and
@@ -51,12 +51,12 @@ Assume read-write access on agent tasks unless specified read-only.  For example
 
 ## Pull requests and promotions
 
-Use the shared PR process below. Run [`just install-hooks`](Justfile) once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees. The current `agent` install and exact-commit qualification commands apply to Rust today; Zig will take over as the distributed `agent` CLI once it has its own qualified release path, and Go keeps its independent release path.
+Use the shared PR process below. Run [`just install-hooks`](Justfile) once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees. The default install and exact-commit qualification commands target [Zig](zig/release/README.md). Rust and Go retain independent release paths.
 
 1. **Open and squash-merge every PR into `dev`.** Start normal work from `origin/dev` in a task worktree (`just worktree-new`). Open feature, fix, planning, and documentation PRs targeting `dev` with [`just pr-open "<title>" [body-file]`](Justfile) (or `gh pr create --base dev`). Every PR into `dev` MUST be **squash-merged** on GitHub via [`just pr-merge [pr]`](Justfile) (or, if run manually from a worktree, `gh pr merge <pr> --squash --match-head-commit <sha>` — never `--merge`, `--rebase`, or `--delete-branch` inside a linked worktree).
 2. **Only call work "merged" or "landed" after verifying `origin/dev`.** Work is NOT merged until `gh pr view <pr>` shows `state: MERGED` against `dev` AND `git fetch origin dev` confirms the single-parent squash commit SHA is on `origin/dev` (`just pr-merge` checks both). Whenever you report work as merged or landed, include the PR link and the verified squash SHA on `origin/dev`. Never report local commits, pushed branches, or open PRs as merged.
 3. **Update the root `dev` checkout and clean up.** After merging into `dev`, update the clean root checkout before reporting completion:
-   - If the PR changed Rust code, dependencies, build inputs, or shared Rust files (`crates/`, `consumers/`, `third_party/pi-rust/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `catalog/`), run [`just install-dev`](Justfile). It fast-forwards `dev`, installs `agent` into `~/.local/bin`, and verifies it.
+   - If the PR changed `zig/` or `catalog/`, run [`just install-dev`](Justfile). It fast-forwards `dev`, installs `agent` into `~/.local/bin`, and verifies it.
    - Otherwise, run [`just sync-dev-ff`](Justfile) to fast-forward `dev` without rebuilding.
    - Remove the finished task worktree and local topic branch (`git worktree remove <path> && git branch -D <branch>`).
 4. **Reserve `main` for qualified promotions.** Qualify the exact `dev` commit with [`just qualify <sha>`](README.md#development), open a promotion PR from `dev` to `main`, and **squash-merge** the qualified head. If the PR head changes, qualify the new head before merging.

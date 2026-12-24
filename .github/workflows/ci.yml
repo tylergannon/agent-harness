@@ -37,7 +37,7 @@ jobs:
       - name: Install just if needed
         run: command -v just || cargo install --locked --version '=1.59.0' just
       - name: Check workspace
-        run: just check
+        run: just rust-check
       - name: Test changed vendored Pi workspace
         if: inputs.candidate != ''
         env:
@@ -50,5 +50,5 @@ jobs:
         if: inputs.candidate != ''
         run: |
           set -o pipefail
-          just dist-smoke | tee "$RUNNER_TEMP/dist-smoke.txt"
+          just rust-dist-smoke | tee "$RUNNER_TEMP/dist-smoke.txt"
           grep '^agent SHA-256 ' "$RUNNER_TEMP/dist-smoke.txt" >> "$GITHUB_STEP_SUMMARY"
