@@ -35,6 +35,33 @@ fn integer(comptime name: []const u8, description: []const u8) Properties.Entry 
     return .{ .key = name, .value = .{ .type = "integer", .description = description } };
 }
 
+/// What a seated peer gets on top of its own tools.
+pub const board_tool_defs = [_]Definition{
+    .{ .function = .{
+        .name = agent.Board.SeatTools.post_name,
+        .description = agent.Board.SeatTools.post_description,
+        .parameters = .{
+            .properties = .{ .entries = &.{
+                string("to", "A peer name, or all."),
+                string("text", "The message."),
+                string("kind", "brief, note (default), question, handoff or done. Use done for a final result."),
+                integer("reply_to", "The seq this answers."),
+            } },
+            .required = &.{ "to", "text" },
+            .additionalProperties = false,
+        },
+    } },
+    .{ .function = .{
+        .name = agent.Board.SeatTools.read_name,
+        .description = "Read board messages addressed to you that you have not seen yet, oldest first.",
+        .parameters = .{
+            .properties = .{ .entries = &.{integer("after", "Only messages above this seq. Default: where you left off.")} },
+            .required = &.{},
+            .additionalProperties = false,
+        },
+    } },
+};
+
 /// Comptime only: the definitions borrow their property lists.
 fn describe(tool: Tool) Definition {
     const spec: struct { []const u8, []const Properties.Entry, []const []const u8 } = switch (tool) {
@@ -1068,9 +1095,11 @@ test "pi_tools: cancel and idle timeout kill the process group" {
     try testing.expect(start.durationTo(Io.Clock.awake.now(io)).nanoseconds < Io.Duration.fromMilliseconds(900).nanoseconds);
     // Closing the pipes does not escape the timeout.
     try testing.expectError(error.IdleTimeout, f.run("bash", "{\"command\":\"exec >&- 2>&-; sleep 30\"}"));
-    // Output resets it.
-    const chatty = try f.run("bash", "{\"command\":\"for i in 1 2 3 4; do sleep 0.15; echo $i; done\"}");
-    try testing.expectEqualStrings("1\n2\n3\n4\n", chatty.output);
+    // Keep producing output for twice the idle budget. Leave room for a
+    // loaded runner to schedule the shell and start each sleep process.
+    f.idle_timeout = .fromMilliseconds(900);
+    const chatty = try f.run("bash", "{\"command\":\"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i; sleep 0.15; done\"}");
+    try testing.expectEqualStrings("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n", chatty.output);
 
     try io.sleep(.fromMilliseconds(1200), .awake);
     try f.missing("work/cancelled");
