@@ -3,15 +3,7 @@ set positional-arguments
 default:
     @just --list
 
-# Default checks also run from the protected workflow during the first Zig promotion.
-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [[ ${GITHUB_ACTIONS:-} == true && $(zig version 2>/dev/null || true) != "$(cat zig/.zigversion)" ]]; then
-        toolchain=$(zig/release/toolchain.sh)
-        export PATH="$toolchain:$PATH"
-    fi
-    just zig-check
+check: zig-check
 
 rust-check:
     cargo fmt --all --check
@@ -61,7 +53,7 @@ rust-smoke mode:
     if mode not in ('live', 'fixture'):
         sys.exit("expected live or fixture")
     root = pathlib.Path.cwd()
-    agent = pathlib.Path(subprocess.check_output(['just', 'rust-release-bin'], text=True).strip())
+    agent = pathlib.Path(os.environ.get('AGENT_RELEASE_BIN') or subprocess.check_output(['just', 'rust-release-bin'], text=True).strip()).resolve()
     with tempfile.TemporaryDirectory(prefix='agent-rc-') as tmp:
         base = pathlib.Path(tmp).resolve()
         work = base / 'work'
@@ -141,7 +133,7 @@ rust-resources:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ $(uname -s) == Darwin ]] || { echo 'Run the resource gate on macOS.' >&2; exit 1; }
-    agent=$(just rust-release-bin)
+    agent=${AGENT_RELEASE_BIN:-$(just rust-release-bin)}
     for sample in 1 2 3; do
         /usr/bin/time -l "$agent" --explain --provider codex --model sol 2>&1 >/dev/null | awk '/maximum resident set size/{print "Startup peak RSS (bytes):", $1; seen=1} END{exit !seen}'
     done
@@ -220,21 +212,21 @@ install-hooks:
     fi
     echo "Configured core.hooksPath=$expected and branch.autoSetupMerge=false."
 
-# Create a fresh task worktree branched off origin/dev without tracking dev.
+# Create a fresh task worktree branched off origin/main without tracking main.
 worktree-new branch path="":
     #!/bin/sh
     set -eu
     branch="$1"
     path="${2:-}"
     case "$branch" in
-        ""|dev|main)
-            echo "Provide a topic branch name (not dev or main)." >&2
+        ""|main)
+            echo "Provide a topic branch name (not main)." >&2
             exit 1
             ;;
     esac
-    git fetch origin dev --prune
-    echo "Open PRs targeting dev:"
-    gh pr list --state open --base dev || true
+    git fetch origin main --prune
+    echo "Open PRs targeting main:"
+    gh pr list --state open --base main || true
     common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
     case "$common_dir" in
         */.git) main_root="${common_dir%/.git}" ;;
@@ -246,10 +238,10 @@ worktree-new branch path="":
         slug=$(printf '%s' "$branch" | tr '/' '-')
         target_path="$(dirname "$main_root")/$(basename "$main_root")-$slug"
     fi
-    git worktree add --no-track -b "$branch" "$target_path" origin/dev
-    echo "Created worktree $target_path on branch $branch at origin/dev ($(git rev-parse --short origin/dev))."
+    git worktree add --no-track -b "$branch" "$target_path" origin/main
+    echo "Created worktree $target_path on branch $branch at origin/main ($(git rev-parse --short origin/main))."
 
-# Push the current topic branch and open (or show) its PR targeting dev.
+# Push the current topic branch and open (or show) its PR targeting main.
 pr-open title body_file="": verify-hooks
     #!/bin/sh
     set -eu
@@ -257,8 +249,8 @@ pr-open title body_file="": verify-hooks
     body_file="${2:-}"
     branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
     case "$branch" in
-        ""|dev|main)
-            echo "Run pr-open from a committed topic branch (not dev, main, or detached HEAD)." >&2
+        ""|main)
+            echo "Run pr-open from a committed topic branch (not main, or detached HEAD)." >&2
             exit 1
             ;;
     esac
@@ -266,47 +258,51 @@ pr-open title body_file="": verify-hooks
         echo "Working tree has uncommitted changes. Commit or clean them before opening a PR." >&2
         exit 1
     fi
-    git fetch origin dev --prune
-    ahead=$(git rev-list --count origin/dev..HEAD)
+    git fetch origin main --prune
+    ahead=$(git rev-list --count origin/main..HEAD)
     if [ "$ahead" -eq 0 ]; then
-        echo "Branch '$branch' has no commits ahead of origin/dev." >&2
+        echo "Branch '$branch' has no commits ahead of origin/main." >&2
         exit 1
     fi
     git push -u origin "HEAD:refs/heads/$branch"
-    existing=$(gh pr list --head "$branch" --base dev --state open --json number,url --jq '.[0] | if . then "\(.number) \(.url)" else "" end')
+    existing=$(gh pr list --head "$branch" --base main --state open --json number,url --jq '.[0] | if . then "\(.number) \(.url)" else "" end')
     if [ -n "$existing" ]; then
-        echo "Open PR already exists for $branch -> dev: #$existing"
+        echo "Open PR already exists for $branch -> main: #$existing"
     else
         if [ -n "$body_file" ]; then
             if [ ! -f "$body_file" ]; then
                 echo "Body file not found: $body_file" >&2
                 exit 1
             fi
-            gh pr create --base dev --head "$branch" --title "$title" --body-file "$body_file"
+            gh pr create --base main --head "$branch" --title "$title" --body-file "$body_file"
         else
-            gh pr create --base dev --head "$branch" --title "$title" --fill
+            gh pr create --base main --head "$branch" --title "$title" --fill
         fi
     fi
-    echo "Open PRs targeting dev:"
-    gh pr list --state open --base dev
+    scripts/pr-check
+    gh pr list --state open --base main
 
-# Squash-merge a PR into dev (worktree-safe) and verify the single-parent squash commit on origin/dev.
+# Recheck any PR, including a fork, using the trusted workflow on main.
+pr-check pr="":
+    #!/bin/sh
+    exec scripts/pr-check "$1"
+
+# Squash-merge a PR into main (worktree-safe) and verify the single-parent squash commit on origin/main.
 pr-merge pr="": verify-hooks
     #!/bin/sh
     set -eu
-    repo=tylergannon/agent-harness
     pr="${1:-}"
     if [ -z "$pr" ]; then
         branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
         case "$branch" in
-            ""|dev|main)
+            ""|main)
                 echo "Pass a PR number or run pr-merge from the PR's topic branch." >&2
                 exit 1
                 ;;
         esac
-        pr=$(gh pr list --head "$branch" --base dev --state open --json number --jq '.[0].number // empty')
+        pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
         if [ -z "$pr" ]; then
-            echo "No open PR targeting dev found for branch '$branch'." >&2
+            echo "No open PR targeting main found for branch '$branch'." >&2
             exit 1
         fi
     fi
@@ -328,8 +324,8 @@ pr-merge pr="": verify-hooks
         echo "PR #$pr_num is still a draft. Mark it ready before merging." >&2
         exit 1
     fi
-    if [ "$base_ref" != "dev" ]; then
-        echo "PR #$pr_num targets '$base_ref', not 'dev'. Use the reviewed promotion flow for main." >&2
+    if [ "$base_ref" != "main" ]; then
+        echo "PR #$pr_num targets '$base_ref', not 'main'." >&2
         exit 1
     fi
     if [ -z "$head_oid" ] || [ "$head_oid" = "null" ]; then
@@ -337,12 +333,8 @@ pr-merge pr="": verify-hooks
         exit 1
     fi
 
+    scripts/pr-check "$pr_num" --require "$head_oid"
     gh pr merge "$pr_num" --squash --match-head-commit "$head_oid"
-
-    gh api -X DELETE "repos/$repo/git/refs/heads/$head_ref" >/dev/null 2>&1 || true
-    if gh api "repos/$repo/git/ref/heads/$head_ref" --silent 2>/dev/null; then
-        echo "Warning: remote branch '$head_ref' still exists on origin; delete it manually if needed." >&2
-    fi
 
     after=$(gh pr view "$pr_num" --json number,url,state,baseRefName,headRefName,mergedAt,mergeCommit)
     after_state=$(printf '%s' "$after" | jq -r '.state')
@@ -350,15 +342,15 @@ pr-merge pr="": verify-hooks
     merged_at=$(printf '%s' "$after" | jq -r '.mergedAt')
     merge_oid=$(printf '%s' "$after" | jq -r '.mergeCommit.oid // empty')
 
-    if [ "$after_state" != "MERGED" ] || [ "$after_base" != "dev" ] || [ -z "$merge_oid" ]; then
+    if [ "$after_state" != "MERGED" ] || [ "$after_base" != "main" ] || [ -z "$merge_oid" ]; then
         echo "Post-merge verification failed for PR #$pr_num (state=$after_state, base=$after_base, mergeCommit=$merge_oid)." >&2
         exit 1
     fi
 
-    git fetch origin dev --prune
-    origin_dev=$(git rev-parse origin/dev)
-    if ! git merge-base --is-ancestor "$merge_oid" origin/dev; then
-        echo "Verified merge commit $merge_oid is not an ancestor of origin/dev ($origin_dev)." >&2
+    git fetch origin main --prune
+    origin_main=$(git rev-parse origin/main)
+    if ! git merge-base --is-ancestor "$merge_oid" origin/main; then
+        echo "Verified merge commit $merge_oid is not an ancestor of origin/main ($origin_main)." >&2
         exit 1
     fi
     parent_count=$(git rev-list --parents -n 1 "$merge_oid" | awk '{print NF - 1}')
@@ -381,7 +373,7 @@ pr-merge pr="": verify-hooks
     if [ "$zig_changed" -eq 1 ]; then
         next_sync="just install-dev"
     else
-        next_sync="just sync-dev-ff"
+        next_sync="just sync-main"
     fi
 
     common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -390,8 +382,8 @@ pr-merge pr="": verify-hooks
 
     echo "Merged PR #$pr_num: $pr_url"
     echo "State:       MERGED ($merged_at)"
-    echo "Base <- Head: dev <- $head_ref"
-    echo "Squash SHA:  $merge_oid (1 parent, verified on origin/dev $origin_dev)"
+    echo "Base <- Head: main <- $head_ref"
+    echo "Squash SHA:  $merge_oid (1 parent, verified on origin/main $origin_main)"
     echo "Next (root): cd $main_root && $next_sync"
     if [ "$top_dir" != "$main_root" ]; then
         echo "Cleanup:     cd $main_root && git worktree remove $top_dir && git branch -D $head_ref"
@@ -399,29 +391,29 @@ pr-merge pr="": verify-hooks
         echo "Cleanup:     git branch -D $head_ref"
     fi
 
-# Fast-forward the clean root dev checkout to origin/dev without rebuilding.
-sync-dev-ff: verify-hooks
+# Fast-forward the clean root main checkout to origin/main without rebuilding.
+sync-main: verify-hooks
     #!/bin/sh
     set -eu
-    if [ "$(git branch --show-current)" != dev ] || [ -n "$(git status --porcelain)" ]; then
-        echo "Run this from the clean root checkout on dev." >&2
+    if [ "$(git branch --show-current)" != main ] || [ -n "$(git status --porcelain)" ]; then
+        echo "Run this from the clean root checkout on main." >&2
         exit 1
     fi
-    git fetch origin dev --prune
-    ahead=$(git rev-list --count origin/dev..HEAD)
+    git fetch origin main --prune
+    ahead=$(git rev-list --count origin/main..HEAD)
     if [ "$ahead" -ne 0 ]; then
-        echo "Local dev has $ahead commit(s) not on origin/dev. Move them to a topic branch and open a PR." >&2
+        echo "Local main has $ahead commit(s) not on origin/main. Move them to a topic branch and open a PR." >&2
         exit 1
     fi
-    git merge --ff-only origin/dev
-    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/dev)" ]; then
-        echo "Local dev does not match origin/dev." >&2
+    git merge --ff-only origin/main
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+        echo "Local main does not match origin/main." >&2
         exit 1
     fi
-    echo "Local dev fast-forwarded to origin/dev ($(git rev-parse --short HEAD))."
+    echo "Local main fast-forwarded to origin/main ($(git rev-parse --short HEAD))."
 
-# Install the exact clean dev tip atomically. Keep provider hooks and the Rust supervisor intact.
-install-dev: sync-dev-ff
+# Install the exact clean main tip atomically. Keep provider hooks and the Rust supervisor intact.
+install-dev: sync-main
     just zig-install
 
 zig-install: zig-pin
@@ -442,7 +434,7 @@ zig-install: zig-pin
     agent --version
 
 # Explicitly switch back to the Rust CLI and matching supervisor.
-rust-install-dev: sync-dev-ff
+rust-install-dev: sync-main
     #!/bin/sh
     set -eu
     revision=$(git rev-parse --short=12 HEAD)
@@ -464,173 +456,10 @@ rust-install-dev: sync-dev-ff
         *) echo "Expected codex-supervisor dev build $build, got $version" >&2; exit 1 ;;
     esac
 
-# Realign dev after a reviewed squash promotion via the protected sync-dev workflow on main.
-sync-dev: verify-hooks
-    #!/usr/bin/env bash
-    set -euo pipefail
-    repo=tylergannon/agent-harness
-
-    if [[ $(git branch --show-current) != dev || -n $(git status --porcelain) ]]; then
-        echo "Run this from a clean dev worktree." >&2
-        exit 1
-    fi
-
-    git fetch origin +refs/heads/main:refs/remotes/origin/main +refs/heads/dev:refs/remotes/origin/dev
-    main=$(git rev-parse refs/remotes/origin/main)
-    remote_dev=$(git rev-parse refs/remotes/origin/dev)
-    local_dev=$(git rev-parse HEAD)
-    main_tree=$(git rev-parse "$main^{tree}")
-
-    for dev in "$local_dev" "$remote_dev"; do
-        if ! git merge-base --is-ancestor "$dev" "$main" &&
-            [[ $(git rev-parse "$dev^{tree}") != "$main_tree" ]]; then
-            echo "dev has changes outside main. Integrate main while preserving pending work." >&2
-            exit 1
-        fi
-    done
-
-    if [[ $remote_dev != "$main" ]]; then
-        gh api "repos/$repo/contents/.github/workflows/sync-dev.yml?ref=$main" --silent || {
-            echo "Install .github/workflows/sync-dev.yml on main before dispatching sync-dev." >&2
-            exit 1
-        }
-        request=$(uuidgen 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())')
-        title="Sync dev to main ($request)"
-        gh api "repos/$repo/dispatches" \
-            -f event_type=sync-dev \
-            -f "client_payload[request]=$request" \
-            -f "client_payload[main]=$main" \
-            -f "client_payload[dev]=$remote_dev"
-        run_id=
-        for ((i=0; i<60; i++)); do
-            run_id=$(gh run list -R "$repo" -w sync-dev.yml -e repository_dispatch --limit 40 --json databaseId,displayTitle |
-                jq -r --arg title "$title" '.[] | select(.displayTitle==$title) | .databaseId')
-            [[ -z $run_id ]] || break
-            sleep 3
-        done
-        [[ -n $run_id ]] || { echo "No hosted sync-dev run found for $request." >&2; exit 1; }
-        url="https://github.com/$repo/actions/runs/$run_id"
-        echo "Hosted dev sync: $url"
-        if ! gh run watch -R "$repo" "$run_id" --exit-status --compact --interval 5; then
-            echo "Hosted sync-dev workflow failed: $url" >&2
-            exit 1
-        fi
-        [[ $(gh run view -R "$repo" "$run_id" --json headSha --jq .headSha) == "$main" ]] || {
-            echo "Hosted sync-dev workflow ran from a different main revision ($url)." >&2
-            exit 1
-        }
-    fi
-
-    git fetch origin +refs/heads/main:refs/remotes/origin/main +refs/heads/dev:refs/remotes/origin/dev
-    if [[ $(git rev-parse refs/remotes/origin/dev) != "$main" ]]; then
-        echo "origin/dev does not match origin/main ($main) after sync-dev." >&2
-        exit 1
-    fi
-    git reset --keep "$main"
-    for ref in HEAD origin/main origin/dev; do
-        test "$(git rev-parse "$ref")" = "$main" || { echo "$ref moved during sync." >&2; exit 1; }
-    done
-    echo "Synced HEAD, origin/dev, and origin/main to $main."
-
-# Qualify the exact dev head using protected workflows and trusted local provider logins.
+# Dispatch once per implementation and commit. Repeat to inspect or resume.
 qualify sha implementation="zig":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    repo=tylergannon/agent-harness
-    candidate=$(git rev-parse --verify --end-of-options "$1^{commit}")
-    verify_candidate() {
-        [[ $(git rev-parse HEAD) == "$candidate" && -z $(git status --porcelain) ]] ||
-            { echo 'Run from a clean checkout of the named candidate.' >&2; return 1; }
-        [[ $(gh api "repos/$repo/git/ref/heads/dev" --jq .object.sha) == "$candidate" ]] ||
-            { echo 'Candidate is no longer the dev head.' >&2; return 1; }
-    }
-    verify_candidate
-    base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
-    git merge-base --is-ancestor "$base" "$candidate" ||
-        { echo 'Candidate must include the current main commit.' >&2; exit 1; }
-    implementation="$2"
-    case "$implementation" in
-        zig) just zig-pin ;;
-        rust) command -v leaks >/dev/null || { echo 'Run on the trusted macOS provider host.' >&2; exit 1; } ;;
-        *) echo 'Expected zig or rust.' >&2; exit 1 ;;
-    esac
-    gh api "repos/$repo/contents/.github/workflows/qualify.yml?ref=$base" --silent ||
-        { echo 'Install the qualification workflow on main before the first dispatch.' >&2; exit 1; }
-    request=$(uuidgen)
-    title="Qualify $candidate ($request)"
-    gh api "repos/$repo/dispatches" -f event_type=qualify -f "client_payload[implementation]=$implementation" -f "client_payload[candidate]=$candidate" -f "client_payload[request]=$request"
-    run_id=
-    for ((i=0; i<60; i++)); do
-        run_id=$(gh run list -R "$repo" -w qualify.yml -e repository_dispatch --limit 40 --json databaseId,displayTitle |
-            jq -r --arg title "$title" '.[] | select(.displayTitle==$title) | .databaseId')
-        [[ -z $run_id ]] || break
-        sleep 5
-    done
-    [[ -n $run_id ]] || { echo "No hosted run found for $request." >&2; exit 1; }
-    url="https://github.com/$repo/actions/runs/$run_id"
-    echo "Hosted qualification: $url"
-    records="$(git rev-parse --path-format=absolute --git-common-dir)/qualification"
-    mkdir -p "$records"
-    report=$(mktemp "$records/.pending.XXXXXX")
-    trap 'rm -f "$report"' EXIT
-    printf 'Candidate %s\nMain baseline %s\nHosted checks %s\n' "$candidate" "$base" "$url" > "$report"
-
-    echo "Implementation $implementation" >> "$report"
-    if [[ $implementation == zig ]]; then
-        just dist-smoke | tee -a "$report"
-        echo "Record live provider evidence separately before promotion." | tee -a "$report"
-    else
-        just rust-dist-smoke | tee -a "$report"
-        just rust-smoke live | tee -a "$report"
-        just rust-resources | tee /dev/stderr | awk '/^(Startup peak RSS|Pi post-close RSS)|0 leaks for 0 total leaked bytes/{print}' >> "$report"
-    fi
-    gh run watch -R "$repo" "$run_id" --exit-status --compact --interval 15
-    [[ $(gh run view -R "$repo" "$run_id" --json headSha --jq .headSha) == "$base" ]] ||
-        { echo 'Hosted workflow ran from a different main revision.' >&2; exit 1; }
-    # Admission, three native CI targets, four security jobs and both CodeQL analyses.
-    # A successful workflow can contain skipped jobs.
-    # The initial main revision invokes the same Just targets through ci / rust.
-    prefix="ci / rust"
-    if [[ $implementation == zig ]] && gh api "repos/$repo/contents/.github/workflows/zig-ci.yml?ref=$base" --silent 2>/dev/null; then
-        prefix="zig / zig"
-    fi
-    gh api --paginate --slurp "repos/$repo/actions/runs/$run_id/jobs?per_page=100" |
-        jq -e --arg prefix "$prefix" '[.[].jobs[] | select(.conclusion=="success") | .name] as $jobs |
-          ($jobs | length == 10) and (["ubuntu-latest","ubuntu-24.04-arm","macos-latest"] |
-          all(. as $os | $jobs | index($prefix + " (" + $os + ")") != null))' >/dev/null
-    scans="repos/$repo/code-scanning"
-    gh api --paginate --slurp "$scans/analyses?ref=refs/heads/dev&tool_name=CodeQL&per_page=100" |
-        jq -e --arg sha "$candidate" '[.[][] | select(.commit_sha==$sha and (.error==null or .error=="")) | .category] | contains(["/language:rust","/language:actions"])' >/dev/null
-    alerts() {
-        gh api --paginate --slurp "$scans/alerts?ref=refs/heads/$1&tool_name=CodeQL&state=open&per_page=100" |
-            jq -c 'add // []'
-    }
-    prior=$(alerts main)
-    open=$(alerts dev)
-    blockers=$(jq -nr --argjson prior "$prior" --argjson open "$open" '
-        ($prior | map(.number)) as $known | $open[] |
-        select(.rule.security_severity_level == "critical" or .rule.security_severity_level == "high" or
-               (.number as $n | $known | index($n) == null)) | .html_url')
-    [[ -z $blockers ]] || { printf 'CodeQL alerts requiring disposition:\n%s\n' "$blockers" >&2; exit 1; }
-
-    verify_candidate
-    [[ $(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) == "$base" ]] ||
-        { echo 'Main changed during qualification.' >&2; exit 1; }
-    tree=$(git rev-parse "$candidate^{tree}")
-    if [[ $implementation == zig ]]; then
-        mv "$report" "$records/zig-$tree.txt"
-        echo "Zig automated qualification passed. Attach live evidence and $records/zig-$tree.txt before promotion."
-        exit 0
-    fi
-    prior_report="$records/$(git rev-parse "$base^{tree}").txt"
-    if [[ -f $prior_report ]]; then
-        echo "Last qualified main on this host ($base):" | tee -a "$report"
-        grep -E '^(Startup peak RSS|Pi post-close RSS)' "$prior_report" | sed 's/^/Previous: /' | tee -a "$report"
-    else
-        echo 'First measurement for this main tree on this host. Review against the documented resource baseline.' | tee -a "$report"
-    fi
-    mv "$report" "$records/$tree.txt"
-    echo "Qualification checks passed. Promotion PR evidence: $records/$tree.txt"
+    #!/bin/sh
+    exec python3 scripts/qualify.py "$1" "$2"
 
 # Reproduce catalog artifacts using only the checked-in snapshot.
 catalog-generate:
@@ -643,17 +472,7 @@ catalog-check:
 catalog-refresh:
     cd go && GOWORK=off go run ./internal/modelcataloggen refresh ..
 
-# Prepare an unpublished release on an already qualified and promoted main tree.
-zig-stage:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    sha=$(git rev-parse HEAD)
-    tree=$(git rev-parse 'HEAD^{tree}')
-    [[ -z $(git status --porcelain) ]]
-    [[ $(gh api repos/tylergannon/agent-harness/git/ref/heads/main --jq .object.sha) == "$sha" ]]
-    record="$(git rev-parse --path-format=absolute --git-common-dir)/qualification/zig-$tree.txt"
-    test -s "$record" || { echo "Missing qualification record $record" >&2; exit 1; }
-    version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon)
-    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-    gh release create "zig/v$version" --target "$sha" --draft --title "Agent Harness Zig $version" --notes-file zig/CHANGELOG.md
-    gh api repos/tylergannon/agent-harness/dispatches -f event_type=zig-stage -f "client_payload[sha]=$sha"
+# Prepare a private draft from the retained, manually reviewed Zig archives.
+zig-stage sha:
+    #!/bin/sh
+    exec zig/release/stage.sh "$1"

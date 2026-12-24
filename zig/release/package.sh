@@ -14,6 +14,7 @@ archive="$out/agent_${version}_$platform.tar.gz"
 codec=$(sed -n 's/.*\.hash = "\(codec-[^"]*\)".*/\1/p' zig/build.zig.zon)
 cp "zig/zig-pkg/$codec/LICENSE" "$out/bin/LICENSE-codec"
 tar czf "$archive" -C "$out/bin" agent LICENSE-codec
+if [[ ${1:-} == --archive-only ]]; then exit 0; fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar xzf "$archive" -C "$tmp"

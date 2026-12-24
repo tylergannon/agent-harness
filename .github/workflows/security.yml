@@ -3,6 +3,9 @@ name: Security checks
 on:
   workflow_call:
     inputs:
+      implementation:
+        required: true
+        type: string
       candidate:
         required: true
         type: string
@@ -17,7 +20,7 @@ permissions:
 jobs:
   rust-audit:
     name: RustSec (${{ matrix.lockfile }})
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (!inputs.implementation || inputs.implementation == 'rust')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -84,3 +87,18 @@ jobs:
           tar -xzf zizmor.tar.gz zizmor
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/zizmor" --strict-collection .github/workflows
+
+  go-audit:
+    name: Go vulnerability check
+    if: github.ref == 'refs/heads/main' && (!inputs.implementation || inputs.implementation == 'go')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          persist-credentials: false
+      - working-directory: go
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...

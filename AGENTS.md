@@ -35,7 +35,7 @@ Do Zig development on Bob with the [pinned compiler](inspiration/zig/.zigversion
 
 - Go, Rust, and Zig each own their version, changelog, checks, qualification, artifacts, installation, and release schedule. Versions may diverge. Use language-prefixed tags for monorepo releases, for example `go/v0.6.0`, `rust/v0.1.0`, and `zig/v0.1.0`. Leave existing release tags intact.
 - Scope CI to affected implementations. For shared changes, check each affected consumer. Keep release paths separate so each language can qualify and publish independently.
-- **Never hold a release because another implementation lacks a feature.** 
+- **Never hold a release because another implementation lacks a feature.**
 
 ## Agent access
 
@@ -49,15 +49,10 @@ Assume read-write access on agent tasks unless specified read-only.  For example
 - **Zig.** Keep `just zig-watch` running in the background while editing. Check its output after changes and run `just zig-check` before delivery.
 - **Remove the task worktree.** Once its PR merges, or the human notifies you the work is completed, clean up all resources and delete the work tree and its local branch.
 
-## Pull requests and promotions
+## Pull requests and releases
 
-Use the shared PR process below. Run [`just install-hooks`](Justfile) once per checkout to activate the tracked `.githooks/` guards across the root checkout and all linked worktrees. The default install and exact-commit qualification commands target [Zig](zig/release/README.md). Rust and Go retain independent release paths.
+Use one protected branch, `main`. Run `just install-hooks` once per checkout. Create short-lived branches with `just worktree-new NAME` from `origin/main`. Use `just pr-open "Title" [body-file]` for every change. It requests checks for the exact PR head using the trusted workflow on main. Use `just pr-check NUMBER` for a PR opened outside the recipe or to recheck a new head. Keep PR code on disposable GitHub-hosted workers with read-only access.
 
-1. **Open and squash-merge every PR into `dev`.** Start normal work from `origin/dev` in a task worktree (`just worktree-new`). Open feature, fix, planning, and documentation PRs targeting `dev` with [`just pr-open "<title>" [body-file]`](Justfile) (or `gh pr create --base dev`). Every PR into `dev` MUST be **squash-merged** on GitHub via [`just pr-merge [pr]`](Justfile) (or, if run manually from a worktree, `gh pr merge <pr> --squash --match-head-commit <sha>` — never `--merge`, `--rebase`, or `--delete-branch` inside a linked worktree).
-2. **Only call work "merged" or "landed" after verifying `origin/dev`.** Work is NOT merged until `gh pr view <pr>` shows `state: MERGED` against `dev` AND `git fetch origin dev` confirms the single-parent squash commit SHA is on `origin/dev` (`just pr-merge` checks both). Whenever you report work as merged or landed, include the PR link and the verified squash SHA on `origin/dev`. Never report local commits, pushed branches, or open PRs as merged.
-3. **Update the root `dev` checkout and clean up.** After merging into `dev`, update the clean root checkout before reporting completion:
-   - If the PR changed `zig/` or `catalog/`, run [`just install-dev`](Justfile). It fast-forwards `dev`, installs `agent` into `~/.local/bin`, and verifies it.
-   - Otherwise, run [`just sync-dev-ff`](Justfile) to fast-forward `dev` without rebuilding.
-   - Remove the finished task worktree and local topic branch (`git worktree remove <path> && git branch -D <branch>`).
-4. **Reserve `main` for qualified promotions.** Qualify the exact `dev` commit with [`just qualify <sha>`](README.md#development), open a promotion PR from `dev` to `main`, and **squash-merge** the qualified head. If the PR head changes, qualify the new head before merging.
-5. **After every squash promotion, realign `dev` to `main`.** From a clean `dev` worktree, run [`just sync-dev`](Justfile). It dispatches the protected `sync-dev.yml` workflow on `main` (which verifies `dev` and `main` have identical trees before updating `refs/heads/dev`), resets local `dev`, and verifies that `HEAD`, `origin/dev`, and `origin/main` resolve to the same SHA before resuming normal merges. If later work reached `dev` during promotion, preserve those commits on a topic branch and bring them back through a normal PR to `dev`.
+Use `just pr-merge NUMBER` to squash after checking the exact head. Never delete a branch from inside a linked worktree. Only report a merge after GitHub confirms the PR was merged to main and a fetch verifies the single-parent squash on origin/main. Include its URL and SHA. Fast-forward the clean root checkout with `just install-dev` after Zig or catalog changes and `just sync-main` otherwise. Remove the finished task worktree and local topic branch.
+
+[Qualify](zig/release/README.md) an explicit commit reachable from main with `just qualify SHA`. Later merges do not change the candidate. Keep live checks and bless the tested commit with the implementation's release tag only after explicit publication approval. Never reset a shared branch or rebuild a qualified artifact for publication.

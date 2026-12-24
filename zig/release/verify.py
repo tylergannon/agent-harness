@@ -13,8 +13,10 @@ def output(*args):
 
 tag, sha = sys.argv[1:]
 version = tag.removeprefix('zig/v')
-if tag != 'zig/v' + version or output('git', 'rev-parse', 'HEAD') != sha:
-    sys.exit('Run from the exact release commit with a zig/v tag')
+if not tag.startswith('zig/v') or output('git', 'rev-parse', '--verify', sha + '^{commit}') != sha:
+    sys.exit('Supply an exact release commit with a zig/v tag')
+subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'origin/main'], check=True)
+record = Path(output('git', 'rev-parse', '--path-format=absolute', '--git-common-dir')) / 'qualification' / 'zig' / sha
 release = json.loads(output('gh', 'release', 'view', tag, '--json', 'assets,targetCommitish,isDraft'))
 if release['targetCommitish'] != sha:
     sys.exit('Release target changed')
@@ -40,6 +42,8 @@ for name in archives:
             sys.exit(f'Missing executable in {name}')
         print(name, 'agent SHA-256', hashlib.sha256(archive.extractfile(info).read()).hexdigest())
     checksums += f'{digest}  {name}\n'
+if (record / 'SHA256SUMS').read_text() != checksums:
+    sys.exit('Release assets differ from the qualified archives')
 manifest = out / 'SHA256SUMS'
 if 'SHA256SUMS' in assets:
     if manifest.read_text() != checksums:

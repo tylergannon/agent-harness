@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Only the trusted default branch may dispatch Actions in this repository.
+set -euo pipefail
+repo=tylergannon/agent-harness
+pr=${1:-$(gh pr view --json number --jq .number)}
+sha=$(gh pr view "$pr" --json headRefOid,baseRefName,state --jq 'select(.state=="OPEN" and .baseRefName=="main") | .headRefOid')
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "Expected an open PR to main." >&2; exit 1; }
+if [[ ${2:-} == --require ]]; then
+    gh api "repos/$repo/commits/$sha/statuses" |
+        jq -e '[.[] | select(.context=="PR checks")][0] | select(.creator.login=="github-actions[bot]" and .state=="success") | .target_url' ||
+        { echo "PR checks missing or unsuccessful for $sha. Run just pr-check $pr." >&2; exit 1; }
+    [[ "$3" == "$sha" ]]
+else
+    gh api "repos/$repo/dispatches" -f event_type=check-pr -f "client_payload[number]=$pr" -f "client_payload[sha]=$sha"
+    echo "Requested isolated checks for PR $pr at $sha. See https://github.com/$repo/actions/workflows/pr.yml"
+fi

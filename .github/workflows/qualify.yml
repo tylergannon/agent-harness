@@ -1,52 +1,44 @@
 name: Qualify release candidate
-run-name: Qualify ${{ github.event.client_payload.candidate }} (${{ github.event.client_payload.request }})
+run-name: Qualify ${{ github.event.client_payload.implementation }} ${{ github.event.client_payload.candidate }}
 on:
   repository_dispatch:
     types: [qualify]
 
 permissions: {}
+concurrency:
+  group: qualify-${{ github.event.client_payload.implementation }}-${{ github.event.client_payload.candidate }}
+  cancel-in-progress: false
 
 jobs:
   candidate:
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
-      sha: ${{ steps.verify.outputs.sha }}
+      sha: ${{ steps.admit.outputs.sha }}
+      language: ${{ steps.admit.outputs.language }}
     steps:
-      - id: verify
-        name: Require the current dev head
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: admit
         env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE: ${{ github.event.client_payload.candidate }}
+          SHA: ${{ github.event.client_payload.candidate }}
+          LANGUAGE: ${{ github.event.client_payload.implementation }}
         run: |
-          set -eu
-          dev=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)
-          test "$dev" = "$CANDIDATE"
-          echo "sha=$dev" >> "$GITHUB_OUTPUT"
+          [[ $SHA =~ ^[0-9a-f]{40}$ && $LANGUAGE =~ ^(zig|rust|go)$ ]]
+          git merge-base --is-ancestor "$SHA" "$GITHUB_SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "language=$LANGUAGE" >> "$GITHUB_OUTPUT"
 
-  zig:
-    if: github.event.client_payload.implementation != 'rust'
-    needs: candidate
-    uses: $/.github/workflows/zig-ci.yml
-    with:
-      candidate: ${{ needs.candidate.outputs.sha }}
-    permissions:
-      contents: read
-  ci:
-    if: github.event.client_payload.implementation == 'rust'
-    needs: candidate
-    uses: $/.github/workflows/ci.yml
-    with:
-      candidate: ${{ needs.candidate.outputs.sha }}
-    permissions:
-      contents: read
   security:
     needs: candidate
     uses: $/.github/workflows/security.yml
     with:
       candidate: ${{ needs.candidate.outputs.sha }}
+      implementation: ${{ needs.candidate.outputs.language }}
     permissions:
       contents: read
   codeql:
@@ -54,6 +46,78 @@ jobs:
     uses: $/.github/workflows/codeql.yml
     with:
       candidate: ${{ needs.candidate.outputs.sha }}
+      implementation: ${{ needs.candidate.outputs.language }}
     permissions:
       contents: read
       security-events: write
+
+  check:
+    needs: candidate
+    strategy: &platforms
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux_x86_64, runner: agent-harness-managed-linux}
+          - {os: linux_arm64, runner: agent-harness-managed-linux-arm64}
+          - {os: darwin_arm64, runner: agent-harness-managed-macos}
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          persist-credentials: false
+      - &tools
+        name: Select the pinned toolchain
+        env:
+          IMPLEMENTATION: ${{ needs.candidate.outputs.language }}
+        run: scripts/release-tools "$IMPLEMENTATION"
+      - name: Run implementation checks
+        env: &inputs
+          IMPLEMENTATION: ${{ needs.candidate.outputs.language }}
+          PLATFORM: ${{ matrix.os }}
+        run: scripts/release-job check
+
+  archive:
+    needs: candidate
+    strategy: *platforms
+    name: archive (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *tools
+      - name: Assemble a single distribution
+        env: *inputs
+        run: scripts/release-job archive
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.candidate.outputs.language }}-${{ needs.candidate.outputs.sha }}-${{ matrix.os }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+
+  smoke:
+    needs: [candidate, archive]
+    strategy: *platforms
+    name: smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.candidate.outputs.language }}-${{ needs.candidate.outputs.sha }}-${{ matrix.os }}
+          path: dist
+      - name: Test the retained archive
+        env: *inputs
+        run: scripts/release-job smoke

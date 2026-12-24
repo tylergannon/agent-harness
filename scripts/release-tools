@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  zig)
+    if [[ $(zig version 2>/dev/null || true) != "$(cat zig/.zigversion)" ]]; then
+      zig/release/toolchain.sh
+    fi ;;
+  rust)
+    rustup show active-toolchain || rustup toolchain install
+    command -v just || cargo install --locked --version '=1.59.0' just ;;
+  go) go version ;;
+  *) exit 2 ;;
+esac

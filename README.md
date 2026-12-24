@@ -107,17 +107,17 @@ Run `agent --help` for working-directory selection, session forking, live steeri
 
 ## Development
 
-Zig is the default development CLI. Start from the [branch policy](AGENTS.md#pull-requests-and-promotions). Run `just install-hooks` once, then `just worktree-new`, `just pr-open` and `just pr-merge` for ordinary changes.
+Zig is the default development CLI. Start from the [branch policy](AGENTS.md#pull-requests-and-releases). Run `just install-hooks` once, then `just worktree-new`, `just pr-open` and `just pr-merge` for ordinary changes. The PR workflow checks the exact head on disposable GitHub hosts. Request checks for an existing PR with `just pr-check NUMBER`.
 
 ```sh
-# In the clean root dev checkout
+# In the clean root main checkout
 just install-dev
 agent --version
 just check
 just dist-smoke
 ```
 
-`just install-dev` fast-forwards to origin/dev and atomically installs the pinned Zig Debug build in `~/.local/bin/agent` with its Git revision. `just zig-install` installs a clean topic checkout. Neither changes provider trust, session data or the Rust supervisor. Use `just sync-dev-ff` for changes outside Zig and the shared catalog.
+`just install-dev` fast-forwards to origin/main and atomically installs the pinned Zig Debug build in `~/.local/bin/agent` with its Git revision. `just zig-install` installs a clean topic checkout. Neither changes provider trust, session data or the Rust supervisor. Use `just sync-main` for changes outside Zig and the shared catalog.
 
 `just check` checks formatting and runs Debug and ReleaseSafe tests. `just dist-smoke` builds a native ReleaseSafe archive and exercises its extracted CLI in a disposable home. See [Zig distribution and live qualification](zig/release/README.md) and the [changelog](zig/CHANGELOG.md) for migration and release details.
 

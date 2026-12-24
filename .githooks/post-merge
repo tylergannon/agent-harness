@@ -3,11 +3,11 @@ set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 case "$branch" in
-    dev|main)
+    main)
         if ! git merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" 2>/dev/null; then
             echo "ERROR: Local '$branch' was fast-forwarded to $(git rev-parse --short HEAD), which is not on origin/$branch." >&2
             echo "       Undo immediately with: git reset --keep ORIG_HEAD" >&2
-            echo "       Land changes via GitHub squash PR ('just pr-merge'), then run 'just sync-dev-ff'." >&2
+            echo "       Land changes via GitHub squash PR ('just pr-merge'), then run 'just sync-main'." >&2
         fi
         ;;
 esac

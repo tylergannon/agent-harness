@@ -3,8 +3,8 @@ set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 case "$branch" in
-    dev|main)
-        echo "BLOCKED: Local merge commits into '$branch' are forbidden. Squash-merge via GitHub ('just pr-merge'), then update dev with 'just sync-dev-ff'." >&2
+    main)
+        echo "BLOCKED: Local merge commits into '$branch' are forbidden. Squash-merge via GitHub ('just pr-merge'), then update main with 'just sync-main'." >&2
         exit 1
         ;;
 esac
