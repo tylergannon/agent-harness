@@ -2992,7 +2992,7 @@ fn runBoard(init: std.process.Init, output: *Output, opts: Options, cmd: BoardCo
                 };
                 defer if (owner) |*held| held.deinit();
                 if (!cmd.force) if (try worktreeHolds(io, arena, worktree, name)) |held| {
-                    writeBoardUsageError(writer, json, held, try worktreeRecovery(arena, worktree, leave_command)) catch {};
+                    writeBoardUsageError(writer, json, held, try worktreeRecovery(io, arena, worktree, leave_command)) catch {};
                     output.reported = true;
                     return error.WorktreeHoldsWork;
                 };
@@ -3114,7 +3114,14 @@ fn worktreeHolds(io: Io, arena: Allocator, owned: agent.Board.Worktree, name: []
     return try out.toOwnedSlice();
 }
 
-fn worktreeRecovery(arena: Allocator, owned: agent.Board.Worktree, leave_command: []const u8) ![]const u8 {
+fn worktreeRecovery(io: Io, arena: Allocator, owned: agent.Board.Worktree, leave_command: []const u8) ![]const u8 {
+    // With the directory gone only the branch is left to keep or discard.
+    Io.Dir.cwd().access(io, owned.path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return std.fmt.allocPrint(arena, "the worktree directory is gone, so only branch {s} is left | keep its commits: git -C {s} merge {s} | then: {s} | to discard them instead: {s} --force", .{
+            owned.branch, try shellQuote(arena, owned.origin), owned.branch, leave_command, leave_command,
+        }),
+        else => {},
+    };
     return std.fmt.allocPrint(arena, "inspect: git -C {s} status | keep the work: commit it there, then git -C {s} merge {s} | then: {s} | to discard the work instead: {s} --force (a cherry-picked or squash-merged branch also needs --force)", .{
         try shellQuote(arena, owned.path), try shellQuote(arena, owned.origin), owned.branch, leave_command, leave_command,
     });
@@ -4250,6 +4257,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     };
     const preamble: ?agent.Board.PreambleResult = if (seat) |s| try s.board.buildPreamble(io, arena, init.gpa, .{
         .peer_name = s.name,
+        .repo = if (try agent.worktree.discover(io, arena, selection.workdir)) |checkout| checkout.repo else null,
         .access = turn.access,
         .post_answer = opts.post_answer,
         .literal_command = if (selection.transport == .codex_app_server) .{

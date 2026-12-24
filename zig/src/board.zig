@@ -461,6 +461,8 @@ pub const LiteralCommand = struct {
 
 pub const PreambleOptions = struct {
     peer_name: []const u8,
+    /// The common Git directory of the peer's checkout. Null outside Git.
+    repo: ?[]const u8 = null,
     access: agent.Access = .full,
     post_answer: ?PostAnswer = null,
     max_bytes: usize = 8 * 1024,
@@ -1392,10 +1394,6 @@ fn writePreambleIntro(
         try writer.print("\nYou work in your own Git worktree on branch {s}, apart from every other peer.", .{owned.branch});
         if (opts.access != .@"read-only") try writer.writeAll(" Commit your work there: the coordinator merges that branch.");
     }
-    var many_repos = false;
-    for (fold.claims) |claim| {
-        if (!sameRepo(claim.repo, fold.claims[0].repo)) many_repos = true;
-    }
     var claims_shown: usize = 0;
     var claims_hidden: usize = 0;
     for (fold.claims) |claim| {
@@ -1406,7 +1404,8 @@ fn writePreambleIntro(
         }
         try writer.writeAll(if (claims_shown == 0) "\nPaths other peers have claimed, from the repository root (declared, not enforced):" else ",");
         try writer.print(" @{s} {s}", .{ claim.holder, truncateUtf8Prefix(claim.path, 120) });
-        if (many_repos) try writer.print(" [repository {s}]", .{truncateUtf8Prefix(claim.repo orelse "none", 120)});
+        // A path in another repository is not a file this peer can touch.
+        if (!sameRepo(claim.repo, opts.repo)) try writer.print(" [in another repository: {s}]", .{truncateUtf8Prefix(claim.repo orelse "outside Git", 120)});
         claims_shown += 1;
     }
     if (claims_hidden > 0) try writer.print(" and {d} more", .{claims_hidden});
