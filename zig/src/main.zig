@@ -34,6 +34,7 @@ const help =
     \\       agent board COMMAND
     \\       agent secret COMMAND
     \\       agent plugin COMMAND       Install or check native session reporting
+    \\       agent skill [install | show NAME]
     \\       agent --explain [selection options]
     \\       agent --create-config
     \\
@@ -410,6 +411,35 @@ fn boardSubcommandHelp(verb: BoardVerb) []const u8 {
     };
 }
 
+const skill_help =
+    \\Usage: agent skill [COMMAND] [options]   Teach other agents to use agent boards
+    \\
+    \\  (no command)                         Show each skill's state in each app:
+    \\                                       missing, current or stale
+    \\  install                              Write or repair the skills. Prints
+    \\                                       nothing when every copy is current
+    \\  show NAME                            Print one skill's SKILL.md
+    \\
+    \\Skills:
+    \\  agent-boards-peer     Read, post and wait on a board as one of its peers
+    \\  agent-orchestrator    Coordinate Claude, Codex and Gemini workers on a board
+    \\
+    \\Options:
+    \\  --target APP          claude, codex, agy or all (default all)
+    \\  --json                Print one JSON object
+    \\
+    \\Skills go to ~/.claude/skills, ~/.codex/skills and ~/.gemini/config/skills
+    \\(CLAUDE_CONFIG_DIR and CODEX_HOME move the first two). Installed commands
+    \\name this executable by path unless `agent` on PATH already is this one.
+    \\A peer seated with --as gets the board conventions in its first turn and
+    \\needs no skill.
+    \\
+    \\  agent skill
+    \\  agent skill install --target codex
+    \\  agent skill show agent-boards-peer
+    \\
+;
+
 const secret_help =
     \\Usage: agent secret COMMAND [options]   Manage secrets in the native OS keyring
     \\
@@ -428,6 +458,7 @@ const secret_help =
 ;
 
 const store = @import("store.zig");
+const skill = @import("skill.zig");
 const Provider = store.Provider;
 
 const Config = @import("config.zig");
@@ -451,6 +482,7 @@ test {
     _ = plugin;
     _ = presence;
     _ = inspect;
+    _ = skill;
 }
 
 pub const EventMode = enum { none, action, live };
@@ -1861,6 +1893,69 @@ const SecretCommand = struct {
     }
 };
 
+const SkillVerb = enum { status, install, show, help };
+
+/// A mistake is kept in `usage_error` and reported on stdout with exit status 2.
+const SkillCommand = struct {
+    verb: SkillVerb = .status,
+    targets: []const skill.Target = std.enums.values(skill.Target),
+    name: ?[]const u8 = null,
+    json: bool = false,
+    usage_error: ?BoardError = null,
+
+    const names = "agent-boards-peer or agent-orchestrator";
+
+    fn mistake(self: SkillCommand, arena: Allocator, help_text: []const u8, comptime fmt: []const u8, args: anytype) !SkillCommand {
+        var result = self;
+        result.usage_error = .{ .@"error" = try std.fmt.allocPrint(arena, fmt, args), .help = help_text };
+        return result;
+    }
+
+    fn parse(arena: Allocator, argv: []const [:0]const u8) !SkillCommand {
+        var self: SkillCommand = .{};
+        for (argv) |arg| {
+            if (eql(u8, arg, "--json")) self.json = true;
+        }
+        var i: usize = 0;
+        if (argv.len > 0 and !Options.looksLikeFlag(argv[0])) {
+            self.verb = std.meta.stringToEnum(SkillVerb, argv[0]) orelse
+                return self.mistake(arena, "run `agent skill`, `agent skill install` or `agent skill show NAME`", "unknown skill command '{f}'", .{escaped(argv[0], .lower)});
+            i = 1;
+        }
+        while (i < argv.len) {
+            const arg = argv[i];
+            i += 1;
+            if (BoardCommand.isHelp(arg)) return .{ .verb = .help };
+            if (!Options.looksLikeFlag(arg)) {
+                if (self.verb != .show or self.name != null)
+                    return self.mistake(arena, "see `agent skill --help`", "unexpected argument '{f}' after skill {t}", .{ escaped(arg, .lower), self.verb });
+                self.name = arg;
+                continue;
+            }
+            const name: []const u8, const attached: ?[]const u8 = if (std.mem.cutScalar(u8, arg, '=')) |pair| .{ pair[0], pair[1] } else .{ arg, null };
+            if (eql(u8, name, "--json")) {
+                if (attached != null) return self.mistake(arena, "write --json alone", "--json does not take a value", .{});
+            } else if (eql(u8, name, "--target")) {
+                if (self.verb == .show) return self.mistake(arena, "`agent skill show NAME` prints the skill; --target applies to install and status", "--target does not apply to skill show", .{});
+                const value: []const u8 = attached orelse value: {
+                    if (i == argv.len) return self.mistake(arena, "choose claude, codex, agy or all", "--target needs a value", .{});
+                    i += 1;
+                    break :value argv[i - 1];
+                };
+                if (eql(u8, value, "all")) continue;
+                const target = std.meta.stringToEnum(skill.Target, value) orelse
+                    return self.mistake(arena, "choose claude, codex, agy or all", "unknown target '{f}'", .{escaped(value, .lower)});
+                self.targets = try arena.dupe(skill.Target, &.{target});
+            } else return self.mistake(arena, "skill commands take --target APP and --json", "unknown option '{f}'", .{escaped(name, .lower)});
+        }
+        if (self.verb == .show) {
+            const wanted = self.name orelse return self.mistake(arena, "name one: " ++ names, "skill show needs a skill name", .{});
+            if (skill.find(wanted) == null) return self.mistake(arena, "choose " ++ names, "unknown skill '{f}'", .{escaped(wanted, .lower)});
+        }
+        return self;
+    }
+};
+
 /// The parsed command line. Strings borrow from argv.
 const Options = struct {
     request: selection_cli.Request = .{},
@@ -1869,6 +1964,7 @@ const Options = struct {
     verb: ?Verb = null,
     board_command: ?BoardCommand = null,
     secret_command: ?SecretCommand = null,
+    skill_command: ?SkillCommand = null,
     status_id: ?[]const u8 = null,
     saved: ?struct { action: enum { @"resume", fork, close }, id: []const u8 } = null,
     prompt: ?union(enum) { text: []const u8, stdin, file: []const u8 } = null,
@@ -1952,6 +2048,12 @@ const Options = struct {
                     if (self.state_dir != null) return fail(arena, diagnostic, error.UnexpectedArgument, "--state-dir does not apply to agent secret.", .{});
                     self.secret_command = .{}; // A mistake in it is still a secret command's.
                     self.secret_command = try .parse(arena, argv[i..], diagnostic);
+                    return;
+                }
+                if (eql(u8, arg, "skill")) {
+                    if (turn_flag) |flag| return fail(arena, diagnostic, error.UnexpectedArgument, "{s} cannot come before the skill command. To send skill as a prompt, use -- skill.", .{flag});
+                    if (self.state_dir != null) return fail(arena, diagnostic, error.UnexpectedArgument, "--state-dir does not apply to agent skill.", .{});
+                    self.skill_command = try .parse(arena, argv[i..]);
                     return;
                 }
                 if (!separator and self.prompt == null and eql(u8, arg, "inspect")) {
@@ -2118,7 +2220,7 @@ const Options = struct {
     }
 
     fn layout(self: Options) Layout {
-        if (self.board_command != null or self.secret_command != null or self.create_config) return .plain;
+        if (self.board_command != null or self.secret_command != null or self.skill_command != null or self.create_config) return .plain;
         if (self.json) return .json;
         return if (self.schema != null) .answer else .document;
     }
@@ -3657,6 +3759,66 @@ fn closePeer(init: std.process.Init, output: Output, state: []const u8, board: a
     try output.closed(owner.session);
 }
 
+const SkillRow = struct { skill: []const u8, app: skill.Target, state: []const u8, path: []const u8 };
+
+const SkillReport = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    /// What an installed skill runs: `agent`, or this executable's path.
+    command: []const u8,
+    skills: []const SkillRow,
+    help: ?[]const u8 = null,
+};
+
+fn runSkill(init: std.process.Init, output: *Output, opts: Options, cmd: SkillCommand) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const json = cmd.json or opts.json;
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const writer = &stdout.interface;
+    if (cmd.usage_error) |usage| {
+        writeBoardUsageError(writer, json, usage.@"error", usage.help) catch {};
+        output.reported = true;
+        return error.BoardUsage;
+    }
+    switch (cmd.verb) {
+        .help => return Io.File.stdout().writeStreamingAll(io, skill_help),
+        // Portable text: the committed copies under zig/skills are exactly this.
+        .show => return Io.File.stdout().writeStreamingAll(io, try skill.render(arena, skill.find(cmd.name.?).?, "agent")),
+        .status, .install => {},
+    }
+    const invoke = try skill.commandName(io, arena, init.environ_map);
+    const home = Config.nonempty(init.environ_map.get("HOME"));
+    var rows: std.ArrayList(SkillRow) = .empty;
+    var behind = false;
+    for (skill.all) |one| for (cmd.targets) |target| {
+        const copy = try skill.Copy.find(io, arena, one, target, invoke, init.environ_map);
+        const state: []const u8 = if (cmd.verb == .status) @tagName(copy.state) else switch (copy.state) {
+            .current => "unchanged",
+            .missing => "installed",
+            .stale => "repaired",
+        };
+        if (cmd.verb == .install and copy.state != .current) try copy.write(io);
+        if (copy.state != .current) behind = true;
+        try rows.append(arena, .{ .skill = copy.skill, .app = target, .state = state, .path = try collapseHome(arena, copy.path, home) });
+    };
+    const report: SkillReport = .{
+        .command = invoke,
+        .skills = rows.items,
+        .help = if (cmd.verb == .install)
+            "start a new session in each app to load the skills; print one with `agent skill show NAME`"
+        else if (behind)
+            "run `agent skill install` to write the missing and stale copies"
+        else
+            null,
+    };
+    if (json) return store.line(writer, report);
+    // Installing again with nothing to change is a silent success.
+    if (cmd.verb == .install and !behind) return;
+    return toonLine(writer, report);
+}
+
 const BoardList = struct { boards: []const []const u8 };
 const SecretList = struct { secrets: []const agent.secret.Summary };
 
@@ -4865,6 +5027,7 @@ fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void 
     if (opts.home_view) return writeHome(init, opts, diagnostic);
     if (opts.board_command) |cmd| return runBoard(init, output, opts, cmd, diagnostic);
     if (opts.secret_command) |cmd| return runSecret(init, opts, cmd, diagnostic);
+    if (opts.skill_command) |cmd| return runSkill(init, output, opts, cmd);
     if (opts.verb) |verb| return discover(init, opts, verb, diagnostic);
     if (opts.create_config) {
         const config_file = try configFile(init, diagnostic);
@@ -5442,6 +5605,80 @@ fn execute(
     };
     const save_error: ?anyerror = if (attempt.finish(result)) null else |err| err;
     return .{ .result = result, .save_error = save_error };
+}
+
+fn skillArg(arena: Allocator, word: []const u8) ![:0]const u8 {
+    // Placeholders stand for values: a number where the CLI wants one, else a name.
+    if (eql(u8, word, "CURSOR")) return "7";
+    for (word) |c| if (!std.ascii.isUpper(c)) return arena.dupeSentinel(u8, word, 0);
+    return arena.dupeSentinel(u8, try std.ascii.allocLowerString(arena, word), 0);
+}
+
+test "the committed skills are what this CLI generates, and every command in them parses" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    // Regenerate a stale copy with `just zig-skills`.
+    try testing.expectEqualStrings(@embedFile("skill-agent-boards-peer"), try skill.render(arena, skill.peer, "agent"));
+    try testing.expectEqualStrings(@embedFile("skill-agent-orchestrator"), try skill.render(arena, skill.orchestrator, "agent"));
+
+    var commands: usize = 0;
+    for (skill.all) |one| for (one.parts) |part| switch (part) {
+        .text => {},
+        .command => |example| {
+            var argv: std.ArrayList([:0]const u8) = .empty;
+            for (example.argv) |word| try argv.append(arena, try skillArg(arena, word));
+            var diagnostic: ?[]const u8 = null;
+            const opts = parseForTest(arena, argv.items, &diagnostic) catch |err| {
+                std.debug.print("{s}: {s} does not parse: {t} {?s}\n", .{ one.name, try std.mem.join(arena, " ", example.argv), err, diagnostic });
+                return err;
+            };
+            if (opts.board_command) |board| if (board.usage_error) |usage| {
+                std.debug.print("{s}: {s}: {s}\n", .{ one.name, try std.mem.join(arena, " ", example.argv), usage.message });
+                return usage.err;
+            };
+            commands += 1;
+        },
+    };
+    try testing.expect(commands >= 12);
+}
+
+test "a read ends with the cursor line the skills tell peers to carry forward" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var out: Io.Writer.Allocating = .init(arena);
+    try writeRecords(arena, &out.writer, "agent", "b", "", .{ .after = 4, .for_peer = "me" }, .{ .records = &.{}, .head_seq = 9, .cursor = 9 }, false, false);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\ncursor: 9\n") != null);
+    try testing.expect(std.mem.indexOf(u8, agent.Board.conventions.cursor, "`cursor: N`") != null);
+}
+
+test "skill commands parse, and a mistake is kept for the report" {
+    const testing = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var diagnostic: ?[]const u8 = null;
+    const status = (try parseForTest(arena, &.{"skill"}, &diagnostic)).skill_command.?;
+    try testing.expect(status.verb == .status and status.targets.len == 3 and status.usage_error == null);
+    const install = (try parseForTest(arena, &.{ "skill", "install", "--target=codex", "--json" }, &diagnostic)).skill_command.?;
+    try testing.expect(install.verb == .install and install.json and install.targets.len == 1 and install.targets[0] == .codex);
+    try testing.expectEqual(@as(usize, 3), (try parseForTest(arena, &.{ "skill", "install", "--target", "all" }, &diagnostic)).skill_command.?.targets.len);
+    try testing.expectEqualStrings("agent-orchestrator", (try parseForTest(arena, &.{ "skill", "show", "agent-orchestrator" }, &diagnostic)).skill_command.?.name.?);
+    try testing.expectEqual(SkillVerb.help, (try parseForTest(arena, &.{ "skill", "install", "--help" }, &diagnostic)).skill_command.?.verb);
+    for ([_][]const [:0]const u8{
+        &.{ "skill", "install", "--target", "cursor" },
+        &.{ "skill", "install", "--target" },
+        &.{ "skill", "remove" },
+        &.{ "skill", "show" },
+        &.{ "skill", "show", "nope" },
+        &.{ "skill", "show", "agent-boards-peer", "--target", "codex" },
+        &.{ "skill", "install", "extra" },
+        &.{ "skill", "--force" },
+    }) |argv| try testing.expect((try parseForTest(arena, argv, &diagnostic)).skill_command.?.usage_error != null);
+    try testing.expectEqualStrings("skill", (try parseForTest(arena, &.{ "--", "skill" }, &diagnostic)).prompt.?.text);
 }
 
 fn parseForTest(arena: Allocator, argv: []const [:0]const u8, diagnostic: *?[]const u8) !Options {

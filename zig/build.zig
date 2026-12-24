@@ -21,6 +21,10 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "revision", b.option([]const u8, "revision", "Development build Git revision") orelse "");
     cli.addOptions("build_options", options);
     cli.addAnonymousImport("catalog", .{ .root_source_file = b.path("../catalog/models.json") });
+    // The committed skills, which a test compares with what the CLI generates.
+    for ([_][]const u8{ "agent-boards-peer", "agent-orchestrator" }) |name| {
+        cli.addAnonymousImport(b.fmt("skill-{s}", .{name}), .{ .root_source_file = b.path(b.fmt("skills/{s}/SKILL.md", .{name})) });
+    }
     const exe = b.addExecutable(.{ .name = "agent", .root_module = cli });
     b.installArtifact(exe);
 
