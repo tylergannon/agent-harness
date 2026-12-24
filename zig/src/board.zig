@@ -1137,6 +1137,25 @@ const LockedLog = struct {
     file: Io.File,
     bytes: []u8,
 
+    fn openAppendLock(dir: Io.Dir, io: Io) !Io.File {
+        const name = "append.lock";
+        const existing: Io.Dir.OpenFileOptions = .{ .mode = .read_write, .lock = .exclusive };
+        // Darwin can return ENOENT when two openat(O_CREAT) calls race on
+        // a missing name. Create exclusively and open the winner on EEXIST.
+        return dir.openFile(io, name, existing) catch |err| switch (err) {
+            error.FileNotFound => dir.createFile(io, name, .{
+                .exclusive = true,
+                .read = true,
+                .lock = .exclusive,
+                .permissions = private_file,
+            }) catch |create_err| switch (create_err) {
+                error.PathAlreadyExists => dir.openFile(io, name, existing),
+                else => return create_err,
+            },
+            else => return err,
+        };
+    }
+
     fn open(board: Board, io: Io, gpa: Allocator, mode: enum { create, existing }) !?LockedLog {
         const path = try board.dirPath(gpa);
         defer gpa.free(path);
@@ -1148,12 +1167,7 @@ const LockedLog = struct {
             },
         };
         errdefer dir.close(io);
-        const lock = try dir.createFile(io, "append.lock", .{
-            .truncate = false,
-            .read = true,
-            .lock = .exclusive,
-            .permissions = private_file,
-        });
+        const lock = try openAppendLock(dir, io);
         errdefer lock.close(io);
         const file = switch (mode) {
             .create => try dir.createFile(io, log_name, .{ .truncate = false, .read = true, .permissions = private_file }),
@@ -2011,16 +2025,9 @@ const JoinAttempt = struct {
     }
 };
 
-test "join reserves a seat atomically and rejoin resets its run state" {
+fn expectSingleFirstJoin(board: Board) !void {
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "swarm");
-
     var contender: JoinAttempt = .{ .board = board };
     const main_result = blk: {
         const worker = try std.Thread.spawn(.{}, JoinAttempt.run, .{&contender});
@@ -2034,6 +2041,25 @@ test "join reserves a seat atomically and rejoin resets its run state" {
         try testing.expectEqual(error.PeerAlreadyJoined, err);
         try testing.expectEqual(@as(u64, 1), try contender.result);
     }
+}
+
+test "join reserves a seat atomically and rejoin resets its run state" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    // Reuse would only exercise opening an existing lock after the first race.
+    for (0..16) |i| {
+        const name = try std.fmt.allocPrint(a, "fresh-{d}", .{i});
+        try expectSingleFirstJoin(try Board.init(root, name));
+    }
+    const board = try Board.init(root, "swarm");
+    try expectSingleFirstJoin(board);
     try testing.expectError(error.PeerAlreadyJoined, board.join(io, gpa, "alice", .{
         .session_id = "other",
         .provider = "claude",
