@@ -2,7 +2,11 @@
 set -euo pipefail
 case "$1" in
   zig)
-    if [[ $(zig version 2>/dev/null || true) != "$(cat zig/.zigversion)" ]]; then
+    # Bob runs ARM64 userspace via binfmt. Use the host CPU for the compiler;
+    # tests and the extracted agent still execute as ARM64 in that userspace.
+    if [[ $(uname -sm) == 'Linux aarch64' ]]; then
+      zig/release/toolchain.sh x86_64
+    elif [[ $(zig version 2>/dev/null || true) != "$(cat zig/.zigversion)" ]]; then
       zig/release/toolchain.sh
     fi ;;
   rust)
