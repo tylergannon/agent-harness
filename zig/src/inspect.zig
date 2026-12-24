@@ -72,8 +72,21 @@ pub const RunSummary = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
+/// What a running turn was last seen doing, from the end of its event log.
+pub const Progress = struct {
+    /// When the provider last reported anything at all.
+    last_event_ms: i64,
+    /// The tool that is running, or else the latest thing the model did. Null
+    /// before the provider has reported a step.
+    doing: ?[]const u8 = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
 pub const SessionInspection = struct {
     status: Status,
+    /// Present while a turn runs and its event log can be read.
+    progress: ?Progress = null,
     session: SessionSummary,
     provider_home: []const u8,
     native_id: ?[]const u8 = null,
@@ -416,6 +429,101 @@ const SavedRun = struct {
     }
 };
 
+/// Enough of an event log to hold the latest step, short of one that prints
+/// megabytes.
+const progress_tail_bytes = 256 * 1024;
+const doing_detail_bytes = 300;
+
+/// The latest step of an event log, in a phrase: the tool that has started and
+/// not finished, or else the last thing that ended. `events` is whole lines.
+fn doing(arena: Allocator, scratch: Allocator, events: []const u8) !?[]const u8 {
+    var finished: std.ArrayList([]const u8) = .empty;
+    var latest: ?[]const u8 = null;
+    var lines = std.mem.splitBackwardsScalar(u8, events, '\n');
+    while (lines.next()) |line| {
+        const wanted = for ([_][]const u8{ "step_started", "tool_started", "tool_finished", "text", "reasoning" }) |name| {
+            if (std.mem.startsWith(u8, line, "{\"type\":\"") and std.mem.startsWith(u8, line[9..], name) and
+                std.mem.startsWith(u8, line[9 + name.len ..], "\"")) break true;
+        } else false;
+        if (!wanted) continue;
+        // The line being written when the file was read can be incomplete.
+        const event = Json(agent.Event).decode(scratch, line, null) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => continue,
+        };
+        switch (event) {
+            .step_started => return latest orelse try arena.dupe(u8, "thinking"),
+            .tool_finished => |result| try finished.append(scratch, result.id),
+            .tool_started => |call| {
+                const done = for (finished.items) |id| {
+                    if (std.mem.eql(u8, id, call.id)) break true;
+                } else false;
+                if (done and latest != null) continue;
+                const detail = agent.Board.truncateUtf8Prefix(try toolDetail(scratch, call), doing_detail_bytes);
+                const phrase = try std.fmt.allocPrint(arena, "{s} {s}{s}{s}", .{ if (done) "ran" else "running", call.name, if (detail.len == 0) "" else ": ", detail });
+                if (!done) return phrase;
+                latest = phrase;
+            },
+            .text, .reasoning => |said| if (latest == null and said.text.len != 0) {
+                latest = try std.fmt.allocPrint(arena, "{s}: {s}", .{ if (event == .text) "wrote" else "thought", agent.Board.truncateUtf8Prefix(said.text, doing_detail_bytes) });
+            },
+            else => unreachable,
+        }
+    }
+    return latest;
+}
+
+/// What a tool call acts on, the same way for every provider: its path or the
+/// command itself, and the model's own label only when there is neither.
+fn toolDetail(scratch: Allocator, call: agent.ToolCall) ![]const u8 {
+    if (call.path) |path| return path;
+    if (call.input_json) |json| {
+        // The first string of the input is the command or the path.
+        if (std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{})) |input| {
+            if (input == .object) for (input.object.values()) |value| {
+                if (value == .string) return value.string;
+            };
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    }
+    const label = call.description orelse return "";
+    // Codex reports the command inside the login shell that runs it.
+    const flag = " -lc ";
+    const at = std.mem.find(u8, label, flag) orelse return label;
+    if (std.mem.findAny(u8, label[0..at], " '\"") != null) return label;
+    const command = label[at + flag.len ..];
+    if (command.len >= 2 and (command[0] == '\'' or command[0] == '"') and command[command.len - 1] == command[0])
+        return command[1 .. command.len - 1];
+    return command;
+}
+
+test "doing names the running tool, or else the latest thing that ended" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const step = "{\"type\":\"step_started\",\"ts_ms\":1,\"step\":2}\n";
+    const read = "{\"type\":\"tool_started\",\"ts_ms\":1,\"id\":\"a\",\"name\":\"Read\",\"path\":\"/src/main.zig\"}\n";
+    const build = "{\"type\":\"tool_started\",\"ts_ms\":1,\"id\":\"b\",\"name\":\"Bash\",\"description\":\"Build it\",\"input_json\":\"{\\\"timeout\\\":5,\\\"command\\\":\\\"zig build\\\"}\"}\n";
+    const shell = "{\"type\":\"tool_started\",\"ts_ms\":1,\"id\":\"c\",\"name\":\"command\",\"description\":\"/usr/bin/bash -lc 'sleep 45'\"}\n";
+    const labelled = "{\"type\":\"tool_started\",\"ts_ms\":1,\"id\":\"d\",\"name\":\"Task\",\"description\":\"Review the diff\"}\n";
+    const read_done = "{\"type\":\"tool_finished\",\"ts_ms\":1,\"id\":\"a\",\"ok\":true,\"output\":\"\"}\n";
+    const build_done = "{\"type\":\"tool_finished\",\"ts_ms\":1,\"id\":\"b\",\"ok\":true,\"output\":\"\"}\n";
+    const text = "{\"type\":\"text\",\"ts_ms\":1,\"text\":\"Two left.\"}\n";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", null },
+        .{ step, "thinking" },
+        .{ read ++ read_done ++ step, "thinking" },
+        .{ step ++ read ++ build ++ build_done, "running Read: /src/main.zig" },
+        .{ step ++ read ++ build ++ read_done ++ build_done, "ran Bash: zig build" },
+        .{ step ++ read ++ read_done ++ text, "wrote: Two left." },
+        .{ step ++ shell, "running command: sleep 45" },
+        .{ step ++ labelled, "running Task: Review the diff" },
+        .{ step ++ text ++ build ++ "{\"type\":\"tool_fin", "running Bash: zig build" },
+    }) |case| {
+        const actual = try doing(arena, arena, case[0]);
+        if (case[1]) |expected| try std.testing.expectEqualStrings(expected, actual.?) else try std.testing.expect(actual == null);
+    }
+}
+
 fn wasStopped(diagnostic: ?[]const u8) bool {
     const name = diagnostic orelse return false;
     for ([_]anyerror{ error.TurnInterrupted, error.Cancelled, error.Canceled }) |err| {
@@ -567,6 +675,9 @@ const Reader = struct {
         info.session.created_ms = activity.first_started_ms;
         if (info.session.state == .closed) info.session.closed_ms = activity.last_active_ms;
         info.run_count = activity.count;
+        if (info.status == .running) if (latest.run) |last| {
+            info.progress = try self.progress(arena, dir, last.id);
+        };
         if (latest.run) |last| {
             var owned = last;
             owned.id = try arena.dupe(u8, last.id);
@@ -578,6 +689,25 @@ const Reader = struct {
             info.latest_run = owned;
         }
         return info;
+    }
+
+    /// Null when the run has no event log.
+    fn progress(self: *Reader, arena: Allocator, session_dir: Io.Dir, run_id: []const u8) !?Progress {
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const scratch = self.scratch.allocator();
+        const path = try std.fs.path.join(scratch, &.{ "runs", run_id, "events.jsonl" });
+        const file = session_dir.openFile(self.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        const tail = try scratch.alloc(u8, @intCast(@min(stat.size, progress_tail_bytes)));
+        const start = stat.size - tail.len;
+        const read = try file.readPositionalAll(self.io, tail, start);
+        // A tail that begins mid-file begins mid-line.
+        const whole = if (start == 0) tail[0..read] else tail[(std.mem.findScalar(u8, tail[0..read], '\n') orelse read)..read];
+        return .{ .last_event_ms = stat.mtime.toMilliseconds(), .doing = try doing(arena, scratch, whole) };
     }
 
     fn runs(self: *Reader, session_dir: Io.Dir, latest: ?*Latest) !Activity {
