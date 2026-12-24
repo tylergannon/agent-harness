@@ -20,6 +20,10 @@ const Message = struct { board: []const u8, seq: u64, from: []const u8, age: []c
 const Running = struct { id: []const u8, who: []const u8, where: []const u8, asked: []const u8 };
 const Resumable = struct { id: []const u8, model: []const u8, age: []const u8, asked: []const u8, ended: []const u8 };
 const BoardRow = struct { name: []const u8, peers: usize };
+/// A peer that works in its own Git worktree, and the branch to merge.
+const WorktreeRow = struct { peer: []const u8, board: []const u8, branch: []const u8, path: []const u8 };
+/// A declared claim. Nothing is inferred, and an unclaimed path is not thereby free.
+const ClaimRow = struct { who: []const u8, path: []const u8 };
 const Help = struct { command: []const u8 };
 
 const View = struct {
@@ -35,6 +39,8 @@ const View = struct {
     resumable: ?[]const Resumable = null,
     closed: ?usize = null,
     boards: ?[]const BoardRow = null,
+    worktrees: ?[]const WorktreeRow = null,
+    claims: ?[]const ClaimRow = null,
     models: ModelGroups,
     access: agent.Access,
     help: []const Help,
@@ -87,6 +93,8 @@ pub fn collect(init: std.process.Init, state: []const u8, resolver: selection.Re
         .resumable = present(resumable),
         .closed = if (sessions.closed == 0) null else sessions.closed,
         .boards = present(boards.rows.items),
+        .worktrees = present(boards.worktrees.items),
+        .claims = present(boards.claims.items),
         .models = try models(arena, resolver, defaults),
         .access = defaults.access,
         .help = help.items,
@@ -151,6 +159,8 @@ const LocalBoards = struct {
     messages: std.ArrayList(Message) = .empty,
     unread: usize = 0,
     rows: std.ArrayList(BoardRow) = .empty,
+    worktrees: std.ArrayList(WorktreeRow) = .empty,
+    claims: std.ArrayList(ClaimRow) = .empty,
     peers: std.StringHashMapUnmanaged(struct { board: []const u8, peer: []const u8, viewer: bool }) = .empty,
 };
 
@@ -231,6 +241,24 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
             }, snapshot.fold.messages, now);
         }
         try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
+        // Peers seated from this repository work elsewhere, so their sessions
+        // are not in this worktree's lists. This is where to find their work.
+        // A seat keeps its worktree until it leaves, whatever became of its session.
+        for (snapshot.fold.peers) |peer| {
+            if (!peer.active) continue;
+            const owned = peer.worktree orelse continue;
+            if (!eql(u8, owned.repo, scope.repo orelse continue)) continue;
+            try result.worktrees.append(arena, .{
+                .peer = try arena.dupe(u8, peer.name),
+                .board = name,
+                .branch = try arena.dupe(u8, owned.branch),
+                .path = try arena.dupe(u8, owned.path),
+            });
+        }
+        for (snapshot.fold.claims) |claim| {
+            if (!claimInScope(scope, claim)) continue;
+            try result.claims.append(arena, .{ .who = try arena.dupe(u8, claim.holder), .path = try arena.dupe(u8, claim.path) });
+        }
     }
     if (viewer.app) |app| app.inbox = cursors.items;
     if (result.rows.items.len != 0 and help.items.len == 0) {
@@ -254,6 +282,13 @@ fn readBoard(board: Board.Board, io: Io, arena: Allocator, gpa: Allocator, scope
         null;
     const owned = if (origin) |identity| sameScope(scope, identity) else false;
     return if (owned or watched) .{ .fold = fold, .owned = owned } else null;
+}
+
+/// A claim in this repository, or outside Git one on a path under this directory.
+fn claimInScope(scope: Identity, claim: Board.Claim) bool {
+    if (scope.repo) |repo| return eql(u8, repo, claim.repo orelse return false);
+    if (claim.repo != null) return false;
+    return Board.pathsOverlap(scope.root, claim.path) and claim.path.len >= scope.root.len;
 }
 
 fn sameScope(a: Identity, b: Identity) bool {

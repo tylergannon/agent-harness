@@ -16,12 +16,25 @@ const scope_name = "scope.json";
 pub const MessageKind = enum { brief, note, question, handoff, done };
 pub const TurnOutcome = enum { not_started, refused, completed, unknown };
 
+/// A linked Git worktree that belongs to one seat.
+pub const Worktree = struct {
+    path: []const u8,
+    branch: []const u8,
+    /// The commit the branch started from.
+    base: []const u8,
+    /// Top level of the checkout the peer was seated from.
+    origin: []const u8,
+    /// The common Git directory, which every linked worktree shares.
+    repo: []const u8,
+};
+
 pub const Joined = struct {
     session_id: []const u8,
     provider: []const u8,
     model: ?[]const u8 = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
+    worktree: ?Worktree = null,
     /// What every later turn of the seat gets unless that turn names another.
     /// Null in a log written before seats kept it.
     access: ?agent.Access = null,
@@ -72,6 +85,24 @@ pub const Left = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 };
 
+/// Declared ownership of paths. Nothing enforces it.
+pub const Claimed = struct {
+    /// The common Git directory the paths are relative to. Null outside Git,
+    /// where the paths are absolute.
+    repo: ?[]const u8 = null,
+    paths: []const []const u8,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
+pub const Unclaimed = struct {
+    repo: ?[]const u8 = null,
+    /// Empty releases every claim the holder has on the board.
+    paths: []const []const u8,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
 /// A peer read its own mail through this sequence number while its turn ran.
 pub const Seen = struct {
     through: u64,
@@ -84,6 +115,98 @@ pub const Body = union(enum) {
     turn_finished: TurnFinished,
     left: Left,
     seen: Seen,
+    claimed: Claimed,
+    unclaimed: Unclaimed,
+};
+
+pub const Claim = struct {
+    holder: []const u8,
+    repo: ?[]const u8,
+    path: []const u8,
+    seq: u64,
+
+    fn lessThan(_: void, a: Claim, b: Claim) bool {
+        return switch (std.mem.order(u8, a.holder, b.holder)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.order(u8, a.path, b.path) == .lt,
+        };
+    }
+};
+
+/// The path a second claim ran into, and who holds it.
+pub const Overlap = struct { path: []const u8, held: []const u8, holder: []const u8 };
+
+pub const ClaimResult = struct {
+    /// Null when every path was already held by the claimant.
+    seq: ?u64,
+    claimed: []const []const u8,
+    overlaps: []const Overlap,
+};
+
+pub const UnclaimResult = struct {
+    /// Null when there was nothing to release.
+    seq: ?u64,
+    released: []const Claim,
+};
+
+fn sameRepo(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |left| if (b) |right| std.mem.eql(u8, left, right) else false else b == null;
+}
+
+fn containsPath(paths: []const []const u8, path: []const u8) bool {
+    for (paths) |candidate| if (std.mem.eql(u8, candidate, path)) return true;
+    return false;
+}
+
+/// True when the paths are equal or one lies inside the other. `.` is the
+/// repository root.
+pub fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, ".") or std.mem.eql(u8, b, ".")) return true;
+    const short, const long = if (a.len <= b.len) .{ a, b } else .{ b, a };
+    if (!std.mem.startsWith(u8, long, short)) return false;
+    return long.len == short.len or long[short.len] == '/';
+}
+
+/// The claims in force after each record so far.
+const ClaimSet = struct {
+    items: std.ArrayList(Claim) = .empty,
+
+    fn holds(self: ClaimSet, holder: []const u8, repo: ?[]const u8, path: []const u8) bool {
+        for (self.items.items) |claim| {
+            if (std.mem.eql(u8, claim.holder, holder) and sameRepo(claim.repo, repo) and std.mem.eql(u8, claim.path, path)) return true;
+        }
+        return false;
+    }
+
+    fn released(claim: Claim, holder: []const u8, body: Body) bool {
+        if (!std.mem.eql(u8, claim.holder, holder)) return false;
+        return switch (body) {
+            .left => true,
+            .unclaimed => |info| info.paths.len == 0 or (sameRepo(claim.repo, info.repo) and containsPath(info.paths, claim.path)),
+            else => false,
+        };
+    }
+
+    /// The record's strings have to outlive the set.
+    fn apply(self: *ClaimSet, gpa: Allocator, record: BoardRecord) !void {
+        switch (record.body) {
+            .claimed => |info| for (info.paths) |path| {
+                if (self.holds(record.from, info.repo, path)) continue;
+                try self.items.append(gpa, .{ .holder = record.from, .repo = info.repo, .path = path, .seq = record.seq });
+            },
+            .left, .unclaimed => {
+                var kept: usize = 0;
+                for (self.items.items) |claim| {
+                    if (released(claim, record.from, record.body)) continue;
+                    self.items.items[kept] = claim;
+                    kept += 1;
+                }
+                self.items.shrinkRetainingCapacity(kept);
+            },
+            else => {},
+        }
+    }
 };
 
 pub const BoardRecord = struct {
@@ -240,6 +363,7 @@ pub const PeerSnapshot = struct {
     model: ?[]const u8 = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
+    worktree: ?Worktree = null,
     access: ?agent.Access = null,
     active_run_id: ?[]const u8 = null,
     /// When the running turn started. Posts move `last_activity_ms`, not this.
@@ -298,6 +422,7 @@ pub const PeerSnapshot = struct {
                 self.left_reason = info.reason;
                 self.clearActiveRun();
             },
+            .claimed, .unclaimed => {},
             .seen => |info| {
                 if (self.active) self.committed_through = @max(self.committed_through, info.through);
             },
@@ -327,6 +452,8 @@ pub const FoldResult = struct {
     board_exists: bool = true,
     /// Sorted participants that posted messages on this board without ever joining as a seat.
     unseated_posters: []const UnseatedPoster = &.{},
+    /// Claims in force, sorted by holder and then path.
+    claims: []const Claim = &.{},
     /// Origin for boards written before scope metadata was added.
     first_join_workdir: ?[]const u8 = null,
     /// Whether a complete, nonempty log line could not be decoded.
@@ -340,6 +467,9 @@ pub const FoldResult = struct {
     pub fn hasParticipant(self: FoldResult, name: []const u8) bool {
         for (self.peers) |peer| {
             if (std.mem.eql(u8, peer.name, name)) return true;
+        }
+        for (self.claims) |claim| {
+            if (std.mem.eql(u8, claim.holder, name)) return true;
         }
         for (self.messages) |record| {
             if (std.mem.eql(u8, record.from, name)) return true;
@@ -360,6 +490,8 @@ pub const LiteralCommand = struct {
 
 pub const PreambleOptions = struct {
     peer_name: []const u8,
+    /// The common Git directory of the peer's checkout. Null outside Git.
+    repo: ?[]const u8 = null,
     access: agent.Access = .full,
     post_answer: ?PostAnswer = null,
     max_bytes: usize = 8 * 1024,
@@ -442,34 +574,9 @@ pub const Board = struct {
     /// Idempotent leave: never creates a nonexistent board or appends duplicate `left` records.
     pub fn leaveIdempotent(self: Board, io: Io, gpa: Allocator, peer: []const u8, reason: ?[]const u8) !LeaveResult {
         try validatePeerName(peer);
-        const log_path = try self.logPath(gpa);
-        defer gpa.free(log_path);
-        const existing = (try openLog(io, log_path)) orelse return .{ .not_seated = .board_missing };
-        existing.close(io);
-
-        const path = try self.dirPath(gpa);
-        defer gpa.free(path);
-        const dir = Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return .{ .not_seated = .board_missing },
-            else => return err,
-        };
-        defer dir.close(io);
-        const lock = try dir.createFile(io, "append.lock", .{
-            .truncate = false,
-            .read = true,
-            .lock = .exclusive,
-            .permissions = private_file,
-        });
-        defer lock.close(io);
-        const rw_log = dir.openFile(io, log_name, .{ .mode = .read_write }) catch |err| switch (err) {
-            error.FileNotFound => return .{ .not_seated = .board_missing },
-            else => return err,
-        };
-        defer rw_log.close(io);
-
-        const bytes = try readBytes(rw_log, io, gpa, try rw_log.length(io));
-        defer gpa.free(bytes);
-        const needs_leading_newline = bytes.len != 0 and bytes[bytes.len - 1] != '\n';
+        const log = (try LockedLog.open(self, io, gpa, .existing)) orelse return .{ .not_seated = .board_missing };
+        defer log.close(io, gpa);
+        const bytes = log.bytes;
 
         var max_seq: u64 = 0;
         var state: enum { none, active_or_posted, left } = .none;
@@ -483,7 +590,7 @@ pub const Board = struct {
             if (try decodeRecord(scratch.allocator(), line)) |record| {
                 max_seq = @max(max_seq, record.seq);
                 if (std.mem.eql(u8, record.from, peer)) switch (record.body) {
-                    .joined, .message => state = .active_or_posted,
+                    .joined, .message, .claimed => state = .active_or_posted,
                     .left => {
                         state = .left;
                         last_left_seq = record.seq;
@@ -501,41 +608,29 @@ pub const Board = struct {
         }
 
         const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
-        var out: Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
-        if (needs_leading_newline) try out.writer.writeByte('\n');
-        try Json(BoardRecord).encode(&out.writer, .{
-            .seq = seq,
-            .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
-            .from = peer,
-            .body = .{ .left = .{ .reason = reason } },
-        });
-        try out.writer.writeByte('\n');
-        try rw_log.writePositionalAll(io, out.written(), try rw_log.length(io));
-        try rw_log.sync(io);
+        try log.append(io, gpa, seq, peer, .{ .left = .{ .reason = reason } });
         return .{ .left = seq };
+    }
+
+    /// Publish before the first record, under the same append lock. A
+    /// subsequent first writer can replace it if no record was written.
+    fn publishScope(self: Board, io: Io, gpa: Allocator, dir: Io.Dir) !void {
+        const scope = self.creation_scope orelse return;
+        var metadata = try dir.createFileAtomic(io, scope_name, .{ .replace = true, .permissions = private_file });
+        defer metadata.deinit(io);
+        var encoded: Io.Writer.Allocating = .init(gpa);
+        defer encoded.deinit();
+        try Json(agent.worktree.Identity).encode(&encoded.writer, scope);
+        try metadata.file.writeStreamingAll(io, encoded.written());
+        try metadata.file.sync(io);
+        try metadata.replace(io);
     }
 
     fn appendRecord(self: Board, io: Io, gpa: Allocator, from: []const u8, body: Body) !u64 {
         try validatePeerName(from);
-        const path = try self.dirPath(gpa);
-        defer gpa.free(path);
-
-        const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{ .permissions = private_dir });
-        defer dir.close(io);
-        const lock = try dir.createFile(io, "append.lock", .{
-            .truncate = false,
-            .read = true,
-            .lock = .exclusive,
-            .permissions = private_file,
-        });
-        defer lock.close(io);
-        const log = try dir.createFile(io, log_name, .{ .truncate = false, .read = true, .permissions = private_file });
-        defer log.close(io);
-
-        const bytes = try readBytes(log, io, gpa, try log.length(io));
-        defer gpa.free(bytes);
-        const needs_leading_newline = bytes.len != 0 and bytes[bytes.len - 1] != '\n';
+        const log = (try LockedLog.open(self, io, gpa, .create)).?;
+        defer log.close(io, gpa);
+        const bytes = log.bytes;
 
         var max_seq: u64 = 0;
         var active = false;
@@ -559,31 +654,8 @@ pub const Board = struct {
         }
         if (active) return error.PeerAlreadyJoined;
         const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
-
-        var out: Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
-        if (needs_leading_newline) try out.writer.writeByte('\n');
-        try Json(BoardRecord).encode(&out.writer, .{
-            .seq = seq,
-            .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
-            .from = from,
-            .body = body,
-        });
-        try out.writer.writeByte('\n');
-        if (seq == 1) if (self.creation_scope) |scope| {
-            // Publish before the first record, under the same append lock. A
-            // subsequent first writer can replace it if no record was written.
-            var metadata = try dir.createFileAtomic(io, scope_name, .{ .replace = true, .permissions = private_file });
-            defer metadata.deinit(io);
-            var encoded: Io.Writer.Allocating = .init(gpa);
-            defer encoded.deinit();
-            try Json(agent.worktree.Identity).encode(&encoded.writer, scope);
-            try metadata.file.writeStreamingAll(io, encoded.written());
-            try metadata.file.sync(io);
-            try metadata.replace(io);
-        };
-        try log.writePositionalAll(io, out.written(), try log.length(io));
-        try log.sync(io);
+        if (seq == 1) try self.publishScope(io, gpa, log.dir);
+        try log.append(io, gpa, seq, from, body);
         return seq;
     }
 
@@ -690,6 +762,8 @@ pub const Board = struct {
         defer posters.deinit(gpa);
         var messages: std.ArrayList(BoardRecord) = .empty;
         defer messages.deinit(gpa);
+        var claims: ClaimSet = .{};
+        defer claims.items.deinit(gpa);
         var auto_starts: std.ArrayList(u64) = .empty;
         defer auto_starts.deinit(gpa);
 
@@ -705,6 +779,7 @@ pub const Board = struct {
                 continue;
             };
             head = @max(head, record.seq);
+            try claims.apply(gpa, record);
             if (record.body == .joined) {
                 const info = record.body.joined;
                 if (first_join_workdir == null) first_join_workdir = info.workdir;
@@ -717,6 +792,7 @@ pub const Board = struct {
                     .model = info.model,
                     .workdir = info.workdir,
                     .role = info.role,
+                    .worktree = info.worktree,
                     .access = info.access,
                     .last_activity_ms = record.ts_ms,
                 });
@@ -744,17 +820,67 @@ pub const Board = struct {
             if (!peers.contains(poster.name)) try unseated.append(gpa, poster);
         }
         std.mem.sort(UnseatedPoster, unseated.items, {}, UnseatedPoster.lessThan);
+        std.mem.sort(Claim, claims.items.items, {}, Claim.lessThan);
         return .{
             .peers = sorted,
             .messages = try arena.dupe(BoardRecord, messages.items),
             .head_seq = head,
             .board_exists = true,
             .unseated_posters = try arena.dupe(UnseatedPoster, unseated.items),
+            .claims = try arena.dupe(Claim, claims.items.items),
             .first_join_workdir = first_join_workdir,
             .corrupt = corrupt,
             .auto_starts = try arena.dupe(u64, auto_starts.items),
             .last_external = last_external,
         };
+    }
+
+    /// Records the paths `from` does not hold yet, and reports every other
+    /// holder's claim they run into. One lock covers the check and the append,
+    /// so two racing claimants cannot both see an empty board.
+    pub fn claim(self: Board, io: Io, arena: Allocator, gpa: Allocator, from: []const u8, repo: ?[]const u8, paths: []const []const u8) !ClaimResult {
+        try validatePeerName(from);
+        const log = (try LockedLog.open(self, io, gpa, .create)).?;
+        defer log.close(io, gpa);
+        var claims: ClaimSet = .{};
+        defer claims.items.deinit(gpa);
+        const max_seq = try log.foldClaims(arena, gpa, &claims);
+
+        var fresh: std.ArrayList([]const u8) = .empty;
+        var overlaps: std.ArrayList(Overlap) = .empty;
+        for (paths) |path| {
+            for (claims.items.items) |held| {
+                if (std.mem.eql(u8, held.holder, from) or !sameRepo(held.repo, repo)) continue;
+                if (pathsOverlap(held.path, path)) try overlaps.append(arena, .{ .path = path, .held = held.path, .holder = held.holder });
+            }
+            if (!claims.holds(from, repo, path) and !containsPath(fresh.items, path)) try fresh.append(arena, path);
+        }
+        if (fresh.items.len == 0) return .{ .seq = null, .claimed = &.{}, .overlaps = overlaps.items };
+        const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
+        if (seq == 1) try self.publishScope(io, gpa, log.dir);
+        try log.append(io, gpa, seq, from, .{ .claimed = .{ .repo = repo, .paths = fresh.items } });
+        return .{ .seq = seq, .claimed = fresh.items, .overlaps = overlaps.items };
+    }
+
+    /// Releases the named paths in `repo`, or with no paths every claim `from`
+    /// holds on the board. Never creates a board.
+    pub fn unclaim(self: Board, io: Io, arena: Allocator, gpa: Allocator, from: []const u8, repo: ?[]const u8, paths: []const []const u8) !UnclaimResult {
+        try validatePeerName(from);
+        const log = (try LockedLog.open(self, io, gpa, .existing)) orelse return .{ .seq = null, .released = &.{} };
+        defer log.close(io, gpa);
+        var claims: ClaimSet = .{};
+        defer claims.items.deinit(gpa);
+        const max_seq = try log.foldClaims(arena, gpa, &claims);
+
+        const body: Body = .{ .unclaimed = .{ .repo = if (paths.len == 0) null else repo, .paths = paths } };
+        var released: std.ArrayList(Claim) = .empty;
+        for (claims.items.items) |held| {
+            if (ClaimSet.released(held, from, body)) try released.append(arena, held);
+        }
+        if (released.items.len == 0) return .{ .seq = null, .released = &.{} };
+        const seq = std.math.add(u64, max_seq, 1) catch return error.SequenceExhausted;
+        try log.append(io, gpa, seq, from, body);
+        return .{ .seq = seq, .released = released.items };
     }
 
     pub fn summarize(self: Board, io: Io, arena: Allocator, gpa: Allocator) !BoardSummary {
@@ -784,6 +910,87 @@ pub const Board = struct {
         var result = try formatPreamble(tmp, self.name, fold, opts);
         result.text = try arena.dupe(u8, result.text);
         return result;
+    }
+};
+
+/// The log with its append lock held. Whatever is decided from `bytes` stays
+/// true until `close`.
+const LockedLog = struct {
+    dir: Io.Dir,
+    lock: Io.File,
+    file: Io.File,
+    bytes: []u8,
+
+    fn open(board: Board, io: Io, gpa: Allocator, mode: enum { create, existing }) !?LockedLog {
+        const path = try board.dirPath(gpa);
+        defer gpa.free(path);
+        const dir = switch (mode) {
+            .create => try Io.Dir.cwd().createDirPathOpen(io, path, .{ .permissions = private_dir }),
+            .existing => Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            },
+        };
+        errdefer dir.close(io);
+        const lock = try dir.createFile(io, "append.lock", .{
+            .truncate = false,
+            .read = true,
+            .lock = .exclusive,
+            .permissions = private_file,
+        });
+        errdefer lock.close(io);
+        const file = switch (mode) {
+            .create => try dir.createFile(io, log_name, .{ .truncate = false, .read = true, .permissions = private_file }),
+            .existing => dir.openFile(io, log_name, .{ .mode = .read_write }) catch |err| switch (err) {
+                error.FileNotFound => {
+                    lock.close(io);
+                    dir.close(io);
+                    return null;
+                },
+                else => return err,
+            },
+        };
+        errdefer file.close(io);
+        return .{ .dir = dir, .lock = lock, .file = file, .bytes = try readBytes(file, io, gpa, try file.length(io)) };
+    }
+
+    fn close(self: LockedLog, io: Io, gpa: Allocator) void {
+        gpa.free(self.bytes);
+        self.file.close(io);
+        self.lock.close(io);
+        self.dir.close(io);
+    }
+
+    /// Returns the highest sequence number in the log. Records are decoded
+    /// into `arena`, which has to outlive `claims`.
+    fn foldClaims(self: LockedLog, arena: Allocator, gpa: Allocator, claims: *ClaimSet) !u64 {
+        var max_seq: u64 = 0;
+        var lines = std.mem.splitScalar(u8, self.bytes, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (try decodeRecord(arena, line)) |record| {
+                max_seq = @max(max_seq, record.seq);
+                try claims.apply(gpa, record);
+            } else {
+                max_seq = @max(max_seq, fallbackSequence(line));
+            }
+        }
+        return max_seq;
+    }
+
+    fn append(self: LockedLog, io: Io, gpa: Allocator, seq: u64, from: []const u8, body: Body) !void {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        if (self.bytes.len != 0 and self.bytes[self.bytes.len - 1] != '\n') try out.writer.writeByte('\n');
+        try Json(BoardRecord).encode(&out.writer, .{
+            .seq = seq,
+            .ts_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
+            .from = from,
+            .body = body,
+        });
+        try out.writer.writeByte('\n');
+        try self.file.writePositionalAll(io, out.written(), try self.file.length(io));
+        try self.file.sync(io);
     }
 };
 
@@ -946,6 +1153,7 @@ pub fn truncateUtf8Prefix(text: []const u8, max_bytes: usize) []const u8 {
 }
 
 const other_peer_max_bytes = 512;
+const max_preamble_claims = 12;
 
 fn shellQuote(arena: Allocator, text: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "'{s}'", .{try std.mem.replaceOwned(u8, arena, text, "'", "'\\''")});
@@ -1178,6 +1386,30 @@ fn writePreambleIntro(
         other_posters = true;
     }
     const can_post = opts.tools or opts.access != .@"read-only";
+    for (fold.peers) |peer| {
+        if (!peer.active or !std.mem.eql(u8, peer.name, peer_name)) continue;
+        const owned = peer.worktree orelse break;
+        try writer.print("\nYou work in your own Git worktree on branch {s}, apart from every other peer.", .{owned.branch});
+        if (opts.access != .@"read-only") try writer.writeAll(" Commit your work there: the coordinator merges that branch.");
+    }
+    var claims_shown: usize = 0;
+    var claims_hidden: usize = 0;
+    for (fold.claims) |claim| {
+        if (std.mem.eql(u8, claim.holder, peer_name)) continue;
+        if (claims_shown == max_preamble_claims) {
+            claims_hidden += 1;
+            continue;
+        }
+        try writer.writeAll(if (claims_shown == 0) "\nPaths other peers have claimed, from the repository root (declared, not enforced):" else ",");
+        try writer.print(" @{s} {s}", .{ claim.holder, truncateUtf8Prefix(claim.path, 120) });
+        // A path in another repository is not a file this peer can touch.
+        if (!sameRepo(claim.repo, opts.repo)) try writer.print(" [in another repository: {s}]", .{truncateUtf8Prefix(claim.repo orelse "outside Git", 120)});
+        claims_shown += 1;
+    }
+    if (claims_hidden > 0) try writer.print(" and {d} more", .{claims_hidden});
+    if (opts.access != .@"read-only") {
+        try writer.print("\nDeclare what you edit, with paths from your current directory: {s} board claim --board {s} --as {s} PATH...", .{ agent_cmd, board_name, peer_name });
+    }
     if (opts.post_answer) |answer| {
         const target = switch (answer) {
             .broadcast => "all",
@@ -1974,6 +2206,53 @@ test "mentionsPeer respects token boundaries, --seqs/--last read accurately and 
     try testing.expect(slept.timed_out);
     try testing.expectEqual(@as(u64, 1), slept.head_seq);
     try testing.expectEqual(@as(u64, 0), slept.cursor);
+}
+
+test "claims overlap by path component, release on unclaim and leave, and stay per repository" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const board = try Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "claims");
+
+    try testing.expect(pathsOverlap("src", "src/a.zig"));
+    try testing.expect(pathsOverlap("src/a.zig", "src/a.zig"));
+    try testing.expect(pathsOverlap(".", "anything"));
+    try testing.expect(!pathsOverlap("src", "src2/a.zig"));
+    try testing.expect(!pathsOverlap("src/a.zig", "src/b.zig"));
+
+    const first = try board.claim(io, a, gpa, "amy", "/r/.git", &.{"src/a.zig"});
+    try testing.expectEqual(@as(?u64, 1), first.seq);
+    try testing.expectEqual(@as(usize, 0), first.overlaps.len);
+
+    const second = try board.claim(io, a, gpa, "bob", "/r/.git", &.{ "src", "docs" });
+    try testing.expectEqual(@as(usize, 2), second.claimed.len);
+    try testing.expectEqual(@as(usize, 1), second.overlaps.len);
+    try testing.expectEqualStrings("amy", second.overlaps[0].holder);
+    try testing.expectEqualStrings("src/a.zig", second.overlaps[0].held);
+
+    // The same path in another repository is another claim.
+    const elsewhere = try board.claim(io, a, gpa, "bob", "/other/.git", &.{"src/a.zig"});
+    try testing.expectEqual(@as(usize, 0), elsewhere.overlaps.len);
+
+    const again = try board.claim(io, a, gpa, "amy", "/r/.git", &.{"src/a.zig"});
+    try testing.expectEqual(@as(?u64, null), again.seq);
+    try testing.expectEqual(@as(usize, 1), again.overlaps.len);
+
+    const partial = try board.unclaim(io, a, gpa, "bob", "/r/.git", &.{"docs"});
+    try testing.expectEqual(@as(usize, 1), partial.released.len);
+    try testing.expectEqual(@as(usize, 3), (try board.foldPeers(io, a, gpa)).claims.len);
+
+    const all = try board.unclaim(io, a, gpa, "bob", null, &.{});
+    try testing.expectEqual(@as(usize, 2), all.released.len);
+    try testing.expectEqual(@as(?u64, null), (try board.unclaim(io, a, gpa, "bob", null, &.{})).seq);
+
+    // A claimant that never took a seat can still leave, and that releases.
+    try testing.expect((try board.leaveIdempotent(io, gpa, "amy", null)) == .left);
+    try testing.expectEqual(@as(usize, 0), (try board.foldPeers(io, a, gpa)).claims.len);
 }
 
 test "a mid-turn read counts when it skips nothing the seat owes" {

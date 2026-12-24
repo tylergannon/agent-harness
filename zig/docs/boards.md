@@ -147,6 +147,36 @@ agent board leave --board parser --as reviewer --close
 
 - `--close` retires the peer's session first. If the session is busy, the peer keeps its seat.
 
+### 11. Let two authors edit the same files at once
+
+As a coordinator, I want each author to work in its own copy of the repository, so that two of them can change the same file, build and commit at the same time.
+
+```sh
+agent --as author-a --board parser --worktree --model fable 'Add the tokenizer cache.'
+agent --as author-b --board parser --worktree --model sol 'Add the error recovery.'
+agent board status --board parser
+git merge board/parser/author-a board/parser/author-b
+agent board leave --board parser --as author-a --close
+```
+
+- Each author gets a linked Git worktree on its own branch, cut from my current commit. Later turns with `--to` run there.
+- `board status` shows each author's branch, path, unmerged commits and uncommitted paths, so I know what to merge and from where.
+- `leave --close` removes the worktree and branch. It refuses while they hold work I have not merged, and tells me how to keep or discard it.
+
+### 12. Say who owns which files
+
+As a coordinator or a peer, I want to declare which files someone is working on, so that others can see it and stay clear.
+
+```sh
+agent board claim --board parser --as author-a src/tokenizer/
+agent board claim --board parser --as author-b src/tokenizer/cache.zig
+agent board unclaim --board parser --as author-b
+```
+
+- A claim is only ever what somebody declared. Nothing guesses one, and nothing enforces one.
+- A claim that overlaps another peer's is recorded, and the output names that peer and the path it holds.
+- Claims show in `board status` and in every peer's preamble, and end when the holder leaves.
+
 ## Where it lives
 
 `<state-dir>/zig/boards/NAME/log.jsonl`. The first post or join creates the board. `agent board --help` lists every option.

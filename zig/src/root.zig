@@ -11,6 +11,7 @@ pub const secret = @import("secret.zig");
 pub const Cancel = @import("process.zig").Cancel;
 pub const Board = @import("board.zig");
 pub const worktree = @import("worktree.zig");
+pub const seat_worktree = @import("seat_worktree.zig");
 pub const Steering = control_impl.Steering;
 const control_impl = @import("control.zig");
 
@@ -263,6 +264,7 @@ test {
     _ = @import("process.zig");
     _ = @import("board.zig");
     _ = @import("worktree.zig");
+    _ = @import("seat_worktree.zig");
     _ = @import("ws.zig");
     _ = @import("control.zig");
     _ = @import("pi_http.zig");
