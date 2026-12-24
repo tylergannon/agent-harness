@@ -92,20 +92,50 @@ sprints:
     created: "2026-12-14T19:15:50.105024714Z"
     updated: "2026-12-14T20:39:13Z"
   - id: SPRINT-0017
-    title: "What should the generated Zig JSON reader remember?"
+    title: What should the generated Zig JSON reader remember?
+    status: done
+    chapter: CHAPTER-0002
     created: "2026-12-15T01:03:21.551060609Z"
     updated: "2026-12-16T19:21:37Z"
-    status: done
-    chapter: CHAPTER-0002
   - id: SPRINT-0018
     title: Clean-sheet generated Zig JSON codec
+    status: done
+    chapter: CHAPTER-0002
     created: "2026-12-16T19:21:37Z"
     updated: "2026-12-16T22:43:15Z"
-    status: done
-    chapter: CHAPTER-0002
   - id: SPRINT-0019
     title: "Zig 0.17.1 Vertical Slice 1: Core Library, Store, Codex CLI & Single-Process CLI"
-    created: "2026-12-17T01:02:52Z"
-    updated: "2026-12-17T02:30:00Z"
     status: done
     chapter: CHAPTER-0002
+    created: "2026-12-17T01:02:52Z"
+    updated: "2026-12-17T02:30:00Z"
+  - id: SPRINT-0020
+    title: Durable Zig sessions for Codex and Claude
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-20T23:17:46+00:00"
+    updated: "2026-12-20T23:41:54+00:00"
+  - id: SPRINT-0021
+    title: Show what Claude and Codex did and what each turn cost
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-21T00:57:47+00:00"
+    updated: "2026-12-21T02:41:24+00:00"
+  - id: SPRINT-0022
+    title: Choose Claude or Codex by model, role or caller in Zig
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-21T03:08:46+00:00"
+    updated: "2026-12-21T16:05:44+00:00"
+  - id: SPRINT-0023
+    title: A Zig agent turn prints one document on stdout
+    status: done
+    chapter: CHAPTER-0002
+    created: "2026-12-23T18:08:13+00:00"
+    updated: "2026-12-23T21:05:45+00:00"
+  - id: SPRINT-0024
+    title: See who is working here
+    status: in-progress
+    chapter: CHAPTER-0002
+    created: "2026-12-24T01:19:00+00:00"
+    updated: "2026-12-24T17:38:00+00:00"

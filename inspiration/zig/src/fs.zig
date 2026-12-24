@@ -1,0 +1,105 @@
+//! Shared filesystem durability helpers (`fsyncDir` + atomic file creation/replace).
+//!
+//! Used by both `store.zig` (`.replace = true`) and `config.zig` (`.replace = false`)
+//! so `config.zig` never depends on `store.zig`.
+
+const std = @import("std");
+const os = @import("os.zig");
+
+pub const DirSyncError = os.DirSyncError;
+
+pub const AtomicWriteOptions = struct {
+    permissions: std.Io.File.Permissions = .fromMode(0o600),
+    /// `true` uses `af.replace(io)` (overwrites target atomically).
+    /// `false` uses `af.link(io)` (fails with `error.PathAlreadyExists` if target exists).
+    replace: bool = true,
+};
+
+pub const AtomicWriteError = error{
+    PathAlreadyExists,
+    AccessDenied,
+    PermissionDenied,
+    InputOutput,
+    NoSpaceLeft,
+    DiskQuota,
+    ReadOnlyFileSystem,
+    FileNotFound,
+    NotDir,
+    IsDir,
+    SymLinkLoop,
+    BadPathName,
+    NameTooLong,
+    SystemResources,
+    BadFileDescriptor,
+    OperationUnsupported,
+    Unexpected,
+    Canceled,
+};
+
+/// Synchronizes directory metadata to durable storage via the comptime-bound `os.fs` layer.
+/// Callers MUST open `dir` with `.iterate = true` so Linux does not open an `O_PATH`
+/// descriptor (which fails `fsync` with `EBADF` -> `error.BadFileDescriptor`).
+pub fn fsyncDir(io: std.Io, dir: std.Io.Dir) DirSyncError!void {
+    return os.fs.syncDir(io, dir);
+}
+
+/// Atomically writes `data` to `name` in `dir`:
+/// `createFileAtomic` -> write + flush -> `file.sync` -> `replace`/`link` -> `fsyncDir`.
+/// `dir` MUST be opened with `.iterate = true` (required for Linux `fsyncDir`).
+pub fn writeFileAtomic(
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+    data: []const u8,
+    options: AtomicWriteOptions,
+) AtomicWriteError!void {
+    var af = dir.createFileAtomic(io, name, .{
+        .permissions = options.permissions,
+        .replace = options.replace,
+    }) catch |err| return mapAtomicError(err);
+    defer af.deinit(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var w = af.file.writer(io, &wbuf);
+    w.interface.writeAll(data) catch |err| switch (err) {
+        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
+    };
+    w.interface.flush() catch |err| switch (err) {
+        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
+    };
+
+    af.file.sync(io) catch |err| return mapAtomicError(err);
+
+    if (options.replace) {
+        af.replace(io) catch |err| return mapAtomicError(err);
+    } else {
+        af.link(io) catch |err| return mapAtomicError(err);
+    }
+
+    try fsyncDir(io, dir);
+}
+
+fn mapAtomicError(err: anyerror) AtomicWriteError {
+    return switch (err) {
+        error.PathAlreadyExists => error.PathAlreadyExists,
+        error.AccessDenied => error.AccessDenied,
+        error.PermissionDenied => error.PermissionDenied,
+        error.InputOutput, error.HardwareFailure => error.InputOutput,
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
+        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
+        error.FileNotFound => error.FileNotFound,
+        error.NotDir => error.NotDir,
+        error.IsDir => error.IsDir,
+        error.SymLinkLoop => error.SymLinkLoop,
+        error.BadPathName => error.BadPathName,
+        error.NameTooLong => error.NameTooLong,
+        error.SystemResources,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        => error.SystemResources,
+        error.OperationUnsupported => error.OperationUnsupported,
+        error.Canceled => error.Canceled,
+        else => error.Unexpected,
+    };
+}

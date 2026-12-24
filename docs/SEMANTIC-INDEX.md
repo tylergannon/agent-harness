@@ -14,6 +14,18 @@ For a feature inventory or a design comparison, start with the [Rust feature lis
 
 On another machine use the repository root as the source and `docs/rust-index/` beneath it as the index. The Rust references in the separate Mission Control cache include other projects. Use this checkout for claims about this application's features.
 
+## Archived Zig prototype
+
+Use the [Zig index](../inspiration/index/README.md) to look up prior work from `4450374`. Choose a task in the [topic map](../inspiration/index/topics.md), open the relevant notes and read the cited lines under `inspiration/zig/`. Design notes describe proposals as well as implemented features.
+
+| Setting | Value on Bob |
+| --- | --- |
+| Token cache | `/home/tyler/src/agent-harness/inspiration/zig/` including source, tests, example, build and design notes |
+| Remote source | [tylergannon/agent-harness](https://github.com/tylergannon/agent-harness) (Git) |
+| Initial sync | Use the same `dev` clone as the Rust application above |
+| Semantic index | Available at `/home/tyler/src/agent-harness/inspiration/index/` |
+| Entrypoint | `/home/tyler/src/agent-harness/inspiration/index/README.md` |
+
 ## Mission Control token cache
 
 - **Remote source**: local materialization managed through Mission Control.

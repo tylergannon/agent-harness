@@ -1,8 +1,14 @@
-/.env
-/.env.*
+.env
+.env.*
 /target/
 /ephemeral/chapter-runs/
+
+/inspiration/zig/.zig-cache/
+/inspiration/zig/zig-out/
+/inspiration/zig/zig-pkg/
 
 /zig/.zig-cache/
 /zig/zig-out/
 /zig/zig-pkg/
+
+/dist/

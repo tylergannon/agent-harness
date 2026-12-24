@@ -8,7 +8,8 @@ the compact JSON representation with the digest field omitted.
 
 Run `just catalog-generate` after editing curated data, including verified
 Antigravity models and historical entries. Use `just catalog-check` to verify
-that the snapshot and the Go, Rust, and Zig artifacts reproduce offline.
+that the snapshot and the Go and Rust artifacts reproduce offline.
+The [archived Zig table](../inspiration/zig/src/catalog_gen.zig) stays frozen with its source.
 Applications build from the checked-in artifacts without the Go generator.
 
 Run `just catalog-refresh` with `DIFFUSION_API_KEY` to retrieve models.dev and

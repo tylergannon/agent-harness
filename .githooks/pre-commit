@@ -3,8 +3,8 @@ set -eu
 
 branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
 case "$branch" in
-    dev|main)
-        echo "BLOCKED: Direct commits on '$branch' are forbidden. Create a topic worktree from origin/dev with 'just worktree-new <branch>'." >&2
+    main)
+        echo "BLOCKED: Direct commits on '$branch' are forbidden. Create a topic worktree from origin/main with 'just worktree-new <branch>'." >&2
         exit 1
         ;;
 esac

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# The workflow runs each step in a clean worker at the admitted commit.
+set -euo pipefail
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64) platform=linux_x86_64 ;;
+  Linux/aarch64) platform=linux_arm64 ;;
+  Darwin/arm64) platform=darwin_arm64 ;;
+  *) exit 1 ;;
+esac
+test "$platform" = "$PLATFORM"
+case "$IMPLEMENTATION" in
+  zig) version=$(sed -n 's/^    \.version = "\([^"]*\)",$/\1/p' zig/build.zig.zon) ;;
+  go) version=$(awk '/^## v/{print substr($2,2);exit}' go/CHANGELOG.md) ;;
+  rust) version=$(awk -F'"' '/^version = /{print $2;exit}' Cargo.toml) ;;
+  *) exit 2 ;;
+esac
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+archive="agent_${version}_$platform.tar.gz"
+case "$1" in
+  check)
+    case "$IMPLEMENTATION" in
+      zig)
+        cd zig
+        test "$(zig version)" = "$(cat .zigversion)"
+        zig fmt --check build.zig build.zig.zon src examples
+        zig build --fetch=all
+        zig build check --summary all
+        zig build check -Doptimize=safe --summary all ;;
+      rust)
+        just rust-check
+        cargo test --workspace --locked --manifest-path third_party/pi-rust/Cargo.toml ;;
+      go)
+        cd go
+        go run ./internal/modelcataloggen check ..
+        go vet ./...
+        go test -race ./... ;;
+    esac ;;
+  archive)
+    mkdir -p dist
+    case "$IMPLEMENTATION" in
+      zig)
+        zig/release/package.sh --archive-only
+        cp "zig/zig-out/release/$archive" dist/ ;;
+      rust)
+        cargo build --release --locked -p agent-cli --bin agent --bin codex-supervisor
+        tar czf "dist/$archive" -C target/release agent codex-supervisor ;;
+      go)
+        (cd go && go build -trimpath -ldflags "-X main.version=$version" -o "$RUNNER_TEMP/agent" ./cmd/agent)
+        tar czf "dist/$archive" -C "$RUNNER_TEMP" agent ;;
+    esac
+    (cd dist && shasum -a 256 "$archive" > SHA256SUMS && cat SHA256SUMS) | tee -a "$GITHUB_STEP_SUMMARY" ;;
+  smoke)
+    (cd dist && shasum -a 256 -c SHA256SUMS)
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    tar xzf "dist/$archive" -C "$tmp"
+    shasum -a 256 "$tmp/agent" | tee -a "$GITHUB_STEP_SUMMARY"
+    case "$IMPLEMENTATION" in
+      zig) zig/release/smoke.sh "$tmp/agent" "$version" ;;
+      rust) AGENT_RELEASE_BIN="$tmp/agent" just rust-dist-smoke ;;
+      go) "$tmp/agent" --version | grep -F "$version"; "$tmp/agent" --help ;;
+    esac ;;
+  *) exit 2 ;;
+esac

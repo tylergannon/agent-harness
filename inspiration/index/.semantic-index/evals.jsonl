@@ -1,0 +1,18 @@
+{"id": "q001", "query": "Fresh CLI prompt to stdout and --resume hint", "expected_routes": ["topics.md"], "expected_citations": ["sources/cli.md", "sources/session.md"]}
+{"id": "q002", "query": "Warm author revision after a typed critique", "expected_routes": ["topics.md"], "expected_citations": ["sources/demo.md", "sources/workflow.md"]}
+{"id": "q003", "query": "Codex exec argv and thread UUID", "expected_routes": ["topics.md"], "expected_citations": ["sources/codex.md"]}
+{"id": "q004", "query": "Inline onEvent callback ownership", "expected_routes": ["topics.md"], "expected_citations": ["sources/harness.md"]}
+{"id": "q005", "query": "Why can --explain select a provider that cannot run?", "expected_routes": ["topics.md"], "expected_citations": ["sources/config.md", "sources/harness.md"]}
+{"id": "q006", "query": "Which family pins affect model aliases?", "expected_routes": ["topics.md"], "expected_citations": ["sources/catalog.md", "sources/config.md"]}
+{"id": "q007", "query": "How does generate repair a rejected verdict?", "expected_routes": ["topics.md"], "expected_citations": ["sources/workflow.md", "sources/demo.md"]}
+{"id": "q008", "query": "RecordDriver replay after skipping a generation", "expected_routes": ["topics.md"], "expected_citations": ["sources/replay.md"]}
+{"id": "q009", "query": "How do I inspect run.jsonl and usage?", "expected_routes": ["topics.md"], "expected_citations": ["sources/replay.md", "sources/demo.md"]}
+{"id": "q010", "query": "SessionBusy and owner.lock", "expected_routes": ["topics.md"], "expected_citations": ["sources/store.md"]}
+{"id": "q011", "query": "Can I resume from a different workdir?", "expected_routes": ["topics.md"], "expected_citations": ["sources/session.md", "sources/cli.md"]}
+{"id": "q012", "query": "Child stdout and stderr inactivity timeout", "expected_routes": ["topics.md"], "expected_citations": ["sources/process.md"]}
+{"id": "q013", "query": "macOS fork and signal handling", "expected_routes": ["topics.md"], "expected_citations": ["sources/platform.md"]}
+{"id": "q014", "query": "Which Zig version and offline test targets?", "expected_routes": ["topics.md"], "expected_citations": ["sources/build.md"]}
+{"id": "q015", "query": "Rex OSC 7501 status versus remote execution", "expected_routes": ["topics.md"], "expected_citations": ["sources/cli.md", "sources/design.md"]}
+{"id": "q016", "query": "When does closing a child scope panic?", "expected_routes": ["topics.md"], "expected_citations": ["sources/workflow.md"]}
+{"id": "q017", "query": "How are rollout token counts calculated?", "expected_routes": ["topics.md"], "expected_citations": ["sources/codex.md"]}
+{"id": "q018", "query": "Atomic checkpoint replacement on disk", "expected_routes": ["topics.md"], "expected_citations": ["sources/store.md", "sources/platform.md"]}

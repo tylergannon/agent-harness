@@ -1,0 +1,10 @@
+self-hosted-runner:
+  labels:
+    - agent-harness-managed-linux
+    - agent-harness-managed-linux-arm64
+    - agent-harness-managed-macos
+# actionlint 1.7.12 predates GitHub's self-repository spelling required by zizmor.
+paths:
+  .github/workflows/qualify.yml:
+    ignore:
+      - 'reusable workflow call "\$/.github/workflows/(security|codeql)\.yml"'

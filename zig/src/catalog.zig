@@ -1,386 +1,144 @@
-//! Offline model catalog generated from the shared snapshot.
-//!
-//! Pure Zig, zero heap allocation for all static lookups and model resolution.
-//! Returned `Model` slices borrow either static comptime literals from the
-//! embedded catalog or the caller's `name` / `pins` slices.
-
+//! Model spellings from the shared, embedded catalog.
 const std = @import("std");
-const codec = @import("codec");
-const generated = @import("catalog_gen.zig");
-const types = @import("types.zig");
+const codec = @import("agent").codec;
+const eql = std.mem.eql;
+const startsWith = std.mem.startsWith;
 
-pub const Provider = types.Provider;
-pub const Transport = types.Transport;
+pub const Route = enum { codex, claude, @"codex-app-server", agy, pi };
 
-/// Where the embedded offline catalog baseline originated.
-pub const Provenance = struct {
-    repository: []const u8,
-    commit: []const u8,
-    package: []const u8,
-};
-
-pub const provenance: Provenance = .{
-    .repository = generated.repository,
-    .commit = generated.commit,
-    .package = generated.package,
-};
-
-/// Starter default shorthand model for shell invocations.
-pub const default_model: []const u8 = "sol";
-
-/// A versioned member within a model family.
-pub const Member = struct {
+const Member = struct {
     version: []const u8,
-    provider: Provider,
+    provider: Route,
     id: []const u8,
-    historical: bool = false,
+    historical: ?bool = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-/// A built-in model family entry.
-pub const Family = struct {
+const Family = struct {
     name: []const u8,
     latest: []const u8,
     members: []const Member,
 
-    /// Returns the newest member of this family.
-    pub fn latestMember(self: Family) Member {
-        for (self.members) |m| {
-            if (std.mem.eql(u8, m.version, self.latest)) return m;
-        }
-        unreachable;
-    }
-
-    /// Returns the member matching `version`, or `null` if unknown.
-    pub fn findVersion(self: Family, version: []const u8) ?Member {
-        if (version.len == 0) return self.latestMember();
-        for (self.members) |m| {
-            if (std.mem.eql(u8, m.version, version)) return m;
+    fn member(self: Family, version: []const u8) ?Member {
+        for (self.members) |entry| {
+            if (eql(u8, entry.version, version)) return entry;
         }
         return null;
     }
 };
 
-/// A resolved provider-native model selection.
-pub const Model = struct {
-    /// Family shorthand, or `""` for a direct native ID outside the catalog.
-    family: []const u8 = "",
-    /// Family version, or `""` when unknown or pinned to a non-catalog ID.
-    version: []const u8 = "",
-    /// Selected provider route.
-    provider: Provider,
-    /// Provider-native model identifier.
-    id: []const u8,
-    /// Whether the member lacks a verified current native target.
-    historical: bool = false,
+pub const ModelInfo = struct {
+    context_window: ?u64 = null,
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
+    capabilities: ?[]const []const u8 = null,
+    price_per_million_tokens: ?struct { input: f64, output: f64 } = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
 };
 
-/// Why a model name could not be resolved.
-pub const ResolveError = error{
-    /// Name is empty or contains whitespace or NUL.
-    InvalidName,
-    /// An unversioned Antigravity family has no verified current target.
-    HistoricalAlias,
-    /// A catalog shorthand selects a provider incompatible with `--provider`.
-    ProviderConflict,
-    /// Name is not a catalog shorthand and has no recognized native prefix.
-    AmbiguousModel,
+// The codec rejects unknown keys, so this lists every field of models.json.
+const Catalog = @This();
+version: u32,
+sha256: []const u8,
+source: struct { repository: []const u8, commit: []const u8, package: []const u8 },
+sources: []const []const u8,
+families: []const Family,
+models: codec.Map(codec.Map(ModelInfo)),
+
+/// The catalog's strings live in `arena`. `gpa` holds decoding scratch only.
+pub fn load(arena: std.mem.Allocator, gpa: std.mem.Allocator) !Catalog {
+    const Json = codec.Json(Catalog);
+    var ws: Json.Workspace = .init(gpa);
+    defer ws.deinit();
+    return Json.decodeWithWorkspace(arena, &ws, @embedFile("catalog"), null);
+}
+
+pub const Shorthand = struct {
+    member: Member,
+    family: []const u8,
+    unversioned: bool,
 };
 
-/// Optional zero-allocation diagnostic populated on `ResolveError`.
-pub const ResolveFailure = struct {
-    pub const Kind = enum {
-        invalid_name,
-        historical_alias,
-        provider_conflict,
-        ambiguous_model,
-    };
-
-    kind: Kind,
+pub const HistoricalFamily = struct {
     name: []const u8,
-    selected_provider: ?Provider = null,
-    requested_provider: ?Provider = null,
-
-    pub fn formatMessage(self: ResolveFailure, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        switch (self.kind) {
-            .invalid_name => try writer.writeAll("expected a model name without whitespace"),
-            .historical_alias => try writer.print(
-                "Antigravity alias \"{s}\" has no verified current target; choose an exact ID from agy models or pin the family in aliases",
-                .{self.name},
-            ),
-            .provider_conflict => try writer.print(
-                "model alias \"{s}\" selects {s}, conflicting with --provider {s}",
-                .{
-                    self.name,
-                    if (self.selected_provider) |p| providerName(p) else "unknown",
-                    if (self.requested_provider) |p| providerName(p) else "unknown",
-                },
-            ),
-            .ambiguous_model => try writer.print(
-                "ambiguous model \"{s}\": choose --provider codex, codex-app-server, claude, agy, or pi, or select a configured --router",
-                .{self.name},
-            ),
-        }
-    }
+    latest: []const u8,
 };
 
-/// All built-in model families in sorted alphabetical order.
-pub const families: []const Family = generated.families(Family);
-
-comptime {
-    if (families.len == 0) @compileError("catalog has no families");
-    for (families, 0..) |fam, i| {
-        if (fam.name.len == 0) @compileError("empty family name");
-        if (fam.members.len == 0) @compileError("family has no members");
-        if (i > 0 and std.mem.order(u8, families[i - 1].name, fam.name) != .lt) {
-            @compileError("catalog families must be strictly sorted by name");
-        }
-        var found_latest = false;
-        for (fam.members, 0..) |m, j| {
-            if (m.version.len == 0 or m.id.len == 0) @compileError("empty member version or id");
-            if (std.mem.eql(u8, m.version, fam.latest)) found_latest = true;
-            for (fam.members[0..j]) |prev| {
-                if (std.mem.eql(u8, prev.version, m.version)) {
-                    @compileError("duplicate member version in family");
-                }
-            }
-        }
-        if (!found_latest) @compileError("family latest version missing from members");
-    }
-}
-
-/// Parses a provider route string (`codex`, `codex-app-server`, `claude`, `agy`, `pi`).
-pub fn parseProvider(name: []const u8) ?Provider {
-    return std.meta.stringToEnum(Provider, name);
-}
-
-/// Canonical string name of `provider`.
-pub fn providerName(provider: Provider) []const u8 {
-    return @tagName(provider);
-}
-
-/// Maps a `Provider` route to its native `Transport`.
-pub fn defaultTransport(provider: Provider) Transport {
-    return switch (provider) {
-        .codex => .@"codex-exec",
-        .@"codex-app-server" => .@"codex-app-server",
-        .claude => .claude,
-        .agy => .agy,
-        .pi => .pi,
-    };
-}
-
-/// Built-in starter default model setting for each provider (matching `starter-config.json`).
-pub fn providerDefaultModel(provider: Provider) []const u8 {
-    return switch (provider) {
-        .codex => "sol",
-        .@"codex-app-server" => "sol",
-        .claude => "sonnet",
-        .agy => "gemini-4-neon-low",
-        .pi => "deepseek-flash",
-    };
-}
-
-/// Returns `true` if `name` contains whitespace or a NUL byte.
-pub fn hasInvalidNameChar(name: []const u8) bool {
-    for (name) |c| {
-        switch (c) {
-            ' ', '\t', '\r', '\n', 0 => return true,
-            else => {},
-        }
-    }
-    return false;
-}
-
-/// Returns `true` if `name` is non-empty and free of whitespace/NUL.
-pub fn isValidName(name: []const u8) bool {
-    return name.len > 0 and !hasInvalidNameChar(name);
-}
-
-/// Looks up a built-in family entry by exact unversioned name.
-pub fn findFamily(name: []const u8) ?*const Family {
-    for (families) |*fam| {
-        if (fam.name.len == name.len and std.mem.eql(u8, fam.name, name)) {
-            return fam;
+/// Returns the family when `name` refers to an unversioned historical family.
+pub fn historicalFamily(self: Catalog, name: []const u8) ?HistoricalFamily {
+    for (self.families) |family| {
+        const latest = family.member(family.latest) orelse @panic("catalog family has no latest member");
+        const claude_short = latest.provider == .claude and startsWith(u8, name, "claude-") and
+            eql(u8, name["claude-".len..], family.name);
+        if (eql(u8, name, family.name) or claude_short) {
+            if (latest.historical orelse false) return .{ .name = family.name, .latest = family.latest };
+            return null;
         }
     }
     return null;
 }
 
-/// Returns the newest member of `name` when `version` is empty, or the
-/// specific versioned member when `version` is non-empty.
-pub fn family(name: []const u8, version: []const u8) ?Model {
-    const fam = findFamily(name) orelse return null;
-    const m = fam.findVersion(version) orelse return null;
-    return .{
-        .family = fam.name,
-        .version = m.version,
-        .provider = m.provider,
-        .id = m.id,
-        .historical = m.historical,
-    };
-}
-
-/// Returns all static members of `name`, or an empty slice if unknown.
-pub fn members(name: []const u8) []const Member {
-    const fam = findFamily(name) orelse return &.{};
-    return fam.members;
-}
-
-/// Looks up a catalog member by exact provider-native ID.
-/// If multiple families share a native ID (such as `gpt` and `sol`), returns
-/// the first family in sorted alphabetical order.
-pub fn findById(id: []const u8) ?Model {
-    for (families) |fam| {
-        for (fam.members) |m| {
-            if (m.id.len == id.len and std.mem.eql(u8, m.id, id)) {
-                return .{
-                    .family = fam.name,
-                    .version = m.version,
-                    .provider = m.provider,
-                    .id = m.id,
-                    .historical = m.historical,
-                };
-            }
+/// A historical model needs its version spelled out.
+pub fn shorthand(self: Catalog, name: []const u8) ?Shorthand {
+    for (self.families) |family| {
+        const latest = family.member(family.latest) orelse @panic("catalog family has no latest member");
+        const claude_short = latest.provider == .claude and startsWith(u8, name, "claude-") and
+            eql(u8, name["claude-".len..], family.name);
+        if (eql(u8, name, family.name) or claude_short) {
+            if (latest.historical orelse false) return null;
+            return .{ .member = latest, .family = family.name, .unversioned = true };
+        }
+        if (name.len <= family.name.len or name[family.name.len] != '-' or !startsWith(u8, name, family.name)) continue;
+        if (family.member(name[family.name.len + 1 ..])) |exact| {
+            return .{ .member = exact, .family = family.name, .unversioned = false };
         }
     }
     return null;
 }
 
-/// Recognizes an unversioned or versioned shorthand (`sol`, `sol-6.1`,
-/// `deepseek-flash-4.1`, `sonnet-`). Claude families may also carry the
-/// `claude-` prefix (`claude-sonnet`, `claude-fable`).
-pub fn alias(name: []const u8) ?Model {
-    if (std.mem.startsWith(u8, name, "claude-")) {
-        const short = name["claude-".len..];
-        const fam = findFamily(short) orelse return null;
-        const latest = fam.latestMember();
-        if (latest.provider != .claude) return null;
-        return .{
-            .family = fam.name,
-            .version = latest.version,
-            .provider = latest.provider,
-            .id = latest.id,
-            .historical = latest.historical,
-        };
-    }
+pub fn modelInfo(self: Catalog, provider: []const u8, model_id: []const u8) ?ModelInfo {
+    const table = self.models.get(provider) orelse return null;
+    const info = table.get(model_id) orelse return null;
+    return info.*;
+}
 
-    if (family(name, "")) |m| {
-        return m;
-    }
-
-    // Try each `family-version` split from left to right (zero allocation).
-    // An empty version suffix (e.g. `sonnet-`) selects the family's latest member.
-    var pos: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, name, pos, '-')) |dash| {
-        const fam_name = name[0..dash];
-        const version = name[dash + 1 ..];
-        if (family(fam_name, version)) |m| {
-            return m;
+pub fn nativeRoute(self: Catalog, id: []const u8) ?Route {
+    for (self.families) |family| {
+        for (family.members) |member| {
+            if (eql(u8, id, member.id)) return member.provider;
         }
-        pos = dash + 1;
+    }
+    if (startsWith(u8, id, "claude-")) return .claude;
+    if (startsWith(u8, id, "gemini-")) return .agy;
+    if (startsWith(u8, id, "diffusion/")) return .pi;
+    if (startsWith(u8, id, "gpt-")) return .codex;
+    inline for (.{ "o1", "o3", "o4" }) |prefix| {
+        if (eql(u8, id, prefix) or startsWith(u8, id, prefix ++ "-")) return .codex;
     }
     return null;
 }
 
-/// Infers the direct provider route from a recognized native model ID prefix.
-pub fn nativeProvider(id: []const u8) ?Provider {
-    if (std.mem.startsWith(u8, id, "claude-")) return .claude;
-    if (std.mem.startsWith(u8, id, "gemini-")) return .agy;
-    if (std.mem.startsWith(u8, id, "diffusion/")) return .pi;
-    if (std.mem.startsWith(u8, id, "gpt-")) return .codex;
-    for ([_][]const u8{ "o1", "o3", "o4" }) |prefix| {
-        if (std.mem.eql(u8, id, prefix)) return .codex;
-        if (id.len > prefix.len and std.mem.startsWith(u8, id, prefix) and id[prefix.len] == '-') {
-            return .codex;
-        }
+test "embedded catalog resolves active families and requires a version for historical ones" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const catalog = try load(arena.allocator(), testing.allocator);
+    for ([_][]const u8{ "flash", "pro" }) |name| {
+        try testing.expect(catalog.shorthand(name) == null);
+        const hist = catalog.historicalFamily(name) orelse return error.TestExpectedEqual;
+        try testing.expectEqualStrings(name, hist.name);
     }
-    return null;
-}
+    try testing.expect(catalog.historicalFamily("sol") == null);
+    try testing.expect(catalog.historicalFamily("flash-3.8") == null);
 
-/// Resolves a model shorthand or native ID with optional provider constraint
-/// and single-hop per-family alias pins.
-///
-/// An explicit provider passes unrecognized native IDs through for adapter
-/// validation; recognized shorthands are reserved to their owning provider
-/// (with `codex-app-server` accepted for `codex` shorthands).
-pub fn resolve(
-    name: []const u8,
-    requested_provider: ?Provider,
-    pins: ?codec.Map([]const u8),
-) ResolveError!Model {
-    return resolveDetailed(name, requested_provider, pins, null);
-}
-
-/// Like `resolve`, additionally writing structured failure context into
-/// `failure` when returning a `ResolveError`.
-pub fn resolveDetailed(
-    name: []const u8,
-    requested_provider: ?Provider,
-    pins: ?codec.Map([]const u8),
-    failure: ?*ResolveFailure,
-) ResolveError!Model {
-    if (!isValidName(name)) {
-        if (failure) |f| f.* = .{ .kind = .invalid_name, .name = name };
-        return error.InvalidName;
+    const flash = catalog.shorthand("flash-3.8").?;
+    try testing.expectEqualStrings("gemini-3.8-flash-medium", flash.member.id);
+    try testing.expect(!flash.unversioned);
+    for ([_][2][]const u8{ .{ "sol", "sol" }, .{ "claude-fable", "fable" } }) |case| {
+        const active = catalog.shorthand(case[0]).?;
+        try testing.expectEqualStrings(case[1], active.family);
+        try testing.expect(active.unversioned);
     }
-
-    if (alias(name)) |matched| {
-        var m = matched;
-        const unversioned = std.mem.eql(u8, name, m.family) or
-            (std.mem.startsWith(u8, name, "claude-") and std.mem.eql(u8, name["claude-".len..], m.family));
-
-        if (unversioned) {
-            if (pins) |pin_map| {
-                if (pin_map.get(m.family)) |pin_ptr| {
-                    const pin = pin_ptr.*;
-                    if (pin.len > 0) {
-                        m.id = pin;
-                        m.version = "";
-                        m.historical = false;
-                        for (members(m.family)) |member| {
-                            if (std.mem.eql(u8, member.id, pin)) {
-                                m.version = member.version;
-                                m.historical = member.historical;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (m.historical and std.mem.eql(u8, name, m.family)) {
-            if (failure) |f| f.* = .{ .kind = .historical_alias, .name = name };
-            return error.HistoricalAlias;
-        }
-
-        if (requested_provider) |req_p| {
-            const compatible = (req_p == m.provider) or
-                (req_p == .@"codex-app-server" and m.provider == .codex);
-            if (!compatible) {
-                if (failure) |f| f.* = .{
-                    .kind = .provider_conflict,
-                    .name = name,
-                    .selected_provider = m.provider,
-                    .requested_provider = req_p,
-                };
-                return error.ProviderConflict;
-            }
-            m.provider = req_p;
-        }
-        return m;
-    }
-
-    const resolved_provider = requested_provider orelse nativeProvider(name) orelse {
-        if (failure) |f| f.* = .{ .kind = .ambiguous_model, .name = name };
-        return error.AmbiguousModel;
-    };
-
-    return .{
-        .family = "",
-        .version = "",
-        .provider = resolved_provider,
-        .id = name,
-        .historical = false,
-    };
 }

@@ -1,0 +1,11 @@
+# Archived offline model catalog
+
+- To resolve a model, follow `resolve` into `resolveDetailed` and compare the starter examples. The archive maps `sol` to Codex and `sonnet` to Claude. Results borrow static data or caller name and pin slices. `src/catalog.zig:L1-L5` `src/catalog.zig:L300-L329` `tests/catalog_test.zig:L38-L62`
+- Verify snapshot provenance in the generated Go modelcatalog reference. Compile-time checks require sorted families, distinct member versions and a present latest version. The lookup test visits every member. `src/catalog_gen.zig:L1-L8` `src/catalog.zig:L126-L149` `tests/catalog_test.zig:L23-L36`
+- Look up a provider’s starter model and default transport together. Codex and Codex app-server share a default model but use separate transports. `src/catalog.zig:L161-L181`
+- Decode shorthand with `alias`. It handles Claude prefixes, exact families and successive dash splits for names such as `deepseek-flash-4.1`. A trailing dash selects latest. `src/catalog.zig:L249-L283` `tests/catalog_test.zig:L105-L116`
+- Trace single-hop family pins on unversioned shorthands. A matching native ID restores version metadata, while a custom ID leaves the version empty. Explicit versions bypass pins. `src/catalog.zig:L327-L350` `tests/catalog_test.zig:L99-L107` `tests/catalog_test.zig:L139-L146`
+- For Antigravity `flash` and `pro`, compare historical members with the bare-name rejection. Explicit versions and a nonhistorical pin can resolve. `src/catalog_gen.zig:L35-L40` `src/catalog_gen.zig:L110-L114` `src/catalog.zig:L352-L355` `tests/catalog_test.zig:L134-L137` `tests/catalog_test.zig:L158-L176`
+- Diagnose provider conflicts separately from ambiguous native IDs. Codex aliases accept app-server. For nonaliases, an explicit provider wins over native prefix inference. `src/catalog.zig:L285-L298` `src/catalog.zig:L357-L385` `tests/catalog_test.zig:L118-L132`
+- Reverse lookup by ID returns the first alphabetical match. A shared Sol ID therefore reports family `gpt`. `src/catalog.zig:L229-L247` `tests/catalog_test.zig:L83-L87`
+- Find unrelated fake-Codex subprocess fixtures in this same test file, including rollout resume, malformed output and Linux-only signal and retained-pipe cases. `tests/catalog_test.zig:382` `tests/catalog_test.zig:489` `tests/catalog_test.zig:L630-L631`

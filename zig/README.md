@@ -1,83 +1,452 @@
-# Agent Harness in Zig
+# Zig Agent Harness
 
-[CHAPTER-0002](../docs/chapters/CHAPTER-0002-headless-zig-harness.md) defines the planned session and workflow APIs, CLI, provider routes, embedded Pi runtime, and compiled sprint planner for Zig 0.17.1 (the leading "tip" implementation). The [architecture and library alignment plan](docs/architecture-and-libraries.md) records our verified Zig 0.17.1 dependency stack, unified `agent-harness` + `z-kit` networking strategy, and embedded Pi build-vs-borrow decisions. The [feature grid](../README.md#implementations-and-features) tracks what is available today.
+Start a task and continue it later from another process with its harness ID. Requires Zig 0.17.1 and either an authenticated `codex`, `claude` or Antigravity `agy` on PATH, or an API key for a [Pi router](#embedded-pi). Tested on Linux with Codex CLI 0.177.3 and Claude Code 2.1.346.
 
-## Typed JSON answers
+## CLI
 
-Typed JSON decoding, encoding, struct-shape validation, and JSON Schema generation are provided by [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) (imported internally as `@import("codec")` and re-exported as `agent.codec`). `Codec(T)` owns typed struct-shape validation in Zig — we do **not** validate typed Zig structs through a third-party JSON Schema validator. Its public API has five operations (`decode`, `decodeWithWorkspace`, `encode`, `encodeWithOptions`, `writeSchema`) using a caller-supplied `result_allocator: std.mem.Allocator`, input bytes, and `*std.Io.Writer` sinks:
+From the repository root, build the local binary and preview a choice before running a task.
 
-```zig
-const codec = @import("codec");
-const Answer = struct { ok: bool, note: ?[]const u8 };
-const C = codec.Codec(Answer);
-try C.writeSchema(schema_writer, .{});
-const answer = try C.decode(result_allocator, input, null);
-try C.encode(answer_writer, answer);
+```sh
+(cd zig && zig build)
+zig/zig-out/bin/agent --explain --model astra-6.3 --access read-only
+zig/zig-out/bin/agent --model astra-6.3 --events --access read-only 'Find the entry point for this project.'
+zig/zig-out/bin/agent --resume SESSION_ID --access read-only 'Which module does it call first?'
+zig/zig-out/bin/agent --close SESSION_ID
 ```
 
-By default, `C.encode` validates every string as well-formed RFC 3629 UTF-8 (`error.InvalidText` on invalid sequences). When encoding strings that are already guaranteed to be valid UTF-8 — for example, values just decoded by this codec or validated at ingestion — you can skip redundant UTF-8 re-validation with `codec.EncodeOptions` (`validate_utf8: bool = true` by default):
+Replace `SESSION_ID` with the `session_…` ID on the first line of output, or copy the `resume:` line. This replaces the old CLI's native UUID interface. Start a new session to use the retained CLI. It cannot import native UUIDs, run IDs or other implementations' sessions. The [library](#library) still accepts native continuations.
 
-```zig
-try C.encodeWithOptions(answer_writer, answer, .{ .validate_utf8 = false });
+**Access is chosen again on every turn.** With no restriction configured, a resume or fork you write yourself requests **full**, even after a read-only turn. The printed `resume:` line and every JSON `resume_command` always include `--access LEVEL`, and the `access:` line states the level before launch. See the [decision and native evidence](../docs/zig-resume.md).
+
+For Claude, start with a catalog family such as `fable`. Use the resulting harness ID to branch. Once Claude binds the child, the parent can take another turn while the child is working. Use the new ID to continue the child.
+
+```sh
+zig/zig-out/bin/agent --model fable --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
+zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
 
-With `.validate_utf8 = false`, control characters `< 0x20`, `"`, and `\` are still strictly escaped, and `error.NonFinite` and `error.DepthLimit` remain strictly enforced. Never set `.validate_utf8 = false` on untrusted or arbitrary byte slices.
+### What a turn prints
 
-Pass `null` explicitly for no diagnostics. To capture a rejection, initialize `var d: codec.Diagnostic = .{ .storage = &segments };` with a writable array of `codec.Segment` and pass `&d`. Only a `WireError` writes the reason, 0-based byte offset, path prefix, and full depth. Success and all `ResourceError`s (`OutOfMemory`, `PlanFull`, `DepthLimit`, `ProbeLimit`, `SizeOverflow`, `Inconsistent`) leave both the diagnostic and its storage slice untouched.
+A turn blocks until it ends. Everything the caller needs is on stdout, and stderr is empty.
 
-The input stays immutable until decode returns. Returned slices live in a single exact aligned block from `result_allocator` (zero allocations for fixed shapes and zero-byte results; `errdefer` reclaims the single block on pass-2 wire errors, which also rewinds `ArenaAllocator` and `FixedBufferAllocator`).
+```
+$ agent --model astra 'Write fib.py that prints the first 15 Fibonacci numbers, run it, report the last one.'
+session: session_3c7f…
+access: full
+resume: agent --resume session_3c7f… --access full 'PROMPT'
+answer:
+The last number is 377.
+```
 
-Objects are closed. Tagged unions encode the discriminator first and remaining payload fields in Zig declaration order. Recursive types are supported via `decodeWithWorkspace` with `ExpandableWorkspace`, emitting `$defs`/`$ref` in schemas. A nullable field like `note` above still requires its key unless the struct declares `pub const json_schema = .{ .fields = .{ .note = .{ .required = false } } };` (or `.require_nullable_fields = false`).
+The first two lines (`session:` and `access:`) print before the provider starts. When the turn ends, `resume:` prints before `answer:` only if the session can take another turn. Copy the `resume:` line and replace `PROMPT` to continue. It names `agent` by its full path if you ran it by path, and adds `--state-dir` when the state root is not `~/.agent`. The answer is last, byte for byte as the model wrote it, with no newline added. On a board turn `posted: SEQ` and `warning: …` come just before `resume:` and `answer:` when they apply.
 
-For the codec implementation, full API reference, tests, fuzzing, and cross-platform benchmarks (Linux x86_64 and Apple Silicon), see [`tylergannon/json.zig`](https://github.com/tylergannon/json.zig) and its [benchmark report](https://github.com/tylergannon/json.zig/blob/main/docs/benchmarks.md).
+A failure prints why in the same place. If the session exists, its two opening lines (`session:` and `access:`) come first, followed by `resume:` only when the session can still take another turn.
 
-## Per-turn access
+```
+$ agent --model nosuch 'hi'
+error: Unknown model 'nosuch'. Run agent models.
+status: not_found
+```
 
-Zig resolves `--access` (`full`, `workspace`, or `read-only`) identically on every invocation — fresh, resume, or fork — from explicit `--access`, then `--role`, then `"access"` in `~/.agent/config.json`, then built-in `full`. Sessions never store or enforce an access policy across turns: `session.json` carries no `access` field, and callers pass each turn’s resolved access explicitly to `Session.runTurn`.
+| `status` | Meaning |
+| --- | --- |
+| `usage` | The command is wrong as written |
+| `not_found` | No such session, model, role, peer or file |
+| `busy` | Another process or client is using the session |
+| `closed` | The session is retired |
+| `idle` | Nothing is running to steer or interrupt |
+| `timeout` | The provider was silent for the whole `--idle-timeout` |
+| `interrupted` | The turn was stopped, or an earlier one was and left the session unresolved |
+| `failed` | Anything else, such as an error from the provider |
 
-On Codex CLI ([`src/providers/codex_cli.zig`](src/providers/codex_cli.zig)), `codex exec ... resume` does not inherit `sandbox_policy` from the rollout and silently drops to `read-only` if `--sandbox` is omitted. Zig therefore maps the turn’s resolved access (`full` → `danger-full-access`, `workspace` → `workspace-write`, `read-only` → `read-only`) and passes `--sandbox <mode>` explicitly on every invocation.
+`error:` is present exactly when the exit status is not 0. The exit status is 1 for a failure and 2 for a mistake in the command (`usage`). `--json` prints one object with `error` and `status` instead, plus `session_id`, `access` and, when the session is resumable, `resume_command`.
 
-## Development on Bob
+Values are encoded as TOON: one that contains a colon, for example, is in double quotes. The `resume:` line is always plain text. Board, secret and config commands keep their own output, with errors on stderr or as their help describes.
 
-Use Bob’s native `x86_64-linux` environment for Zig development, including edits, builds, tests and performance measurements. We [pin stable Zig 0.17.1](.zigversion). Update the compiler and the matching Mission Control references together when we choose a new release.
+### Codex app-server
 
-Run these recipes from the repository root. Each checks the active compiler against the pin.
+`--provider codex-app-server` runs the turn on the shared Codex daemon instead of a `codex exec` process. It adds text and reasoning deltas to `--events=live`, and `--fork`. Models, effort and access work as for `codex`, and a session keeps the route it started with.
 
-- `just zig-watch` runs [incremental builds](https://ziglang.org/download/0.17.0/release-notes.html#Incremental-Compilation) and Debug tests after each save. Keep the same process running while editing so the compiler can reuse its in-memory state. Stop it with Ctrl-C before removing the worktree.
-- `just zig-check` runs all Zig harness test suites in both `Debug` and `ReleaseSafe`.
+```sh
+zig/zig-out/bin/agent --provider codex-app-server --model sol --events=live --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another design.'
+```
 
-These checks need no external checkout, credentials or network once dependencies are cached.
+A turn starts the daemon if needed. The harness never stops or restarts it, because other clients share it. If the connection drops during a turn, the harness reconnects and finds the turn again without resending the prompt.
 
-Keep Bob’s global Zig cache across worktrees. Each checkout has its own `zig/.zig-cache`. For an isolated clean check, point `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` at fresh directories for that invocation.
+| Error | Meaning |
+| --- | --- |
+| `ThreadBusy` | Another client has a turn running in this thread. Nothing was sent or interrupted. Retry once it finishes |
+| `ThreadArchived` | The thread is archived, so the prompt was not sent. Start a new session |
+| `DaemonNotRunning` | `--close` found the daemon stopped, and does not start it. Run `codex app-server daemon start` and retry |
+| `ProviderTerminated` | The outcome is unknown. The daemon stayed unreachable, or the thread was archived during the turn |
 
-## Before each feature
+### Embedded Pi
 
-Start with a question the design has to answer. For example, who owns a provider event after the reader reuses its buffer?
+`--provider pi` runs the agent loop inside the harness, against any router that speaks streaming Chat Completions with tool calls. It needs no provider CLI. Catalog families such as `deepseek-flash` select it too.
 
-1. Use the [token-cache skill](../.agents/skills/token-cache/SKILL.md) in the checkout connected to Agent Harness’s Mission Control project. If a linked worktree lacks the local pointer, use the main checkout’s `.agents/token-cache.local.json`. Follow the index README to a task, then a leaf, then the cited source lines.
-2. Look for a worked example with the same constraints. Check the relevant API against the pinned Zig source and tests. Older projects, development builds and proposals can illustrate good designs even when their APIs differ.
-3. In the design discussion or PR, cite the example by revision, file and lines. Explain what you’ll adopt or change and why. If nothing fits, say where you looked and reason from the promises below. A missing example needn’t block the work.
+```sh
+# Provide a key via environment variable, or store it in the native OS keyring:
+zig/zig-out/bin/agent secret set diffusion
+zig/zig-out/bin/agent --model deepseek-flash --access read-only 'Read the main module.'
+zig/zig-out/bin/agent --router http://localhost:8000/v1 --api-key-env LOCAL_KEY --model my-model 'Fix the failing test.'
+```
 
-For instance, [Andrew Kelley’s queue example](https://codeberg.org/andrewrk/async-io-examples/src/commit/3b2e8ec165172e9115ee23383481df7d3caf0ff5/example9.zig#L6-L34) passes a slice backed by a string literal. That works for the example. A slice into a reusable network buffer has a shorter lifetime. Before letting the reader overwrite it, copy the bytes into storage the receiver owns or hand off the buffer itself.
+- `--router` takes a name under `routers` in `~/.agent/config.json`, or a base URL. URLs need HTTPS, or HTTP on localhost. Without it, Pi uses the configured `router`, then the built-in `diffusion`.
+- Credentials resolve environment variable first (`--api-key-env VAR` or router `apiKeyEnv`), then the native OS keyring vault (`--secret NAME`, router `secret`, or the named router's own name). A custom URL requires `--api-key-env VAR` or `--secret NAME` and is refused without either. Only Diffusion's own URL, `https://router.diffusion.io/v1`, defaults to `DIFFUSION_API_KEY` and secret `diffusion`. The key itself is never saved to config or session files.
+- `agent secret set NAME` reads a value from stdin or a hidden TTY prompt (never argv), `agent secret list [--json]` prints secret metadata only, and `agent secret delete NAME` removes an entry. Vault data is stored as a single base64-encoded `Json(Vault)` JSON payload under service `agent-harness` / account `vault` (macOS Keychain via `/usr/bin/security -i`, Linux Secret Service via `secret-tool`, serialized with `0600` `~/.agent/secret.lock`). When a keyring is unavailable (such as headless Linux without D-Bus), set the router's environment variable instead.
+- `bash` gets your environment without the router's key variable and `DIFFUSION_API_KEY`, so a nested Pi turn that needs either cannot find it. This prevents accidental exposure and is not a sandbox: a command can still read files or process state that hold a key.
+- `--router`, `--api-key-env`, and `--secret` each select Pi. A session keeps its router, so none work with `--resume` or `--fork`. `--explain` shows the router and needs no key.
+- The tools are `read`, `grep`, `find`, `ls`, `bash`, `edit` and `write`. `read-only` leaves the first four. `workspace` confines `edit` and `write` to the working directory, but `bash` is not sandboxed.
+- Pi has no `--effort` and takes no `--harness-args`. A turn stops after 64 steps. When targeting Diffusion Router, Pi strips the local `diffusion/` prefix on the wire, applies the catalog's `context_window` automatically when unconfigured, retries transient pre-stream transport and HTTP 429/502/503/504 errors, and defers binding a fresh session until HTTP 2xx so immediate failures never leave a broken resumable session.
+- `--output-schema` puts the schema in the instructions and, on Diffusion Router, also sends native `response_format` (`json_schema`). The harness checks locally that the answer is valid JSON.
+- The transcript is `pi/history.jsonl` in the session directory. A fork copies it. Resuming a session requires its `history.jsonl`. Without it the turn fails with `MissingHistory` and nothing is sent. An interrupted turn drops a tool batch it had not finished, though files the tools changed stay changed.
 
-Use Mission Control’s **Sources** page to add useful missing references and **Update index** to make them discoverable.
+### Steering and interrupting
 
-## Three promises
+From another process, target a running turn by session ID or by peer name. `--board` defaults to `AGENT_BOARD`, and both forms take the session's `--state-dir`.
 
-1. **Allocate by lifetime.** Give temporary data a common owner, such as a turn or a workflow branch. Reclaim it together. Backing storage can outlive many uses, but no reference to the old contents survives a reset.
-2. **Communicate by value.** Borrow read-only inputs for the duration of a call. Copy retained data into the receiver's buffer or allocator, or transfer ownership outright. Include the bytes behind slices. Give mutable application state one owner.
-3. **Join before returning.** The operation that starts concurrent work waits for it on every exit path, including errors and cancellation. Cancellation asks workers to stop. Only after they finish can we release the state they use. Callbacks stay within the operation that invoked them.
+```sh
+agent=zig/zig-out/bin/agent
+$agent --resume SESSION_ID --steer 'Also check the tests.'
+$agent --board parser --to reviewer --steer --json - <notes.txt
+$agent --resume SESSION_ID --interrupt
+```
 
-Keep worker creation and synchronization in the concurrency implementation. Call out new concurrency boundaries, shared mutable state or changes in ownership in review. First ask whether a narrower API would remove the need.
+`--steer` takes a prompt, `-` or `--prompt-file`. `--interrupt` takes none. Neither accepts turn or selection options. Stdout gets the receipt, a `status` with an optional `detail`, as one line of text or, with `--json`, one JSON object. `steered` means the provider was handed the text, and not that the model has read it.
 
-## Example — parallel reviews
+| Route | `--steer` | `--interrupt` |
+| --- | --- | --- |
+| Claude, codex-app-server, Pi | Sends text to the running turn. Pi reads it at its next step | Once confirmed, the turn fails with `TurnInterrupted` and a bound session stays resumable. On Claude and codex-app-server the command it was running stops too |
+| Codex exec, Antigravity | `unsupported` | Cancels the turn. Its outcome is unknown, so retire the session with `--close` |
 
-Suppose a future `fan_out` runs 100 reviews with four workers. Each worker can reuse a private scratch arena. Before resetting it, the worker publishes a self-contained result through a queue. The coordinator alone collects results in caller-owned storage and decides when enough reviews have succeeded.
+| Exit status | Meaning |
+| --- | --- |
+| 0 | `steered` or `interrupted`. Elsewhere, success, including a `board wait` that woke |
+| 1 | `idle`, `unsupported`, `uncertain` or any other failure, with `error:` and `status:` on stdout |
+| 2 | A mistake in the command |
+| 3 | `board wait` timed out |
 
-At quorum, the coordinator stops dispatching and requests cancellation. It keeps draining and discarding late results so workers can finish, then joins them all. A useful test holds one worker open during cancellation and checks that the call waits for it and that accepted results remain readable after all scratch storage is gone.
+`idle` means no turn is running. Start one with `--resume` or `--to`.
 
-## Practicing performance engineering
+`uncertain` means the outcome of the command is unknown. You can also get it just after a turn starts, before its control socket is ready.
 
-Model latency usually dominates a turn. Use local workloads to build systems programming skill where the effects are visible. For example, replay the same batch of provider events with fresh and reused arenas. Compare allocation counts and retained bytes after one unusually large event. That tradeoff can tell us how much capacity to keep.
+### Discovery
 
-Look for simple opportunities to lay out related data contiguously, align frequently accessed records and copy in bulk. Measure a specific effect before adding complexity for speed. Routine changes need no benchmark. Keep the ownership promises even when a faster representation changes how we store the data.
+Run bare `agent` to see the current worktree's running and resumable sessions,
+closed session count, and boards, alongside model aliases, default access and
+commands for the visible state. Set `AGENT_PEER` to see that peer's unread
+messages on boards where it has a seat. `AGENT_BOARD` selects one inbox. Bare
+`agent` also accepts `--state-dir` and `--json`. Outside Git it shows the exact
+directory scope.
+
+Home also lists [native app sessions](#native-presence) reported here. The
+`access` field is the default for new harness turns. Use `status ID --json`
+for a specific turn's access. The inbox previews the latest five matching
+messages per selected board and includes a continuation command on overflow.
+A peek never acknowledges mail. The harness advances its delivery cursor
+when a turn completes, so manually read messages can be offered again.
+
+These commands read saved state without waiting for a session's lock, so they work while a turn is running. Each accepts `--state-dir` and `--json`, before or after the command, and rejects turn options.
+
+```sh
+zig/zig-out/bin/agent sessions
+zig/zig-out/bin/agent sessions --repo
+zig/zig-out/bin/agent sessions --all
+zig/zig-out/bin/agent status SESSION_ID
+zig/zig-out/bin/agent models
+zig/zig-out/bin/agent roles
+```
+
+`sessions` lists the sessions started in the current Git worktree, from any directory inside it, and names that scope on its first line. A worktree is identified by its top-level directory and a repository by its shared Git directory, so two worktrees on one branch stay apart. `--repo` lists every worktree of the repository, and `--all` every session under the state root. Outside Git the scope is the exact current directory, and `--repo` is an error.
+
+`sessions`, `models` and `roles` each print one TOON table. `status` prints a session as its turn did, with the state and the start of the prompt, and the whole answer last. Use `status SESSION_ID --full` for the complete first prompt. A failed turn's `error:` takes the answer's place.
+
+| `status` | Meaning |
+| --- | --- |
+| `running` | A turn holds the session's lock. The kernel frees it however the process ends |
+| `idle` | No turn is running |
+| `interrupted` | The latest turn was stopped, or its process died |
+| `closed` | The session is retired |
+
+`resume:` is left out when the session cannot take another turn.
+
+To send one of these words, or `board`, `secret`, `plugin` or `skill`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
+
+### Native presence
+
+Run the install command for the provider you want to connect. Use a Zig binary at a path you plan to keep. Bare home and status never install anything.
+
+```sh
+zig/zig-out/bin/agent plugin install codex
+zig/zig-out/bin/agent plugin status codex
+zig/zig-out/bin/agent plugin install claude
+zig/zig-out/bin/agent plugin status claude
+zig/zig-out/bin/agent plugin install agy
+zig/zig-out/bin/agent plugin status agy
+```
+
+Installation uses the provider CLI. The hook command pins the selected state directory, including any `AGENT_STATE_DIR` override. It uses `agent` on PATH only when that name resolves to the installing binary. Otherwise it uses the absolute executable path. Rerun install after moving the binary. A repeat install preserves a disabled plugin.
+
+Check status in the target worktree. Installation and enablement describe the provider profile. `last_report_ms` is the most recent hook observation for this provider in this worktree, in Unix milliseconds. A null value means no report here. An old timestamp can outlive a plugin or session. On home, `hook_seen` distinguishes a session with a hook report from one discovered through the Claude Code registry alone. It cannot guarantee delivery.
+
+| Provider | Setup and limits |
+| --- | --- |
+| Codex | Installs `presence@agent-harness-local` through a local marketplace. Review the five hooks in Settings → Hooks or `/hooks`, then start a new chat. [Codex hook trust](https://learn.chatgpt.com/docs/hooks) is independent of shell permissions. Install and status query `hooks/list` in a temporary local app-server connection. They never start a conversation or grant trust. |
+| Claude Code | On Linux, home reads the selected Claude profile’s `sessions/` registry, excludes SDK entries and checks the process start time before showing a title and busy or idle state. This works before setup. The local marketplace plugin adds [session context and mail](https://code.claude.com/docs/en/hooks). Review it in Claude Code and start a new session. Other platforms rely on hook observations. |
+| Antigravity | Installs `agent-harness-presence` via `agy plugin install`. Review the plugin in the target app and start a new session. Only the first model call in a user turn delivers mail. Stop records the provider’s reason when fully idle. The documented hook supplies no final answer or session end, so rows can become stale. |
+
+Trust reads `unknown` if the provider doesn't expose it or the query fails. On Bob we observed Codex desktop context, busy and idle reports and addressed mail, and saw Claude desktop activity change in its own checkout. We checked Claude and Antigravity installation in isolated profiles. Their live context injection is still unverified.
+
+The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip reporting. Home also matches native IDs to avoid duplicates.
+
+Address a linked app using the handle on home, for example `agent board post --board parser --to codex-UUID 'Review the grammar?'`. Substitute the full handle. An app can receive direct messages and mentions on boards created in its worktree. Broadcasts require an explicitly selected `AGENT_BOARD` in the hook environment. A hook offers at most five messages, oldest first per board. Its cursor records what it emitted. A reply uses `agent board post --board parser --as codex-UUID --to reviewer --reply-to 42 'TEXT'`. Board text grants no authority and never queues a new turn.
+
+### Boards and named peers
+
+A board is an append-only message log that agents share, stored at `<root>/zig/boards/NAME/log.jsonl`. The first post or join creates it.
+The first post or join also records its worktree or directory in `scope.json` for
+bare `agent` discovery. Existing boards use their first seat's workdir when it
+can still be resolved. Explicit board commands continue to address boards by name.
+
+```sh
+agent=zig/zig-out/bin/agent
+$agent --as reviewer --board parser --model fable --access read-only --post-answer 'Review the parser.'
+$agent board post --board parser --to reviewer --kind question 'Is the lexer safe?'
+$agent --to reviewer --board parser --access read-only --post-answer=coordinator 'Answer your messages.'
+$agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
+```
+
+| Command | Purpose |
+| --- | --- |
+| `board list` | List boards |
+| `board post TEXT` or `board post -` | Post a message, optionally `--to` a peer, with a `--kind` and `--reply-to` |
+| `board read` | Print matching messages. `--all-events` adds joins, turns and departures |
+| `board wait` | Block until a message matches. Without `--after`, wait returns at once if any message already matches. Exits with **3** when `--timeout` expires |
+| `board status` | Show each peer as `running`, `idle`, `interrupted`, `closed` or `left`, what a running peer is doing, whether a runner holds the board, plus peers' worktrees and current claims |
+| `board claim PATH...` | Declare that a peer is working on files or directories. Names any other holder whose claim overlaps |
+| `board unclaim [PATH...]` | Release those claims, or every claim the holder has |
+| `board run` | Wake seated peers when mail is addressed to them. `--detach` runs it in the background, `--stop` ends it, `--max-turns N` bounds a runaway team |
+| `board leave` | Give up a seat so that its name can be used again. `--close` closes its session first |
+
+`agent board --help` lists every option. Only `post`, `claim`, `unclaim` and `leave` take the board's append lock, and only `leave --close` takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.
+
+- `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. A seat remembers the `--access` and `--role` it joined with, and a later turn that names neither keeps them.
+- With no prompt, `--as NAME` seats a peer without calling a model, and `--to NAME` has the peer act on the unread mail addressed to it, or exit 0 when there is none. `--detach` starts a board turn in the background and prints `peer`, `session`, `run` and `state` (`running`, `idle`, `busy` or `failed`).
+- A message is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. With no `--to`, a post goes to the first peer its text names with `@`, or else to everyone.
+- `agent board run --board B` wakes each seated peer that has unread mail addressed to it and is not in a turn. See [the stories](docs/boards.md#10-let-the-team-run-itself).
+- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. They work under read-only access on Claude, both Codex routes, Antigravity and Pi. A full-access Antigravity peer uses the commands instead.
+- The provider receives a preamble with its teammates and unread messages, followed by your prompt. The session records your prompt without the preamble. Messages count as read only after a completed turn. A failed turn offers them again.
+- `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. A shortened answer names the `agent status` command that prints it whole, and `run_finished` carries its `posted_seq`.
+- If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.
+- `board leave --close` retires the session as `--close ID` does, then gives up the seat. If the session is busy or the close can be retried, the peer keeps its seat. A session that is missing or already closed does not stop it from leaving.
+- `--as NAME --worktree` seats a new peer in its own linked Git worktree at `<root>/zig/boards/BOARD/worktrees/NAME`, on branch `board/BOARD/NAME` cut from the commit the caller has checked out (`-C` picks another checkout). Every later `--to NAME` turn runs there, in the same subdirectory the caller stood in. Without `--worktree` a peer shares the caller's directory. The turn prints `worktree:` and `branch:`, and `board status` lists each worktree with the commits it is `ahead` of the caller's checkout and its count of `dirty` paths. Merge the branch from the caller's checkout with `git merge`.
+- A peer with a worktree leaves only with `board leave --close`, which removes the worktree and its branch. It refuses, changing nothing, while the worktree has uncommitted or untracked paths, has HEAD off its branch, cannot be read by Git as the peer's checkout, or has commits the caller's checkout does not contain; the refusal names what is left and the commands to keep or discard it. `--force` removes it regardless, and is also needed after a cherry-pick or squash merge, which Git cannot show as merged.
+- Codex at `--access workspace` cannot commit from a linked worktree, because Git writes to the main repository's `.git`. Such a turn is refused. Use `full`, or `read-only` for a peer that only reads.
+- A claim is declared by a command and never inferred. It is advice: nothing stops another peer from editing a claimed path. Paths are stored relative to the repository, so a claim means the same file in every worktree, and two claims overlap when one path equals or contains the other. Any name can claim, seated or not; `--as` defaults to `AGENT_PEER`, then `coordinator`. A holder's claims end when it leaves the board. Peers see other peers' claims in their preamble. Bare `agent` lists, for the boards of the current worktree, a `worktrees` table of peers seated from this repository with their branch and path, and a `claims` table of this repository's claims.
+- `resume:` and `resume_command` name the peer on a board turn, as in `--board parser --to reviewer`. Other turns use `--resume`.
+- After the provider has answered, a failed board write is a `warning:` line before the answer.
+
+A peer's first turn also carries the board conventions. A peer that posts with the board tools, or has read-only access, is told to cite `#SEQ` instead of pasting. A peer that runs `agent board` itself, such as a full-access Antigravity peer, is also told how to look a message up, to carry the printed `cursor` forward, and to address only whoever must act next. Later turns leave them out.
+
+### Skills for other agents
+
+`agent skill install` teaches Claude Code, Codex and Antigravity sessions to use boards without reading `--help`. It writes two skills into `~/.claude/skills`, `~/.codex/skills` and `~/.gemini/config/skills`.
+
+| Skill | For |
+|---|---|
+| `agent-boards-peer` | A session that was started in an app, not seated with `--as`, and is asked to work on a board |
+| `agent-orchestrator` | A session asked to coordinate Claude, Codex and Gemini workers: split, seat, wait, verify, reassign and land |
+
+```sh
+$agent skill                         # each skill in each app: missing, current or stale
+$agent skill install --target codex  # claude, codex, agy or all (default)
+$agent skill show agent-orchestrator
+```
+
+Install leaves a current copy untouched and rewrites a stale one. When every copy is already current it prints nothing and exits with 0. Installed commands name the executable by its full path unless `agent` on `PATH` already is that executable, and a copy is `stale` once the path no longer matches. A mistake prints `error:` and `help:` and exits with 2. A peer seated with `--as` needs no skill.
+
+There is no MCP or plugin tool bridge for a coordinator in Antigravity. Fresh Antigravity sessions given only the playbook seated Claude and Codex workers, started the runner, waited on the board, and landed verified work through their ordinary shell tool without opening `--help`. The playbook's commands are the ones in [the runner story](docs/boards.md#10-let-the-team-run-itself).
+
+The skill text lives in [src/skill.zig](src/skill.zig) with every command as argv. `zig build check` fails when a copy under [skills/](skills/) differs from what the CLI generates, or when a command in a skill no longer parses. After changing a board command, update the skills and run `just zig-skills`.
+
+Board turns set `AGENT_BOARD`, `AGENT_BOARD_DIR`, `AGENT_PEER`, `AGENT_SESSION_ID`, `AGENT_STATE_DIR` and `AGENT_BIN` in the provider's environment, so an agent can run `$AGENT_BIN board post TEXT` as itself. Every turn sets `AGENT_CALLER` in the environment of the provider process it starts. On `codex-app-server` tools run inside the shared daemon, so neither it nor the board variables reach them; board peers there get literal commands in their preamble. Other turns and `--close` remove the first four, so a nested agent does not inherit its parent's seat.
+
+For Antigravity, use a catalog family such as `helium`, `hydrogen`, `carbon` or `neon`, or pass `--provider agy`. Resume works as above. There is no `--fork`.
+
+```sh
+zig/zig-out/bin/agent --model helium --access read-only 'Read the main module.'
+```
+
+## Configuration and selection
+
+`--create-config` publishes an editable starter at `~/.agent/config.json` with mode 0600. A newly created `~/.agent` directory has mode 0700. Running setup again reports the existing destination and preserves your edits. The starter is shared with Go and Rust and includes provider and caller defaults, two sprint planner roles, and Pi router entries.
+
+```sh
+zig/zig-out/bin/agent --create-config
+zig/zig-out/bin/agent --explain --role df-sprint-plan/claude
+zig/zig-out/bin/agent --explain --role df-sprint-plan/codex --model astra-6.3 --access workspace
+```
+
+For a fresh turn, the first available model wins.
+
+1. `--model`
+2. The selected role's `model`
+3. `providers[NAME]` when you pass `--provider NAME`
+4. `callers[NAME]` for a detected Claude, Codex or Antigravity (`agy`) caller
+5. The global `default`
+
+An explicit provider without a model or configured provider default reports the missing entry. An empty home config works with explicit models such as `--model fable`. Without a selected model, pass `--model` or create the starter. A role must exist even when a flag overrides its model. Roles can supply just effort or access.
+
+A recognized `AGENT_CALLER` value (`claude`, `codex`, `agy`, `pi`, or `shell`) takes precedence over provider markers. Otherwise, a nonempty `CLAUDECODE` other than `0`, or a nonempty `CLAUDE_CODE_SESSION_ID`, indicates Claude. A nonempty `CODEX_THREAD_ID` indicates Codex. A nonempty `ANTIGRAVITY_AGENT` other than `0` indicates Antigravity. Conflicting markers or none use the global default when no earlier setting applies. The CLI sets `AGENT_CALLER` in the environment of the provider it launches (the shared `codex-app-server` daemon excepted). The inherited value identifies the last provider launched by Zig until overridden, even when a process outside the harness intervenes.
+
+The [shared catalog](../catalog/README.md) resolves built-in families such as `fable`, `opus` and `sonnet` (5.6 is the newest of both), `sol`, and agy's `helium`, `hydrogen`, `carbon` and `neon`, short Claude names such as `claude-fable`, and versions such as `fable-5.2`. A family pin such as `"aliases": {"fable": "claude-fable-5-1"}` applies to `fable` and `claude-fable`. Explicit versions bypass the pin. Pins require a same-provider native ID. To migrate a custom name such as `"solar": "gpt-6.3-astra"`, remove it from `aliases`, add `"solar": {"model": "gpt-6.3-astra"}` under `roles`, and run with `--role solar`.
+
+Known native model IDs such as `gpt-6.3-astra` also select a route. Supply `--provider` for a native ID whose route Zig cannot infer. A recognized shorthand must agree with the explicit provider. The provider decides whether it accepts the native ID and effort.
+
+`--effort` overrides the role and `--effort ""` requests the provider default. Access follows `--access`, the selected role's `access`, the home `access`, then built-in `full`. `--explain` emits one JSON object with the effective provider, transport, model, effort, access, caller, optional role, and the sources of those choices. `effort: null` delegates effort to the provider. A `pin_source` identifies the applied family pin. The preview is limited to selection and skips checks for the working directory, output schema, and provider availability. It creates no session or event log.
+
+Zig runs Claude Code, Codex exec, the Codex app-server, Antigravity (`agy`) and embedded Pi. It accepts the shared file's `compaction` settings but does not use them.
+
+Codex supports `full`, `workspace` and `read-only`. Claude `read-only` runs with `--permission-mode dontAsk --tools Read,Glob,Grep` and no MCP servers from your configuration, so it has no shell, edit or plan-writing tools. On Claude, `full` bypasses permission prompts.
+
+Antigravity supports `full` and `read-only`. `full` skips permission prompts. `read-only` allows file reads and denies writes, commands, MCP and URL access through agy's permission settings. A read-only board peer is allowed one MCP server, its own board tools. `agy` takes the prompt as a command argument, so a prompt over 120 KiB, including a board preamble, fails with `PromptTooLarge`. Name a file path in the prompt instead.
+
+### Role tool filters
+
+On Claude and Pi, a role can narrow the built-in tools with `tools.allow` or `tools.deny`, but not both.
+
+```json
+{ "roles": { "reader": { "model": "sonnet", "tools": { "allow": ["Read", "Grep"] } } } }
+```
+
+- On Pi, use [its tool names](#embedded-pi). An unknown name, or a writing tool allowed under `read-only`, fails before launch. The next four points are about Claude.
+- Use Claude's exact tool names. An `allow` name Claude does not list, or a `deny` name that Claude still lists, stops the turn with `UnsupportedToolFilter`. A `deny` name that matches no tool is not detected. The prompt has been sent by then. A bound session stays resumable.
+- An `allow` list also drops your MCP servers, and an empty one allows no tools. MCP tool names are refused in either list.
+- With `--output-schema`, `StructuredOutput` is added to an `allow` list.
+- Under `read-only`, `allow` can name only `Read`, `Glob` and `Grep`.
+- The filter applies to the invocation that passes `--role` and is not saved. Repeat `--role` on `--resume` and `--fork` to keep it.
+- On other routes, a role with either list fails before launch.
+
+### Extra provider arguments
+
+`--harness-args` passes extra flags to `codex exec` or `agy`. Attach the value with `=`. It is split like shell words, without expansion.
+
+```sh
+zig/zig-out/bin/agent --model sol --harness-args='--color never' 'Find the entry point.'
+```
+
+It needs a new session with `--access full`. The arguments are saved and reused on every resume, which then requires `full` too. Passing `--harness-args` with `--resume` or `--to` is an error. It cannot contain `--` or set what the harness controls, such as the model, effort, access, output format or session.
+
+## Retained state
+
+To resume from another directory, copy the `resume:` line once the turn has ended. With `--events`, `run_started` includes `resume_command` at admission, and `run_finished` repeats it only when the session is resumable. A JSON `resume_command` includes the quoted executable path (or `agent` if path lookup fails), the quoted absolute `--state-dir`, `--resume` with the harness session ID (or `--board` and `--to` on a board turn), and `--access LEVEL`. Append turn options followed by a quoted prompt or `-` for stdin. Omit `-C` to use the saved working directory. If you pass `-C`, it must resolve to that same directory.
+
+When writing the command yourself, repeat `--access` on every turn that needs a specific level (including `--access full` to override a restricted default in `~/.agent/config.json`). A role's access applies when you pass `--role` again. Resume and fork resolve access from current settings and fall back to `full`.
+
+Keep the same provider home and account. If you set `CODEX_HOME` (default `~/.codex`), `CLAUDE_CONFIG_DIR` (default `~/.claude`) or `ANTIGRAVITY_HOME` (default `~/.gemini/antigravity`), use the same absolute path across directories. The CLI checks the resolved provider home path. Account changes inside that home or through a launcher fall outside that check. Use the original session's state root for `--resume` and `--close`. The CLI chooses the root from `--state-dir DIR`, then `AGENT_STATE_DIR`, then `~/.agent`. Configuration always comes from `~/.agent/config.json`.
+
+Resume and fork keep the saved route, model, and effort. Sessions that delegated model choice still do so. Any provider, model, or effort supplied for continuation, including model or effort from a role after flag overrides, must agree with the saved values. Changing fresh defaults or pins leaves plain continuation on its saved identity. `--close` works independently of configuration validity.
+
+`ProviderLaunchFailed` means the provider could not start. The `error:` line identifies the executable and the launch error. An unbound session closes locally after a launch failure. An already bound session stays resumable. A Codex warning about fallback model metadata can precede `turn.started` and a final refusal. If Codex rejects the request and exits unsuccessfully, the CLI prints its reason with `status: failed`.
+
+Each session has a private directory under `<root>/zig/sessions/SESSION_ID/`. Keep it private even after close. Prompts, answers and diagnostic messages can contain sensitive data. The provider keeps the transcript of each turn. The harness does not copy it.
+
+- `owner.lock` excludes competing turns and close operations. Busy operations fail immediately. Calling a provider directly bypasses this protection.
+- `session.json` holds the native binding, the selection, the worktree, the first prompt, the lifecycle and one record per finished turn: its outcome, start and end in Unix milliseconds, access, and on failure the harness error name and the provider's own message. A pending turn blocks further prompts, even if an answer reached disk just before an interruption. Read it with `agent status ID`. The harness never resends a prompt automatically. A turn the provider ends itself with an error, such as rejected arguments or a usage limit, is recorded as failed and leaves a bound session resumable.
+- `answer` holds the latest answer in full, which `agent status ID` prints. It is saved before delivery to stdout and replaced by the next answer. Earlier answers are not kept.
+- `schema.json` holds an inline `--output-schema` with mode 0600.
+- `pi/history.jsonl` holds a Pi session's conversation, because Pi has no other store.
+- A session saved by an earlier release has a `runs/` directory with a `run.json` and an `events.jsonl` per turn. It reads as before. The next turn or close rewrites it in this layout and deletes `runs/`.
+- `--close ID` retires the session and keeps the records. It archives a bound Codex thread and closes Claude, agy and Pi locally, without a network or key. If Codex cannot be started, retry with explicit close. If Codex exec runs and refuses, as it does for a thread already archived, the close completes as unconfirmed. An app-server thread that is already archived closes as archived. A completed close repeats its saved disposition. An unconfirmed release means prior work may still be running.
+
+### Turn options
+
+- Stdout carries [the whole result](#what-a-turn-prints). With `--events`, stderr is [JSONL](#following-a-turn).
+- `--json` prints one JSON object on stdout with the session and run IDs, selection, access, `output`, usage, `resumable` and, when resumable, `resume_command`. `output` is always a string, so decode it again for a structured answer. A failure prints an object with `error` and `status`.
+- `--result-file PATH` also writes the answer to PATH, or the JSON object with `--json`, replacing the file atomically before `run_finished`. If that fails, `run_finished` has `ok: false`, the answer still goes to stdout, and the exit status is 1.
+- Pass a quoted prompt, `-` for stdin, or `--prompt-file PATH`. Put `--` before a prompt that starts with a hyphen. Use `-C DIR` or `--workdir DIR` to choose the working directory.
+- `--output-schema PATH|JSON` prints only the answer on stdout, so it can be piped to a JSON reader. The other lines, and any failure, go to stderr. It takes a file relative to the caller, or inline JSON starting with `{`. Malformed JSON fails before a session is created. Codex receives the file path. Claude receives the contents through `--json-schema`, and the harness returns its native `structured_output` as JSON. Pi receives them as instructions. Missing structured output fails the turn.
+- Every value option also accepts `--flag=VALUE`. Use that form for a value that starts with a hyphen.
+- Codex accepts `--effort` levels `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Claude accepts `low` through `max`. Antigravity accepts `low`, `medium`, `high` and `xhigh`; a model ID ending in `-low` through `-xhigh` fixes its effort, and a different `--effort` fails with `EffortConflict`. Pi accepts none. Model support varies.
+- `--idle-timeout` sets the maximum silence while reading stdout and stderr. Time inside an open tool call does not count toward `--idle-timeout` on Claude and Codex exec; `agy` is unchanged. The default is `10m`. Use whole seconds, minutes or hours. Active turns have no overall time limit.
+- SIGINT, SIGTERM and SIGHUP stop the turn, the provider and the command it was running within a second. The turn is recorded as interrupted, `status` is `interrupted` and the exit status is 1. The session cannot be continued afterwards. To stop a turn and keep its session, use `--interrupt` on a route where it [stays resumable](#steering-and-interrupting).
+
+## Library
+
+[The interactive example](examples/chat.zig) runs a read-only conversation with one `AgentHarness`. Build it with `(cd zig && zig build chat)`, then run `zig/zig-out/bin/chat claude`, `zig/zig-out/bin/chat agy`, `zig/zig-out/bin/chat codex-app-server`, `zig/zig-out/bin/chat pi [MODEL]`, or `zig/zig-out/bin/chat` for Codex exec. Enter a prompt per line and a blank line to exit. The example uses the provider's own model default. For Pi, that is `AGENT_PI_MODEL` or `diffusion/deepseek-4.1-flash`.
+
+To use the library from another package, add this directory as a path dependency and import its `agent` module.
+
+```zig
+// build.zig.zon
+.dependencies = .{
+    .agent_harness = .{ .path = "../agent-harness/zig" },
+},
+```
+
+```zig
+// build.zig
+const agent = b.dependency("agent_harness", .{
+    .target = target,
+    .optimize = optimize,
+}).module("agent");
+exe.root_module.addImport("agent", agent);
+```
+
+```zig
+var harness: agent.AgentHarness = .{ .claude = .{} };
+const result = try harness.runTurn(io, gpa, .{
+    .prompt = "Find the entry point.",
+    .access = .@"read-only",
+    .idle_timeout = .fromSeconds(600),
+}, observer);
+defer result.deinit(gpa);
+```
+
+[The API](src/root.zig) takes resolved options. Keep model and directory strings alive while using the harness. An optional `environ_map` lets the embedder supply a child environment; Pi reads its API key from `environ_map` first and falls back to the native OS keyring vault (`agent.secret`). Keep `environ_map` alive for the turn. Reuse the harness for automatic resume. To continue a known Claude or app-server session set `.session = .{ .existing = try agent.nativeId(id) }`, or use `.fork` in place of `.existing` to branch. Both bind the new ID before the turn runs. Pi keeps its conversation in `history_path`, and starts afresh every turn without one. To continue a Pi session, set the same path, which must still exist, and call `setSessionId`. To branch, set `fork_from` to the parent's path and `history_path` to a new one.
+
+Each call blocks and delivers `Event` values inline to `onEvent`. Event slices last through the callback. Pi calls `onEvent` from worker threads, one call at a time. Return an error to stop the local child. The harness waits for that child and never automatically resends the prompt. Stopping a local process cannot confirm remote cancellation.
+
+Each successful result owns its answer and model rows. Call `result.deinit(gpa)` when finished. For typed answers, use `agent.codec.Json(T).decode(arena, result.output, null)`. The same codec provides `encode` and `writeSchema`. The caller owns typed decoding and the lifetime of the decoded data.
+
+### Following a turn
+
+Stderr and provider callbacks share one unified `agent.Event` union serialized directly by `agent.codec.Json(agent.Event)`. Each line is an object with `type` first.
+
+| Mode | Stderr |
+| --- | --- |
+| no `--events` | Nothing, except the lines around the answer with `--output-schema` |
+| `--events` or `--events=action` | `run_started`, `session_bound`, `step_started`, `text`, `reasoning`, `tool_started`, `tool_finished`, `file_change`, `diagnostic`, `step_ended`, `run_finished`, `session_closed` |
+| `--events=live` | The same, plus `part_started`, `part_delta` and `step_streamed` |
+
+Attach the mode with `=`. A separate word is the prompt. An admitted run ends with `run_finished`, which carries `ok`, `diagnostic` on failure, usage, access, `resumable` and, after `--post-answer`, `posted_seq`. A later `diagnostic` can only report a delivery failure, such as a closed stdout.
+
+`tool_finished` has the same fields for Claude and Codex: `id`, `ok`, `output`, `output_bytes`, `truncated`, and `exit_code` or `parent` when known. Stderr keeps at most the last 2 KiB of `output`, cut on a UTF-8 boundary, and `output_bytes` gives the full size. The provider's own transcript keeps the full output. Empty `reasoning` is left out of stderr.
+
+Treat stderr events as sensitive too. They include tool arguments, output excerpts and delegated work.
+
+For Claude, each `step_started` identifies one assistant message and model.
+
+- Append each `part_delta` by `step` and `index` for a live preview. The completed `text`, `reasoning` or `tool_started.input_json` replaces that preview. Thinking text can be empty.
+- `tool_started.input_json` is a JSON string containing the complete arguments. Match the call and result by `id`. Delegated work uses the same events with `parent` set to the ID of the call that started it.
+- `step_streamed` marks the end of the message stream. Tool results can arrive on either side of it. `step_ended` follows both and includes the native `finish_reason` and message `tokens`. Use `run_finished` or the returned result for the turn totals.
+
+Codex exec emits one step per turn. The callback includes each original JSON line once in `raw_native.json` alongside Zig progress. Decode that string to match command items by `item.id` and inspect `command`, `status`, `aggregated_output` and numeric `exit_code`. For messages, inspect `item.phase` for `commentary` or `final_answer` when supplied.
+
+When the Codex read-only sandbox rejects a patch, Codex exec can report the rejection on stderr without emitting a tool item. Watch for a `diagnostic` event with the rejection message in `--events`.
+
+### Usage
+
+Pi adds up what the router reports for each step into `usage.turn`.
+
+Claude reports `usage.turn` from its final result, including on resume. Cache reads and writes are separate from uncached input. Reported thinking tokens are separated from output. `usage.session_total` is null.
+
+Codex 0.177.3 reports cumulative usage on resume. `usage.session_total` is that snapshot with cached reads and reasoning separated out. `usage.turn` is the difference between consecutive snapshots when one harness owns the conversation. The CLI retains a baseline across processes. An API schema rejection before model work preserves the known baseline, including zero for a fresh session. Other failed turns can leave the next turn's usage unknown. A bare library resume by native ID has no baseline. Missing or regressing counters leave the turn count unknown. Never add session totals together.
+
+The app-server reports a running total for the thread. The harness subtracts the total from before the turn. A fork, or a resume after a failed turn, can lack that starting point, and then `usage.turn` is null.
+
+## Development
+
+Run `just zig-watch` from the repository root for incremental builds and `just zig-check` for Debug and ReleaseSafe. Both build the CLI and chat example without making provider calls. The [archived prototype](../inspiration/index/README.md) remains separate.

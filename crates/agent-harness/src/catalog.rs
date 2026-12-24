@@ -366,7 +366,7 @@ mod tests {
             route("sonnet-4.6", "", &pins),
             ok("claude-sonnet-4-6", "claude")
         );
-        assert_eq!(route("sonnet-", "", &[]), ok("claude-sonnet-5-5", "claude"));
+        assert_eq!(route("sonnet-", "", &[]), ok("claude-sonnet-5-6", "claude"));
         assert_eq!(
             route("claude-sonnet-5-5", "", &[]),
             ok("claude-sonnet-5-5", "claude")

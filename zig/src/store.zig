@@ -1,1955 +1,1291 @@
-//! Private session directory store: owner.lock, atomic session.json, positional events.jsonl.
+//! One invocation owns the lock, decoded strings and paths until the turn returns.
 //!
-//! Layout under `<state_root>/sessions/<id>/`:
-//! - `<state_root>/sessions/`          (0700, confined)
-//! - `session_<32 lowercase hex>/`     (0700, confined)
-//!   - `owner.lock`                    (0600, flock LOCK_EX|LOCK_NB, O_CLOEXEC, never unlinked)
-//!   - `session.json`                  (0600, atomic replace + file fsync + dir fsync)
-//!   - `events.jsonl`                  (0600, positional append under lock + torn-tail recovery)
-//!
-//! ## Platform support
-//! Linux is the qualified target (using `linux.statx`, `linux.fsync`, `linux.geteuid`).
-//! Non-Linux targets compile cleanly and return `error.UnsupportedPlatform`.
-//!
-//! ## Single-process `O_CLOEXEC` lock contract
-//! `owner.lock` is always opened with `O_CLOEXEC` and locked exclusively with
-//! `File.tryLock(io, .exclusive)`. Child processes never inherit `owner.lock`.
-//! If an owning harness dies mid-turn (`state == .running`), the OS releases the
-//! advisory lock and the next open recovers conservatively to `state = .uncertain`
-//! (`reason = "crashed_owner"`), refusing blind replay.
-
+//! A session directory holds `session.json`, the latest answer in `answer`, the
+//! turn lock `owner.lock` and, while a turn runs, its control socket pointer.
+//! The provider keeps the transcript. Pi has no other store, so its history
+//! stays here too.
 const std = @import("std");
-const builtin = @import("builtin");
-const codec = @import("codec");
-const types = @import("types.zig");
+const agent = @import("agent");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Json = agent.codec.Json;
+const Identity = agent.worktree.Identity;
+const private_dir: Io.File.Permissions = .fromMode(0o700);
+const private_file: Io.File.Permissions = .fromMode(0o600);
 
-pub const is_linux = builtin.os.tag == .linux;
+pub const Provider = enum { codex, claude, agy, pi };
 
-pub const Lifecycle = types.Lifecycle;
-pub const TurnState = types.TurnState;
-pub const SessionId = types.SessionId;
-pub const NativeId = types.NativeId;
+/// Saved in session.json and run.json, so these names stay stable.
+pub const Transport = enum { codex_exec, codex_app_server, claude, agy, pi };
 
-/// Canonical turn/request identifier: `"req_" ++ 32 lowercase hex`.
-pub const RequestId = [36]u8;
+pub fn providerTransport(provider: Provider) Transport {
+    return switch (provider) {
+        .codex => .codex_exec,
+        .claude => .claude,
+        .agy => .agy,
+        .pi => .pi,
+    };
+}
 
-pub const SESSION_RECORD_VERSION: u32 = 1;
-pub const MAX_SESSION_JSON_BYTES: usize = 1024 * 1024;
-pub const MAX_EVENT_LINE_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_CHECKPOINT_REASON_BYTES: usize = 4 * 1024;
-pub const DIR_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o700);
-pub const FILE_PERMISSIONS: std.Io.File.Permissions = .fromMode(0o600);
+/// A provider may offer transports besides its default.
+pub fn validProviderTransport(provider: Provider, transport: Transport) bool {
+    return switch (provider) {
+        .codex => transport == .codex_exec or transport == .codex_app_server,
+        .claude => transport == .claude,
+        .agy => transport == .agy,
+        .pi => transport == .pi,
+    };
+}
 
-pub const SESSIONS_SUBDIR: []const u8 = "sessions";
-pub const OWNER_LOCK_NAME: []const u8 = "owner.lock";
-pub const SESSION_JSON_NAME: []const u8 = "session.json";
-pub const EVENTS_JSONL_NAME: []const u8 = "events.jsonl";
-
-pub const CRASHED_OWNER_REASON: []const u8 = "crashed_owner";
-pub const EVENTS_SYNC_FAILED_REASON: []const u8 = "events_sync_failed";
-pub const CHECKPOINT_WRITE_FAILED_REASON: []const u8 = "checkpoint_write_failed";
-pub const CHECKPOINT_DIR_SYNC_FAILED_REASON: []const u8 = "checkpoint_dir_sync_failed";
-pub const CHECKPOINT_ENCODE_FAILED_REASON: []const u8 = "checkpoint_encode_failed";
-
-pub const ActiveTurn = struct {
-    turn: u64,
-    request_id: []const u8,
-    started_at: []const u8,
-    accepted: bool = false,
-
-    pub const json_schema = .{ .require_nullable_fields = false };
-};
-
-pub const LastOutcome = struct {
-    turn: u64,
-    request_id: []const u8,
-    kind: types.OutcomeKind,
-    accepted: bool = false,
-    reason: ?[]const u8 = null,
-    finished_at: []const u8,
-    usage: ?types.Usage = null,
-
-    pub const json_schema = .{ .require_nullable_fields = false };
-};
-
-pub const SessionRecord = struct {
-    version: u32 = SESSION_RECORD_VERSION,
-    id: []const u8,
-    lifecycle: Lifecycle = .open,
-    state: TurnState = .idle,
-    turn_count: u64 = 0,
-    last_turn_id: ?[]const u8 = null,
-    provider: types.Provider,
-    transport: types.Transport,
-    model: []const u8,
-    effort: ?types.Effort = null,
+pub const Selection = struct {
+    provider: Provider,
+    transport: Transport,
+    provider_home: []const u8,
     workdir: []const u8,
-    codex_home: []const u8,
-    native_id: ?[]const u8 = null,
-    rollout_relpath: ?[]const u8 = null,
-    release_confirmed: bool = false,
-    close_warning: ?[]const u8 = null,
-    usage: ?types.Usage = null,
-    created_at: []const u8,
-    updated_at: []const u8,
-    active_turn: ?ActiveTurn = null,
-    last_outcome: ?LastOutcome = null,
-
-    pub const json_schema = .{ .require_nullable_fields = false };
-};
-
-pub const SessionRecordCodec = codec.Codec(SessionRecord);
-pub const EventCodec = codec.Codec(types.Event);
-
-pub const DirSyncError = error{
-    UnsupportedPlatform,
-    InputOutput,
-    NoSpaceLeft,
-    DiskQuota,
-    AccessDenied,
-    ReadOnlyFileSystem,
-    BadFileDescriptor,
-    Unexpected,
-    Canceled,
-};
-
-pub const AtomicWriteOptions = struct {
-    permissions: std.Io.File.Permissions = FILE_PERMISSIONS,
-    /// `true` uses `af.replace(io)` (overwrites target atomically).
-    /// `false` uses `af.link(io)` (fails with `error.PathAlreadyExists` if target exists).
-    replace: bool = true,
-};
-
-pub const AtomicWriteError = error{
-    UnsupportedPlatform,
-    PathAlreadyExists,
-    AccessDenied,
-    PermissionDenied,
-    InputOutput,
-    NoSpaceLeft,
-    DiskQuota,
-    ReadOnlyFileSystem,
-    FileNotFound,
-    NotDir,
-    IsDir,
-    SymLinkLoop,
-    BadPathName,
-    NameTooLong,
-    SystemResources,
-    BadFileDescriptor,
-    OperationUnsupported,
-    Unexpected,
-    Canceled,
-};
-
-pub const ConfinementError = error{
-    UnsupportedPlatform,
-    UnsafePath,
-    FileNotFound,
-    AccessDenied,
-    NameTooLong,
-    SystemResources,
-    Unexpected,
-};
-
-pub const StoreError = error{
-    UnsupportedPlatform,
-    MissingStateRoot,
-    InvalidSessionId,
-    SessionNotFound,
-    SessionAlreadyExists,
-    SessionBusy,
-    LockUnsupported,
-    UnsafePath,
-    CorruptSession,
-    SessionClosed,
-    SessionUncertain,
-    TurnAlreadyRunning,
-    TurnNotRunning,
-    CheckpointFailed,
-    EventTooLarge,
-    InvalidEventLine,
-    EntropyUnavailable,
-    OutOfMemory,
-    Canceled,
-    IoError,
-};
-
-pub const VerifiedStat = struct {
-    mode: u16,
-    uid: u32,
-    nlink: u32,
-    size: u64,
-    dev_major: u32,
-    dev_minor: u32,
-    ino: u64,
-
-    pub fn sameInode(a: VerifiedStat, b: VerifiedStat) bool {
-        return a.dev_major == b.dev_major and
-            a.dev_minor == b.dev_minor and
-            a.ino == b.ino;
-    }
-};
-
-/// Optional fault-injection hooks for deterministic crash/durability testing.
-/// Leave `null` in production.
-pub const FaultHooks = struct {
-    fail_events_sync: bool = false,
-    fail_file_sync: bool = false,
-    fail_replace: bool = false,
-    /// Bitmask of `fsyncDir` calls to fail (bit 0 = 1st call, bit 1 = 2nd call, ...).
-    /// Shifted right by 1 on each `fsyncDir` attempt.
-    fail_dir_sync_mask: u8 = 0,
-
-    fn shouldFailDirSync(self: *FaultHooks) bool {
-        const fail = (self.fail_dir_sync_mask & 1) != 0;
-        self.fail_dir_sync_mask >>= 1;
-        return fail;
-    }
-};
-
-/// Real Linux directory `fsync`.
-/// Callers MUST open `dir` with `.iterate = true` so Linux does not open an `O_PATH`
-/// file descriptor (which would fail `fsync` with `EBADF`).
-pub fn fsyncDir(io: std.Io, dir: std.Io.Dir) DirSyncError!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    while (true) {
-        const rc = linux.fsync(dir.handle);
-        switch (linux.errno(rc)) {
-            .SUCCESS => return,
-            .INTR => {
-                try io.checkCancel();
-                continue;
-            },
-            .IO => return error.InputOutput,
-            .NOSPC => return error.NoSpaceLeft,
-            .DQUOT => return error.DiskQuota,
-            .ACCES, .PERM => return error.AccessDenied,
-            .ROFS => return error.ReadOnlyFileSystem,
-            .BADF, .INVAL => return error.BadFileDescriptor,
-            else => return error.Unexpected,
-        }
-    }
-}
-
-/// Shared atomic-write helper used by both `--create-config` (`.replace = false`)
-/// and `session.json` (`.replace = true`).
-///
-/// Sequence:
-/// 1. `dir.createFileAtomic(io, name, .{ .permissions = ..., .replace = ... })`
-/// 2. Immediate `defer af.deinit(io)` so temp files are always cleaned up on failure.
-/// 3. Write all bytes + flush.
-/// 4. `af.file.sync(io)`.
-/// 5. `af.replace(io)` (if `replace == true`) or `af.link(io)` (if `replace == false`).
-/// 6. `fsyncDir(io, dir)` (`dir` MUST be opened with `.iterate = true`).
-pub fn writeFileAtomic(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-    data: []const u8,
-    options: AtomicWriteOptions,
-) AtomicWriteError!void {
-    var published = false;
-    return writeFileAtomicTracked(io, dir, name, data, options, &published, null);
-}
-
-fn writeFileAtomicTracked(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-    data: []const u8,
-    options: AtomicWriteOptions,
-    published: *bool,
-    faults: ?*FaultHooks,
-) AtomicWriteError!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    published.* = false;
-
-    var af = dir.createFileAtomic(io, name, .{
-        .permissions = options.permissions,
-        .replace = options.replace,
-    }) catch |err| return mapAtomicError(err);
-    defer af.deinit(io);
-
-    var wbuf: [4096]u8 = undefined;
-    var w = af.file.writer(io, &wbuf);
-    w.interface.writeAll(data) catch |err| switch (err) {
-        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
-    };
-    w.interface.flush() catch |err| switch (err) {
-        error.WriteFailed => return mapAtomicError(w.err orelse error.InputOutput),
-    };
-
-    if (faults) |f| {
-        if (f.fail_file_sync) return error.InputOutput;
-    }
-    af.file.sync(io) catch |err| return mapAtomicError(err);
-
-    if (faults) |f| {
-        if (f.fail_replace) return error.InputOutput;
-    }
-    if (options.replace) {
-        af.replace(io) catch |err| return mapAtomicError(err);
-    } else {
-        af.link(io) catch |err| return mapAtomicError(err);
-    }
-    published.* = true;
-
-    if (faults) |f| {
-        if (f.shouldFailDirSync()) return error.InputOutput;
-    }
-    fsyncDir(io, dir) catch |err| return mapDirSyncToAtomic(err);
-}
-
-fn mapDirSyncToAtomic(err: DirSyncError) AtomicWriteError {
-    return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
-        error.InputOutput => error.InputOutput,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.AccessDenied => error.AccessDenied,
-        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.BadFileDescriptor => error.BadFileDescriptor,
-        error.Unexpected => error.Unexpected,
-        error.Canceled => error.Canceled,
-    };
-}
-
-fn mapAtomicError(err: anyerror) AtomicWriteError {
-    return switch (err) {
-        error.PathAlreadyExists => error.PathAlreadyExists,
-        error.AccessDenied => error.AccessDenied,
-        error.PermissionDenied => error.PermissionDenied,
-        error.InputOutput, error.HardwareFailure => error.InputOutput,
-        error.NoSpaceLeft => error.NoSpaceLeft,
-        error.DiskQuota => error.DiskQuota,
-        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.FileNotFound => error.FileNotFound,
-        error.NotDir => error.NotDir,
-        error.IsDir => error.IsDir,
-        error.SymLinkLoop => error.SymLinkLoop,
-        error.BadPathName => error.BadPathName,
-        error.NameTooLong => error.NameTooLong,
-        error.SystemResources,
-        error.ProcessFdQuotaExceeded,
-        error.SystemFdQuotaExceeded,
-        => error.SystemResources,
-        error.OperationUnsupported => error.OperationUnsupported,
-        error.Canceled => error.Canceled,
-        else => error.Unexpected,
-    };
-}
-
-/// Returns `true` iff `name` matches `Dir.createFileAtomic`'s 16-lowercase-hex temporary file pattern.
-pub fn isAtomicTempName(name: []const u8) bool {
-    if (name.len != 16) return false;
-    for (name) |c| {
-        if (!types.isLowerHex(c)) return false;
-    }
-    return true;
-}
-
-/// Validates a single directory entry component (no `/`, NUL, empty, `.`, or `..`).
-pub fn isSafeComponent(name: []const u8) bool {
-    if (name.len == 0 or name.len >= std.Io.Dir.max_name_bytes) return false;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    for (name) |c| {
-        if (c == '/' or c == 0) return false;
-    }
-    return true;
-}
-
-/// Validates a relative path (such as `rollout_relpath`) against traversal and NUL bytes.
-pub fn isSafeRelPath(relpath: []const u8) bool {
-    if (relpath.len == 0) return false;
-    if (relpath[0] == '/') return false;
-    if (std.mem.indexOfScalar(u8, relpath, 0) != null) return false;
-    var it = std.mem.splitScalar(u8, relpath, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0) return false;
-        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-    }
-    return true;
-}
-
-/// Calls Linux `statx(dir.handle, name, AT.SYMLINK_NOFOLLOW, ...)` on a single path component.
-pub fn statxPathNoFollow(dir: std.Io.Dir, name: []const u8) ConfinementError!VerifiedStat {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    var buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
-    if (name.len >= buf.len) return error.NameTooLong;
-    @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-
-    const linux = std.os.linux;
-    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(
-        dir.handle,
-        @ptrCast(&buf),
-        linux.AT.SYMLINK_NOFOLLOW,
-        .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true, .SIZE = true },
-        &stx,
-    );
-    return switch (linux.errno(rc)) {
-        .SUCCESS => statxToVerified(stx),
-        .NOENT => error.FileNotFound,
-        .NOTDIR, .LOOP => error.UnsafePath,
-        .ACCES, .PERM => error.AccessDenied,
-        .NAMETOOLONG => error.NameTooLong,
-        .NOMEM => error.SystemResources,
-        else => error.Unexpected,
-    };
-}
-
-/// Calls Linux `statx(fd, "", AT.EMPTY_PATH, ...)` on an already-open file or directory descriptor.
-pub fn statxFd(fd: std.posix.fd_t) ConfinementError!VerifiedStat {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
-    const rc = linux.statx(
-        fd,
-        "",
-        linux.AT.EMPTY_PATH,
-        .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true, .SIZE = true },
-        &stx,
-    );
-    return switch (linux.errno(rc)) {
-        .SUCCESS => statxToVerified(stx),
-        .NOENT => error.FileNotFound,
-        .ACCES, .PERM => error.AccessDenied,
-        .NOMEM => error.SystemResources,
-        else => error.Unexpected,
-    };
-}
-
-fn statxToVerified(stx: std.os.linux.Statx) VerifiedStat {
-    return .{
-        .mode = stx.mode,
-        .uid = stx.uid,
-        .nlink = stx.nlink,
-        .size = stx.size,
-        .dev_major = stx.dev_major,
-        .dev_minor = stx.dev_minor,
-        .ino = stx.ino,
-    };
-}
-
-/// Verifies directory confinement: `S.IFDIR`, `uid == geteuid()`, and `mode & 0o077 == 0`.
-pub fn verifyPrivateDirStat(st: VerifiedStat) error{ UnsupportedPlatform, UnsafePath }!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    if ((st.mode & linux.S.IFMT) != linux.S.IFDIR) return error.UnsafePath;
-    if (st.uid != linux.geteuid()) return error.UnsafePath;
-    if ((st.mode & 0o077) != 0) return error.UnsafePath;
-}
-
-/// Verifies regular-file confinement: `S.IFREG`, `uid == geteuid()`, `nlink == 1`, `mode & 0o077 == 0`.
-pub fn verifyPrivateFileStat(st: VerifiedStat) error{ UnsupportedPlatform, UnsafePath }!void {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-    if ((st.mode & linux.S.IFMT) != linux.S.IFREG) return error.UnsafePath;
-    if (st.uid != linux.geteuid()) return error.UnsafePath;
-    if (st.nlink != 1) return error.UnsafePath;
-    if ((st.mode & 0o077) != 0) return error.UnsafePath;
-}
-
-/// Opens a directory with `.iterate = true` so Linux does not open an `O_PATH` fd,
-/// enabling real `fsyncDir(io, dir)` without `EBADF`.
-pub fn openSyncableDir(
-    io: std.Io,
-    parent: std.Io.Dir,
-    sub_path: []const u8,
-    follow_symlinks: bool,
-) std.Io.Dir.OpenError!std.Io.Dir {
-    return parent.openDir(io, sub_path, .{
-        .iterate = true,
-        .follow_symlinks = follow_symlinks,
-    });
-}
-
-/// Ensures a private (`0700`) direct child directory exists under `parent`,
-/// opens it with `.iterate = true, .follow_symlinks = false`, verifies confinement
-/// via `statx`, and `fsync`s `parent` if newly created.
-pub fn ensurePrivateDir(
-    io: std.Io,
-    parent: std.Io.Dir,
-    name: []const u8,
-) StoreError!std.Io.Dir {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    var created = true;
-    parent.createDir(io, name, DIR_PERMISSIONS) catch |err| switch (err) {
-        error.PathAlreadyExists => created = false,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    if (statxPathNoFollow(parent, name)) |pre| {
-        try verifyPrivateDirStat(pre);
-        const dir = parent.openDir(io, name, .{
-            .iterate = true,
-            .follow_symlinks = false,
-        }) catch |err| switch (err) {
-            error.SymLinkLoop, error.NotDir => return error.UnsafePath,
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-        errdefer dir.close(io);
-
-        const post = statxFd(dir.handle) catch |err| return mapConfinementToStore(err);
-        try verifyPrivateDirStat(post);
-        if (!pre.sameInode(post)) return error.UnsafePath;
-
-        if (created) {
-            fsyncDir(io, parent) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.UnsupportedPlatform => return error.UnsupportedPlatform,
-                else => return error.IoError,
-            };
-        }
-        return dir;
-    } else |err| return mapConfinementToStore(err);
-}
-
-fn openConfinedDir(
-    io: std.Io,
-    parent: std.Io.Dir,
-    name: []const u8,
-) StoreError!std.Io.Dir {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    const pre = statxPathNoFollow(parent, name) catch |err| return switch (err) {
-        error.FileNotFound => error.SessionNotFound,
-        else => mapConfinementToStore(err),
-    };
-    try verifyPrivateDirStat(pre);
-
-    const dir = parent.openDir(io, name, .{
-        .iterate = true,
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.SessionNotFound,
-        error.SymLinkLoop, error.NotDir => return error.UnsafePath,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    errdefer dir.close(io);
-
-    const post = statxFd(dir.handle) catch |err| return mapConfinementToStore(err);
-    try verifyPrivateDirStat(post);
-    if (!pre.sameInode(post)) return error.UnsafePath;
-    return dir;
-}
-
-const ConfinedFile = struct {
-    file: std.Io.File,
-    stat: VerifiedStat,
-};
-
-fn createConfinedFile(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-) StoreError!ConfinedFile {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    const file = dir.createFile(io, name, .{
-        .read = true,
-        .truncate = false,
-        .exclusive = true,
-        .permissions = FILE_PERMISSIONS,
-    }) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.UnsafePath,
-        error.SymLinkLoop, error.IsDir => return error.UnsafePath,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    errdefer file.close(io);
-
-    const post = statxFd(file.handle) catch |err| return mapConfinementToStore(err);
-    try verifyPrivateFileStat(post);
-    return .{ .file = file, .stat = post };
-}
-
-fn openConfinedFile(
-    io: std.Io,
-    dir: std.Io.Dir,
-    name: []const u8,
-    mode: std.Io.Dir.OpenFileOptions.Mode,
-) (StoreError || error{FileNotFound})!ConfinedFile {
-    if (!is_linux) return error.UnsupportedPlatform;
-    if (!isSafeComponent(name)) return error.UnsafePath;
-
-    const pre = statxPathNoFollow(dir, name) catch |err| return switch (err) {
-        error.FileNotFound => error.FileNotFound,
-        else => mapConfinementToStore(err),
-    };
-    try verifyPrivateFileStat(pre);
-
-    const file = dir.openFile(io, name, .{
-        .mode = mode,
-        .follow_symlinks = false,
-        .allow_directory = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        error.SymLinkLoop, error.IsDir => return error.UnsafePath,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    errdefer file.close(io);
-
-    const post = statxFd(file.handle) catch |err| return mapConfinementToStore(err);
-    try verifyPrivateFileStat(post);
-    if (!pre.sameInode(post)) return error.UnsafePath;
-    return .{ .file = file, .stat = post };
-}
-
-fn mapConfinementToStore(err: ConfinementError) StoreError {
-    return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
-        error.UnsafePath => error.UnsafePath,
-        error.FileNotFound => error.SessionNotFound,
-        error.AccessDenied, error.NameTooLong, error.SystemResources, error.Unexpected => error.IoError,
-    };
-}
-
-/// Generates a CSPRNG session identifier (`"session_" ++ 32 lowercase hex`) using `io.randomSecure`.
-pub fn generateSessionId(io: std.Io) error{ EntropyUnavailable, Canceled }!SessionId {
-    var entropy: [16]u8 = undefined;
-    try io.randomSecure(&entropy);
-
-    var out: SessionId = undefined;
-    @memcpy(out[0..8], "session_");
-    writeLowerHex(out[8..40], &entropy);
-    return out;
-}
-
-/// Generates a CSPRNG request/turn identifier (`"req_" ++ 32 lowercase hex`) using `io.randomSecure`.
-pub fn generateRequestId(io: std.Io) error{ EntropyUnavailable, Canceled }!RequestId {
-    var entropy: [16]u8 = undefined;
-    try io.randomSecure(&entropy);
-
-    var out: RequestId = undefined;
-    @memcpy(out[0..4], "req_");
-    writeLowerHex(out[4..36], &entropy);
-    return out;
-}
-
-fn writeLowerHex(dest: []u8, src: []const u8) void {
-    std.debug.assert(dest.len == src.len * 2);
-    const hex_chars = "0123456789abcdef";
-    for (src, 0..) |b, i| {
-        dest[i * 2] = hex_chars[b >> 4];
-        dest[i * 2 + 1] = hex_chars[b & 0x0f];
-    }
-}
-
-/// Formats a UTC `std.Io.Timestamp` as `"YYYY-MM-DDTHH:MM:SSZ"`.
-pub fn formatTimestampUtc(ts: std.Io.Timestamp) [20]u8 {
-    const raw_secs = ts.toSeconds();
-    const secs: u64 = if (raw_secs < 0) 0 else @intCast(raw_secs);
-    const es = std.time.epoch.EpochSeconds{ .secs = secs };
-    const ed = es.getEpochDay();
-    const ds = es.getDaySeconds();
-    const yd = ed.calculateYearDay();
-    const md = yd.calculateMonthDay();
-
-    var buf: [20]u8 = undefined;
-    _ = std.fmt.bufPrint(&buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        yd.year,
-        md.month.numeric(),
-        @as(u8, md.day_index) + 1,
-        ds.getHoursIntoDay(),
-        ds.getMinutesIntoHour(),
-        ds.getSecondsIntoMinute(),
-    }) catch unreachable;
-    return buf;
-}
-
-/// Returns the current wall-clock UTC timestamp as `"YYYY-MM-DDTHH:MM:SSZ"`.
-pub fn nowRfc3339(io: std.Io) [20]u8 {
-    return formatTimestampUtc(std.Io.Clock.real.now(io));
-}
-
-pub const StateRootOptions = struct {
-    /// Explicit `--state-dir` flag value (highest precedence).
-    state_dir: ?[]const u8 = null,
-    /// `AGENT_STATE_DIR` environment variable value.
-    env_state_dir: ?[]const u8 = null,
-    /// `HOME` environment variable value (resolves to `<HOME>/.agent`).
-    home_dir: ?[]const u8 = null,
-};
-
-/// Resolves the state root directory with precedence:
-/// `--state-dir` -> `AGENT_STATE_DIR` -> `$HOME/.agent`.
-/// Caller owns the returned slice and must free it with `gpa.free`.
-pub fn resolveStateRoot(
-    gpa: std.mem.Allocator,
-    opts: StateRootOptions,
-) error{ MissingStateRoot, OutOfMemory }![]u8 {
-    if (opts.state_dir) |explicit| {
-        if (explicit.len == 0) return error.MissingStateRoot;
-        return gpa.dupe(u8, explicit);
-    }
-    if (opts.env_state_dir) |env_dir| {
-        if (env_dir.len > 0) return gpa.dupe(u8, env_dir);
-    }
-    if (opts.home_dir) |home| {
-        if (home.len > 0) {
-            return std.fs.path.join(gpa, &.{ home, ".agent" });
-        }
-    }
-    return error.MissingStateRoot;
-}
-
-pub const CreateSessionParams = struct {
-    /// Optional explicit session ID; when `null`, generated via CSPRNG (`io.randomSecure`).
-    session_id: ?SessionId = null,
-    provider: types.Provider,
-    transport: types.Transport,
-    model: []const u8,
-    effort: ?types.Effort = null,
-    workdir: []const u8,
-    codex_home: []const u8,
-};
-
-pub const OpenMode = enum {
-    /// Open to run/resume a turn: refuses closed/closing (`SessionClosed`) and uncertain/crashed (`SessionUncertain`).
-    resume_turn,
-    /// Open to close or retry closing: permitted on any lifecycle/state (recovering crashed `.running` to `.uncertain`).
-    close,
-    /// Open under exclusive lock for inspection/testing (recovering crashed `.running` to `.uncertain`, allowing any state).
-    inspect,
-};
-
-pub const SettleTurnParams = struct {
-    /// Target state after settlement (`.idle` or `.uncertain`; never `.running`).
-    target_state: TurnState,
-    outcome_kind: types.OutcomeKind,
-    accepted: bool = false,
-    reason: ?[]const u8 = null,
-    usage: ?types.Usage = null,
-    native_id: ?[]const u8 = null,
-    rollout_relpath: ?[]const u8 = null,
-    /// Optional lifecycle transition during settlement (e.g., `.closed` on fresh pre-exec spawn failure).
-    target_lifecycle: ?Lifecycle = null,
-    /// Optional `release_confirmed` flag update paired with `target_lifecycle`.
-    release_confirmed: ?bool = null,
-};
-
-pub const SettleResult = union(enum) {
-    /// Requested `target_state` was durably persisted and directory-synced.
-    persisted: TurnState,
-    /// Settlement encountered an I/O durability failure while preserving the safety invariant
-    /// that disk NEVER holds a resumable `.idle` record (either disk still has `.running`,
-    /// or fallback atomic `.uncertain` succeeded).
-    degraded_to_uncertain: struct {
-        reason: []const u8,
-    },
-};
-
-pub const ReleaseOutcome = struct {
-    release_confirmed: bool,
-    warning: ?[]const u8 = null,
-};
-
-pub const ReleaseCallback = struct {
-    context: *anyopaque,
-    release: *const fn (ctx: *anyopaque, native_id: []const u8) ReleaseOutcome,
-};
-
-/// Durable session store rooted at `<state_root>`.
-pub const Store = struct {
-    gpa: std.mem.Allocator,
-    state_root: []u8,
-
-    pub fn init(gpa: std.mem.Allocator, state_root: []const u8) error{ MissingStateRoot, OutOfMemory }!Store {
-        if (state_root.len == 0) return error.MissingStateRoot;
-        return .{
-            .gpa = gpa,
-            .state_root = try gpa.dupe(u8, state_root),
-        };
-    }
-
-    pub fn initFromOptions(gpa: std.mem.Allocator, opts: StateRootOptions) error{ MissingStateRoot, OutOfMemory }!Store {
-        return .{
-            .gpa = gpa,
-            .state_root = try resolveStateRoot(gpa, opts),
-        };
-    }
-
-    pub fn deinit(self: *Store) void {
-        self.gpa.free(self.state_root);
-        self.* = undefined;
-    }
-
-    /// Creates a new private session directory `<state_root>/sessions/<id>/` (`0700`),
-    /// acquires the exclusive `O_CLOEXEC` `owner.lock`, creates `events.jsonl`, and
-    /// atomically persists and fsyncs the initial `session.json` (`lifecycle = .open`, `state = .idle`).
-    pub fn createSession(
-        self: *const Store,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        params: CreateSessionParams,
-    ) StoreError!SessionHandle {
-        if (!is_linux) return error.UnsupportedPlatform;
-
-        const session_id = if (params.session_id) |sid| blk: {
-            if (!types.isValidSessionId(&sid)) return error.InvalidSessionId;
-            break :blk sid;
-        } else try generateSessionId(io);
-
-        var state_dir = try openOrCreateStateRoot(io, self.state_root, true);
-        defer state_dir.close(io);
-
-        var sessions_dir = try ensurePrivateDir(io, state_dir, SESSIONS_SUBDIR);
-        defer sessions_dir.close(io);
-
-        // Create private `<id>` directory (0700), failing on collision.
-        sessions_dir.createDir(io, &session_id, DIR_PERMISSIONS) catch |err| switch (err) {
-            error.PathAlreadyExists => return error.SessionAlreadyExists,
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-
-        var session_dir = try openConfinedDir(io, sessions_dir, &session_id);
-        errdefer session_dir.close(io);
-
-        // Make the new session directory entry durable in `sessions/`.
-        fsyncDir(io, sessions_dir) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.UnsupportedPlatform => return error.UnsupportedPlatform,
-            else => return error.IoError,
-        };
-
-        // First creation of `owner.lock` uses `.exclusive = true` + `0600` + `statx` verification.
-        const lock_cf = try createConfinedFile(io, session_dir, OWNER_LOCK_NAME);
-        errdefer lock_cf.file.close(io);
-
-        const locked = lock_cf.file.tryLock(io, .exclusive) catch |err| switch (err) {
-            error.FileLocksUnsupported => return error.LockUnsupported,
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-        if (!locked) return error.SessionBusy;
-
-        lock_cf.file.sync(io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-
-        // First creation of `events.jsonl` uses `.exclusive = true` + `0600` + `statx` verification.
-        const events_cf = try createConfinedFile(io, session_dir, EVENTS_JSONL_NAME);
-        errdefer events_cf.file.close(io);
-
-        events_cf.file.sync(io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-
-        const dir_path = try std.fs.path.join(gpa, &.{ self.state_root, SESSIONS_SUBDIR, &session_id });
-        errdefer gpa.free(dir_path);
-
-        const now_buf = nowRfc3339(io);
-
-        var record_arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer record_arena.deinit();
-
-        const record = try cloneRecord(record_arena.allocator(), .{
-            .version = SESSION_RECORD_VERSION,
-            .id = &session_id,
-            .lifecycle = .open,
-            .state = .idle,
-            .turn_count = 0,
-            .last_turn_id = null,
-            .provider = params.provider,
-            .transport = params.transport,
-            .model = params.model,
-            .effort = params.effort,
-            .workdir = params.workdir,
-            .codex_home = params.codex_home,
-            .native_id = null,
-            .rollout_relpath = null,
-            .release_confirmed = false,
-            .close_warning = null,
-            .usage = null,
-            .created_at = &now_buf,
-            .updated_at = &now_buf,
-            .active_turn = null,
-            .last_outcome = null,
-        });
-
-        const encoded = try encodeSessionRecord(gpa, record);
-        defer gpa.free(encoded);
-
-        writeFileAtomic(io, session_dir, SESSION_JSON_NAME, encoded, .{
-            .permissions = FILE_PERMISSIONS,
-            .replace = true,
-        }) catch |err| return mapAtomicToStore(err);
-
-        return .{
-            .gpa = gpa,
-            .session_id = session_id,
-            .dir_path = dir_path,
-            .session_dir = session_dir,
-            .lock_file = lock_cf.file,
-            .events_file = events_cf.file,
-            .events_offset = 0,
-            .record_arena = record_arena,
-            .record = record,
-            .recovered_from_crash = false,
-            .truncated_torn_tail = false,
-            .cleaned_stale_temps = 0,
-            .faults = null,
-        };
-    }
-
-    /// Opens an existing session under exclusive `owner.lock` with full confinement,
-    /// stale 16-hex temp cleanup, torn `events.jsonl` tail truncation, and conservative
-    /// crash recovery (`running` -> `uncertain`).
-    pub fn openSession(
-        self: *const Store,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        id_str: []const u8,
-        mode: OpenMode,
-    ) StoreError!SessionHandle {
-        if (!is_linux) return error.UnsupportedPlatform;
-
-        // Validate SessionId BEFORE touching the filesystem.
-        const session_id = types.parseSessionId(id_str) orelse return error.InvalidSessionId;
-
-        var state_dir = try openOrCreateStateRoot(io, self.state_root, false);
-        defer state_dir.close(io);
-
-        var sessions_dir = try openConfinedDir(io, state_dir, SESSIONS_SUBDIR);
-        defer sessions_dir.close(io);
-
-        var handle: SessionHandle = open_blk: {
-            var session_dir = try openConfinedDir(io, sessions_dir, &session_id);
-            errdefer session_dir.close(io);
-
-            // Open existing `owner.lock` confined (`O_NOFOLLOW` + `statx` UID/nlink==1/0600) and lock exclusively.
-            const lock_cf = openConfinedFile(io, session_dir, OWNER_LOCK_NAME, .read_write) catch |err| switch (err) {
-                error.FileNotFound => {
-                    // Distinguish missing session vs missing lock in an existing session.
-                    _ = statxPathNoFollow(session_dir, SESSION_JSON_NAME) catch return error.SessionNotFound;
-                    return error.CorruptSession;
-                },
-                else => |e| return e,
-            };
-            errdefer lock_cf.file.close(io);
-
-            const locked = lock_cf.file.tryLock(io, .exclusive) catch |err| switch (err) {
-                error.FileLocksUnsupported => return error.LockUnsupported,
-                error.Canceled => return error.Canceled,
-                else => return error.IoError,
-            };
-            if (!locked) return error.SessionBusy;
-
-            // Under exclusive lock: clean up stale 16-hex `createFileAtomic` temp files.
-            const cleaned_temps = try cleanupStaleAtomicTemps(io, session_dir);
-
-            // Open and verify `session.json` confined.
-            const session_cf = openConfinedFile(io, session_dir, SESSION_JSON_NAME, .read_only) catch |err| switch (err) {
-                error.FileNotFound => return error.SessionNotFound,
-                else => |e| return e,
-            };
-            const raw_json = blk: {
-                defer session_cf.file.close(io);
-                if (session_cf.stat.size > MAX_SESSION_JSON_BYTES) return error.CorruptSession;
-                var r = session_cf.file.reader(io, &.{});
-                break :blk r.interface.allocRemaining(gpa, .limited(MAX_SESSION_JSON_BYTES)) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.StreamTooLong => return error.CorruptSession,
-                    error.ReadFailed => return switch (r.err orelse error.InputOutput) {
-                        error.Canceled => error.Canceled,
-                        else => error.IoError,
-                    },
-                };
-            };
-            defer gpa.free(raw_json);
-
-            var record_arena = std.heap.ArenaAllocator.init(gpa);
-            errdefer record_arena.deinit();
-
-            const record = blk: {
-                var ws = SessionRecordCodec.Workspace.init(gpa);
-                defer ws.deinit();
-                const decoded = SessionRecordCodec.decodeWithWorkspace(
-                    record_arena.allocator(),
-                    &ws,
-                    raw_json,
-                    null,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.CorruptSession,
-                };
-                if (decoded.version != SESSION_RECORD_VERSION) return error.CorruptSession;
-                if (!std.mem.eql(u8, decoded.id, &session_id)) return error.CorruptSession;
-                if (decoded.rollout_relpath) |rp| {
-                    if (!isSafeRelPath(rp)) return error.UnsafePath;
-                }
-                break :blk decoded;
-            };
-
-            // Open existing `events.jsonl` confined (createSession always creates it before session.json).
-            const events_cf = openConfinedFile(io, session_dir, EVENTS_JSONL_NAME, .read_write) catch |err| switch (err) {
-                error.FileNotFound => return error.CorruptSession,
-                else => |e| return e,
-            };
-            errdefer events_cf.file.close(io);
-
-            // Truncate any torn trailing partial line in `events.jsonl` cleanly under exclusive lock.
-            const tail = try recoverEventsTail(io, events_cf.file, events_cf.stat.size);
-
-            const dir_path = try std.fs.path.join(gpa, &.{ self.state_root, SESSIONS_SUBDIR, &session_id });
-            errdefer gpa.free(dir_path);
-
-            break :open_blk .{
-                .gpa = gpa,
-                .session_id = session_id,
-                .dir_path = dir_path,
-                .session_dir = session_dir,
-                .lock_file = lock_cf.file,
-                .events_file = events_cf.file,
-                .events_offset = tail.offset,
-                .record_arena = record_arena,
-                .record = record,
-                .recovered_from_crash = false,
-                .truncated_torn_tail = tail.truncated,
-                .cleaned_stale_temps = cleaned_temps,
-                .faults = null,
-            };
-        };
-        errdefer handle.deinit(io);
-
-        // Conservative crash recovery: `state == .running` with a free exclusive lock
-        // means the prior owner crashed mid-turn -> transition durably to `.uncertain`.
-        if (handle.record.state == .running) {
-            try handle.recoverCrashedRunning(io);
-            handle.recovered_from_crash = true;
-        }
-
-        switch (mode) {
-            .resume_turn => {
-                if (handle.record.lifecycle != .open) return error.SessionClosed;
-                if (handle.record.state != .idle) return error.SessionUncertain;
-            },
-            .close, .inspect => {},
-        }
-
-        return handle;
-    }
-
-    pub fn openForResume(
-        self: *const Store,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        id_str: []const u8,
-    ) StoreError!SessionHandle {
-        return self.openSession(io, gpa, id_str, .resume_turn);
-    }
-
-    pub fn openForClose(
-        self: *const Store,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        id_str: []const u8,
-    ) StoreError!SessionHandle {
-        return self.openSession(io, gpa, id_str, .close);
-    }
-};
-
-/// Exclusive, locked handle to a single private session directory `<state_root>/sessions/<id>/`.
-/// Owns all open file descriptors and the `SessionRecord` arena (`record_arena`).
-/// Never stores self-referential allocator pointers, so moving by value is safe.
-pub const SessionHandle = struct {
-    gpa: std.mem.Allocator,
-    session_id: SessionId,
-    dir_path: []u8,
-    session_dir: std.Io.Dir,
-    lock_file: std.Io.File,
-    events_file: std.Io.File,
-    events_offset: u64,
-    record_arena: std.heap.ArenaAllocator,
-    record: SessionRecord,
-    recovered_from_crash: bool,
-    truncated_torn_tail: bool,
-    cleaned_stale_temps: usize,
-    faults: ?*FaultHooks = null,
-
-    pub fn deinit(self: *SessionHandle, io: std.Io) void {
-        self.events_file.close(io);
-        // Closing `lock_file` releases the OS advisory `flock` lock without unlinking `owner.lock`.
-        self.lock_file.close(io);
-        self.session_dir.close(io);
-        self.gpa.free(self.dir_path);
-        self.record_arena.deinit();
-        self.* = undefined;
-    }
-
-    pub fn idSlice(self: *const SessionHandle) []const u8 {
-        return &self.session_id;
-    }
-
-    pub fn sessionDir(self: *const SessionHandle) std.Io.Dir {
-        return self.session_dir;
-    }
-
-    pub fn sessionDirPath(self: *const SessionHandle) []const u8 {
-        return self.dir_path;
-    }
-
-    pub fn setFaultHooks(self: *SessionHandle, hooks: ?*FaultHooks) void {
-        self.faults = hooks;
-    }
-
-    /// Checkpoint-before-dispatch (`idle -> running`):
-    /// Syncs `events.jsonl` and atomically persists + fsyncs `session.json` with
-    /// `state = .running` and `active_turn` BEFORE launching the provider process.
-    pub fn beginTurn(
-        self: *SessionHandle,
-        io: std.Io,
-        explicit_request_id: ?[]const u8,
-    ) StoreError!ActiveTurn {
-        if (self.record.lifecycle != .open) return error.SessionClosed;
-        if (self.record.state == .uncertain) return error.SessionUncertain;
-        if (self.record.state == .running) return error.TurnAlreadyRunning;
-
-        var generated_req: RequestId = undefined;
-        const req_id: []const u8 = if (explicit_request_id) |r| blk: {
-            if (r.len == 0) return error.CorruptSession;
-            break :blk r;
-        } else blk: {
-            generated_req = try generateRequestId(io);
-            break :blk &generated_req;
-        };
-
-        const now_buf = nowRfc3339(io);
-        const next_turn = self.record.turn_count + 1;
-
-        var next_record = self.record;
-        next_record.state = .running;
-        next_record.turn_count = next_turn;
-        next_record.last_turn_id = req_id;
-        next_record.updated_at = &now_buf;
-        next_record.active_turn = .{
-            .turn = next_turn,
-            .request_id = req_id,
-            .started_at = &now_buf,
-            .accepted = false,
-        };
-
-        try self.syncEvents(io);
-        try self.persistRecordStrict(io, next_record);
-        return self.record.active_turn.?;
-    }
-
-    /// Persists captured provider native identity (`thread.started`) and optional cached
-    /// `rollout_relpath` durably to `session.json` BEFORE forwarding to observers.
-    pub fn recordNativeIdentity(
-        self: *SessionHandle,
-        io: std.Io,
-        native_id: []const u8,
-        rollout_relpath: ?[]const u8,
-    ) StoreError!void {
-        if (native_id.len == 0) return error.CorruptSession;
-        if (rollout_relpath) |rp| {
-            if (!isSafeRelPath(rp)) return error.UnsafePath;
-        }
-
-        const now_buf = nowRfc3339(io);
-        var next_record = self.record;
-        next_record.native_id = native_id;
-        if (rollout_relpath) |rp| {
-            next_record.rollout_relpath = rp;
-        }
-        next_record.updated_at = &now_buf;
-
-        try self.syncEvents(io);
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    /// Marks the currently active turn as accepted (`turn.started`) in `session.json`.
-    pub fn markTurnAccepted(self: *SessionHandle, io: std.Io) StoreError!void {
-        if (self.record.state != .running) return error.TurnNotRunning;
-        var active = self.record.active_turn orelse return error.TurnNotRunning;
-        if (active.accepted) return;
-
-        const now_buf = nowRfc3339(io);
-        active.accepted = true;
-
-        var next_record = self.record;
-        next_record.active_turn = active;
-        next_record.updated_at = &now_buf;
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    /// Updates cached relative rollout path (`rollout_relpath`) durably in `session.json`.
-    pub fn updateRolloutRelpath(
-        self: *SessionHandle,
-        io: std.Io,
-        rollout_relpath: []const u8,
-    ) StoreError!void {
-        if (!isSafeRelPath(rollout_relpath)) return error.UnsafePath;
-
-        const now_buf = nowRfc3339(io);
-        var next_record = self.record;
-        next_record.rollout_relpath = rollout_relpath;
-        next_record.updated_at = &now_buf;
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    /// Appends one typed `types.Event` to `events.jsonl` via linear positional write under lock.
-    pub fn appendEvent(self: *SessionHandle, io: std.Io, event: types.Event) StoreError!void {
-        var out = std.Io.Writer.Allocating.init(self.gpa);
-        defer out.deinit();
-
-        EventCodec.encode(&out.writer, event) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-            else => return error.InvalidEventLine,
-        };
-        const line = out.written();
-        try self.appendEventLine(io, line);
-    }
-
-    /// Appends one single-line JSON record (without trailing `\n`) to `events.jsonl`
-    /// using positional writes (`writePositionalAll`) at `self.events_offset`.
-    pub fn appendEventLine(self: *SessionHandle, io: std.Io, json_line: []const u8) StoreError!void {
-        if (json_line.len > MAX_EVENT_LINE_BYTES) return error.EventTooLarge;
-        if (std.mem.indexOfAny(u8, json_line, "\r\n") != null) return error.InvalidEventLine;
-
-        const base_offset = self.events_offset;
-        self.events_file.writePositionalAll(io, json_line, base_offset) catch |err| {
-            // Rewind any partial write so the file length stays aligned to complete lines.
-            self.events_file.setLength(io, base_offset) catch {};
-            return switch (err) {
-                error.Canceled => error.Canceled,
-                else => error.IoError,
-            };
-        };
-        self.events_file.writePositionalAll(io, "\n", base_offset + json_line.len) catch |err| {
-            self.events_file.setLength(io, base_offset) catch {};
-            return switch (err) {
-                error.Canceled => error.Canceled,
-                else => error.IoError,
-            };
-        };
-        self.events_offset = base_offset + json_line.len + 1;
-    }
-
-    /// Calls `fsync` on `events.jsonl` (milestones: checkpoint, identity capture, outcome settlement).
-    pub fn syncEvents(self: *SessionHandle, io: std.Io) StoreError!void {
-        if (self.faults) |f| {
-            if (f.fail_events_sync) return error.IoError;
-        }
-        self.events_file.sync(io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-    }
-
-    /// Reads the current full contents of `events.jsonl` (caller owns returned slice).
-    pub fn readEventsRaw(self: *const SessionHandle, io: std.Io, gpa: std.mem.Allocator) StoreError![]u8 {
-        const len: usize = std.math.cast(usize, self.events_offset) orelse return error.OutOfMemory;
-        const buf = try gpa.alloc(u8, len);
-        errdefer gpa.free(buf);
-        if (len == 0) return buf;
-        const n = self.events_file.readPositionalAll(io, buf, 0) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        };
-        if (n == len) return buf;
-        const shrunk = try gpa.realloc(buf, n);
-        return shrunk;
-    }
-
-    /// Final turn settlement (`running -> idle` or `running -> uncertain`) under cancel protection
-    /// with P0 failed-final-checkpoint safety (§3.4):
-    ///
-    /// - Failure BEFORE `af.replace` runs (events sync / write / flush / `file.sync` / `replace` error):
-    ///   `session.json` on disk still holds `state = .running` (which recovers conservatively to `.uncertain`).
-    ///   Marks in-memory state `.uncertain` and returns `.degraded_to_uncertain`.
-    /// - Failure AFTER `af.replace(.idle)` succeeded (only `fsyncDir` failed):
-    ///   Attempts ONE fallback atomic write recording `state = .uncertain`.
-    ///   If that fallback succeeds, returns `.degraded_to_uncertain`.
-    ///   If that fallback ALSO fails, returns `error.CheckpointFailed` so the harness NEVER
-    ///   silently returns `.uncertain` while leaving a resumable `.idle` record on disk.
-    pub fn settleTurn(
-        self: *SessionHandle,
-        io: std.Io,
-        params: SettleTurnParams,
-    ) StoreError!SettleResult {
-        if (self.record.state != .running) return error.TurnNotRunning;
-        if (params.target_state == .running) return error.TurnAlreadyRunning;
-        if (params.rollout_relpath) |rp| {
-            if (!isSafeRelPath(rp)) return error.UnsafePath;
-        }
-
-        const prev_cancel = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(prev_cancel);
-
-        const active = self.record.active_turn orelse ActiveTurn{
-            .turn = self.record.turn_count,
-            .request_id = self.record.last_turn_id orelse "unknown",
-            .started_at = self.record.updated_at,
-            .accepted = false,
-        };
-        const now_buf = nowRfc3339(io);
-
-        // Step 1: sync events.jsonl before touching session.json.
-        self.syncEvents(io) catch {
-            // Disk still holds `state = .running` (conservative).
-            self.record.state = .uncertain;
-            self.record.active_turn = null;
-            return .{ .degraded_to_uncertain = .{ .reason = EVENTS_SYNC_FAILED_REASON } };
-        };
-
-        // Step 2: build candidate record in a fresh arena (strong exception safety).
-        var next_arena = std.heap.ArenaAllocator.init(self.gpa);
-        var next_arena_owned = true;
-        defer if (next_arena_owned) next_arena.deinit();
-
-        const merged_usage = try mergeUsage(next_arena.allocator(), self.record.usage, params.usage);
-        const bounded_reason: ?[]const u8 = if (params.reason) |r|
-            try sanitizeBoundUtf8(next_arena.allocator(), r, MAX_CHECKPOINT_REASON_BYTES)
-        else
-            null;
-
-        var candidate_src = self.record;
-        if (params.target_lifecycle) |lc| candidate_src.lifecycle = lc;
-        if (params.release_confirmed) |rc| candidate_src.release_confirmed = rc;
-        candidate_src.state = params.target_state;
-        candidate_src.active_turn = null;
-        candidate_src.updated_at = &now_buf;
-        if (params.native_id) |nid| candidate_src.native_id = nid;
-        if (params.rollout_relpath) |rp| candidate_src.rollout_relpath = rp;
-        candidate_src.usage = merged_usage;
-        candidate_src.last_outcome = .{
-            .turn = active.turn,
-            .request_id = active.request_id,
-            .kind = params.outcome_kind,
-            .accepted = params.accepted or active.accepted,
-            .reason = bounded_reason,
-            .finished_at = &now_buf,
-            .usage = params.usage,
-        };
-
-        const cloned_record = try cloneRecord(next_arena.allocator(), candidate_src);
-        const encoded = encodeSessionRecord(self.gpa, cloned_record) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                // Non-OOM encode failure must never leave `session.json` stuck in `.running`.
-                return self.settleEncodeFallbackUncertain(io, active, &now_buf, params);
-            },
-        };
-        defer self.gpa.free(encoded);
-
-        var published = false;
-        if (writeFileAtomicTracked(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
-            &published,
-            self.faults,
-        )) {
-            self.record_arena.deinit();
-            self.record_arena = next_arena;
-            next_arena_owned = false;
-            self.record = cloned_record;
-            return .{ .persisted = params.target_state };
-        } else |_| {
-            if (!published) {
-                // Failed before `af.replace` ran: disk still has `state = .running`
-                // (recovers conservatively to `.uncertain` on next open).
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_WRITE_FAILED_REASON } };
-            }
-
-            if (params.target_state != .idle) {
-                // `af.replace` already published `.uncertain` (non-resumable); disk cannot be `.idle`.
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON } };
-            }
-
-            // CRITICAL P0 PATH: `af.replace(.idle)` succeeded and `fsyncDir` failed.
-            // Attempt ONE fallback atomic write recording `state = .uncertain`.
-            var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
-            var fb_arena_owned = true;
-            defer if (fb_arena_owned) fb_arena.deinit();
-
-            var fb_src = self.record;
-            fb_src.state = .uncertain;
-            fb_src.active_turn = null;
-            fb_src.updated_at = &now_buf;
-            if (params.native_id) |nid| fb_src.native_id = nid;
-            if (params.rollout_relpath) |rp| fb_src.rollout_relpath = rp;
-            fb_src.last_outcome = .{
-                .turn = active.turn,
-                .request_id = active.request_id,
-                .kind = .uncertain,
-                .accepted = params.accepted or active.accepted,
-                .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON,
-                .finished_at = &now_buf,
-                .usage = params.usage,
-            };
-
-            const fb_record = try cloneRecord(fb_arena.allocator(), fb_src);
-            const fb_encoded = try encodeSessionRecord(self.gpa, fb_record);
-            defer self.gpa.free(fb_encoded);
-
-            var fb_published = false;
-            if (writeFileAtomicTracked(
-                io,
-                self.session_dir,
-                SESSION_JSON_NAME,
-                fb_encoded,
-                .{ .permissions = FILE_PERMISSIONS, .replace = true },
-                &fb_published,
-                self.faults,
-            )) {
-                self.record_arena.deinit();
-                self.record_arena = fb_arena;
-                fb_arena_owned = false;
-                self.record = fb_record;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_DIR_SYNC_FAILED_REASON } };
-            } else |_| {
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return error.CheckpointFailed;
-            }
-        }
-    }
-
-    fn settleEncodeFallbackUncertain(
-        self: *SessionHandle,
-        io: std.Io,
-        active: ActiveTurn,
-        now_buf: *const [20]u8,
-        params: SettleTurnParams,
-    ) StoreError!SettleResult {
-        var fb_arena = std.heap.ArenaAllocator.init(self.gpa);
-        var fb_arena_owned = true;
-        defer if (fb_arena_owned) fb_arena.deinit();
-
-        var fb_src = self.record;
-        fb_src.state = .uncertain;
-        fb_src.active_turn = null;
-        fb_src.updated_at = now_buf;
-        if (params.native_id) |nid| fb_src.native_id = nid;
-        if (params.rollout_relpath) |rp| fb_src.rollout_relpath = rp;
-        fb_src.last_outcome = .{
-            .turn = active.turn,
-            .request_id = active.request_id,
-            .kind = .uncertain,
-            .accepted = params.accepted or active.accepted,
-            .reason = CHECKPOINT_ENCODE_FAILED_REASON,
-            .finished_at = now_buf,
-            .usage = null,
-        };
-
-        const fb_record = try cloneRecord(fb_arena.allocator(), fb_src);
-        const fb_encoded = encodeSessionRecord(self.gpa, fb_record) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                self.record.state = .uncertain;
-                self.record.active_turn = null;
-                return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
-            },
-        };
-        defer self.gpa.free(fb_encoded);
-
-        var fb_published = false;
-        if (writeFileAtomicTracked(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            fb_encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
-            &fb_published,
-            self.faults,
-        )) {
-            self.record_arena.deinit();
-            self.record_arena = fb_arena;
-            fb_arena_owned = false;
-            self.record = fb_record;
-            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
-        } else |_| {
-            self.record.state = .uncertain;
-            self.record.active_turn = null;
-            return .{ .degraded_to_uncertain = .{ .reason = CHECKPOINT_ENCODE_FAILED_REASON } };
-        }
-    }
-
-    /// Transitions lifecycle to `.closing` durably on disk BEFORE running provider release.
-    /// Idempotent when already `.closing` (retryable after interrupted close).
-    /// Never deletes the session directory or unlinks `owner.lock`.
-    pub fn beginClose(self: *SessionHandle, io: std.Io) StoreError!void {
-        if (self.record.lifecycle == .closing) return;
-
-        const prev_cancel = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(prev_cancel);
-
-        const now_buf = nowRfc3339(io);
-        var next_record = self.record;
-        next_record.lifecycle = .closing;
-        next_record.updated_at = &now_buf;
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    /// Completes close by persisting `lifecycle = .closed`, `release_confirmed`, and optional `warning`.
-    /// Never deletes the session directory or unlinks `owner.lock`.
-    pub fn finishClose(
-        self: *SessionHandle,
-        io: std.Io,
-        release_confirmed: bool,
-        warning: ?[]const u8,
-    ) StoreError!void {
-        const prev_cancel = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(prev_cancel);
-
-        // Sanitize & duplicate `warning` before replacing `self.record_arena` so a caller
-        // warning borrowing from `self.record` (e.g., `native_id`) or containing invalid/oversized
-        // UTF-8 is always safe.
-        var owned_warning: ?[]u8 = null;
-        defer if (owned_warning) |w| self.gpa.free(w);
-        if (warning) |w| {
-            owned_warning = try sanitizeBoundUtf8(self.gpa, w, MAX_CHECKPOINT_REASON_BYTES);
-        }
-
-        const now_buf = nowRfc3339(io);
-        var next_record = self.record;
-        next_record.lifecycle = .closed;
-        next_record.release_confirmed = release_confirmed;
-        next_record.close_warning = owned_warning;
-        next_record.updated_at = &now_buf;
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    /// Orchestrates non-destructive close (`open` -> `closing` -> optional provider release -> `closed`):
-    /// - If already `closed` and `release_confirmed == true`: skips release and returns `already_closed = true`.
-    /// - If `native_id == null`: skips `release_cb` and persists `closed`, `release_confirmed = true`.
-    /// - If `closing` or (`closed` with `!release_confirmed`): retries provider release cleanly.
-    /// - NEVER deletes the session directory or unlinks `owner.lock`.
-    pub fn closeWithRelease(
-        self: *SessionHandle,
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        release_cb: ?ReleaseCallback,
-    ) StoreError!types.CloseReport {
-        var report_arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer report_arena.deinit();
-
-        if (self.record.lifecycle == .closed and self.record.release_confirmed) {
-            return .{
-                .arena = report_arena,
-                .session_id = self.session_id,
-                .already_closed = true,
-                .release_confirmed = true,
-                .warning = null,
-            };
-        }
-
-        try self.beginClose(io);
-
-        const outcome: ReleaseOutcome = if (self.record.native_id) |nid| blk: {
-            if (release_cb) |cb| {
-                break :blk cb.release(cb.context, nid);
-            } else {
-                break :blk .{
-                    .release_confirmed = false,
-                    .warning = "no provider release handler configured",
-                };
-            }
-        } else .{
-            // No native session was ever created: skip provider archive and confirm release.
-            .release_confirmed = true,
-            .warning = null,
-        };
-
-        // Duplicate any callback warning BEFORE `finishClose()` destroys `self.record_arena`,
-        // because the callback may return a slice borrowing `native_id` from the old record arena.
-        const duped_warning: ?[]const u8 = if (outcome.warning) |w|
-            try sanitizeBoundUtf8(report_arena.allocator(), w, MAX_CHECKPOINT_REASON_BYTES)
-        else
-            null;
-
-        try self.finishClose(io, outcome.release_confirmed, duped_warning);
-
-        return .{
-            .arena = report_arena,
-            .session_id = self.session_id,
-            .already_closed = false,
-            .release_confirmed = outcome.release_confirmed,
-            .warning = duped_warning,
-        };
-    }
-
-    fn recoverCrashedRunning(self: *SessionHandle, io: std.Io) StoreError!void {
-        const now_buf = nowRfc3339(io);
-        const active = self.record.active_turn orelse ActiveTurn{
-            .turn = self.record.turn_count,
-            .request_id = self.record.last_turn_id orelse "unknown",
-            .started_at = self.record.updated_at,
-            .accepted = false,
-        };
-
-        var next_record = self.record;
-        next_record.state = .uncertain;
-        next_record.active_turn = null;
-        next_record.updated_at = &now_buf;
-        next_record.last_outcome = .{
-            .turn = active.turn,
-            .request_id = active.request_id,
-            .kind = .uncertain,
-            .accepted = active.accepted,
-            .reason = CRASHED_OWNER_REASON,
-            .finished_at = &now_buf,
-            .usage = null,
-        };
-
-        try self.persistRecordStrict(io, next_record);
-    }
-
-    fn persistRecordStrict(self: *SessionHandle, io: std.Io, src: SessionRecord) StoreError!void {
-        var next_arena = std.heap.ArenaAllocator.init(self.gpa);
-        errdefer next_arena.deinit();
-
-        const cloned = try cloneRecord(next_arena.allocator(), src);
-        const encoded = try encodeSessionRecord(self.gpa, cloned);
-        defer self.gpa.free(encoded);
-
-        var published = false;
-        writeFileAtomicTracked(
-            io,
-            self.session_dir,
-            SESSION_JSON_NAME,
-            encoded,
-            .{ .permissions = FILE_PERMISSIONS, .replace = true },
-            &published,
-            self.faults,
-        ) catch |err| return mapAtomicToStore(err);
-
-        self.record_arena.deinit();
-        self.record_arena = next_arena;
-        self.record = cloned;
-    }
-};
-
-fn openOrCreateStateRoot(
-    io: std.Io,
-    state_root_path: []const u8,
-    create_if_missing: bool,
-) StoreError!std.Io.Dir {
-    const cwd = std.Io.Dir.cwd();
-    return cwd.openDir(io, state_root_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => {
-            if (!create_if_missing) return error.SessionNotFound;
-            // Creates missing path components with `0700` without `chmod`ing existing parents.
-            _ = cwd.createDirPathStatus(io, state_root_path, DIR_PERMISSIONS) catch |cerr| switch (cerr) {
-                error.Canceled => return error.Canceled,
-                else => return error.IoError,
-            };
-            return cwd.openDir(io, state_root_path, .{ .iterate = true }) catch |oerr| switch (oerr) {
-                error.Canceled => return error.Canceled,
-                else => return error.IoError,
-            };
+    model: ?[]const u8,
+    effort: ?agent.Effort,
+    harness_args: ?[]const []const u8 = null,
+
+    pub const json_schema = .{
+        .fields = .{
+            .harness_args = .{ .required = false },
         },
-        error.NotDir => return error.UnsafePath,
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
     };
-}
-
-/// Cleans up stale 16-lowercase-hex `createFileAtomic` temp files inside `session_dir`
-/// while holding the exclusive `owner.lock`. Never unlinks symlinks or directories.
-fn cleanupStaleAtomicTemps(io: std.Io, session_dir: std.Io.Dir) StoreError!usize {
-    if (!is_linux) return error.UnsupportedPlatform;
-    const linux = std.os.linux;
-
-    var total_removed: usize = 0;
-    while (true) {
-        var batch: [32][16]u8 = undefined;
-        var batch_len: usize = 0;
-
-        var it = session_dir.iterate();
-        while (it.next(io) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
-        }) |entry| {
-            if (!isAtomicTempName(entry.name)) continue;
-            const st = statxPathNoFollow(session_dir, entry.name) catch continue;
-            // Only unlink regular files owned by us; ignore symlinks/directories.
-            if ((st.mode & linux.S.IFMT) != linux.S.IFREG) continue;
-            if (st.uid != linux.geteuid()) continue;
-
-            if (batch_len < batch.len) {
-                @memcpy(&batch[batch_len], entry.name);
-                batch_len += 1;
-            }
-        }
-
-        if (batch_len == 0) break;
-
-        var removed_this_pass: usize = 0;
-        for (batch[0..batch_len]) |*name| {
-            session_dir.deleteFile(io, name) catch continue;
-            removed_this_pass += 1;
-        }
-        total_removed += removed_this_pass;
-        if (removed_this_pass == 0 or batch_len < batch.len) break;
-    }
-
-    if (total_removed > 0) {
-        fsyncDir(io, session_dir) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.UnsupportedPlatform => return error.UnsupportedPlatform,
-            else => return error.IoError,
-        };
-    }
-
-    return total_removed;
-}
-
-const TailRecovery = struct {
-    offset: u64,
-    truncated: bool,
 };
 
-/// Inspects `events.jsonl` under exclusive lock. If `size > 0` and the final byte is not `'\n'`,
-/// scans backward in 4 KiB chunks to the last `'\n'` (or `0`), truncates via `setLength`,
-/// and `fsync`s the file so future appends never fuse with a torn crash tail.
-fn recoverEventsTail(io: std.Io, file: std.Io.File, size: u64) StoreError!TailRecovery {
-    if (size == 0) return .{ .offset = 0, .truncated = false };
+pub fn validateHarnessArgsContinuation(saved: Selection, access: agent.Access, has_new_harness_args: bool) !void {
+    const args = saved.harness_args orelse return;
+    if (args.len == 0) return;
+    if (has_new_harness_args) return error.HarnessArgsConflict;
+    if (access != .full) return error.HarnessArgsAccessConflict;
+}
 
-    var last_byte: [1]u8 = undefined;
-    const got = file.readPositionalAll(io, &last_byte, size - 1) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    if (got == 1 and last_byte[0] == '\n') {
-        return .{ .offset = size, .truncated = false };
-    }
+pub const Release = agent.Release;
 
-    var buf: [4096]u8 = undefined;
-    var cursor: u64 = size;
-    var clean_len: u64 = 0;
+/// The router a Pi session keeps. It names the variable or keyring secret
+/// holding the API key, and never the key itself.
+pub const SavedRouter = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
 
-    while (cursor > 0) {
-        const chunk_len: usize = @intCast(@min(cursor, @as(u64, buf.len)));
-        const chunk_start = cursor - chunk_len;
-        const n = file.readPositionalAll(io, buf[0..chunk_len], chunk_start) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.IoError,
+    name: ?[]const u8 = null,
+    base_url: []const u8,
+    api_key_env: ?[]const u8 = null,
+    secret_name: ?[]const u8 = null,
+    context_window: ?u32 = null,
+    max_tokens: ?u32 = null,
+
+    pub fn from(router: agent.PiRouter) SavedRouter {
+        return .{
+            .name = router.name,
+            .base_url = router.base_url,
+            .api_key_env = router.api_key_env,
+            .secret_name = router.secret_name,
+            .context_window = router.context_window,
+            .max_tokens = router.max_tokens,
         };
-        if (std.mem.lastIndexOfScalar(u8, buf[0..n], '\n')) |rel_idx| {
-            clean_len = chunk_start + rel_idx + 1;
-            break;
-        }
-        cursor = chunk_start;
     }
 
-    file.setLength(io, clean_len) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    file.sync(io) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return error.IoError,
-    };
-    return .{ .offset = clean_len, .truncated = true };
-}
+    pub fn toRouter(self: SavedRouter) agent.PiRouter {
+        return .{
+            .name = self.name,
+            .base_url = self.base_url,
+            .api_key_env = self.api_key_env,
+            .secret_name = self.secret_name,
+            .context_window = self.context_window,
+            .max_tokens = self.max_tokens,
+        };
+    }
+};
 
-fn encodeSessionRecord(gpa: std.mem.Allocator, record: SessionRecord) StoreError![]u8 {
-    var out = std.Io.Writer.Allocating.init(gpa);
-    errdefer out.deinit();
+/// What a transport needs to resume its conversation. The ID is null until a
+/// turn binds.
+pub const Continuation = union(enum) {
+    codex_exec: struct {
+        thread_id: ?[]const u8 = null,
 
-    SessionRecordCodec.encode(&out.writer, record) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-        else => return error.CorruptSession,
-    };
-    out.writer.writeByte('\n') catch return error.OutOfMemory;
-    if (out.written().len > MAX_SESSION_JSON_BYTES) return error.CorruptSession;
-    return out.toOwnedSlice() catch return error.OutOfMemory;
-}
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    codex_app_server: struct {
+        thread_id: ?[]const u8 = null,
 
-/// Lossy-UTF-8-sanitizes `bytes` and bounds the result to at most `max_bytes`
-/// on a valid UTF-8 codepoint boundary.
-pub fn sanitizeBoundUtf8(
-    alloc: std.mem.Allocator,
-    bytes: []const u8,
-    max_bytes: usize,
-) error{OutOfMemory}![]u8 {
-    if (max_bytes == 0) return try alloc.alloc(u8, 0);
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    claude: struct {
+        session_id: ?[]const u8 = null,
 
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    agy: struct {
+        conversation_id: ?[]const u8 = null,
 
-    const ellipsis = "...";
-    var truncated = false;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const b = bytes[i];
-        var piece: []const u8 = undefined;
-        if (b < 0x80) {
-            piece = bytes[i .. i + 1];
-            i += 1;
-        } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
-            if (seq_len > 0 and i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
-                piece = bytes[i .. i + seq_len];
-                i += seq_len;
-            } else {
-                piece = "\u{FFFD}";
-                i += 1;
-            }
-        }
-        if (out.items.len + piece.len > max_bytes) {
-            truncated = true;
-            break;
-        }
-        try out.appendSlice(alloc, piece);
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    pi: struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+
+        session_id: ?[]const u8 = null,
+        history_path: ?[]const u8 = null,
+        router: ?SavedRouter = null,
+    },
+
+    pub fn init(t: Transport, id: ?[]const u8) Continuation {
+        return switch (t) {
+            .codex_exec => .{ .codex_exec = .{ .thread_id = id } },
+            .codex_app_server => .{ .codex_app_server = .{ .thread_id = id } },
+            .claude => .{ .claude = .{ .session_id = id } },
+            .agy => .{ .agy = .{ .conversation_id = id } },
+            .pi => .{ .pi = .{ .session_id = id } },
+        };
     }
 
-    if (truncated and max_bytes >= ellipsis.len) {
-        while (out.items.len + ellipsis.len > max_bytes) {
-            var cut = out.items.len - 1;
-            while (cut > 0 and (out.items[cut] & 0xC0) == 0x80) {
-                cut -= 1;
-            }
-            out.items.len = cut;
+    /// Records the ID and keeps whatever else the transport saved.
+    fn bind(self: *Continuation, id: []const u8) void {
+        switch (self.*) {
+            .pi => |*c| c.session_id = id,
+            else => self.* = .init(self.transport(), id),
         }
-        try out.appendSlice(alloc, ellipsis);
     }
 
-    return try out.toOwnedSlice(alloc);
+    pub fn transport(self: Continuation) Transport {
+        return switch (self) {
+            .codex_exec => .codex_exec,
+            .codex_app_server => .codex_app_server,
+            .claude => .claude,
+            .agy => .agy,
+            .pi => .pi,
+        };
+    }
+
+    pub fn nativeId(self: Continuation) ?[]const u8 {
+        return switch (self) {
+            .codex_exec => |c| c.thread_id,
+            .codex_app_server => |c| c.thread_id,
+            .claude => |c| c.session_id,
+            .agy => |c| c.conversation_id,
+            .pi => |c| c.session_id,
+        };
+    }
+};
+
+const max_binding = 128;
+
+pub fn isPiSessionId(value: []const u8) bool {
+    return agent.Pi.isSessionId(value);
 }
 
-fn mapAtomicToStore(err: AtomicWriteError) StoreError {
-    return switch (err) {
-        error.UnsupportedPlatform => error.UnsupportedPlatform,
-        error.Canceled => error.Canceled,
-        error.SymLinkLoop => error.UnsafePath,
-        else => error.IoError,
+/// Codex and Claude IDs are UUIDs. An agy conversation ID is opaque.
+pub fn validateBinding(transport: Transport, native: []const u8) !void {
+    switch (transport) {
+        .codex_exec, .codex_app_server, .claude => _ = try agent.nativeId(native),
+        .agy => {
+            if (native.len == 0 or native.len > max_binding) return error.InvalidThreadId;
+            for (native) |c| if (std.ascii.isWhitespace(c)) return error.InvalidThreadId;
+        },
+        .pi => if (!isPiSessionId(native)) return error.InvalidThreadId,
+    }
+}
+
+pub const Outcome = enum { completed, failed, interrupted, unknown };
+
+/// One finished turn. The answer itself is not here: only the latest one is
+/// kept, in the session's `answer` file.
+pub const Turn = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
+    run_id: []const u8,
+    started_ms: i64,
+    ended_ms: i64,
+    outcome: Outcome,
+    access: agent.Access,
+    /// Our name for the failure.
+    error_name: ?[]const u8 = null,
+    /// The provider's own failure message.
+    detail: ?[]const u8 = null,
+};
+
+/// The turn in progress, or one whose process died or whose outcome is unknown.
+pub const Pending = struct {
+    run_id: []const u8,
+    started_ms: i64,
+    access: agent.Access,
+};
+
+pub const State = enum { open, closing, closed };
+
+/// Advisory state of a running turn, written to `progress.json` without fsync
+/// and deleted when the turn ends.
+pub const Progress = struct {
+    /// When the provider last reported a step, tool, text or reasoning event.
+    last_event_ms: i64,
+    /// The tool that is running, or else the latest thing the model did. Null
+    /// before the provider has reported a step.
+    doing: ?[]const u8 = null,
+
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
+pub const Session = struct {
+    version: u8 = 3,
+    id: []const u8,
+    selection: Selection,
+    continuation: Continuation,
+    session_total: ?agent.Tokens = null,
+    pending: ?Pending = null,
+    state: State = .open,
+    release: Release = .none,
+    /// The worktree of `selection.workdir`, resolved when the session was created.
+    scope: Identity,
+    created_ms: i64,
+    forked_from: ?[]const u8 = null,
+    /// The first prompt. Empty until the first turn begins.
+    asked: []const u8 = "",
+    turns: []const Turn = &.{},
+    /// The first line of the `answer` file.
+    answer_head: ?[]const u8 = null,
+
+    pub fn nativeId(self: Session) ?[]const u8 {
+        return self.continuation.nativeId();
+    }
+
+    pub fn transport(self: Session) Transport {
+        return self.continuation.transport();
+    }
+
+    /// The latest answer belongs to the latest turn, and that turn is over.
+    pub fn answered(self: Session) bool {
+        if (self.pending != null or self.turns.len == 0) return false;
+        return self.turns[self.turns.len - 1].outcome == .completed;
+    }
+};
+
+/// `session.json` as written while each run had its own directory.
+const SessionV2 = struct {
+    version: u8,
+    id: []const u8,
+    selection: Selection,
+    continuation: Continuation,
+    session_total: ?agent.Tokens = null,
+    pending: ?[]const u8 = null,
+    state: State = .open,
+    release: Release = .none,
+};
+
+/// `session.json` as written before continuations were typed.
+const SessionV1 = struct {
+    version: u8,
+    id: []const u8,
+    selection: Selection,
+    native_id: ?[]const u8 = null,
+    session_total: ?agent.Tokens = null,
+    pending: ?[]const u8 = null,
+    state: State = .open,
+    release: Release = .none,
+};
+
+pub fn now(io: Io) i64 {
+    return Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+fn newId(arena: Allocator, io: Io, comptime prefix: []const u8) ![]const u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    return std.fmt.allocPrint(arena, prefix ++ "{x}", .{&bytes});
+}
+
+fn validId(id: []const u8, comptime prefix: []const u8) bool {
+    if (id.len != prefix.len + 32 or !std.mem.startsWith(u8, id, prefix)) return false;
+    for (id[prefix.len..]) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+pub fn validSessionId(id: []const u8) bool {
+    return validId(id, "session_");
+}
+
+fn decodeAs(comptime T: type, arena: Allocator, gpa: Allocator, bytes: []const u8) !T {
+    const Workspace = Json(T).Workspace;
+    var ws: Workspace = if (@hasDecl(Workspace, "init")) .init(gpa) else .{};
+    defer ws.deinit();
+    return Json(T).decodeWithWorkspace(arena, &ws, bytes, null);
+}
+
+/// Decodes any version of `session.json`. An older record comes back with
+/// `version` 2 and without what its run directories hold, which `load` adds.
+/// The result belongs to `arena`.
+pub fn decodeSession(arena: Allocator, gpa: Allocator, bytes: []const u8) !Session {
+    const session: Session = if (decodeAs(Session, arena, gpa, bytes)) |v3| v3: {
+        if (v3.version != 3) return error.InvalidSession;
+        break :v3 v3;
+    } else |err3| older: {
+        if (err3 == error.OutOfMemory) return error.OutOfMemory;
+        const old: SessionV2 = if (decodeAs(SessionV2, arena, gpa, bytes)) |v2| v2: {
+            if (v2.version != 2) return error.InvalidSession;
+            break :v2 v2;
+        } else |err2| v1: {
+            if (err2 == error.OutOfMemory) return error.OutOfMemory;
+            const v1 = try decodeAs(SessionV1, arena, gpa, bytes);
+            if (v1.version != 1) return error.InvalidSession;
+            break :v1 .{
+                .version = 2,
+                .id = v1.id,
+                .selection = v1.selection,
+                .continuation = .init(v1.selection.transport, v1.native_id),
+                .session_total = v1.session_total,
+                .pending = v1.pending,
+                .state = v1.state,
+                .release = v1.release,
+            };
+        };
+        break :older .{
+            .version = 2,
+            .id = old.id,
+            .selection = old.selection,
+            .continuation = old.continuation,
+            .session_total = old.session_total,
+            .pending = if (old.pending) |run_id| .{ .run_id = run_id, .started_ms = 0, .access = .full } else null,
+            .state = old.state,
+            .release = old.release,
+            .scope = .{ .root = old.selection.workdir },
+            .created_ms = 0,
+        };
     };
+    if (!validProviderTransport(session.selection.provider, session.selection.transport)) return error.InvalidSession;
+    if (session.transport() != session.selection.transport) return error.InvalidSession;
+    if (session.nativeId()) |native| try validateBinding(session.transport(), native);
+    return session;
 }
 
-fn cloneOptSlice(alloc: std.mem.Allocator, opt: ?[]const u8) error{OutOfMemory}!?[]const u8 {
-    if (opt) |s| return try alloc.dupe(u8, s);
+/// A session as any release saved it, in the current layout.
+pub const Loaded = struct {
+    session: Session,
+    /// Set when the session still has run directories on disk. `Owner.open`
+    /// rewrites such a session in the current layout.
+    legacy: ?struct {
+        /// The answer of the latest completed run.
+        answer: ?[]const u8,
+    } = null,
+
+    /// The latest answer in full, or null when no turn has completed.
+    pub fn answer(self: Loaded, io: Io, arena: Allocator, dir: Io.Dir) !?[]const u8 {
+        if (self.legacy) |old| return old.answer;
+        return dir.readFileAlloc(io, "answer", arena, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => err,
+        };
+    }
+};
+
+/// Reads and validates the session in `dir`. The result belongs to `arena`;
+/// `gpa` holds files and decode workspaces temporarily.
+pub fn load(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir, id: []const u8) !Loaded {
+    const bytes = try dir.readFileAlloc(io, "session.json", gpa, .unlimited);
+    defer gpa.free(bytes);
+    var session = try decodeSession(arena, gpa, bytes);
+    if (!std.mem.eql(u8, id, session.id)) return error.InvalidSession;
+    if (session.pending) |pending| if (!validId(pending.run_id, "run_")) return error.InvalidRunId;
+    if (session.version == 3) return .{ .session = session };
+    const answer = try foldLegacyRuns(io, gpa, arena, dir, &session);
+    session.version = 3;
+    return .{ .session = session, .legacy = .{ .answer = answer } };
+}
+
+/// The last checkpoint of a session, read without its lock so that a running
+/// turn does not block the reader. It confers no right to write the session.
+pub fn readSessionSnapshot(io: Io, gpa: Allocator, arena: Allocator, state_root: []const u8, id: []const u8) !Session {
+    if (!validId(id, "session_")) return error.InvalidSessionId;
+    const path = try std.fs.path.join(gpa, &.{ state_root, "zig/sessions" });
+    defer gpa.free(path);
+    const sessions = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer sessions.close(io);
+    const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    return (try load(io, gpa, arena, dir, id)).session;
+}
+
+/// `runs/<id>/run.json` as any release wrote it. Early records lack
+/// `diagnostic_details` and `usage.models`, and the codec only lets an optional
+/// field be absent.
+const LegacyRun = struct {
+    version: u8,
+    id: []const u8,
+    session_id: []const u8,
+    forked_from: ?[]const u8 = null,
+    selection: Selection,
+    prompt: []const u8,
+    access: agent.Access,
+    idle_timeout_ms: ?i64 = null,
+    schema_path: ?[]const u8 = null,
+    started_ms: i64,
+    finished_ms: ?i64 = null,
+    output: ?[]const u8 = null,
+    diagnostic: ?[]const u8 = null,
+    diagnostic_details: ?[]const []const u8 = null,
+    usage: struct {
+        models: ?[]const ModelUsage = null,
+        turn: ?agent.Tokens = null,
+        session_total: ?agent.Tokens = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    },
+    storage_warning: bool,
+    preamble: ?[]const u8 = null,
+    board: ?[]const u8 = null,
+    peer: ?[]const u8 = null,
+
+    const ModelUsage = struct {
+        model: []const u8,
+        tokens: agent.Tokens,
+        cost_usd: ?f64 = null,
+
+        pub const json_schema = .{ .require_nullable_fields = false };
+    };
+
+    pub const json_schema = .{ .require_nullable_fields = false };
+};
+
+pub fn wasStopped(error_name: ?[]const u8) bool {
+    const name = error_name orelse return false;
+    for ([_]anyerror{ error.TurnInterrupted, error.Cancelled, error.Canceled }) |err| {
+        if (std.mem.eql(u8, name, @errorName(err))) return true;
+    }
+    return false;
+}
+
+/// The first nonblank line, with a marker when more text follows it.
+fn answerHead(answer: []const u8, buffer: *[max_answer_head]u8) ?[]const u8 {
+    var lines = std.mem.tokenizeAny(u8, answer, "\r\n");
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (text.len == 0) continue;
+        const suffix = if (std.mem.trim(u8, lines.rest(), &std.ascii.whitespace).len != 0) " …" else "";
+        const prefix = agent.Board.truncateUtf8Prefix(text, buffer.len - suffix.len);
+        @memcpy(buffer[0..prefix.len], prefix);
+        @memcpy(buffer[prefix.len..][0..suffix.len], suffix);
+        return buffer[0 .. prefix.len + suffix.len];
+    }
     return null;
 }
 
-fn cloneUsage(alloc: std.mem.Allocator, opt: ?types.Usage) error{OutOfMemory}!?types.Usage {
-    const u = opt orelse return null;
-    const entries = try alloc.alloc(codec.Map(types.ModelUsage).Entry, u.models.entries.len);
-    for (u.models.entries, 0..) |e, i| {
-        entries[i] = .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
-        };
-    }
-    return .{ .models = .{ .entries = entries } };
+const max_answer_head = 200;
+
+fn dupeOptional(arena: Allocator, value: ?[]const u8) !?[]const u8 {
+    return if (value) |text| try arena.dupe(u8, text) else null;
 }
 
-fn mergeUsage(
-    alloc: std.mem.Allocator,
-    existing_opt: ?types.Usage,
-    delta_opt: ?types.Usage,
-) StoreError!?types.Usage {
-    if (delta_opt == null) return try cloneUsage(alloc, existing_opt);
-    if (existing_opt == null) return try cloneUsage(alloc, delta_opt);
+/// Fills in what an older session keeps in its run directories: the first
+/// prompt, one record per finished run, and where the session ran. Returns the
+/// answer of the latest completed run. A damaged run is skipped.
+fn foldLegacyRuns(io: Io, gpa: Allocator, arena: Allocator, session_dir: Io.Dir, session: *Session) !?[]const u8 {
+    session.scope = agent.worktree.resolve(io, arena, session.selection.workdir) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        // The directory is gone. The session keeps its exact old path.
+        else => .{ .root = session.selection.workdir },
+    };
+    const dir = session_dir.openDir(io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close(io);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
 
-    const existing = existing_opt.?;
-    const delta = delta_opt.?;
-    const Entry = codec.Map(types.ModelUsage).Entry;
-    const max_entries = codec.Map(types.ModelUsage).max_entries;
-
-    var list: std.ArrayList(Entry) = .empty;
-    defer list.deinit(alloc);
-
-    for (existing.models.entries) |e| {
-        try list.append(alloc, .{
-            .key = try alloc.dupe(u8, e.key),
-            .value = e.value,
+    var turns: std.ArrayList(Turn) = .empty;
+    var first_ms: ?i64 = null;
+    var answered_ms: ?i64 = null;
+    var answer: ?[]const u8 = null;
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |item| {
+        if (item.kind != .directory) continue;
+        _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const path = try std.fs.path.join(scratch.allocator(), &.{ item.name, "run.json" });
+        const bytes = dir.readFileAlloc(io, path, scratch.allocator(), .unlimited) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => continue,
+        };
+        const run = decodeAs(LegacyRun, scratch.allocator(), gpa, bytes) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => continue,
+        };
+        if (run.started_ms < first_ms orelse std.math.maxInt(i64)) {
+            first_ms = run.started_ms;
+            session.asked = try arena.dupe(u8, run.prompt);
+            session.forked_from = try dupeOptional(arena, run.forked_from);
+        }
+        const unsettled = if (session.pending) |*pending| unsettled: {
+            if (!std.mem.eql(u8, pending.run_id, run.id)) break :unsettled false;
+            pending.started_ms = run.started_ms;
+            pending.access = run.access;
+            break :unsettled true;
+        } else false;
+        // A run with no end is the one in progress, or died with its process.
+        const ended_ms = run.finished_ms orelse continue;
+        const completed = run.diagnostic == null and run.output != null;
+        if (completed and run.started_ms >= answered_ms orelse run.started_ms) {
+            answered_ms = run.started_ms;
+            answer = try arena.dupe(u8, run.output.?);
+        }
+        const details = run.diagnostic_details orelse &.{};
+        try turns.append(arena, .{
+            .run_id = try arena.dupe(u8, run.id),
+            .started_ms = run.started_ms,
+            .ended_ms = ended_ms,
+            .outcome = if (completed) .completed else if (wasStopped(run.diagnostic)) .interrupted else if (unsettled) .unknown else .failed,
+            .access = run.access,
+            .error_name = try dupeOptional(arena, run.diagnostic),
+            .detail = if (details.len > 0) try arena.dupe(u8, details[details.len - 1]) else null,
         });
     }
-
-    for (delta.models.entries) |de| {
-        var found = false;
-        for (list.items) |*cur| {
-            if (cur.key.len == de.key.len and std.mem.eql(u8, cur.key, de.key)) {
-                cur.value.tokens.input +|= de.value.tokens.input;
-                cur.value.tokens.output +|= de.value.tokens.output;
-                cur.value.tokens.reasoning +|= de.value.tokens.reasoning;
-                cur.value.tokens.cache.read +|= de.value.tokens.cache.read;
-                cur.value.tokens.cache.write +|= de.value.tokens.cache.write;
-                if (de.value.cost_usd) |dc| {
-                    cur.value.cost_usd = (cur.value.cost_usd orelse 0.0) + dc;
-                }
-                found = true;
-                break;
-            }
+    std.mem.sort(Turn, turns.items, {}, struct {
+        fn before(_: void, a: Turn, b: Turn) bool {
+            if (a.started_ms != b.started_ms) return a.started_ms < b.started_ms;
+            return std.mem.lessThan(u8, a.run_id, b.run_id);
         }
-        if (!found) {
-            if (list.items.len >= max_entries) return error.CorruptSession;
-            try list.append(alloc, .{
-                .key = try alloc.dupe(u8, de.key),
-                .value = de.value,
-            });
+    }.before);
+    session.turns = turns.items;
+    session.created_ms = first_ms orelse 0;
+    var head: [max_answer_head]u8 = undefined;
+    session.answer_head = if (answer) |text| try dupeOptional(arena, answerHead(text, &head)) else null;
+    return answer;
+}
+
+pub fn line(writer: *Io.Writer, value: anytype) !void {
+    try Json(@TypeOf(value)).encode(writer, value);
+    try writer.writeByte('\n');
+    try writer.flush();
+}
+
+/// Replaces `name` with what `write` produces, so a reader sees the old file or
+/// the whole new one.
+fn replaceFile(io: Io, dir: Io.Dir, name: []const u8, context: anytype, comptime write: fn (@TypeOf(context), *Io.Writer) anyerror!void) !void {
+    var file = try dir.createFileAtomic(io, name, .{ .replace = true, .permissions = private_file });
+    defer file.deinit(io);
+    var buf: [4096]u8 = undefined;
+    var writer = file.file.writer(io, &buf);
+    write(context, &writer.interface) catch |err| return if (err == error.WriteFailed) writer.err orelse err else err;
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
+pub fn save(io: Io, dir: Io.Dir, name: []const u8, value: anytype) !void {
+    return replaceFile(io, dir, name, value, struct {
+        fn write(v: @TypeOf(value), writer: *Io.Writer) anyerror!void {
+            return line(writer, v);
+        }
+    }.write);
+}
+
+fn saveAnswer(io: Io, dir: Io.Dir, answer: []const u8) !void {
+    return replaceFile(io, dir, "answer", answer, struct {
+        fn write(text: []const u8, writer: *Io.Writer) anyerror!void {
+            try writer.writeAll(text);
+            try writer.flush();
+        }
+    }.write);
+}
+
+/// Atomically updates `progress.json` without fsync. Advisory only.
+pub fn writeProgress(io: Io, dir: Io.Dir, progress: Progress) !void {
+    var file = try dir.createFileAtomic(io, "progress.json", .{ .replace = true, .permissions = private_file });
+    defer file.deinit(io);
+    var buf: [1024]u8 = undefined;
+    var writer = file.file.writer(io, &buf);
+    line(&writer.interface, progress) catch |err| return if (err == error.WriteFailed) writer.err orelse err else err;
+    try file.replace(io);
+}
+
+/// Removes the advisory progress file if present.
+pub fn clearProgress(io: Io, dir: Io.Dir) void {
+    dir.deleteFile(io, "progress.json") catch {};
+}
+
+/// Reads `progress.json` when present and valid. Corrupt or missing files
+/// return null so advisory progress can never break status inspection.
+pub fn readProgress(io: Io, gpa: Allocator, arena: Allocator, dir: Io.Dir) !?Progress {
+    const bytes = dir.readFileAlloc(io, "progress.json", gpa, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return null,
+    };
+    defer gpa.free(bytes);
+    return decodeAs(Progress, arena, gpa, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+pub const Owner = struct {
+    io: Io,
+    dir: Io.Dir,
+    lock: Io.File,
+    session: Session,
+    /// Backs `session.continuation` once a turn binds. Keep the owner in place after that.
+    binding: [max_binding]u8 = undefined,
+    binding_len: u8 = 0,
+    /// Backs `session.answer_head` once a turn finishes.
+    head: [max_answer_head]u8 = undefined,
+
+    pub fn create(io: Io, arena: Allocator, root: []const u8, selection: Selection) !Owner {
+        const id = try newId(arena, io, "session_");
+        const scope = agent.worktree.resolve(io, arena, selection.workdir) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => agent.worktree.Identity{ .root = selection.workdir },
+        };
+        const sessions = try Io.Dir.cwd().createDirPathOpen(io, root, .{ .permissions = private_dir });
+        defer sessions.close(io);
+        try sessions.createDir(io, id, private_dir);
+        const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+        errdefer dir.close(io);
+        const lock = try dir.createFile(io, "owner.lock", .{ .exclusive = true, .permissions = private_file });
+        errdefer lock.close(io);
+        if (!try lock.tryLock(io, .exclusive)) return error.SessionBusy;
+        return .{ .io = io, .dir = dir, .lock = lock, .session = .{
+            .id = id,
+            .selection = selection,
+            .continuation = .init(selection.transport, null),
+            .scope = scope,
+            .created_ms = now(io),
+        } };
+    }
+
+    pub fn open(io: Io, arena: Allocator, gpa: Allocator, root: []const u8, id: []const u8) !Owner {
+        if (!validId(id, "session_")) return error.InvalidSessionId;
+        const sessions = try Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+        defer sessions.close(io);
+        const dir = try sessions.openDir(io, id, .{ .follow_symlinks = false });
+        errdefer dir.close(io);
+        const lock = try dir.openFile(io, "owner.lock", .{ .mode = .read_write, .follow_symlinks = false });
+        errdefer lock.close(io);
+        if (!try lock.tryLock(io, .exclusive)) return error.SessionBusy;
+        const loaded = try load(io, gpa, arena, dir, id);
+        const owner: Owner = .{ .io = io, .dir = dir, .lock = lock, .session = loaded.session };
+        if (loaded.legacy) |old| {
+            // The run directories go only once everything kept from them is saved.
+            if (old.answer) |answer| try saveAnswer(io, dir, answer);
+            try owner.checkpoint();
+            try dir.deleteTree(io, "runs");
+        }
+        return owner;
+    }
+
+    pub fn deinit(self: Owner) void {
+        self.lock.close(self.io);
+        self.dir.close(self.io);
+    }
+
+    pub fn checkpoint(self: Owner) !void {
+        try save(self.io, self.dir, "session.json", self.session);
+    }
+
+    pub fn retire(self: *Owner, gpa: Allocator, environ_map: ?*const std.process.Environ.Map) !void {
+        const s = &self.session;
+        if (s.state == .closed) return;
+        var uncertain = s.pending != null or s.nativeId() == null;
+        switch (s.selection.transport) {
+            .codex_exec => {
+                if (s.nativeId()) |id| {
+                    s.state = .closing;
+                    s.release = .unconfirmed;
+                    try self.checkpoint();
+                    var codex: agent.Codex = .{ .thread_id = try agent.nativeId(id), .environ_map = environ_map };
+                    codex.archive(self.io) catch |err| switch (err) {
+                        // Codex ran and refused, as it does for a thread that is
+                        // already archived. Retrying cannot change its answer.
+                        error.ArchiveFailed => uncertain = true,
+                        // A signal killed Codex before it could answer. The session
+                        // stays `.closing` so --close can retry, as it also does
+                        // for the spawn errors under `else`.
+                        error.ProviderTerminated => return err,
+                        else => return err,
+                    };
+                }
+                s.release = .archived;
+            },
+            .codex_app_server => {
+                if (s.nativeId()) |id| {
+                    s.state = .closing;
+                    s.release = .unconfirmed;
+                    try self.checkpoint();
+                    var app_server: agent.CodexAppServer = .{ .session = .{ .existing = try agent.nativeId(id) }, .environ_map = environ_map };
+                    app_server.archive(self.io, gpa) catch |err| switch (err) {
+                        // Codex Desktop or an earlier --close got there first.
+                        error.ThreadArchived => {},
+                        // The daemon answered and refused.
+                        error.ArchiveFailed => uncertain = true,
+                        // The daemon is stopped, the thread is busy, or no answer
+                        // came. The session stays `.closing` so --close can retry.
+                        else => return err,
+                    };
+                }
+                s.release = .archived;
+            },
+            .claude, .agy, .pi => s.release = .local,
+        }
+        if (uncertain) s.release = .unconfirmed;
+        // A closed session has no turn left to settle.
+        s.pending = null;
+        s.state = .closed;
+        try self.checkpoint();
+    }
+
+    /// Admits a turn. `turn.prompt` and `parent` are borrowed for as long as
+    /// the owner checkpoints.
+    pub fn begin(self: *Owner, arena: Allocator, turn: agent.Turn, parent: ?[]const u8) !Attempt {
+        const s = &self.session;
+        const turns = try arena.alloc(Turn, s.turns.len + 1);
+        @memcpy(turns[0..s.turns.len], s.turns);
+        if (s.turns.len == 0 and s.pending == null) {
+            s.asked = turn.prompt;
+            s.forked_from = parent;
+        }
+        const pending: Pending = .{ .run_id = try newId(arena, self.io, "run_"), .started_ms = now(self.io), .access = turn.access };
+        s.pending = pending;
+        clearProgress(self.io, self.dir);
+        try self.checkpoint();
+        return .{ .owner = self, .pending = pending, .turns = turns };
+    }
+};
+
+pub const Attempt = struct {
+    owner: *Owner,
+    pending: Pending,
+    /// The session's turns, with room for this one at the end.
+    turns: []Turn,
+    /// The counters the provider has reported so far.
+    usage: agent.Usage = .{},
+    /// The provider's own failure message, borrowed until the turn is recorded.
+    detail: ?[]const u8 = null,
+    /// The answer is saved, whether or not the checkpoint after it was.
+    answered: bool = false,
+
+    const Delivery = union(enum) {
+        not_started,
+        /// The provider ended the turn. Retain a usage baseline only when known.
+        refused: ?agent.Tokens,
+        unknown,
+    };
+
+    pub fn bind(self: *Attempt, native: []const u8) !void {
+        const owner = self.owner;
+        try validateBinding(owner.session.transport(), native);
+        // A resumed provider can report the ID it was given from this buffer.
+        @memmove(owner.binding[0..native.len], native);
+        owner.binding_len = @intCast(native.len);
+        owner.session.continuation.bind(owner.binding[0..owner.binding_len]);
+        try owner.checkpoint();
+    }
+
+    fn record(self: *Attempt, outcome: Outcome, err: ?anyerror) void {
+        self.turns[self.turns.len - 1] = .{
+            .run_id = self.pending.run_id,
+            .started_ms = self.pending.started_ms,
+            .ended_ms = now(self.owner.io),
+            .outcome = outcome,
+            .access = self.pending.access,
+            .error_name = if (err) |e| @errorName(e) else null,
+            .detail = self.detail,
+        };
+        self.owner.session.turns = self.turns;
+    }
+
+    /// Saves the answer, then the checkpoint that says the turn is over. A
+    /// crash in between leaves the delivered answer beside a pending turn.
+    pub fn finish(self: *Attempt, result: agent.Result) !void {
+        const owner = self.owner;
+        self.usage = result.usage;
+        try saveAnswer(owner.io, owner.dir, result.output);
+        self.answered = true;
+        const before = owner.session;
+        errdefer owner.session = before;
+        self.record(.completed, null);
+        var head: [max_answer_head]u8 = undefined;
+        owner.session.answer_head = answerHead(result.output, &head);
+        owner.session.session_total = result.usage.session_total;
+        owner.session.pending = null;
+        clearProgress(owner.io, owner.dir);
+        try owner.checkpoint();
+        if (owner.session.answer_head) |text| {
+            @memcpy(owner.head[0..text.len], text);
+            owner.session.answer_head = owner.head[0..text.len];
         }
     }
 
-    return .{ .models = .{ .entries = try list.toOwnedSlice(alloc) } };
+    pub fn fail(self: *Attempt, err: anyerror, delivery: Delivery) !void {
+        const session = &self.owner.session;
+        const stopped = wasStopped(@errorName(err));
+        self.record(if (stopped) .interrupted else if (delivery == .unknown) .unknown else .failed, err);
+        // The provider may have acted on a turn of unknown outcome, so it stays pending.
+        if (delivery != .unknown) {
+            // A provider that refused the turn leaves an existing binding usable.
+            session.pending = null;
+            if (delivery == .refused) session.session_total = delivery.refused;
+            if (session.nativeId() == null) {
+                session.state = .closed;
+                session.release = if (delivery == .not_started) .local else .unconfirmed;
+            }
+        }
+        clearProgress(self.owner.io, self.owner.dir);
+        try self.owner.checkpoint();
+    }
+};
+
+const testing = std.testing;
+
+test "advisory progress.json round-trips, clears cleanly and ignores corrupt files" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    try testing.expect((try readProgress(io, gpa, arena, tmp.dir)) == null);
+    try writeProgress(io, tmp.dir, .{ .last_event_ms = 12345, .doing = "running Bash: zig build" });
+    const loaded = (try readProgress(io, gpa, arena, tmp.dir)).?;
+    try testing.expectEqual(@as(i64, 12345), loaded.last_event_ms);
+    try testing.expectEqualStrings("running Bash: zig build", loaded.doing.?);
+
+    clearProgress(io, tmp.dir);
+    try testing.expect((try readProgress(io, gpa, arena, tmp.dir)) == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "progress.json", .data = "{corrupt" });
+    try testing.expect((try readProgress(io, gpa, arena, tmp.dir)) == null);
 }
 
-fn cloneRecord(alloc: std.mem.Allocator, src: SessionRecord) error{OutOfMemory}!SessionRecord {
-    const active: ?ActiveTurn = if (src.active_turn) |a| .{
-        .turn = a.turn,
-        .request_id = try alloc.dupe(u8, a.request_id),
-        .started_at = try alloc.dupe(u8, a.started_at),
-        .accepted = a.accepted,
-    } else null;
+test "answer previews mark multiline text and preserve UTF-8 at the byte limit" {
+    var buffer: [max_answer_head]u8 = undefined;
+    try testing.expectEqualStrings("0 …", answerHead("\r\n 0 \r\n\r\n1\r\n1", &buffer).?);
+    try testing.expectEqualStrings("0", answerHead("\n0\r\n  \n", &buffer).?);
+    try testing.expect(answerHead(" \r\n\t ", &buffer) == null);
+    const wide_line: [70][3]u8 = @splat("界"[0..3].*);
+    const wide = try std.fmt.allocPrint(testing.allocator, "{s}\nsecond", .{std.mem.asBytes(&wide_line)});
+    defer testing.allocator.free(wide);
+    const kept = answerHead(wide, &buffer).?;
+    try testing.expectEqualStrings(std.mem.asBytes(&wide_line)[0..195], kept[0..195]);
+    try testing.expectEqualStrings(" …", kept[195..]);
+    try testing.expect(kept.len <= buffer.len);
+}
+const test_uuid = "01234567-89ab-cdef-0123-456789abcdef";
+const test_session_id = "session_" ++ @as([32]u8, @splat('0'));
 
-    const outcome: ?LastOutcome = if (src.last_outcome) |o| .{
-        .turn = o.turn,
-        .request_id = try alloc.dupe(u8, o.request_id),
-        .kind = o.kind,
-        .accepted = o.accepted,
-        .reason = try cloneOptSlice(alloc, o.reason),
-        .finished_at = try alloc.dupe(u8, o.finished_at),
-        .usage = try cloneUsage(alloc, o.usage),
-    } else null;
-
+fn testSelection(provider: Provider) Selection {
     return .{
-        .version = src.version,
-        .id = try alloc.dupe(u8, src.id),
-        .lifecycle = src.lifecycle,
-        .state = src.state,
-        .turn_count = src.turn_count,
-        .last_turn_id = try cloneOptSlice(alloc, src.last_turn_id),
-        .provider = src.provider,
-        .transport = src.transport,
-        .model = try alloc.dupe(u8, src.model),
-        .effort = src.effort,
-        .workdir = try alloc.dupe(u8, src.workdir),
-        .codex_home = try alloc.dupe(u8, src.codex_home),
-        .native_id = try cloneOptSlice(alloc, src.native_id),
-        .rollout_relpath = try cloneOptSlice(alloc, src.rollout_relpath),
-        .release_confirmed = src.release_confirmed,
-        .close_warning = try cloneOptSlice(alloc, src.close_warning),
-        .usage = try cloneUsage(alloc, src.usage),
-        .created_at = try alloc.dupe(u8, src.created_at),
-        .updated_at = try alloc.dupe(u8, src.updated_at),
-        .active_turn = active,
-        .last_outcome = outcome,
+        .provider = provider,
+        .transport = providerTransport(provider),
+        .provider_home = "/account",
+        .workdir = "/project",
+        .model = "model",
+        .effort = .high,
     };
+}
+
+fn encoded(arena: Allocator, value: anytype) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    try Json(@TypeOf(value)).encode(&out.writer, value);
+    return out.written();
+}
+
+test "a session round-trips for every transport, bound and unbound" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    const Case = struct { provider: Provider, transport: ?Transport = null, id: ?[]const u8, json: []const u8 };
+    for ([_]Case{
+        .{ .provider = .codex, .id = null, .json = "\"continuation\":{\"type\":\"codex_exec\"}" },
+        .{ .provider = .codex, .id = test_uuid, .json = "\"continuation\":{\"type\":\"codex_exec\",\"thread_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .codex, .transport = .codex_app_server, .id = null, .json = "\"continuation\":{\"type\":\"codex_app_server\"}" },
+        .{ .provider = .codex, .transport = .codex_app_server, .id = test_uuid, .json = "\"continuation\":{\"type\":\"codex_app_server\",\"thread_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .claude, .id = null, .json = "\"continuation\":{\"type\":\"claude\"}" },
+        .{ .provider = .claude, .id = test_uuid, .json = "\"continuation\":{\"type\":\"claude\",\"session_id\":\"" ++ test_uuid ++ "\"}" },
+        .{ .provider = .agy, .id = null, .json = "\"continuation\":{\"type\":\"agy\"}" },
+        .{ .provider = .agy, .id = "conv/opaque:7", .json = "\"continuation\":{\"type\":\"agy\",\"conversation_id\":\"conv/opaque:7\"}" },
+        .{ .provider = .pi, .id = null, .json = "\"continuation\":{\"type\":\"pi\"}" },
+        .{ .provider = .pi, .id = "pi_0a", .json = "\"continuation\":{\"type\":\"pi\",\"session_id\":\"pi_0a\"}" },
+    }) |case| {
+        const transport = case.transport orelse providerTransport(case.provider);
+        var selection = testSelection(case.provider);
+        selection.transport = transport;
+        const json = try encoded(arena, Session{
+            .id = test_session_id,
+            .selection = selection,
+            .continuation = .init(transport, case.id),
+            .scope = .{ .root = "/project", .repo = "/project/.git" },
+            .created_ms = 7,
+            .asked = "Review it.",
+            .turns = &.{.{ .run_id = "run_1", .started_ms = 7, .ended_ms = 9, .outcome = .failed, .access = .full, .error_name = "ClaudeFailed" }},
+            .session_total = .{ .input = 1, .output = 2, .reasoning = 3, .cache = .{ .read = 4, .write = 5 } },
+        });
+        try testing.expectStringStartsWith(json, "{\"version\":3,");
+        try testing.expect(std.mem.find(u8, json, case.json) != null);
+        const decoded = try decodeSession(arena, testing.allocator, json);
+        try testing.expectEqual(transport, decoded.transport());
+        try testing.expectEqualDeep(case.id, decoded.nativeId());
+        try testing.expectEqualStrings(json, try encoded(arena, decoded));
+    }
+}
+
+fn v1Json(arena: Allocator, version: u8, provider: []const u8, transport: []const u8, native: ?[]const u8) ![]const u8 {
+    const id = if (native) |value| try std.fmt.allocPrint(arena, "\"{s}\"", .{value}) else "null";
+    return std.fmt.allocPrint(arena,
+        \\{{"version":{d},"id":"{s}","selection":{{"provider":"{s}","transport":"{s}","provider_home":"/account","workdir":"/project","model":null,"effort":"low"}},"native_id":{s},"session_total":{{"input":1,"output":2,"reasoning":3,"cache":{{"read":4,"write":5}}}},"pending":null,"state":"closed","release":"unconfirmed"}}
+    , .{ version, test_session_id, provider, transport, id });
+}
+
+test "an older session decodes, and damaged records are refused" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+
+    for ([_]struct { []const u8, []const u8, Transport }{
+        .{ "codex", "codex_exec", .codex_exec },
+        .{ "codex", "codex_app_server", .codex_app_server },
+        .{ "claude", "claude", .claude },
+    }) |case| {
+        const provider, const name, const transport = case;
+        for ([_]?[]const u8{ null, test_uuid }) |native| {
+            const session = try decodeSession(arena, testing.allocator, try v1Json(arena, 1, provider, name, native));
+            try testing.expectEqualStrings(test_session_id, session.id);
+            try testing.expectEqualStrings("/project", session.scope.root);
+            try testing.expectEqual(transport, session.transport());
+            try testing.expectEqual(transport, session.selection.transport);
+            try testing.expectEqualDeep(native, session.nativeId());
+            try testing.expectEqual(5, session.session_total.?.cache.write);
+            try testing.expect(session.state == .closed);
+            try testing.expectEqual(Release.unconfirmed, session.release);
+        }
+        try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 2, provider, name, null)));
+        try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try v1Json(arena, 1, provider, name, "not-a-uuid")));
+    }
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "codex", "claude", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "claude", "codex_exec", null)));
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try v1Json(arena, 1, "claude", "codex_app_server", null)));
+
+    const good: Session = .{ .id = test_session_id, .selection = testSelection(.claude), .continuation = .init(.claude, test_uuid), .scope = .{ .root = "/project" }, .created_ms = 1 };
+    var bad = good;
+    bad.version = 1;
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+    bad = good;
+    bad.selection.transport = .agy;
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+    bad = good;
+    bad.continuation = .init(.agy, "conversation");
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+    bad = good;
+    bad.continuation = .init(.claude, "not-a-uuid");
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+
+    bad = good;
+    bad.selection.transport = .codex_app_server;
+    bad.continuation = .init(.codex_app_server, test_uuid);
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+    bad.selection.provider = .codex;
+    bad.continuation = .init(.codex_exec, test_uuid);
+    try testing.expectError(error.InvalidSession, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+    bad.continuation = .init(.codex_app_server, "not-a-uuid");
+    try testing.expectError(error.InvalidThreadId, decodeSession(arena, testing.allocator, try encoded(arena, bad)));
+}
+
+test "decoding a session reports exhausted memory instead of trying the older layout" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    var selection = testSelection(.agy);
+    selection.harness_args = &.{"--some-native-flag"};
+    const json = try encoded(scratch.allocator(), Session{ .id = test_session_id, .selection = selection, .continuation = .init(.agy, "c"), .scope = .{ .root = "/project" }, .created_ms = 1 });
+    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, testing.allocator, json));
+    const v1 = try v1Json(scratch.allocator(), 1, "codex", "codex_exec", test_uuid);
+    try testing.expectError(error.OutOfMemory, decodeSession(testing.failing_allocator, testing.allocator, v1));
+}
+
+test "older sessions preserve optional harness args and explicit model and effort nulls" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const harness_args: []const []const u8 = &.{ "--color", "never" };
+    const base = "{\"provider\":\"codex\",\"transport\":\"codex_exec\",\"provider_home\":\"/account\",\"workdir\":\"/project\",\"model\":null,\"effort\":null";
+    const tail = ",\"session_total\":null,\"pending\":null,\"state\":\"open\",\"release\":\"none\"}";
+    inline for (.{ false, true }) |with_args| {
+        const selection = base ++ (if (with_args) ",\"harness_args\":[\"--color\",\"never\"]" else "") ++ "}";
+        const v1 = "{\"version\":1,\"id\":\"s\",\"selection\":" ++ selection ++ ",\"native_id\":null" ++ tail;
+        const v2 = "{\"version\":2,\"id\":\"s\",\"selection\":" ++ selection ++ ",\"continuation\":{\"type\":\"codex_exec\"}" ++ tail;
+        for ([_][]const u8{ v1, v2 }) |json| {
+            const session = try decodeSession(arena, testing.allocator, json);
+            const expected: ?[]const []const u8 = if (with_args) harness_args else null;
+            try testing.expectEqualDeep(expected, session.selection.harness_args);
+            try testing.expect(session.selection.model == null and session.selection.effort == null);
+            // The next checkpoint writes the current layout.
+            const again = try decodeSession(arena, testing.allocator, try encoded(arena, Session{ .id = session.id, .selection = session.selection, .continuation = session.continuation, .scope = session.scope, .created_ms = 0 }));
+            try testing.expectEqualDeep(expected, again.selection.harness_args);
+        }
+    }
+}
+
+test "continued sessions with saved harness args retain those args and full access" {
+    var saved = testSelection(.codex);
+    try validateHarnessArgsContinuation(saved, .@"read-only", true);
+    saved.harness_args = &.{};
+    try validateHarnessArgsContinuation(saved, .workspace, true);
+    saved.harness_args = &.{ "--color", "never" };
+    try validateHarnessArgsContinuation(saved, .full, false);
+    try testing.expectError(error.HarnessArgsConflict, validateHarnessArgsContinuation(saved, .full, true));
+    try testing.expectError(error.HarnessArgsAccessConflict, validateHarnessArgsContinuation(saved, .@"read-only", false));
+    try testing.expectError(error.HarnessArgsAccessConflict, validateHarnessArgsContinuation(saved, .workspace, false));
+}
+
+test "an opaque agy conversation ID survives reopening, and retiring it is local" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    const longest: [max_binding]u8 = @splat('x');
+    for ([_][]const u8{ "conv/opaque:7", &longest }) |native| {
+        const id = id: {
+            var owner = try Owner.create(io, arena, root, testSelection(.agy));
+            defer owner.deinit();
+            try testing.expect(owner.session.nativeId() == null);
+            var attempt = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+            for ([_][]const u8{ "", &longest ++ "x", "two words", "line\n" }) |invalid| {
+                try testing.expectError(error.InvalidThreadId, attempt.bind(invalid));
+            }
+            try testing.expect(owner.session.nativeId() == null);
+            try attempt.bind(native);
+            // A later turn reports the ID it was resumed with.
+            try attempt.bind(owner.session.nativeId().?);
+            try attempt.finish(.{ .output = "done", .usage = .{} });
+            break :id owner.session.id;
+        };
+        var owner = try Owner.open(io, arena, gpa, root, id);
+        defer owner.deinit();
+        try testing.expectEqual(Transport.agy, owner.session.transport());
+        try testing.expectEqualStrings(native, owner.session.nativeId().?);
+        try owner.retire(testing.allocator, null);
+        const closed = (try load(io, gpa, arena, owner.dir, id)).session;
+        try testing.expect(closed.state == .closed);
+        try testing.expectEqual(Release.local, closed.release);
+        try testing.expectEqualStrings(native, closed.nativeId().?);
+    }
+}
+
+test "a Pi session keeps its router and history through binding, reopening and an offline close" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+    const router: agent.PiRouter = .{ .name = "local", .base_url = "http://127.0.0.1:8000/v1", .api_key_env = "LOCAL_KEY", .context_window = 8192, .max_tokens = 1024 };
+
+    const id = id: {
+        var owner = try Owner.create(io, arena, root, testSelection(.pi));
+        defer owner.deinit();
+        owner.session.continuation = .{ .pi = .{ .history_path = "/s/pi/history.jsonl", .router = .from(router) } };
+        var attempt = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+        for ([_][]const u8{ "", "pi_", "pi_xyz", test_uuid }) |invalid| try testing.expectError(error.InvalidThreadId, attempt.bind(invalid));
+        try attempt.bind("pi_0123456789abcdef0123456789abcdef");
+        try attempt.finish(.{ .output = "done", .usage = .{} });
+        break :id owner.session.id;
+    };
+    var owner = try Owner.open(io, arena, gpa, root, id);
+    defer owner.deinit();
+    const saved = owner.session.continuation.pi;
+    try testing.expectEqualStrings("pi_0123456789abcdef0123456789abcdef", saved.session_id.?);
+    try testing.expectEqualStrings("/s/pi/history.jsonl", saved.history_path.?);
+    try testing.expectEqualDeep(router, saved.router.?.toRouter());
+    try owner.retire(gpa, null);
+    try testing.expect(owner.session.state == .closed);
+    try testing.expectEqual(Release.local, owner.session.release);
+}
+
+test "retiring an app-server session keeps it closing until the daemon answers" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+    // No codex command here, so the daemon cannot be found.
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", root);
+    var selection = testSelection(.codex);
+    selection.transport = .codex_app_server;
+
+    var bound = try Owner.create(io, arena, root, selection);
+    defer bound.deinit();
+    bound.session.continuation = .init(.codex_app_server, test_uuid);
+    if (bound.retire(testing.allocator, &env)) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expect(bound.session.state == .closing);
+    try testing.expectEqual(Release.unconfirmed, bound.session.release);
+
+    var unbound = try Owner.create(io, arena, root, selection);
+    defer unbound.deinit();
+    try unbound.retire(testing.allocator, &env);
+    try testing.expect(unbound.session.state == .closed);
+    try testing.expectEqual(Release.unconfirmed, unbound.session.release);
+}
+
+test "refused turn retains provided session_total instead of erasing it" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    var selection = testSelection(.codex);
+    selection.transport = .codex_app_server;
+    const baseline: agent.Tokens = .{ .input = 100, .output = 40, .reasoning = 5, .cache = .{ .read = 10, .write = 0 } };
+    var owner = try Owner.create(io, arena, root, selection);
+    defer owner.deinit();
+    {
+        var first = try owner.begin(arena, .{ .prompt = "hi", .access = .full }, null);
+        try first.bind(test_uuid);
+        try first.finish(.{ .output = "ok", .usage = .{ .turn = baseline, .session_total = baseline } });
+    }
+    try testing.expectEqualDeep(baseline, owner.session.session_total.?);
+    {
+        var second = try owner.begin(arena, .{ .prompt = "stop", .access = .full }, null);
+        const kept = second.usage.session_total orelse second.owner.session.session_total;
+        try second.fail(error.TurnInterrupted, .{ .refused = kept });
+    }
+    const saved = (try load(io, gpa, arena, owner.dir, owner.session.id)).session;
+    try testing.expect(saved.pending == null);
+    try testing.expectEqualDeep(baseline, saved.session_total.?);
+}
+
+test "a session keeps the first prompt, one record per turn and only the latest answer" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    var owner = try Owner.create(io, arena, root, testSelection(.claude));
+    defer owner.deinit();
+    {
+        var first = try owner.begin(arena, .{ .prompt = "Write fib.py", .access = .workspace }, null);
+        try first.bind(test_uuid);
+        try first.finish(.{ .output = "\n  Wrote fib.py.  \nIt prints ten numbers.", .usage = .{} });
+    }
+    {
+        var second = try owner.begin(arena, .{ .prompt = "Now run it", .access = .full }, null);
+        second.detail = "rate limited";
+        try second.fail(error.ClaudeFailed, .{ .refused = null });
+    }
+    var loaded = try load(io, gpa, arena, owner.dir, owner.session.id);
+    try testing.expectEqualStrings("Write fib.py", loaded.session.asked);
+    try testing.expectEqual(2, loaded.session.turns.len);
+    try testing.expectEqual(Outcome.completed, loaded.session.turns[0].outcome);
+    try testing.expectEqual(agent.Access.workspace, loaded.session.turns[0].access);
+    try testing.expectEqual(Outcome.failed, loaded.session.turns[1].outcome);
+    try testing.expectEqualStrings("ClaudeFailed", loaded.session.turns[1].error_name.?);
+    try testing.expectEqualStrings("rate limited", loaded.session.turns[1].detail.?);
+    try testing.expect(loaded.session.pending == null);
+    // The answer stays, but it is no longer how the session last ended.
+    try testing.expect(!loaded.session.answered());
+    try testing.expectEqualStrings("Wrote fib.py. …", loaded.session.answer_head.?);
+    {
+        var third = try owner.begin(arena, .{ .prompt = "Again", .access = .full }, null);
+        try third.finish(.{ .output = "0 1 1 2 3 5 8 13 21 34", .usage = .{} });
+    }
+    loaded = try load(io, gpa, arena, owner.dir, owner.session.id);
+    try testing.expect(loaded.session.answered());
+    try testing.expectEqualStrings("Write fib.py", loaded.session.asked);
+    try testing.expectEqualStrings("0 1 1 2 3 5 8 13 21 34", (try loaded.answer(io, arena, owner.dir)).?);
+
+    // Nothing else is kept: no run directories and no event log.
+    var names: std.ArrayList([]const u8) = .empty;
+    const listing = try owner.dir.openDir(io, ".", .{ .iterate = true });
+    defer listing.close(io);
+    var iterator = listing.iterate();
+    while (try iterator.next(io)) |item| try names.append(arena, try arena.dupe(u8, item.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "answer", "owner.lock", "session.json" }), names.items);
+
+    // A turn of unknown outcome is recorded and stays pending until the session closes.
+    {
+        var fourth = try owner.begin(arena, .{ .prompt = "More", .access = .full }, null);
+        try fourth.fail(error.ProviderTerminated, .unknown);
+    }
+    try testing.expect(owner.session.pending != null);
+    try testing.expectEqual(Outcome.unknown, owner.session.turns[3].outcome);
+    try owner.retire(gpa, null);
+    const closed = (try load(io, gpa, arena, owner.dir, owner.session.id)).session;
+    try testing.expect(closed.state == .closed and closed.pending == null);
+}
+
+test "a session with run directories reads as before and is rewritten when next opened" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "zig/sessions" });
+
+    const run_a = "run_" ++ @as([32]u8, @splat('a'));
+    const run_b = "run_" ++ @as([32]u8, @splat('b'));
+    const run_c = "run_" ++ @as([32]u8, @splat('c'));
+    const selection = "{\"provider\":\"claude\",\"transport\":\"claude\",\"provider_home\":\"/account\",\"workdir\":\"/gone\",\"model\":null,\"effort\":null}";
+    const base = try std.fs.path.join(arena, &.{ "zig/sessions", test_session_id });
+    try tmp.dir.createDirPath(io, base);
+    const dir = try tmp.dir.openDir(io, base, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "owner.lock", .data = "" });
+    try dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"version\":2,\"id\":\"" ++ test_session_id ++ "\",\"selection\":" ++ selection ++
+        ",\"continuation\":{\"type\":\"claude\",\"session_id\":\"" ++ test_uuid ++ "\"},\"session_total\":null,\"pending\":null,\"state\":\"open\",\"release\":\"none\"}" });
+    inline for (.{
+        // The oldest record predates diagnostic details and board metadata.
+        .{ run_a, "\"prompt\":\"first\",\"access\":\"workspace\",\"idle_timeout_ms\":null,\"schema_path\":null,\"started_ms\":10,\"finished_ms\":20,\"output\":\"one\",\"diagnostic\":null,\"usage\":{\"turn\":null,\"session_total\":null},\"storage_warning\":false" },
+        .{ run_b, "\"prompt\":\"second\",\"access\":\"full\",\"idle_timeout_ms\":1,\"schema_path\":null,\"started_ms\":30,\"finished_ms\":40,\"output\":\"two\\nlines\",\"diagnostic\":null,\"diagnostic_details\":[],\"usage\":{\"turn\":null,\"session_total\":null},\"storage_warning\":false,\"board\":\"b\",\"peer\":\"p\",\"preamble\":\"x\"" },
+        .{ run_c, "\"prompt\":\"third\",\"access\":\"full\",\"idle_timeout_ms\":1,\"schema_path\":null,\"started_ms\":50,\"finished_ms\":60,\"output\":null,\"diagnostic\":\"TurnInterrupted\",\"diagnostic_details\":[\"stopped by user\"],\"usage\":{\"turn\":null,\"session_total\":null},\"storage_warning\":false" },
+    }) |run| {
+        try dir.createDirPath(io, "runs/" ++ run[0]);
+        try dir.writeFile(io, .{ .sub_path = "runs/" ++ run[0] ++ "/run.json", .data = "{\"version\":1,\"id\":\"" ++ run[0] ++ "\",\"session_id\":\"" ++ test_session_id ++
+            "\",\"forked_from\":null,\"selection\":" ++ selection ++ "," ++ run[1] ++ "}" });
+        try dir.writeFile(io, .{ .sub_path = "runs/" ++ run[0] ++ "/events.jsonl", .data = "{}\n" });
+    }
+    try dir.createDirPath(io, "runs/damaged");
+    try dir.writeFile(io, .{ .sub_path = "runs/damaged/run.json", .data = "{" });
+
+    const before = try load(io, gpa, arena, dir, test_session_id);
+    try testing.expect(before.legacy != null);
+    try testing.expectEqualStrings("first", before.session.asked);
+    try testing.expectEqual(10, before.session.created_ms);
+    try testing.expectEqualStrings("/gone", before.session.scope.root);
+    try testing.expect(before.session.scope.repo == null);
+    try testing.expectEqual(3, before.session.turns.len);
+    try testing.expectEqual(Outcome.interrupted, before.session.turns[2].outcome);
+    try testing.expectEqualStrings("stopped by user", before.session.turns[2].detail.?);
+    try testing.expectEqualStrings("two …", before.session.answer_head.?);
+    try testing.expectEqualStrings("two\nlines", (try before.answer(io, arena, dir)).?);
+
+    {
+        var owner = try Owner.open(io, arena, gpa, root, test_session_id);
+        defer owner.deinit();
+        try testing.expectEqual(3, owner.session.turns.len);
+    }
+    try testing.expectError(error.FileNotFound, dir.statFile(io, "runs", .{}));
+    const after = try load(io, gpa, arena, dir, test_session_id);
+    try testing.expect(after.legacy == null);
+    try testing.expectEqualStrings("first", after.session.asked);
+    try testing.expectEqual(3, after.session.turns.len);
+    try testing.expectEqualStrings("two\nlines", (try after.answer(io, arena, dir)).?);
 }
