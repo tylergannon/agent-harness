@@ -4,14 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const agent = b.addModule("agent", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/agent/root.zig"),
         .target = target,
         .optimize = optimize,
     });
     agent.addImport("codec", b.dependency("codec", .{ .target = target, .optimize = optimize }).module("codec"));
 
     const cli = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/cli/main.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -41,11 +41,19 @@ pub fn build(b: *std.Build) void {
     const chat = b.addExecutable(.{ .name = "chat", .root_module = example });
     b.step("chat", "Build the interactive example").dependOn(&b.addInstallArtifact(chat, .{}).step);
 
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose name contains this substring") orelse &.{};
+
+    const lib_tests = b.addTest(.{ .root_module = agent, .filters = test_filters });
+    const run_lib_tests = b.addRunArtifact(lib_tests);
+    b.step("test-lib", "Run agent library tests").dependOn(&run_lib_tests.step);
+
+    const cli_tests = b.addTest(.{ .root_module = cli, .filters = test_filters });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+    b.step("test-cli", "Run CLI tests").dependOn(&run_cli_tests.step);
+
     const check = b.step("check", "Build the CLI and run tests");
     check.dependOn(&exe.step);
     check.dependOn(&chat.step);
-    const tests = b.addTest(.{ .root_module = agent });
-    check.dependOn(&b.addRunArtifact(tests).step);
-    const cli_tests = b.addTest(.{ .root_module = cli });
-    check.dependOn(&b.addRunArtifact(cli_tests).step);
+    check.dependOn(&run_lib_tests.step);
+    check.dependOn(&run_cli_tests.step);
 }
