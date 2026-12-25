@@ -42,20 +42,21 @@ pub const board_tool_defs = [_]Definition{
         .description = agent.Board.SeatTools.post_description,
         .parameters = .{
             .properties = .{ .entries = &.{
-                string("to", "A peer name, or all."),
+                string("to", "Comma-separated peer names or all."),
+                string("cc", "Comma-separated names for passive copies."),
                 string("text", "The message."),
                 string("kind", "brief, note (default), question, answer, review, handoff or done. Use answer with reply_to for a reply, review for findings and done for a final result."),
                 integer("reply_to", "The seq this answers."),
             } },
-            .required = &.{ "to", "text" },
+            .required = &.{"text"},
             .additionalProperties = false,
         },
     } },
     .{ .function = .{
         .name = agent.Board.SeatTools.read_name,
-        .description = "Read board messages addressed to you that you have not seen yet, oldest first.",
+        .description = agent.Board.SeatTools.read_description,
         .parameters = .{
-            .properties = .{ .entries = &.{integer("after", "Only messages above this seq. Default: where you left off.")} },
+            .properties = .{ .entries = &.{ integer("after", "Only unread mail above this seq."), integer("before", "Upper bound for history previews."), integer("limit", "History page size."), .{ .key = "history", .value = .{ .type = "boolean", .description = "Browse discussion." } }, .{ .key = "seqs", .value = .{ .type = "array", .description = "Full messages or events.", .items = .{ .type = "integer" } } } } },
             .required = &.{},
             .additionalProperties = false,
         },

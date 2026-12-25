@@ -6,6 +6,7 @@ const claude_sessions = @import("claude_sessions.zig");
 const Text = []const u8;
 const Config = @import("config.zig");
 const inspect = @import("inspect.zig");
+const runner = @import("runner.zig");
 const selection = @import("selection.zig");
 const Store = @import("store.zig");
 const Board = agent.Board;
@@ -197,9 +198,11 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
             error.OutOfMemory, error.Canceled => |fatal| return fatal,
             else => continue,
         }) orelse continue;
+        if (snapshot.fold.corrupt or snapshot.fold.archived) continue;
 
         if (viewer.app) |app| {
-            const after = app.after(name);
+            // An app may have been offline across close and reopen.
+            const after = @max(app.after(name), snapshot.fold.history_through);
             const cursor = try appendInbox(arena, &result, help, commands, name, .{
                 .app = .{
                     .handle = handle.?,
@@ -263,7 +266,8 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
                 false;
             _ = try appendInbox(arena, &result, help, commands, name, .{ .seat = .{ .of = peer, .during_turn = running } }, snapshot.fold.messages, now);
         }
-        try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
+        if (open.items.len > 0 or snapshot.fold.claims.len > 0 or try runner.probe(io, temporary, board) != null)
+            try result.rows.append(arena, .{ .name = name, .peers = open.items.len });
         // Peers seated from this repository work elsewhere, so their sessions
         // are not in this worktree's lists. This is where to find their work.
         // A seat keeps its worktree until it leaves, whatever became of its session.
@@ -291,11 +295,17 @@ fn collectBoards(io: Io, gpa: Allocator, arena: Allocator, state: []const u8, sc
     return result;
 }
 
+/// Use the dashboard's creation scope and legacy workdir fallback for the
+/// board directory too, without making an exception for a named viewer.
+pub fn localBoard(board: Board.Board, io: Io, arena: Allocator, gpa: Allocator, scope: Identity) !?Board.FoldResult {
+    const snapshot = try readBoard(board, io, arena, gpa, scope, false) orelse return null;
+    return snapshot.fold;
+}
+
 fn readBoard(board: Board.Board, io: Io, arena: Allocator, gpa: Allocator, scope: Identity, watched: bool) !?struct { fold: Board.FoldResult, owned: bool } {
     const saved = try board.discoveryScope(io, arena, gpa);
     if (saved) |origin| if (!watched and !sameScope(scope, origin)) return null;
     const fold = try board.foldPeers(io, arena, gpa);
-    if (fold.head_seq == 0 or fold.corrupt) return null;
     const origin: ?Identity = if (saved) |identity| identity else if (fold.first_join_workdir) |workdir|
         agent.worktree.resolve(io, arena, workdir) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => null,
@@ -344,8 +354,8 @@ const Inbox = union(enum) {
                 if (record.seq <= app.after or eql(u8, record.from, app.handle)) return false;
                 if (app.seat) |seat| if (seat.hasSeen(record.seq)) return false;
                 const msg = record.body.message;
-                const addressed = if (msg.to) |to| eql(u8, to, app.handle) else app.broadcasts;
-                return addressed or agent.Board.mentionsPeer(msg.text, app.handle);
+                if (msg.share == true) return false;
+                return msg.named(app.handle) or msg.copied(app.handle) or (app.broadcasts and msg.requests(app.handle));
             },
         }
     }
@@ -607,6 +617,9 @@ test "damaged board metadata and logs do not hide a healthy board" {
     try f.tmp.dir.deleteFile(io, "zig/boards/unreadable-log/log.jsonl");
     try f.tmp.dir.createDirPath(io, "zig/boards/unreadable-log/log.jsonl");
 
+    var owner = try f.join(try f.board("good"), "worker", "repo");
+    defer owner.deinit();
+    _ = try (try f.board("inactive")).post(io, gpa, "planner", .{ .text = "No remaining seats" });
     const home = try f.boards("repo", .{});
     try testing.expectEqual(1, home.rows.items.len);
     try testing.expectEqualStrings("good", home.rows.items[0].name);
@@ -666,6 +679,37 @@ test "board peer counts exclude seats whose sessions were closed" {
     try testing.expect(home.you == null);
     try testing.expect(home.peers.contains(open.session.id));
     try testing.expect(!home.peers.contains(closed.session.id));
+}
+
+test "an offline native inbox never replays an archived board's mail after reopen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const board = try f.board("mail");
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const arena = f.memory.allocator();
+    var app: presence.Report = .{ .provider = .codex, .native_id = "12345678-1234-1234-1234-123456789abc", .workdir = try f.path("repo"), .updated_ms = 1 };
+    const handle = try app.handle(arena);
+    _ = try board.join(io, gpa, "sender", .{ .workdir = app.workdir });
+    _ = try board.post(io, gpa, "sender", .{ .text = "old", .to = handle });
+    {
+        const guard = (try board.lifecycle(io, arena, gpa)).?;
+        defer guard.deinit();
+        try guard.setArchived(true, "done");
+    }
+    const archived = try f.boards("repo", .{ .app = &app });
+    try testing.expectEqual(0, archived.rows.items.len);
+    try testing.expectEqual(0, archived.unread);
+    {
+        const guard = (try board.lifecycle(io, arena, gpa)).?;
+        defer guard.deinit();
+        try guard.setArchived(false, null);
+    }
+    _ = try board.post(io, gpa, "sender", .{ .text = "new", .to = handle });
+    const reopened = try f.boards("repo", .{ .app = &app });
+    try testing.expectEqual(0, reopened.rows.items.len);
+    try testing.expectEqual(1, reopened.unread);
+    try testing.expectEqualStrings("new", reopened.messages.items[0].text);
 }
 
 test "native delivery advances only past offered messages while a peek favors recent mail" {

@@ -126,7 +126,7 @@ $agent --resume SESSION_ID --interrupt
 | 0 | `steered` or `interrupted`. Elsewhere, success, including a `board wait` that woke |
 | 1 | `idle`, `unsupported`, `uncertain` or any other failure, with `error:` and `status:` on stdout |
 | 2 | A mistake in the command |
-| 3 | `board wait` timed out |
+| 3 | Incomplete wait (timeout, clarification, unanswered or idle), or a timed-out drain |
 
 `idle` means no turn is running. Start one with `--resume` or `--to`.
 
@@ -203,7 +203,7 @@ Trust reads `unknown` if the provider doesn't expose it or the query fails. On B
 
 The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip reporting. Home also matches native IDs to avoid duplicates.
 
-Address a linked app using the handle on home, for example `agent board post --board parser --to codex-UUID 'Review the grammar?'`. Substitute the full handle. An app can receive direct messages and mentions on boards created in its worktree. Broadcasts require an explicitly selected `AGENT_BOARD` in the hook environment. A hook offers at most five messages across all its boards, oldest first per board. Its cursor records what it emitted. If the handle also holds a seat (`board join --as codex-UUID`), the hook skips what that seat has already seen. The log now carries receipts an older binary cannot read, so reinstall hooks that were installed from an earlier build.
+Address a linked app using the handle on home, for example `agent board post --board parser --to codex-UUID 'Review the grammar?'`. Substitute the full handle. An app can receive direct messages and copies on boards created in its worktree. Broadcasts require an explicitly selected `AGENT_BOARD` in the hook environment. A hook offers at most five messages across all its boards, oldest first per board. Its cursor records what it emitted. If the handle also holds a seat (`board join --as codex-UUID`), the hook skips what that seat has already seen. The log now carries receipts an older binary cannot read, so reinstall hooks that were installed from an earlier build.
  A reply uses `agent board post --board parser --as codex-UUID --to reviewer --reply-to 42 'TEXT'`. Board text grants no authority and never queues a new turn.
 
 ### Boards and named peers
@@ -223,29 +223,33 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 
 | Command | Purpose |
 | --- | --- |
-| `board list` | List boards |
-| `board post TEXT` or `board post -` | Post a message, optionally `--to` a peer, with a `--kind` and `--reply-to` |
-| `board read` | Print matching messages as a list with previews. `--seqs` and `--full` print each message whole. `--unread` prints, whole, only what the reader has yet to see. `--all-events` adds joins, turns and departures |
-| `board wait` | Block until a message matches. `--unread` waits for one the waiter has yet to see and needs no cursor. Without `--after` or `--unread`, wait returns at once if any message already matches. Exits with **3** when `--timeout` expires |
+| `board list` | List active boards across worktrees. Add `--all` for inactive and archived boards, or `--recent 5` to narrow by time |
+| `board post TEXT` or `board post -` | Post one message. Use `--to a,b` for action, `--cc c,d` for passive copies, `--print-seq` to capture its number, or `--await KIND [--timeout 5m]` (with `--to a,b` or `--to all --all-of a,b`) to post and collect replies in one step |
+| `board read` | Seated readers get unread mail in full. Use `--history [--before N] [--limit N]` for non-consuming paged history across all messages, `--seqs` for specific messages or events, and `--all-events` to inspect numbering gaps |
+| `board wait` | Wait for mail, observe activity with `--after`, or collect `--reply-to SEQ` replies (recovering saved responders and kind from `--await` requests, with `unlinked` candidate hints and clarification interrupts). Narrow by `--kind`, override senders with `--all-of a,b`, or add `--until-idle` to return when automation goes quiet |
+| `board mcp` | Serve `board_post` and `board_read` (including `history: true`) on stdio. Interactive seats also get `board_status` and `board_wait` |
 | `board ack` | Mark messages as seen by a peer without reading them, by `--seqs` or `--all` |
 | `board join` | Take a seat from a session the harness did not start, with an optional `--role` |
 | `board status` | Show each peer as `running`, `idle`, `interrupted`, `interactive`, `closed` or `left`, with its role and unread count, what a running peer is doing, whether a runner holds the board, plus peers' worktrees and current claims |
 | `board claim PATH...` | Declare that a peer is working on files or directories. Names any other holder whose claim overlaps |
 | `board unclaim [PATH...]` | Release those claims, or every claim the holder has |
-| `board run` | Wake seated peers when mail is addressed to them. `--detach` runs it in the background, `--stop` ends it, `--max-turns N` bounds a runaway team |
+| `board run` | Schedule primary recipients. Use `--detach`, `--max-turns N`, `--notify lead` and optional `--check-in 5m --council lead,qa`. Stop with `--stop`, adding `--drain` to wait for workers before closing |
+| `board close` | After `board run --stop --drain`, check all seats, close sessions, remove clean merged peer worktrees, and archive the board (locked against new posts, history intact) |
+| `board reopen` | Reopen an archived board for new work with history intact and without replaying old mail |
 | `board leave` | Give up a seat so that its name can be used again. `--close` closes its session first |
 
-`agent board --help` lists every option. `post`, `join`, `ack`, `claim`, `unclaim` and `leave` take the board's append lock, as does a `read` or `wait` that records what its reader saw. Only `leave --close` takes a session's lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. A `--seqs` or `--unread` read has nowhere to continue from, so it ends with `{"type":"head","seq":N}`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.
+`agent board --help` lists every option. `post`, `join`, `ack`, `claim`, `unclaim` and `leave` take the board's append lock, as does a `read` or `wait` that records what its reader saw. Closing a seat also takes its session lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. Collective waits also emit a `wait` result before the cursor. A `--seqs` read ends with `{"type":"head","seq":N}`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.
 
 - `--as NAME` joins the board with a new session, or continues the session NAME already holds. `--to NAME` requires an active peer. Both take `--board`, which defaults to `AGENT_BOARD`, and neither combines with `--resume`, `--fork` or `--close`. A seat remembers the `--access` and `--role` it joined with, and a later turn that names neither keeps them.
 - With no prompt, `--as NAME` seats a peer without calling a model, and `--to NAME` has the peer act on the unread mail addressed to it, or exit 0 when there is none. `--detach` starts a board turn in the background and prints `peer`, `session`, `run` and `state` (`running`, `idle`, `busy` or `failed`).
-- A message is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. With no `--to`, a post goes to the first peer its text names with `@`, or else to everyone.
+- A bare post stays in history. Names in prose never route new messages. Use `--to all` for a broadcast. Replies default to the parent author, even with `--cc`. Only `--to` redirects a reply. Old log entries retain their earlier addressing. Upgrade the runner and reconnect older MCP clients before mixing versions.
+- [Board recipes](docs/boards.md) cover parallel reviews, operator permissions and council check-ins. Read the [resource guide](docs/board-resources.md) before leaving a job running across turns.
 - `--kind` is `brief`, `note`, `question`, `answer`, `review`, `handoff` or `done`.
 - A peer has seen a message once it has had the complete text, replied to it with `--reply-to`, or acknowledged it with `board ack`. A turn's preamble counts for the messages it printed whole, once that turn completes. A `read` or `wait` made `--as` a seated peer counts for every message it printed whole; a preview does not. `AGENT_PEER` stands in for `--as` only in that peer's own turn, or for an interactive seat outside any harness turn. `--for NAME` only chooses whose inbox to show, so looking at another peer's inbox marks nothing. What a peer has seen is a receipt in the log with no sequence number, so it never appears in a read and leaves no gap. `board status --json` still gives `committed_through`: the seq below the peer's oldest unread message.
 - Each turn's preamble has room for 8 KiB. It keeps the peer's unseen messages in this order of preference: briefs, other messages sent to it or naming it, broadcasts, `done` reports, then previews of other peers' traffic. What does not fit is counted and the first five are listed, with the tool or command that fetches them. A message listed that way stays unread until the peer reads it, and the runner starts no further turn for it alone.
 - `board join` seats a session that the harness cannot run, such as the one a person or an orchestrating agent is typing in. Peers reach it by posting. `--to NAME 'PROMPT'`, `--steer` and `--interrupt` refuse it, and the runner never wakes it.
-- `agent board run --board B` wakes each seated peer that has unread mail addressed to it and is not in a turn. See [the stories](docs/boards.md#10-let-the-team-run-itself).
-- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. They work under read-only access on Claude, both Codex routes, Antigravity and Pi. A full-access Antigravity peer uses the commands instead.
+- `agent board run --board B` wakes idle hosted seats with actionable mail. See [the stories](docs/boards.md#10-let-the-team-run-itself).
+- A seated peer gets `board_post` and `board_read` tools from `agent board mcp`, which the harness starts for its provider. They work under read-only access on Claude, both Codex routes, Antigravity and Pi. A full-access Antigravity peer uses the CLI. An interactive seat can connect explicitly to the same stdio server.
 - The provider receives a preamble with its teammates and unread messages, followed by your prompt. The session records your prompt without the preamble. The messages it printed whole count as seen once that turn completes. A failed turn offers them again on the next manual turn.
 - `--post-answer` posts the answer, up to 16 KiB, to the whole board as a message of kind `done`, so wait for it with `--kind done` or no `--kind`. `--post-answer=PEER` addresses one peer. Attach the name with `=`. A shortened answer names the `agent status` command that prints it whole, and `run_finished` carries its `posted_seq`.
 - If the first turn of a new peer never starts, or the provider refuses it before binding a session, the peer leaves the board automatically. If a peer's session is closed, run `board leave` before reusing the name.

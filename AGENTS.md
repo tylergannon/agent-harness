@@ -51,7 +51,9 @@ Assume read-write access on agent tasks unless specified read-only.  For example
 
 ## Pull requests and releases
 
-Use one protected branch, `main`. Run `just install-hooks` once per checkout. Create short-lived branches with `just worktree-new NAME` from `origin/main`. Use `just pr-open "Title" [body-file]` for every change. It requests checks for the exact PR head using the trusted workflow on main. Use `just pr-check NUMBER` for a PR opened outside the recipe or to recheck a new head. Keep PR code on disposable GitHub-hosted workers with read-only access.
+The `dev` branch has been retired. Base work on `origin/main` and target every PR at protected `main`. The recipe `install-dev` installs a development build from `main`.
+
+Run `just install-hooks` once per checkout. Create short-lived branches with `just worktree-new NAME` from `origin/main`. Use `just pr-open "Title" [body-file]` for every change. It requests checks for the exact PR head using the trusted workflow on main. Use `just pr-check NUMBER` for a PR opened outside the recipe or to recheck a new head. Keep PR code on disposable GitHub-hosted workers with read-only access.
 
 Use `just pr-merge NUMBER` to squash after checking the exact head. Never delete a branch from inside a linked worktree. Only report a merge after GitHub confirms the PR was merged to main and a fetch verifies the single-parent squash on origin/main. Include its URL and SHA. Fast-forward the clean root checkout with `just install-dev` after Zig or catalog changes and `just sync-main` otherwise. Remove the finished task worktree and local topic branch.
 

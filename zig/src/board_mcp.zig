@@ -1,10 +1,9 @@
-//! `agent board mcp`: the board as two tools for one seated peer.
+//! `agent board mcp`: stdio tools bound to one board and peer.
 //!
-//! A provider starts this as a stdio MCP server next to its model. The board
-//! and the peer are fixed on the command line by the harness, so nothing the
-//! model passes can post as someone else or to another board. It appends to the
-//! board itself, outside whatever sandbox the model's own tools run in, which
-//! is how a read-only peer can still speak.
+//! Harness workers can post and read. Interactive seats can also check status
+//! and wait for mail. Only the command line sets the board and peer. The server
+//! appends to the board outside the model's sandbox so a read-only peer can
+//! still speak.
 const std = @import("std");
 const agent = @import("agent");
 const Io = std.Io;
@@ -12,16 +11,34 @@ const Allocator = std.mem.Allocator;
 const Json = agent.codec.Json;
 const Value = std.json.Value;
 const Board = agent.Board;
+const build = @import("build_options");
+const server_version = build.version ++ (if (build.revision.len == 0) "" else "-dev+g" ++ build.revision);
 const presence = @import("presence.zig");
+const inspect = @import("inspect.zig");
+const runner = @import("runner.zig");
+const collective = @import("board_wait.zig");
 
 pub const server_name = "agent_board";
 
 /// The longest request line: a post with room to spare.
 const max_line = 1024 * 1024;
 
-const tools_json =
-    \\{"tools":[{"name":"board_post","description":"Post a message to your team's board. `to` is a teammate's name, or `all` for everyone. Writing @name inside the text also wakes that teammate; write the bare name to mention one without waking it.","inputSchema":{"type":"object","properties":{"to":{"type":"string","description":"A peer name, or all"},"text":{"type":"string"},"kind":{"type":"string","enum":["brief","note","question","answer","review","handoff","done"],"description":"Default note. Use answer with reply_to for a reply, review for findings and done for a final result."},"reply_to":{"type":"integer","description":"The seq this answers"}},"required":["to","text"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}},{"name":"board_read","description":"Read board messages addressed to you that you have not seen yet, oldest first. Pass `seqs` to read specific messages in full, whoever they were for.","inputSchema":{"type":"object","properties":{"after":{"type":"integer","description":"Leave out to get everything unread. Set it to skip unread messages at or below this seq."},"seqs":{"type":"array","items":{"type":"integer"}}}},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}]}
+// Each tool is a single line so the list stays one stdio frame.
+const post_json =
+    \\{"name":"board_post","description":"Post once to the board. Replies go to the author unless to redirects them. cc only adds passive copies. Plain posts with no recipients stay in the log. @mentions in text never deliver mail or wake peers.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"to":{"type":"string","description":"Request attention from comma-separated peer names, or use all to broadcast."},"cc":{"type":"string","description":"Comma-separated peer names to copy without starting a turn."},"kind":{"type":"string","enum":["brief","note","question","answer","review","handoff","done"],"description":"Default note. Use answer with reply_to for a reply, review for findings and done for a final result."},"reply_to":{"type":"integer","description":"The seq this answers"}},"required":["text"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
 ;
+const read_json =
+    \\{"name":"board_read","description":"Read and acknowledge your unread mail including cc, oldest first, in full. Pass seqs for full messages or events. Browse all messages without acknowledging using history:true and optional before and limit.","inputSchema":{"type":"object","properties":{"history":{"type":"boolean"},"limit":{"type":"integer","minimum":1},"before":{"type":"integer","minimum":1},"after":{"type":"integer","description":"Skip unread messages at or below this seq."},"seqs":{"type":"array","items":{"type":"integer"}}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
+;
+const status_json =
+    \\{"name":"board_status","description":"Show your board and seat, runner, active peers, unread counts and file claims without reading mail.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}
+;
+const wait_json =
+    \\{"name":"board_wait","description":"Check unread mail or replies without acknowledging. Use board_read to acknowledge. Poll by default. A timed wait blocks this connection. Use CLI board wait for long waits.","inputSchema":{"type":"object","properties":{"reply_to":{"type":"integer","minimum":1,"description":"Collect replies from all primary recipients of this message, or any one reply to a broadcast."},"all_of":{"type":"string","description":"Comma-separated senders required for reply_to."},"kind":{"type":"string","enum":["brief","note","question","answer","review","handoff","done"]},"until_idle":{"type":"boolean","description":"Also return when no automated work is running or due."},"timeout_seconds":{"type":"integer","minimum":0,"default":0,"maximum":30,"description":"Seconds to wait. Use 0 to check immediately."}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}
+;
+const common_tools = "{\"tools\":[" ++ post_json ++ "," ++ read_json;
+const worker_tools = common_tools ++ "]}";
+const interactive_tools = common_tools ++ "," ++ status_json ++ "," ++ wait_json ++ "]}";
 
 pub const Server = struct {
     io: Io,
@@ -63,11 +80,14 @@ pub const Server = struct {
             var out: Io.Writer.Allocating = .init(arena);
             try out.writer.writeAll("{\"protocolVersion\":");
             try Json([]const u8).encode(&out.writer, wanted orelse "2024-11-05");
-            try out.writer.writeAll(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"" ++ server_name ++ "\",\"version\":\"1\"}}");
+            try out.writer.writeAll(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"" ++ server_name ++ "\",\"version\":\"" ++ server_version ++ "\"}}");
             return respond(writer, id, out.written());
         }
         if (eql(u8, method, "ping")) return respond(writer, id, "{}");
-        if (eql(u8, method, "tools/list")) return respond(writer, id, tools_json);
+        if (eql(u8, method, "tools/list")) {
+            const fold = try self.board.foldPeers(self.io, arena, self.gpa);
+            return respond(writer, id, if (self.interactive(fold) != null) interactive_tools else worker_tools);
+        }
         if (eql(u8, method, "tools/call")) {
             const reply = self.call(arena, request.object.get("params")) catch |err| Reply{
                 .text = try std.fmt.allocPrint(arena, "The board could not do that ({s}).", .{@errorName(err)}),
@@ -93,13 +113,149 @@ pub const Server = struct {
         };
         var args: Io.Writer.Allocating = .init(arena);
         if (object.get("arguments")) |value| try std.json.Stringify.value(value, .{}, &args.writer) else try args.writer.writeAll("{}");
+        const status = std.mem.eql(u8, name, "board_status");
+        if (status or std.mem.eql(u8, name, "board_wait")) {
+            const fold = try self.board.foldPeers(self.io, arena, self.gpa);
+            const seat = self.interactive(fold) orelse return usage("This tool needs an active interactive seat. Use board_post or board_read.");
+            if (status) {
+                if (!std.mem.eql(u8, args.written(), "{}")) return usage("board_status takes no arguments.");
+                return self.showStatus(arena, fold);
+            }
+            const options = Json(WaitArgs).decode(arena, args.written(), null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return usage("Use reply_to, all_of, kind, until_idle or timeout_seconds (0 to 30, default 0)."),
+            };
+            return self.wait(arena, seat.joined_seq, options);
+        }
         // Asked for a post alone: only its recipient check uses them.
         const apps: []const []const u8 = if (std.mem.eql(u8, name, Board.SeatTools.post_name))
             presence.receivers(self.io, arena, self.gpa, self.state orelse "", self.board, try self.board.foldPeers(self.io, arena, self.gpa)) catch &.{}
         else
             &.{};
         const tools: Board.SeatTools = .{ .io = self.io, .gpa = self.gpa, .board = self.board, .peer = self.peer, .apps = apps };
-        return try tools.call(arena, name, args.written()) orelse usage("Unknown tool. Use board_post or board_read.");
+        return try tools.call(arena, name, args.written()) orelse usage("Unknown tool. Check tools/list for this seat.");
+    }
+
+    fn interactive(self: Server, fold: Board.FoldResult) ?Board.PeerSnapshot {
+        const seat = fold.seat(self.peer) orelse return null;
+        return if (seat.harness == null) seat else null;
+    }
+
+    fn showStatus(self: Server, arena: Allocator, fold: Board.FoldResult) !Reply {
+        const Peer = struct {
+            name: []const u8,
+            state: []const u8,
+            role: ?[]const u8,
+            unread: usize,
+            auto_turns: usize,
+            last_post: ?u64,
+        };
+        const Status = struct {
+            board: []const u8,
+            you: []const u8,
+            head_seq: u64,
+            runner: []const u8,
+            peers: []const Peer,
+            claims: []const Board.Claim,
+        };
+        var peers: std.ArrayList(Peer) = .empty;
+        for (fold.peers) |peer| {
+            if (!peer.active) continue;
+            const state = if (peer.harness) |harness|
+                @tagName(try inspect.sessionStatus(self.io, self.gpa, self.state orelse "", harness.session_id) orelse .closed)
+            else
+                "interactive";
+            var unread: usize = 0;
+            for (fold.messages) |record| {
+                if (peer.owes(record, false)) unread += 1;
+            }
+            try peers.append(arena, .{ .name = peer.name, .state = state, .role = peer.label orelse peer.role, .unread = unread, .auto_turns = peer.auto_turns, .last_post = peer.last_post_seq });
+        }
+        const info = try runner.probe(self.io, arena, self.board);
+        var out: Io.Writer.Allocating = .init(arena);
+        try agent.codec.Toon(Status).encode(&out.writer, .{
+            .board = self.board.name,
+            .you = self.peer,
+            .head_seq = fold.head_seq,
+            .runner = if (info) |r| try r.withUsage(fold).summary(arena) else "none",
+            .peers = peers.items,
+            .claims = fold.claims,
+        });
+        return .{ .text = out.written() };
+    }
+
+    const WaitArgs = struct {
+        pub const json_schema = .{ .require_nullable_fields = false };
+        timeout_seconds: ?u32 = null,
+        reply_to: ?u64 = null,
+        all_of: ?[]const u8 = null,
+        kind: ?Board.MessageKind = null,
+        until_idle: ?bool = null,
+    };
+
+    fn wait(self: Server, arena: Allocator, joined_seq: u64, args: WaitArgs) !Reply {
+        const seconds = args.timeout_seconds orelse 0;
+        if (seconds > 30) return usage("Use timeout_seconds from 0 to 30. This connection is serial. Use CLI board wait in the background for longer waits.");
+        const filter: Board.ReadFilter = .{ .for_peer = self.peer, .unread = true, .kind = args.kind };
+        var out: Io.Writer.Allocating = .init(arena);
+        if (args.reply_to == 0 or (args.reply_to == null and args.all_of != null))
+            return usage("Use a positive reply_to for a reply wait. all_of requires reply_to.");
+        const ask: collective.Ask = .{
+            .reply_to = args.reply_to orelse 0,
+            .self_name = self.peer,
+            .kind = args.kind,
+            .all_of = if (args.all_of) |raw| Board.recipientList(arena, raw) catch return usage("Use comma-separated peer names in all_of.") else null,
+        };
+        const state = self.state orelse "";
+        var records: []const Board.BoardRecord = &.{};
+        if (args.reply_to != null or args.until_idle == true) {
+            const result = collective.wait(self.io, self.gpa, state, self.board, .{
+                .ask = ask,
+                .joined_seq = joined_seq,
+                .filter = filter,
+                .timeout = .fromSeconds(seconds),
+                .until_idle = args.until_idle orelse false,
+            }) catch |err| switch (err) {
+                error.UnknownMessage => return usage("reply_to must name a message on this board."),
+                error.SeatChanged => return usage("Your seat changed while waiting. Reconnect with your current seat."),
+                else => return err,
+            };
+            const fold = try self.board.foldPeers(self.io, arena, self.gpa);
+            const seat = self.interactive(fold) orelse return usage("Your seat changed. Reconnect.");
+            if (seat.joined_seq != joined_seq) return usage("Your seat changed. Reconnect.");
+            try out.writer.print("wait: {t}\n", .{result.end});
+            if (args.reply_to) |seq| {
+                const replies = (try collective.settle(arena, fold, ask, try collective.liveNow(self.io, arena, self.gpa, state, self.board, fold))).?;
+                const Table = struct { reply_to: u64, replies: []const collective.Row };
+                try agent.codec.Toon(Table).encode(&out.writer, .{ .reply_to = seq, .replies = replies.rows });
+                try out.writer.writeByte('\n');
+                var shown: std.ArrayList(Board.BoardRecord) = .empty;
+                for (replies.replies) |item| {
+                    if (!seat.hasSeen(item.seq)) try shown.append(arena, item);
+                }
+                try shown.appendSlice(arena, try collective.questionsFor(arena, fold, seat, seq, replies.kind));
+                records = shown.items;
+            } else if (result.end == .complete) records = (try self.board.read(self.io, arena, self.gpa, filter)).records;
+        } else {
+            const result = try self.board.wait(self.io, arena, self.gpa, .{
+                .filter = filter,
+                .timeout = .fromSeconds(seconds),
+            }, null);
+            if (result.timed_out) return .{
+                .text = try std.fmt.allocPrint(arena, "wait: timed_out\nNo matching unread mail for {s}. Board head is seq {d}.", .{ self.peer, result.head_seq }),
+            };
+            try out.writer.writeAll("wait: complete\n");
+            records = result.records;
+        }
+
+        // A serial stdio connection cannot observe cancellation while it
+        // waits. A discarded result must never suppress subsequent delivery.
+        const snapshot = try self.board.foldPeers(self.io, arena, self.gpa);
+        const current = self.interactive(snapshot) orelse return usage("Your seat changed. Reconnect.");
+        if (current.joined_seq != joined_seq) return usage("Your seat changed while waiting. Reconnect with your current seat.");
+        for (records) |record| try Board.writeToolMessage(&out.writer, record, self.peer, snapshot);
+        if (records.len != 0) try out.writer.writeAll("No mail acknowledged. Use board_read to read and acknowledge.\n");
+        return .{ .text = out.written() };
     }
 
     fn usage(text: []const u8) Reply {
@@ -157,7 +313,7 @@ test "a seated peer posts and reads its own mail through the tools" {
         \\{"jsonrpc":"2.0","id":2,"method":"tools/list"}
         \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_read","arguments":{}}}
         \\{"jsonrpc":"2.0","id":"four","method":"tools/call","params":{"name":"board_post","arguments":{"to":"@bob","text":"Found it.","kind":"handoff"}}}
-        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"board_post","arguments":{"text":"no recipient"}}}
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"board_wait","arguments":{"timeout_seconds":0}}}
         \\{"jsonrpc":"2.0","id":6,"method":"nope"}
         \\
     ;
@@ -168,7 +324,10 @@ test "a seated peer posts and reads its own mail through the tools" {
 
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
     try testing.expect(std.mem.indexOf(u8, lines.next().?, "\"protocolVersion\":\"2025-06-18\"") != null);
-    try testing.expect(std.mem.indexOf(u8, lines.next().?, "\"name\":\"board_read\"") != null);
+    const listed = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, listed, "\"name\":\"board_read\"") != null);
+    try testing.expect(std.mem.indexOf(u8, listed, "\"name\":\"board_wait\"") == null);
+    try testing.expect(std.mem.indexOf(u8, listed, "\"name\":\"board_status\"") == null);
     const read = lines.next().?;
     try testing.expect(std.mem.indexOf(u8, read, "Check the parser.") != null);
     try testing.expect(std.mem.indexOf(u8, read, "Not for amy.") == null);
@@ -180,10 +339,90 @@ test "a seated peer posts and reads its own mail through the tools" {
     try testing.expect(lines.next() == null);
 
     const fold = try board.foldPeers(io, a, gpa);
-    // The read moved amy's cursor to her own mail, and her post went to bob.
-    try testing.expectEqual(@as(u64, 2), fold.peers[0].committed_through);
+    try testing.expect(fold.peers[0].hasSeen(2));
     const last = fold.messages[fold.messages.len - 1];
     try testing.expectEqualStrings("amy", last.from);
     try testing.expectEqualStrings("bob", last.body.message.to.?);
     try testing.expectEqual(Board.MessageKind.handoff, last.body.message.kind);
+}
+
+test "interactive waits never consume mail, even if a client discards the response" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const board = try Board.Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "swarm");
+    for ([_][]const u8{ "lead", "amy", "bob" }) |peer| {
+        _ = try board.join(io, gpa, peer, .{ .workdir = "/" });
+    }
+    const lead: Server = .{ .io = io, .gpa = gpa, .board = board, .peer = "lead" };
+    const amy: Server = .{ .io = io, .gpa = gpa, .board = board, .peer = "amy" };
+    const post = try amy.call(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"name":"board_post","arguments":{"to":"bob","cc":"lead","text":"See the report."}}
+    , .{}));
+    try testing.expect(!post.failed);
+    const log = try amy.call(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"name":"board_post","arguments":{"text":"@lead log only"}}
+    , .{}));
+    try testing.expect(!log.failed);
+    _ = try board.post(io, gpa, "bob", .{ .to = "lead", .text = &@as([1500]u8, @splat('x')) ++ "final evidence" });
+    const requests =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status"}}
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_wait","arguments":{"as":"bob","timeout_seconds":0}}}
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_wait","arguments":{"timeout_seconds":0}}}
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"board_wait","arguments":{"timeout_seconds":0}}}
+        \\
+    ;
+    var reader: Io.Reader = .fixed(requests);
+    var out: Io.Writer.Allocating = .init(a);
+    try lead.serve(&reader, &out.writer);
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    const listed = try std.json.parseFromSliceLeaky(Value, a, lines.next().?, .{});
+    try testing.expectEqual(4, listed.object.get("result").?.object.get("tools").?.array.items.len);
+    try testing.expect(std.mem.find(u8, lines.next().?, "you: lead") != null);
+    try testing.expect(std.mem.find(u8, lines.next().?, "\"isError\":true") != null);
+    const mail = lines.next().?;
+    try testing.expect(std.mem.find(u8, mail, "See the report.") != null);
+    try testing.expect(std.mem.find(u8, mail, "final evidence") != null);
+    try testing.expect(std.mem.find(u8, mail, "log only") == null);
+    const again = lines.next().?;
+    try testing.expect(std.mem.find(u8, again, "final evidence") != null);
+    try testing.expect(std.mem.find(u8, again, "No mail acknowledged") != null);
+    const read = try lead.call(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"name":"board_read","arguments":{}}
+    , .{}));
+    try testing.expect(std.mem.find(u8, read.text, "final evidence") != null);
+    const after = try lead.call(a, try std.json.parseFromSliceLeaky(Value, a,
+        \\{"name":"board_wait","arguments":{}}
+    , .{}));
+    try testing.expect(std.mem.find(u8, after.text, "wait: timed_out") != null);
+    const fold = try board.foldPeers(io, a, gpa);
+    try testing.expectEqual(1, (try fold.unread(a, fold.seat("bob").?, false)).len);
+}
+
+test "interactive review checks preserve answers and interrupt on a threaded question" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const board = try Board.Board.init(try tmp.dir.realPathFileAlloc(io, ".", a), "reviews");
+    const joined = try board.join(io, gpa, "lead", .{ .workdir = "/" });
+    const server: Server = .{ .io = io, .gpa = gpa, .board = board, .peer = "lead" };
+    const req = try board.post(io, gpa, "lead", .direct("amy,bob", null, .brief, null, "Review"));
+    _ = try board.post(io, gpa, "amy", .direct("lead", null, .review, req, "Found a regression"));
+    _ = try board.post(io, gpa, "bob", .direct("lead", null, .question, req, "Which file?"));
+    const result = try server.wait(a, joined, .{ .reply_to = req, .kind = .review });
+    try testing.expect(std.mem.find(u8, result.text, "wait: question") != null);
+    try testing.expect(std.mem.find(u8, result.text, "Found a regression") != null);
+    try testing.expect(std.mem.find(u8, result.text, "Which file?") != null);
+    const fold = try board.foldPeers(io, a, gpa);
+    try testing.expectEqual(2, (try fold.unread(a, fold.seat("lead").?, false)).len);
+    try testing.expect((try server.wait(a, joined, .{ .timeout_seconds = 31 })).failed);
 }
