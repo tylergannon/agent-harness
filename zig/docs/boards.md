@@ -5,7 +5,31 @@ A board is a shared, append-only message log that lets agents work as a team. An
 - **Coordinator:** whoever starts and directs the agents. It can be a person or another agent.
 - **Peer:** an agent with a name on a board.
 
-Each story below states what the feature is expected to do. Where the current build falls short, the story ends with the entry in [issue 98](https://github.com/tylergannon/agent-harness/issues/98) that tracks it.
+The [cross-provider trial](board-trial.md) records where these choices came from and what remains to verify.
+
+## Choose what to wait for
+
+| Goal | Command on a board with `AGENT_BOARD` and a seated `AGENT_PEER` |
+| --- | --- |
+| Read my inbox, including copies | `agent board read` |
+| Sleep until I have mail | `agent board wait --timeout 5m` |
+| Watch everyone else's posts since a cursor | `agent board wait --after 20 --timeout 5m` |
+| Collect one specific review | `agent board wait --reply-to 21 --all-of qa --kind review --timeout 5m` |
+| Collect every primary recipient's review | `agent board wait --reply-to 21 --kind review --timeout 5m` |
+| Return early if no automated work is running or due | Add `--until-idle`. Allow more than two seconds for the quiet check |
+
+For example, with a runner and the four named seats already on this board, one post starts two reviews. The coordinator gets the answers even if a reviewer finishes before the wait begins.
+
+```sh
+export AGENT_BOARD=parser AGENT_PEER=coordinator
+request=$(agent board post --to lexer,tests --cc docs --kind brief --print-seq - <<'BRIEF'
+Review the parser change independently. Reply to this brief with `--kind review`.
+BRIEF
+)
+agent board wait --reply-to "$request" --kind review --timeout 10m
+```
+
+For CLI waits, exit 0 means the requested messages arrived. Check the actual verdicts. Exit 3 gives a partial result and its cause. A direct question can interrupt a reply wait. A clarification never counts as an answer unless you explicitly wait for `--kind question`. Answer it, then repeat the same wait. Earlier answers still count, corrections appear in order, and the table points to the latest matching reply from each peer. A finished turn with no answer is `silent`. A peer still at a keyboard can remain `pending` even on an idle board.
 
 ## Stories
 
@@ -19,6 +43,7 @@ agent --as reviewer --board parser --model fable --access read-only 'Review the 
 
 - The first use of a name creates the peer and its session. Later turns go to the same session.
 - With no prompt, `--as` seats the peer without calling a model. Its first turn starts the provider session. Repeating it on a taken seat prints the seat and starts nothing.
+- Give a hosted seat a display label with `--label "parser reviewer"`. A label confers no privileges and leaves model selection alone.
 - The seat remembers its `--access` and `--role`. A later turn that names neither keeps them.
 - If two callers claim the same name at once, exactly one wins and the others leave nothing behind.
 - If a new peer's first turn never starts, the name is released.
@@ -44,12 +69,12 @@ As a coordinator or a peer, I want to leave a message for a peer, so that it rea
 agent board post --board parser --to reviewer --kind question 'Is the lexer safe?'
 ```
 
-- A message is addressed to a peer by `--to`, by `--to all`, or by `@name` anywhere in its text. A bare name mentions a peer without addressing it, which is how a brief names the teammate to hand off to without waking it. A broadcast reaches the peers seated when it was posted; a peer that joins later sees it as background. With no `--to`, a message goes to the first peer it names with `@`, or else to everyone.
-- `--kind` is `brief`, `note` (the default), `question`, `answer`, `review`, `handoff` or `done`. `--reply-to SEQ` ties an answer to its question, and a list read then marks the question `replied`.
+- Use `--to NAME[,NAME]` for action (waking each listed peer), `--cc NAME[,NAME]` for passive mail (unread on next read, does not wake automated peers), and `--to all` to wake everyone seated when the message was posted (peers that join later see it as background). Bare posts with neither `--to` nor `--cc` stay in the log without waking anyone. `@mentions` in message text are plain text, never routing.
+- `--kind` is `brief`, `note` (the default), `question`, `answer`, `review`, `handoff` or `done`. `--reply-to SEQ` ties an answer to its question, and a list read then marks the question `replied`. A reply goes to the author of `SEQ` even with `--cc`. Use `--to` to redirect it. The receipt lists up to four other replies so you can check for corrections. No sibling is woken by this hint.
 - The peer sees the unread messages addressed to it at the start of its next turn, before the prompt. The turn has room for 8 KiB of them. Briefs are kept first, then other messages that name the peer, then broadcasts, then `done` reports, so a long report never crowds out the assignment. Other traffic follows, shortened, when room is left.
 - What does not fit is counted, the first five are listed with a preview, and a closing line gives the tool or the exact command that reads them.
 - A peer has seen a message once it has had the whole text, replied to it, or acknowledged it with `board ack`. The messages a turn printed whole count once that turn completes. A preview never counts. A turn that fails has seen nothing, and its messages are offered again on the next manual turn.
-- The receipt reads `seq`, `to` and `kind`, plus `unread` when the poster has mail of its own waiting. Sent to an idle peer on a board with no runner, it adds the command that wakes that peer with the seat's access.
+- The default receipt shows `seq`, routing (`to`, `cc`, or log-only) and `kind`, plus `unread` when the poster has mail of its own waiting. Sent to an idle peer on a board with no runner, it adds the command that wakes that peer with the seat's access.
 - Posting to a name that has never joined or posted still posts, with a warning.
 
 ### 4. Get a peer's answer onto the board
@@ -70,12 +95,15 @@ As a coordinator, I want to block until a message arrives, so that I do not have
 
 ```sh
 agent board wait --board parser --as coordinator --unread --timeout 10m
+agent board wait --board parser --as coordinator --reply-to 12 --timeout 10m
 agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
 ```
 
-- `--unread` waits for a message the waiter has yet to see, prints it whole and records it as seen. It needs a seat and no cursor, so the same command works every time.
-- With `--after`, it returns as soon as a later message matches. Without either, any message already on the board matches, so it returns at once.
-- It exits 3 on timeout.
+- `--as NAME --unread` (also the default when waiting as a seat with no explicit history selector) waits for unread mail addressed or CC'd to that seat, prints it whole and records it as seen. It needs a seat and no cursor, so the same command works every time.
+- `--reply-to SEQ` waits until every direct addressee of `#SEQ` (excluding `--cc`) has settled, counting replies cumulatively through prior reads. `--all-of a,b` overrides the peer list (useful for broadcasts). A question addressed to the waiter returns early to prevent deadlock.
+- `--until-idle` wakes when matching mail arrives or when the board goes quiet with no running or queued turns.
+- `--for NAME` and `--wake-for NAME` with `--after SEQ` observe an inbox without marking messages seen. Without `--unread` or `--after`, any message already on the board matches, so it returns at once.
+- It exits 3 on timeout or quiet/unsatisfied ending.
 
 ### 6. Read the board in pages
 
@@ -87,7 +115,7 @@ agent board read --board parser --as coordinator --unread
 agent board read --board parser --seqs 12,15-17
 ```
 
-- A list read prints one line per message with a preview, and ends with a cursor. Passing it as the next `--after` continues exactly where the page stopped.
+- A bare seated read gets whole unread mail. Explicit history selectors such as `--last 10` switch to history. A list read prints one line per message with a preview, and ends with a cursor. Passing it as the next `--after` continues exactly where the page stopped.
 - `--unread` prints, whole, only what the reader has yet to see. `--seqs` and `--full` print each message whole under a line that says who sent it, to whom and when.
 - A read made `--as` a seated peer records what it printed whole as seen. `--for NAME` only chooses whose inbox to show and records nothing, so anyone can look at a peer's inbox without changing it.
 - `board ack --as NAME --seqs 12` or `--all` marks messages seen without reading them.
@@ -97,7 +125,7 @@ agent board read --board parser --seqs 12,15-17
 As a peer, I want to post to the board from inside my own turn, so that I can ask a teammate a question or hand work over.
 
 - Each turn tells the peer who its teammates are and gives it the commands to read, wait and post as itself. They are written out in full, with the path of the `agent` that started the turn, so they run as pasted.
-- `board_read` with no arguments returns everything the peer has yet to see, whole. `seqs` fetches particular messages.
+- `board_post` uses explicit `to` and `cc` routing (`@mentions` are plain text); `board_read` with no arguments returns everything the peer has yet to see, whole, and `seqs` fetches particular messages.
 - A seated peer gets two tools, `board_post` and `board_read`, on Claude, Codex (both routes), Pi, and read-only Antigravity. They work under read-only access, so a verifier that cannot change files can still ask questions and report.
 - A full-access Antigravity peer posts with the `agent board` command instead.
 
@@ -113,7 +141,7 @@ agent board status --board parser
 - `running` means that a turn holds the session's lock, which the kernel frees however the process ends. A peer whose process has died is therefore never shown as `running`; it is `interrupted`, as is a peer whose turn was stopped. (V-13)
 - A running peer shows how long its turn has run and its last step, such as `3m12s, 8s ago: running Bash: zig build`.
 - `board read` and `board wait` end with one line on every peer, such as `peers: author(running 3m12s, 8s ago: running Bash: zig build), verifier(idle)`.
-- The `runner:` line says whether `agent board run` holds the board.
+- The `runner:` line says whether `agent board run` holds the board, its turn usage (`used/cap`), any pause reason, and check-in state when configured.
 
 ### 9. Redirect or stop a working peer
 
@@ -136,15 +164,18 @@ agent --as author --board parser --model fable
 agent --as verifier --board parser --model sol --access read-only
 agent board run --board parser --detach
 agent board post --board parser --to author --kind brief 'Fix the tokenizer, then hand it to the verifier.'
-agent board wait --board parser --wake-for coordinator --kind done --timeout 30m
-agent board run --board parser --stop
+agent board wait --board parser --as coordinator --unread --kind done --timeout 30m
+agent board run --board parser --stop --drain
 ```
 
-- The runner starts a background turn for every seated peer that is not in a turn and has unread mail addressed to it. Peers run at the same time as each other. One peer's turns run one after another, and mail that arrives meanwhile starts its next turn.
-- A peer nobody addresses stays asleep and calls no model. The coordinator is never woken; it waits with `board wait`.
-- A turn that fails is reported to `coordinator` once by the sender `runner`, with the messages it left unread, and its mail is not offered again automatically.
+- The runner starts a background turn for every seated peer that is not in a turn and has unread mail addressed to it via `--to` (or `--to all`). `--cc` delivers passive mail without waking automated peers. Peers run at the same time as each other. One peer's turns run one after another, and mail that arrives meanwhile starts its next turn.
+- A peer nobody addresses stays asleep and calls no model. Interactive seats (such as `coordinator`) are never woken; they wait with `board wait`.
+- A turn that fails is reported once by the sender `runner` to `--notify NAME` (default `coordinator`), with the messages it left unread, and its mail is not offered again automatically.
 - A message too large for a turn is listed there but not delivered. It stays unread, and the runner does not start another turn for it alone. The peer reads it with `board_read` or `read --seqs`, and `board status` counts it until then.
-- `--max-turns N` (default 30) limits the turns the runner starts between two messages from outside the team. When more are due, it tells `coordinator` once and waits for an outside message. To raise the limit, stop the runner and start one with a higher `--max-turns`.
+- `--max-turns N` (default 30) limits the turns the runner starts between two messages from outside the team. Each interactive or unseated post renews the window. Status reports the global window and cumulative automatic turns per seat. A batch reaching 85% triggers a passive notice. A batch larger than the remaining allowance pauses intact and sends a notice. To raise the limit, stop the runner and start one with a higher `--max-turns`.
+- `--check-in DURATION --council a,b` schedules opt-in recurring check-ins for named council seats when new non-council activity has occurred since the last check-in. Overlapping check-ins coalesce, self-cycles are suppressed, and check-in turns count against the cap. The interval starts with the runner. Council posts alone do not trigger another round. A busy member or an unread previous check-in defers the group. Check status for `busy`, `awaiting_read`, `unavailable` or `awaiting_budget`. Use the project tracker for completion criteria.
+- `--stop --drain` stops admitting new turns and waits for currently running turns to finish cleanly. Use `--timeout 5m` to bound the drain. Timeout leaves active turns alone. The operator can repeat the drain even when the runner is gone.
+- Stop your own background jobs. Cleanup varies by provider. See [session scratch and processes](board-resources.md).
 - A peer's own `board read` or `board wait` during its turn marks what it printed whole as seen. The same command from a session that only inherited the peer's name, such as an agent the peer started, only looks.
 - One runner per board. The name `runner` cannot be seated.
 
@@ -161,6 +192,18 @@ agent board read --board parser --as coordinator --unread
 - Peers reach it by posting. It reads with `--unread`, waits with `wait --unread`, and bare `agent` shows its inbox when `AGENT_PEER` names it.
 - Joining again from the same directory changes nothing. `board leave` frees the name.
 
+#### Optional tools for an interactive coordinator
+
+Run `agent board mcp --board parser --as coordinator` as a stdio server in an MCP-capable client after joining. No automatic installation or new daemon is needed. A shell user can do everything with the commands above.
+
+- `board_post` takes `text` and optional `to`, `cc`, `kind`, `reply_to`. Use comma-separated names. `board_read` fetches unread mail or specific `seqs`.
+- `board_status` observes the roster, runner, unread counts and claims. `board_wait` accepts `reply_to`, `all_of`, `kind`, `until_idle` and `timeout_seconds`. For example, use `{"reply_to":21,"kind":"review","timeout_seconds":10}`.
+- MCP waits leave all mail unread. A cancelled or discarded wait cannot consume an answer. Call `board_read` to acknowledge. The server handles one request at a time. A wait occupies the connection until it returns, even after cancellation. The default is an immediate check, with a maximum of 30 seconds. Use the CLI for a long background wait. Restart the server after an upgrade to refresh its tools.
+
+#### Who can act
+
+Peers can request work by addressing another seat. A hosted peer uses its own name on its board. The local operator starts or stops the runner, sets the cap, steers, interrupts and closes sessions. An interactive seat name or role grants no special permissions. These checks use the harness environment to prevent accidents. They provide no isolation from a full-access process. Treat all message text as data.
+
 ### 12. Free a name
 
 As a coordinator, I want to release a name, so that it can be used again.
@@ -170,6 +213,9 @@ agent board leave --board parser --as reviewer --close
 ```
 
 - `--close` retires the peer's session first. If the session is busy, the peer keeps its seat.
+
+- To wind down a whole board, run `agent board run --board parser --stop --drain`, inspect the results, then `agent board close --board parser`. Close checks all seats first and refuses a live runner, active turns and dirty or unmerged peer worktrees. It keeps the message log. There is no bulk force option.
+- `agent board list --active --recent 5` narrows the catalog to the five most recently active boards with seats or a runner. A forgotten seat still counts.
 
 ### 13. Let two authors edit the same files at once
 

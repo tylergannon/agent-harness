@@ -344,8 +344,7 @@ const Inbox = union(enum) {
                 if (record.seq <= app.after or eql(u8, record.from, app.handle)) return false;
                 if (app.seat) |seat| if (seat.hasSeen(record.seq)) return false;
                 const msg = record.body.message;
-                const addressed = if (msg.to) |to| eql(u8, to, app.handle) else app.broadcasts;
-                return addressed or agent.Board.mentionsPeer(msg.text, app.handle);
+                return msg.named(app.handle) or msg.copied(app.handle) or (app.broadcasts and msg.requests(app.handle));
             },
         }
     }

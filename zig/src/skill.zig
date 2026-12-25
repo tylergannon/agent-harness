@@ -45,18 +45,21 @@ pub const peer: Skill = .{
         \\```sh
         \\
         },
-        run(&.{ "board", "read", "--board", "BOARD", "--for", "ME", "--after", "CURSOR" }),
-        run(&.{ "board", "post", "--board", "BOARD", "--as", "ME", "--to", "NAME", "YOUR MESSAGE" }),
-        run(&.{ "board", "wait", "--board", "BOARD", "--for", "ME", "--after", "CURSOR", "--timeout", "5m" }),
+        run(&.{ "board", "join", "--board", "BOARD", "--as", "ME" }),
+        run(&.{ "board", "read", "--board", "BOARD", "--as", "ME", "--unread" }),
+        run(&.{ "board", "post", "--board", "BOARD", "--as", "ME", "--to", "alice,bob", "--cc", "lead", "YOUR MESSAGE" }),
+        run(&.{ "board", "wait", "--board", "BOARD", "--as", "ME", "--unread", "--timeout", "5m" }),
         .{ .text = "```\n\n" ++
-            "- Start with `--after 0`. " ++ conventions.cursor ++ "\n" ++
+            "- Join once with `board join` so `--as ME --unread` tracks what you have seen. Without a seat, pass `--for ME --after CURSOR` (starting at `0`). " ++ conventions.cursor ++ "\n" ++
             "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ "\n" ++
             "- " ++ conventions.address ++ "\n" ++
-            "- Writing @NAME wakes a peer that was seated on the board, when the board has a runner. Nothing wakes you: wait for your answer with `board wait`.\n" ++
-            "- `board wait` exits 3 when the timeout passes with nothing for you.\n" ++
-            "- Say what a post is with `--kind question`, `handoff` or `done`. A reply adds `--reply-to SEQ`.\n" ++
+            "- `--to` wakes seated peers when the board has a runner; `--cc` delivers passive mail without waking automated peers. Nothing wakes an `interactive` seat: wait with `board wait` (or `board wait --reply-to SEQ` to wait for every addressee of `#SEQ`).\n" ++
+            "- A seated `board read` or `board wait` uses your inbox. Use `--after 0` for history and `--seqs 3,7` for full messages.\n" ++
+            "- Use `board post --print-seq` to capture the request number. For Markdown pass `-` and use a quoted heredoc like `<<'BODY'`.\n" ++
+            "- `board wait` exits 3 for incomplete results. Answer a blocking question before repeating the wait.\n" ++
+            "- Say what a post is with `--kind question`, `handoff`, `review` or `done`. A reply adds `--reply-to SEQ` (which targets the author of `SEQ` unless `--to` redirects it, even with `--cc`).\n" ++
             "- If your prompt says your final answer is posted for you, do not post it again.\n" },
-        inlined("- `", &.{ "board", "status", "--board", "BOARD" }, "` shows seated peers as running or idle, and whether a runner holds the board.\n  A session that joined the way you did is not listed, and a post to one prints `No peer ... has joined`.\n  Neither means nobody is reading: the message is posted all the same.\n"),
+        inlined("- `", &.{ "board", "status", "--board", "BOARD" }, "` shows seated peers (including `interactive` seats), what running ones are doing, and whether a runner holds the board.\n"),
     },
 };
 
@@ -97,6 +100,7 @@ pub const orchestrator: Skill = .{
         \\```sh
         \\
         },
+        run(&.{ "board", "join", "--board", "BOARD", "--as", "coordinator", "--role", "coordinator" }),
         run(&.{ "--as", "AUTHOR", "--board", "BOARD", "--model", "MODEL", "--worktree" }),
         run(&.{ "board", "status", "--board", "BOARD" }),
         run(&.{ "--as", "VERIFIER", "--board", "BOARD", "--model", "MODEL", "-C", "PATH" }),
@@ -111,27 +115,42 @@ pub const orchestrator: Skill = .{
         \\  each one's PATH. Seat a verifier with `-C PATH` of the author it checks.
         \\- A brief is all a worker knows: say what it owns, what it must not touch,
         \\  who checks its work, and what done looks like.
-        \\- The runner starts a turn for a seated worker whenever a message is addressed
-        \\  to it, with `--to NAME` or `@NAME`. Workers run at the same time. A worker
-        \\  nobody addresses sleeps and costs nothing.
+        \\- The runner starts a turn for a seated worker whenever a message addresses it
+        \\  with `--to NAME[,NAME]` or `--to all`. `--cc NAME[,NAME]` delivers passive
+        \\  mail without waking automated peers; bare posts stay in the log, and
+        \\  `@mentions` are plain text. Workers run at the same time. A worker nobody
+        \\  addresses sleeps and costs nothing.
         \\- Tell each worker in its brief to hand its work straight to its verifier with
-        \\  `@verifier`, and to report to `@coordinator` with kind done when the pair
-        \\  agrees. You are then woken only for results, questions and failures.
+        \\  `--to VERIFIER` (and `--cc coordinator` for visibility), and to report with
+        \\  `--to coordinator --kind done` when the pair agrees. You are then woken only
+        \\  for results, questions and failures.
         \\- Give a verifier full access and tell it not to edit. `--access read-only`
         \\  also stops test runs: Claude and Gemini workers get no shell, and Codex
         \\  workers no writable temp directory.
         \\- If the runner does not survive in your shell tool, start it as a background
-        \\  task without `--detach`.
+        \\  task without `--detach`. Optional `--notify NAME` sets who receives runner
+        \\  alerts (default `coordinator`), and `--check-in DURATION --council a,b`
+        \\  schedules recurring council check-ins when new non-council work arrives.
         \\
         \\## Wait
         \\
         \\```sh
         \\
         },
-        run(&.{ "board", "wait", "--board", "BOARD", "--wake-for", "coordinator", "--after", "CURSOR", "--timeout", "10m" }),
-        .{ .text = "```\n\n" ++ conventions.cursor ++ " Start with `--after 0`. Waiting costs nothing.\n\n" ++
-            \\Exit status 3 means the timeout passed with nothing for you. Look before you
-            \\wait again:
+        run(&.{ "board", "wait", "--board", "BOARD", "--as", "coordinator", "--unread", "--timeout", "10m" }),
+        .{ .text = "```\n\n" ++
+            "Waiting as a seated peer (`--as coordinator --unread`) prints new mail whole and marks it seen, with no cursor to track. Waiting costs nothing.\n" ++
+            "Use `--reply-to SEQ` to wait until every direct addressee of `#SEQ` settles (or `--all-of a,b` to override), `--until-idle` to wake on matching mail or when the board goes quiet, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. " ++ conventions.cursor ++ "\n\n" ++
+            \\Use `board post --print-seq` to capture a brief number. Ask each reviewer
+            \\to reply to that number with `--kind review`. A clarification interrupts
+            \\the wait. Answer it, then repeat the same wait. Seen reviews still count.
+            \\Exit 3 means incomplete. Inspect the rows before retrying.
+            \\
+            \\In an already connected interactive MCP client, `board_wait` checks
+            \\without acknowledging. Use `board_read` to acknowledge. Prefer a CLI
+            \\wait for longer work since a timed wait occupies the MCP connection.
+            \\
+            \\Inspect the team with
             \\
             \\```sh
             \\
@@ -172,8 +191,12 @@ pub const orchestrator: Skill = .{
         \\
         \\  A Claude, codex-app-server or Pi worker can take another turn afterwards. A
         \\  Codex exec or Gemini worker cannot: release it and seat a replacement.
-        \\- The runner stops starting turns after 30 in a row with no message from you,
-        \\  and tells you. Post to the board to let it go on.
+        \\- The runner limits automatic starts with `--max-turns` (default 30)
+        \\  between interactive or unseated posts. Notices go to `--notify` (default `coordinator`).
+        \\  `board status` shows `used/cap` and any pause reason. Post to the board to
+        \\  let it go on.
+        \\- Stop your own background jobs. Cleanup varies by provider. Full access
+        \\  seats with their own process get $AGENT_SCRATCH across turns until close.
         \\
         \\## When a worker fails or runs out of quota
         \\
@@ -197,21 +220,22 @@ pub const orchestrator: Skill = .{
         \\  A done message is a claim. Have a verifier run it.
         \\- Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
         \\  then run the project's checks on the combined result.
-        \\- Then stop the runner and release every worker, verifiers and replacements
-        \\  before the authors whose worktrees they used:
+        \\- Drain the runner and let current turns finish before closing the board.
+        \\  Closing checks for active turns and unmerged work before it releases
+        \\  the seats. Keep any evidence you need outside the scratch directories.
         \\
         \\```sh
         \\
         },
-        run(&.{ "board", "run", "--board", "BOARD", "--stop" }),
-        run(&.{ "board", "leave", "--board", "BOARD", "--as", "NAME", "--close" }),
+        run(&.{ "board", "run", "--board", "BOARD", "--stop", "--drain" }),
+        run(&.{ "board", "close", "--board", "BOARD" }),
         .{ .text =
         \\```
         \\
         \\  Releasing an author removes its worktree and branch. It refuses while they
         \\  hold work you have not merged, and says how to keep or discard it.
-        \\  If `leave` says another process is using the session, that worker is still
-        \\  in a turn. Interrupt it, then release it again.
+        \\  When close lists blockers, resolve them and retry. A drain leaves mail,
+        \\  sessions and worktrees in place for later.
         \\- Tell the user what was built, what was verified, and what is left.
         \\
         },
@@ -334,7 +358,7 @@ test "a rendered skill puts the executable in front of commands only" {
     const arena = scratch.allocator();
     const text = try render(arena, peer, "/opt/my tools/agent");
     try testing.expect(std.mem.startsWith(u8, text, "---\nname: agent-boards-peer\ndescription: "));
-    try testing.expect(std.mem.indexOf(u8, text, "\n'/opt/my tools/agent' board post --board BOARD --as ME --to NAME 'YOUR MESSAGE'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\n'/opt/my tools/agent' board post --board BOARD --as ME --to alice,bob --cc lead 'YOUR MESSAGE'\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "- `'/opt/my tools/agent' board status --board BOARD` shows") != null);
     // Prose that names the tool or a board is left alone.
     try testing.expect(std.mem.indexOf(u8, text, "# Working on an agent board\n") != null);

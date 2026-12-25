@@ -42,12 +42,13 @@ pub const board_tool_defs = [_]Definition{
         .description = agent.Board.SeatTools.post_description,
         .parameters = .{
             .properties = .{ .entries = &.{
-                string("to", "A peer name, or all."),
+                string("to", "Comma-separated peer names or all."),
+                string("cc", "Comma-separated names for passive copies."),
                 string("text", "The message."),
                 string("kind", "brief, note (default), question, answer, review, handoff or done. Use answer with reply_to for a reply, review for findings and done for a final result."),
                 integer("reply_to", "The seq this answers."),
             } },
-            .required = &.{ "to", "text" },
+            .required = &.{"text"},
             .additionalProperties = false,
         },
     } },

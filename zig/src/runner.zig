@@ -18,13 +18,62 @@ pub const lock_name = "runner.lock";
 pub const info_name = "runner.json";
 const log_name = "runner.log";
 
+const CheckState = enum { scheduled, awaiting_read, busy, unavailable, awaiting_budget };
+
 /// Saved in the board directory while a runner holds its lock.
 pub const Info = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+
     pid: i64,
     started_ms: i64,
     max_turns: u32,
-    /// The budget is spent and a wake is waiting for an outside message.
+    notify: []const u8 = "coordinator",
+    council: ?[]const u8 = null,
+    check_in_seconds: ?i64 = null,
+    check_in_state: ?CheckState = null,
+    /// The next batch won't fit the remaining budget.
     paused: bool = false,
+    waiting: usize = 0,
+    since_seq: u64 = 0,
+    turns_used: u32 = 0,
+    turns_total: usize = 0,
+
+    fn decode(arena: Allocator, bytes: []const u8) !Info {
+        return Json(Info).decode(arena, bytes, null) catch |err| switch (err) {
+            // A runner from before check-ins may still hold the lock after
+            // upgrading the CLI. It must remain visible and stoppable.
+            error.MissingKey => {
+                const Old = struct { pid: i64, started_ms: i64, max_turns: u32, paused: bool };
+                const old = try Json(Old).decode(arena, bytes, null);
+                return .{ .pid = old.pid, .started_ms = old.started_ms, .max_turns = old.max_turns, .paused = old.paused };
+            },
+            else => return err,
+        };
+    }
+
+    /// Use the very same snapshot as the status rows, even between passes.
+    pub fn withUsage(self: Info, fold: Board.FoldResult) Info {
+        var result = self;
+        result.turns_used = autoTurnsSince(fold, fold.last_external);
+        result.turns_total = fold.auto_starts.len;
+        result.since_seq = fold.last_external;
+        if (self.waiting > 0 and self.since_seq != fold.last_external) {
+            result.paused = false;
+            result.waiting = 0;
+        }
+        return result;
+    }
+
+    pub fn summary(self: Info, arena: Allocator) ![]const u8 {
+        var out: Io.Writer.Allocating = .init(arena);
+        if (self.paused and self.waiting > 0) {
+            try out.writer.print("paused (next batch needs {d} turns, ", .{self.waiting});
+        } else try out.writer.writeAll(if (self.paused) "paused (" else "active (");
+        try out.writer.print("pid {d}, global auto turns {d}/{d} since #{d}, {d} total, notify {s}", .{ self.pid, self.turns_used, self.max_turns, self.since_seq, self.turns_total, self.notify });
+        if (self.council) |council| if (self.check_in_seconds) |seconds| try out.writer.print(", council {s} every {d}s {t}", .{ council, seconds, self.check_in_state orelse .scheduled });
+        try out.writer.writeByte(')');
+        return out.toOwnedSlice();
+    }
 };
 
 pub const Options = struct {
@@ -34,6 +83,9 @@ pub const Options = struct {
     environ_map: *const std.process.Environ.Map,
     /// Turns the runner may start between two messages from outside the team.
     max_turns: u32 = 30,
+    notify: []const u8 = "coordinator",
+    /// Borrowed from the command for the runner's lifetime.
+    check_in: ?struct { every: Io.Duration, council: []const u8, after: u64 } = null,
     /// How often the log is looked at.
     poll: Io.Duration = .fromMilliseconds(250),
     /// A pass happens at least this often, to notice turns that ended.
@@ -92,6 +144,19 @@ pub fn autoTurnsSince(fold: Board.FoldResult, seq: u64) u32 {
     return count;
 }
 
+/// Ignore the council's own discussion, runner mail and read receipts. A
+/// completed turn counts even if the worker had nothing to say.
+fn newWork(fold: Board.FoldResult, council: []const u8, after: u64) bool {
+    for (fold.peers) |peer| {
+        if ((peer.last_finished_seq orelse 0) > after and !Board.inList(council, peer.name)) return true;
+    }
+    for (fold.messages) |record| {
+        if (record.seq <= after or std.mem.eql(u8, record.from, Board.runner_name)) continue;
+        if (!Board.inList(council, record.from)) return true;
+    }
+    return false;
+}
+
 const Runner = struct {
     io: Io,
     gpa: Allocator,
@@ -102,8 +167,11 @@ const Runner = struct {
     noticed: std.StringHashMapUnmanaged(u64) = .empty,
     /// Failed runs already reported.
     reported_runs: std.StringHashMapUnmanaged(void) = .empty,
-    /// The outside message for which the budget notice was posted.
-    paused_at: ?u64 = null,
+    next_check: Io.Timestamp = .zero,
+    checked_through: u64 = 0,
+    last_check: ?u64 = null,
+    warned_at: ?u64 = null,
+    low_budget_at: ?u64 = null,
 
     fn deinit(self: *Runner) void {
         var names = self.noticed.keyIterator();
@@ -136,12 +204,12 @@ const Runner = struct {
         file.replace(self.io) catch {};
     }
 
-    /// Notices go to the coordinator and name peers without `@`, so that a
-    /// notice never wakes anyone.
+    /// A diagnostic is inbox mail only. Even a failed observer can't start
+    /// another turn by receiving its own failure report.
     fn notify(self: *Runner, arena: Allocator, comptime fmt: []const u8, args: anytype) void {
         const text = std.fmt.allocPrint(arena, fmt, args) catch return;
         self.say("notice: {s}", .{text});
-        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .to = "coordinator", .text = text }) catch |err|
+        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .routing = .log, .cc = self.opts.notify, .text = text }) catch |err|
             self.say("could not post the notice ({s})", .{@errorName(err)});
     }
 
@@ -193,6 +261,46 @@ const Runner = struct {
         }
     }
 
+    /// One ordinary message for the whole council. Its recipients go through
+    /// the same admission and budget checks as any other mail on the next pass.
+    fn checkIn(self: *Runner, arena: Allocator, fold: Board.FoldResult, remaining: usize) !CheckState {
+        const check = self.opts.check_in.?;
+        const now = Io.Timestamp.now(self.io, .awake);
+        if (now.compare(.lt, self.next_check)) return .scheduled;
+        if (!newWork(fold, check.council, self.checked_through)) {
+            self.next_check = now.addDuration(check.every);
+            return .scheduled;
+        }
+        var turns: usize = 0;
+        var members = std.mem.splitScalar(u8, check.council, ',');
+        while (members.next()) |name| {
+            const peer = fold.seat(name) orelse return .unavailable;
+            if (self.last_check) |seq| {
+                if (peer.joined_seq < seq and !peer.hasSeen(seq)) return .awaiting_read;
+            }
+            if (peer.harness == null) continue;
+            if (fold.wakes(peer) != null) return .busy;
+            switch (self.seatState(arena, peer)) {
+                .busy => return .busy,
+                .closed, .dead => return .unavailable,
+                .free => {},
+            }
+            turns += 1;
+        }
+        if (turns > remaining) {
+            if (self.warned_at != fold.last_external) {
+                self.warned_at = fold.last_external;
+                self.notify(arena, "Council check-in deferred. It needs {d} automatic turns, with {d} left after pending mail. An interactive or unseated post renews the budget.", .{ turns, remaining });
+            }
+            return .awaiting_budget;
+        }
+        const text = try std.fmt.allocPrint(arena, "Council check-in. Review board activity after seq {d} through {d}. Gaps include turn and seat events. Flag blockers or decisions for {s} if needed. No acknowledgement required.", .{ self.checked_through, fold.head_seq, self.opts.notify });
+        self.last_check = try self.opts.board.post(self.io, self.gpa, Board.runner_name, Board.Message.direct(check.council, null, .brief, null, text));
+        self.checked_through = fold.head_seq;
+        self.next_check = now.addDuration(check.every);
+        return .scheduled;
+    }
+
     fn pass(self: *Runner, arena: Allocator) !void {
         const fold = try self.opts.board.foldPeers(self.io, arena, self.gpa);
         const external = fold.last_external;
@@ -216,26 +324,31 @@ const Runner = struct {
                 .wake => |seq| if (seq > self.noticedThrough(peer.name)) try wakes.append(arena, .{ .name = peer.name, .seq = seq }),
             }
         }
-        if (wakes.items.len == 0) return;
-
         const used = autoTurnsSince(fold, external);
-        if (used + wakes.items.len > self.opts.max_turns) {
-            if (self.paused_at == null or self.paused_at.? != external) {
-                self.paused_at = external;
-                self.info.paused = true;
-                self.saveInfo();
-                self.notify(arena, "Paused: the team has taken {d} of {d} automatic turns since seq {d} and {d} more are due. Peers stay asleep until a message arrives from outside the team. To raise the limit, stop this runner with: agent board run --board {s} --stop and start one with --max-turns N.", .{
-                    used, self.opts.max_turns, external, wakes.items.len, self.opts.board.name,
-                });
-            }
-            return;
+        const remaining = self.opts.max_turns -| used;
+        const paused = wakes.items.len > remaining;
+        const waiting = if (paused) wakes.items.len else 0;
+        if (paused and (!self.info.paused or self.info.since_seq != external)) {
+            self.notify(arena, "Paused. Global automatic turns {d}/{d} since seq {d}, next batch needs {d}. An interactive or unseated post renews the budget. To raise the cap, restart the runner with --max-turns N.", .{ used, self.opts.max_turns, external, waiting });
         }
-        if (self.info.paused) {
-            self.info.paused = false;
-            self.paused_at = null;
+        // Warn once per window as a batch uses the last 15% of the cap.
+        // Notices are passive and do not renew the budget.
+        if (!paused and wakes.items.len > 0 and self.low_budget_at != external and
+            (used + wakes.items.len) * 100 >= @as(u64, self.opts.max_turns) * 85)
+        {
+            self.low_budget_at = external;
+            self.notify(arena, "Low turn budget. Used {d}/{d} automatic turns since #{d}, starting {d} more. To raise the cap, stop scheduling and restart with --max-turns N. Active turns can finish.", .{ used, self.opts.max_turns, external, wakes.items.len });
+        }
+        if (paused) self.info.check_in_state = if (self.opts.check_in != null) .awaiting_budget else null;
+        if (self.info.waiting != waiting or self.info.since_seq != external or self.info.turns_total != fold.auto_starts.len) {
+            self.info = self.info.withUsage(fold);
+            self.info.paused = paused;
+            self.info.waiting = waiting;
             self.saveInfo();
         }
+        if (paused) return;
         for (wakes.items) |target| {
+            if (try self.opts.cancel.isTriggered()) return;
             const admission = self.wake(arena, target.name) catch |err| {
                 self.say("could not start a turn for {s} ({s})", .{ target.name, @errorName(err) });
                 continue;
@@ -250,6 +363,13 @@ const Runner = struct {
                         target.name, target.seq, admission.detail orelse "no reason given.", target.name,
                     });
                 },
+            }
+        }
+        if (self.opts.check_in != null and !try self.opts.cancel.isTriggered()) {
+            const state = try self.checkIn(arena, fold, remaining - wakes.items.len);
+            if (self.info.check_in_state != state) {
+                self.info.check_in_state = state;
+                self.saveInfo();
             }
         }
     }
@@ -282,7 +402,8 @@ pub const Active = struct {
         var since_pass: i96 = opts.idle_pass.nanoseconds;
         while (!(opts.cancel.isTriggered() catch true)) {
             const size: u64 = if (r.dir.statFile(io, "log.jsonl", .{})) |stat| stat.size else |_| 0;
-            if (last_size == null or size != last_size.? or since_pass >= opts.idle_pass.nanoseconds) {
+            const idle_ns = if (opts.check_in) |check| @min(check.every.nanoseconds, opts.idle_pass.nanoseconds) else opts.idle_pass.nanoseconds;
+            if (last_size == null or size != last_size.? or since_pass >= idle_ns) {
                 last_size = size;
                 since_pass = 0;
                 _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
@@ -308,10 +429,16 @@ pub fn start(io: Io, gpa: Allocator, opts: Options) !Active {
         .gpa = gpa,
         .opts = opts,
         .dir = dir,
+        .next_check = if (opts.check_in) |c| Io.Timestamp.now(io, .awake).addDuration(c.every) else .zero,
+        .checked_through = if (opts.check_in) |c| c.after else 0,
         .info = .{
             .pid = @intCast(std.posix.system.getpid()),
             .started_ms = Io.Timestamp.now(io, .real).toMilliseconds(),
             .max_turns = opts.max_turns,
+            .notify = opts.notify,
+            .council = if (opts.check_in) |c| c.council else null,
+            .check_in_seconds = if (opts.check_in) |c| c.every.toSeconds() else null,
+            .check_in_state = if (opts.check_in != null) .scheduled else null,
         },
     } };
     active.runner.saveInfo();
@@ -327,8 +454,8 @@ pub fn probe(io: Io, arena: Allocator, board: Board.Board) !?Info {
     const lock = dir.openFile(io, lock_name, .{ .mode = .read_only }) catch return null;
     defer lock.close(io);
     if (try lock.tryLock(io, .shared)) return null;
-    const bytes = dir.readFileAlloc(io, info_name, arena, .limited(4096)) catch return null;
-    return Json(Info).decode(arena, bytes, null) catch null;
+    const bytes = dir.readFileAlloc(io, info_name, arena, .unlimited) catch return null;
+    return Info.decode(arena, bytes) catch null;
 }
 
 const testing = std.testing;
@@ -378,4 +505,39 @@ test "the budget counts runner turns since the last message from outside the tea
     };
     const fold: Board.FoldResult = .{ .peers = &.{amy}, .messages = &records, .head_seq = 9, .auto_starts = &.{ 1, 3, 7, 8 }, .last_external = 2 };
     try testing.expectEqual(@as(u32, 3), autoTurnsSince(fold, 2));
+    const info: Info = .{ .pid = 1, .started_ms = 1, .max_turns = 4, .paused = true, .waiting = 1 };
+    const status = info.withUsage(fold);
+    try testing.expectEqual(4, status.turns_total);
+    try testing.expectEqual(3, status.turns_used);
+    try testing.expectEqual(2, status.since_seq);
+    try testing.expect(!status.paused and status.waiting == 0);
+}
+
+test "council discussion and runner notices never schedule their own follow-up" {
+    const records = [_]Board.BoardRecord{
+        message(2, "worker", "lead", "ready"),
+        message(3, "runner", "lead", "review"),
+        message(4, "lead", "qa", "looks good"),
+    };
+    var fold: Board.FoldResult = .{
+        .peers = &.{.{ .name = "qa", .active = true, .joined_seq = 1, .workdir = "/", .last_finished_seq = 5 }},
+        .messages = &records,
+        .head_seq = 5,
+    };
+    try testing.expect(newWork(fold, "qa,lead", 1));
+    try testing.expect(!newWork(fold, "qa,lead", 2));
+    fold.peers = &.{.{ .name = "worker", .active = true, .joined_seq = 1, .workdir = "/", .last_finished_seq = 6 }};
+    fold.head_seq = 6;
+    try testing.expect(newWork(fold, "qa,lead", 5));
+    try testing.expect(!newWork(fold, "qa,lead", 6));
+}
+
+test "a runner started before council support is still visible to status and stop" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const info = try Info.decode(arena.allocator(),
+        \\{"pid":123,"started_ms":1,"max_turns":30,"paused":false}
+    );
+    try testing.expectEqual(123, info.pid);
+    try testing.expect(info.council == null);
 }

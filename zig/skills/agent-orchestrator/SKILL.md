@@ -30,6 +30,7 @@ Run these from the repository. Seat every worker, start the runner, then
 post the briefs. Seating calls no model.
 
 ```sh
+agent board join --board BOARD --as coordinator --role coordinator
 agent --as AUTHOR --board BOARD --model MODEL --worktree
 agent board status --board BOARD
 agent --as VERIFIER --board BOARD --model MODEL -C PATH
@@ -43,28 +44,42 @@ agent board post --board BOARD --as coordinator --to NAME --kind brief 'THE BRIE
   each one's PATH. Seat a verifier with `-C PATH` of the author it checks.
 - A brief is all a worker knows: say what it owns, what it must not touch,
   who checks its work, and what done looks like.
-- The runner starts a turn for a seated worker whenever a message is addressed
-  to it, with `--to NAME` or `@NAME`. Workers run at the same time. A worker
-  nobody addresses sleeps and costs nothing.
+- The runner starts a turn for a seated worker whenever a message addresses it
+  with `--to NAME[,NAME]` or `--to all`. `--cc NAME[,NAME]` delivers passive
+  mail without waking automated peers; bare posts stay in the log, and
+  `@mentions` are plain text. Workers run at the same time. A worker nobody
+  addresses sleeps and costs nothing.
 - Tell each worker in its brief to hand its work straight to its verifier with
-  `@verifier`, and to report to `@coordinator` with kind done when the pair
-  agrees. You are then woken only for results, questions and failures.
+  `--to VERIFIER` (and `--cc coordinator` for visibility), and to report with
+  `--to coordinator --kind done` when the pair agrees. You are then woken only
+  for results, questions and failures.
 - Give a verifier full access and tell it not to edit. `--access read-only`
   also stops test runs: Claude and Gemini workers get no shell, and Codex
   workers no writable temp directory.
 - If the runner does not survive in your shell tool, start it as a background
-  task without `--detach`.
+  task without `--detach`. Optional `--notify NAME` sets who receives runner
+  alerts (default `coordinator`), and `--check-in DURATION --council a,b`
+  schedules recurring council check-ins when new non-council work arrives.
 
 ## Wait
 
 ```sh
-agent board wait --board BOARD --wake-for coordinator --after CURSOR --timeout 10m
+agent board wait --board BOARD --as coordinator --unread --timeout 10m
 ```
 
-A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages. Start with `--after 0`. Waiting costs nothing.
+Waiting as a seated peer (`--as coordinator --unread`) prints new mail whole and marks it seen, with no cursor to track. Waiting costs nothing.
+Use `--reply-to SEQ` to wait until every direct addressee of `#SEQ` settles (or `--all-of a,b` to override), `--until-idle` to wake on matching mail or when the board goes quiet, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.
 
-Exit status 3 means the timeout passed with nothing for you. Look before you
-wait again:
+Use `board post --print-seq` to capture a brief number. Ask each reviewer
+to reply to that number with `--kind review`. A clarification interrupts
+the wait. Answer it, then repeat the same wait. Seen reviews still count.
+Exit 3 means incomplete. Inspect the rows before retrying.
+
+In an already connected interactive MCP client, `board_wait` checks
+without acknowledging. Use `board_read` to acknowledge. Prefer a CLI
+wait for longer work since a timed wait occupies the MCP connection.
+
+Inspect the team with
 
 ```sh
 agent board status --board BOARD
@@ -95,8 +110,12 @@ agent --board BOARD --to NAME --interrupt
 
   A Claude, codex-app-server or Pi worker can take another turn afterwards. A
   Codex exec or Gemini worker cannot: release it and seat a replacement.
-- The runner stops starting turns after 30 in a row with no message from you,
-  and tells you. Post to the board to let it go on.
+- The runner limits automatic starts with `--max-turns` (default 30)
+  between interactive or unseated posts. Notices go to `--notify` (default `coordinator`).
+  `board status` shows `used/cap` and any pause reason. Post to the board to
+  let it go on.
+- Stop your own background jobs. Cleanup varies by provider. Full access
+  seats with their own process get $AGENT_SCRATCH across turns until close.
 
 ## When a worker fails or runs out of quota
 
@@ -120,16 +139,17 @@ board, so nothing is lost. Do not redo the work yourself.
   A done message is a claim. Have a verifier run it.
 - Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
   then run the project's checks on the combined result.
-- Then stop the runner and release every worker, verifiers and replacements
-  before the authors whose worktrees they used:
+- Drain the runner and let current turns finish before closing the board.
+  Closing checks for active turns and unmerged work before it releases
+  the seats. Keep any evidence you need outside the scratch directories.
 
 ```sh
-agent board run --board BOARD --stop
-agent board leave --board BOARD --as NAME --close
+agent board run --board BOARD --stop --drain
+agent board close --board BOARD
 ```
 
   Releasing an author removes its worktree and branch. It refuses while they
   hold work you have not merged, and says how to keep or discard it.
-  If `leave` says another process is using the session, that worker is still
-  in a turn. Interrupt it, then release it again.
+  When close lists blockers, resolve them and retry. A drain leaves mail,
+  sessions and worktrees in place for later.
 - Tell the user what was built, what was verified, and what is left.

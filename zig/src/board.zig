@@ -36,6 +36,8 @@ pub const Joined = struct {
     model: ?[]const u8 = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
+    /// Display only. Never used for model or tool selection.
+    label: ?[]const u8 = null,
     worktree: ?Worktree = null,
     /// What every later turn of the seat gets unless that turn names another.
     /// Null in a log written before seats kept it.
@@ -45,8 +47,11 @@ pub const Joined = struct {
 };
 
 pub const Message = struct {
-    /// Null addresses everyone on the board.
+    /// Comma-separated primary recipients. Null is a broadcast unless log-only.
     to: ?[]const u8 = null,
+    cc: ?[]const u8 = null,
+    /// Older records used prose mentions as additional recipients.
+    routing: ?enum { explicit, log } = null,
     kind: MessageKind = .note,
     reply_to: ?u64 = null,
     text: []const u8,
@@ -55,6 +60,32 @@ pub const Message = struct {
     truncated: ?bool = null,
     /// The session whose answer this is, when a turn posted it.
     session_id: ?[]const u8 = null,
+
+    pub fn direct(to: ?[]const u8, cc: ?[]const u8, kind: MessageKind, reply_to: ?u64, text: []const u8) Message {
+        return .{ .to = to, .cc = cc, .routing = .explicit, .kind = kind, .reply_to = reply_to, .text = text };
+    }
+
+    pub fn audience(self: Message) []const u8 {
+        if (self.routing == .log) return "log";
+        return self.to orelse "all";
+    }
+
+    pub fn named(self: Message, peer: []const u8) bool {
+        if (self.to) |list| if (inList(list, peer)) return true;
+        return self.routing == null and mentionsPeer(self.text, peer);
+    }
+
+    pub fn copied(self: Message, peer: []const u8) bool {
+        return inList(self.cc orelse return false, peer);
+    }
+
+    pub fn requests(self: Message, peer: []const u8) bool {
+        return self.routing != .log and (self.to == null or self.named(peer));
+    }
+
+    pub fn label(self: Message, arena: Allocator) ![]const u8 {
+        return if (self.cc) |list| std.fmt.allocPrint(arena, "{s} (cc {s})", .{ self.audience(), list }) else self.audience();
+    }
 
     pub const json_schema = .{ .require_nullable_fields = false };
 };
@@ -258,6 +289,43 @@ fn stripAt(raw: []const u8) []const u8 {
     return if (raw.len > 0 and raw[0] == '@') raw[1..] else raw;
 }
 
+pub fn inList(csv: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |part| if (std.mem.eql(u8, part, name)) return true;
+    return false;
+}
+
+/// Normalize once at the input boundary. Folds borrow the stored names.
+pub fn recipientList(arena: Allocator, raw: []const u8) ![]const u8 {
+    var list: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const name = try normalizePeerName(std.mem.trim(u8, part, " \t"));
+        if (inList(list.items, name)) continue;
+        if (list.items.len > 0) try list.append(arena, ',');
+        try list.appendSlice(arena, name);
+    }
+    return list.items;
+}
+
+pub fn primaryList(arena: Allocator, raw: []const u8) !?[]const u8 {
+    if (std.mem.eql(u8, stripAt(raw), "all")) return null;
+    return try recipientList(arena, raw);
+}
+
+/// A copy is additive. Only an explicit primary recipient redirects a reply.
+pub fn routed(to: ?[]const u8, given: bool, cc: ?[]const u8, parent: ?[]const u8, kind: MessageKind, reply: ?u64, text: []const u8) Message {
+    if (given) return .direct(to, cc, kind, reply, text);
+    if (parent != null) return .direct(parent, cc, kind, reply, text);
+    return .{ .routing = .log, .cc = cc, .kind = kind, .reply_to = reply, .text = text };
+}
+
+pub fn overlap(to: ?[]const u8, cc: ?[]const u8) bool {
+    var it = std.mem.splitScalar(u8, cc orelse return false, ',');
+    while (it.next()) |peer| if (inList(to orelse return true, peer)) return true;
+    return false;
+}
+
 pub fn normalizePeerName(raw: []const u8) error{InvalidPeerName}![]const u8 {
     const name = stripAt(raw);
     try validatePeerName(name);
@@ -304,6 +372,7 @@ pub const ReadFilter = struct {
     after: u64 = 0,
     for_peer: ?[]const u8 = null,
     from: ?[]const u8 = null,
+    exclude_from: ?[]const u8 = null,
     kind: ?MessageKind = null,
     all_events: bool = false,
     limit: ?usize = null,
@@ -331,6 +400,7 @@ pub const ReadFilter = struct {
         }
         if (record.seq <= self.after or record.body == .seen) return false;
         if (self.from) |from| if (!std.mem.eql(u8, record.from, from)) return false;
+        if (self.exclude_from) |name| if (std.mem.eql(u8, record.from, name)) return false;
         if (record.body != .message) return self.all_events and self.kind == null and self.for_peer == null;
 
         const message = record.body.message;
@@ -389,6 +459,8 @@ pub const PeerSnapshot = struct {
     harness: ?Harness = null,
     workdir: []const u8,
     role: ?[]const u8 = null,
+    /// Display only. Never used for model or tool selection.
+    label: ?[]const u8 = null,
     worktree: ?Worktree = null,
     access: ?agent.Access = null,
     active_run_id: ?[]const u8 = null,
@@ -400,6 +472,8 @@ pub const PeerSnapshot = struct {
     active_offered: []const u64 = &.{},
     active_stubbed: []const u64 = &.{},
     last_run_id: ?[]const u8 = null,
+    last_finished_seq: ?u64 = null,
+    auto_turns: usize = 0,
     last_outcome: ?TurnOutcome = null,
     last_diagnostic: ?[]const u8 = null,
     /// Only a log from before `offered` sets this.
@@ -468,6 +542,7 @@ pub const PeerSnapshot = struct {
             },
             .turn_started => |info| {
                 if (!self.active) return;
+                if (info.auto == true) self.auto_turns += 1;
                 self.active_run_id = info.run_id;
                 self.active_offered_through = info.offered_through;
                 self.active_offered = info.offered orelse &.{};
@@ -481,6 +556,7 @@ pub const PeerSnapshot = struct {
                 const stubbed = self.active_stubbed;
                 self.clearActiveRun();
                 self.last_run_id = info.run_id;
+                self.last_finished_seq = record.seq;
                 self.last_outcome = info.outcome;
                 self.last_diagnostic = info.diagnostic;
                 if (info.outcome == .completed) {
@@ -610,9 +686,42 @@ pub const FoldResult = struct {
     pub fn wakes(self: FoldResult, of: PeerSnapshot) ?u64 {
         var newest: ?u64 = null;
         for (self.messages) |record| {
-            if (of.owes(record, false) and !of.isHeld(record.seq)) newest = record.seq;
+            if (of.owes(record, false) and record.body.message.requests(of.name) and !of.isHeld(record.seq)) newest = record.seq;
         }
         return newest;
+    }
+
+    pub fn author(self: FoldResult, seq: u64) ?[]const u8 {
+        for (self.messages) |record| if (record.seq == seq) return record.from;
+        return null;
+    }
+
+    pub fn pendingSummary(self: FoldResult, arena: Allocator, peer: []const u8) !?[]const u8 {
+        const waiting = try self.unread(arena, self.seat(peer) orelse return null, true);
+        if (waiting.len == 0) return null;
+        var out: Io.Writer.Allocating = .init(arena);
+        try out.writer.print("{d} pending", .{waiting.len});
+        for (waiting[waiting.len -| 4..]) |record| {
+            try out.writer.print(" #{d} {s}/{t}", .{ record.seq, record.from, record.body.message.kind });
+        }
+        return try out.toOwnedSlice();
+    }
+
+    /// Reveal siblings after submitting an independent answer. This is a
+    /// receipt, not delivery: it never acknowledges mail or starts a turn.
+    pub fn siblingSummary(self: FoldResult, arena: Allocator, peer: []const u8, parent: ?u64) !?[]const u8 {
+        const seq = parent orelse return null;
+        var out: Io.Writer.Allocating = .init(arena);
+        var count: usize = 0;
+        var it = std.mem.reverseIterator(self.messages);
+        while (it.next()) |record| {
+            if (record.seq <= seq) break;
+            if (record.body.message.reply_to != seq or std.mem.eql(u8, peer, record.from)) continue;
+            if (count < 4) try out.writer.print(" #{d} {s}/{t}", .{ record.seq, record.from, record.body.message.kind });
+            count += 1;
+        }
+        if (count == 0) return null;
+        return try std.fmt.allocPrint(arena, "{d} other {s} to #{d}:{s}", .{ count, if (count == 1) "reply" else "replies", seq, out.written() });
     }
 
     /// The messages that answer `seq`, oldest first.
@@ -661,6 +770,8 @@ pub const PreambleOptions = struct {
     command: LiteralCommand,
     /// The peer has the board_post and board_read tools this turn.
     tools: bool = false,
+    /// Shared app servers do not inherit a seat-specific shell environment.
+    seat_env: bool = true,
     /// Leave out held mail. Set for a turn the runner starts, so that mail a
     /// turn already failed to deliver is not offered in a loop.
     skip_failed: bool = false,
@@ -673,7 +784,7 @@ pub const conventions = struct {
     pub const cite = "Refer to earlier messages as #SEQ instead of pasting them.";
     pub const lookup = "`board read --seqs A,B` prints any message in full.";
     pub const cursor = "A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.";
-    pub const address = "Address only whoever must act next, with --to NAME or @NAME. Broadcast only news everyone needs.";
+    pub const address = "Use --to NAME[,NAME] for action, --cc NAME[,NAME] for passive mail and --to all to wake everyone. Bare posts stay in the log. @mentions are text.";
     /// For a peer that runs `agent board` commands itself.
     pub const commanding = [_][]const u8{ cite, lookup, cursor, address };
 };
@@ -723,7 +834,13 @@ pub const Board = struct {
     }
 
     pub fn post(self: Board, io: Io, gpa: Allocator, from: []const u8, msg: Message) !u64 {
-        if (msg.to) |to| try validatePeerName(to);
+        for ([_]?[]const u8{ msg.to, msg.cc }) |names| if (names) |csv| {
+            var it = std.mem.splitScalar(u8, csv, ',');
+            while (it.next()) |name| try validatePeerName(name);
+        };
+        if (msg.routing == .log) {
+            if (msg.to != null) return error.InvalidPeerName;
+        } else if (overlap(msg.to, msg.cc)) return error.InvalidPeerName;
         return self.appendRecord(io, gpa, from, .{ .message = msg });
     }
 
@@ -996,6 +1113,7 @@ pub const Board = struct {
                     } else null,
                     .workdir = info.workdir,
                     .role = info.role,
+                    .label = info.label,
                     .worktree = info.worktree,
                     .access = info.access,
                     .last_activity_ms = record.ts_ms,
@@ -1420,30 +1538,11 @@ fn previewLine(arena: Allocator, text: []const u8, max_bytes: usize) ![]const u8
     return if (prefix.len < trimmed.len) std.fmt.allocPrint(arena, "{s}…", .{out}) else out;
 }
 
-/// True when `record` is a message that `peer` has to act on: sent to it, sent
-/// to everyone, or naming it as `@peer` anywhere in the text. A peer's own
-/// message never addresses it.
+/// A copy arrives in the inbox but cannot, by itself, schedule a turn.
 pub fn addressedTo(record: BoardRecord, peer: []const u8) bool {
     if (record.body != .message or std.mem.eql(u8, record.from, peer)) return false;
     const message = record.body.message;
-    const to = message.to orelse return true;
-    return std.mem.eql(u8, to, peer) or mentionsPeer(message.text, peer);
-}
-
-/// The first peer a text names with `@`, or null.
-pub fn firstMention(text: []const u8) ?[]const u8 {
-    var pos: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, text, pos, '@')) |at| {
-        pos = at + 1;
-        if (at > 0 and !isMentionBoundaryBefore(text[at - 1])) continue;
-        var end = pos;
-        while (end < text.len and isPeerNameChar(text[end])) end += 1;
-        const name = text[pos..end];
-        if (std.mem.eql(u8, name, "all")) continue;
-        validatePeerName(name) catch continue;
-        return name;
-    }
-    return null;
+    return message.requests(peer) or message.copied(peer);
 }
 
 /// True when `record` is mail the seat `peer` took at `joined_seq` has to act
@@ -1452,13 +1551,14 @@ pub fn firstMention(text: []const u8) ?[]const u8 {
 pub fn owedTo(record: BoardRecord, peer: []const u8, joined_seq: u64) bool {
     if (!addressedTo(record, peer)) return false;
     const message = record.body.message;
-    return record.seq > joined_seq or message.to != null or mentionsPeer(message.text, peer);
+    return record.seq > joined_seq or message.named(peer) or message.copied(peer);
 }
 
 fn writeLinePrefix(writer: *Io.Writer, record: BoardRecord, peer_name: []const u8, failed_run: ?[]const u8) !void {
     const message = record.body.message;
-    const direct = if (message.to) |to| std.mem.eql(u8, to, peer_name) else false;
-    try writer.print("\nseq {d} @{s} [to {s}{s}", .{ record.seq, record.from, if (direct) "" else "@", if (direct) "you" else message.to orelse "all" });
+    const direct = message.named(peer_name);
+    try writer.print("\nseq {d} @{s} [to {s}{s}", .{ record.seq, record.from, if (direct or message.routing == .log) "" else "@", if (direct) "you" else message.audience() });
+    if (message.cc) |cc| try writer.print(", cc {s}", .{if (message.copied(peer_name)) "you (FYI)" else cc});
     if (message.kind != .note) try writer.print(", {t}", .{message.kind});
     if (message.reply_to) |reply| try writer.print(", reply #{d}", .{reply});
     try writer.writeByte(']');
@@ -1534,13 +1634,13 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult
         // An automatic turn starts above the mail a turn already failed to deliver.
         if (opts.skip_failed and peer.isHeld(record.seq)) continue;
         const message = record.body.message;
-        const named = (if (message.to) |to| std.mem.eql(u8, to, peer_name) else false) or mentionsPeer(message.text, peer_name);
+        const named = message.named(peer_name);
         var prefix: Io.Writer.Allocating = .init(arena);
         const failed_run = if (containsSeq(peer.last_failed_seqs, record.seq) or record.seq <= (peer.last_failed_offer orelse 0)) peer.last_failed_run_id else null;
         try writeLinePrefix(&prefix.writer, record, peer_name, failed_run);
         try mine.append(arena, .{
             .seq = record.seq,
-            .tier = preambleTier(message, named),
+            .tier = if (message.copied(peer_name)) 4 else preambleTier(message, named),
             .prefix = try prefix.toOwnedSlice(),
             .text = message.text,
             .stub = try std.fmt.allocPrint(arena, "\n  seq {d} @{s} [{t}] {s}", .{
@@ -1662,7 +1762,7 @@ fn writePreambleIntro(
             try writer.writeAll(harness.provider);
             if (harness.model) |model| try writer.print("/{s}", .{model});
         } else try writer.writeAll("interactive");
-        if (peer.role) |role| try writer.print(", {s}", .{role});
+        if (peer.label orelse peer.role) |role| try writer.print(", {s}", .{role});
         try writer.writeByte(')');
         teammates = true;
     }
@@ -1712,14 +1812,18 @@ fn writePreambleIntro(
         }
     }
     if (opts.tools) {
-        try writer.writeAll("\nPost with the board_post tool (to: a peer name, or all) and read with the board_read tool.");
+        try writer.writeAll("\nUse board_post (to: names separated by commas, or all; cc: FYI only) and board_read (unread mail).");
         if (opts.access == .@"read-only") try writer.writeAll(" Your read-only access covers files and commands, not the board: you may post.");
     } else if (opts.access != .@"read-only") {
         try writer.print("\nRead new messages: {s} board read --board {s} --as {s} --unread", .{ agent_cmd, board_name, peer_name });
         try writer.print("\nWait for one: {s} board wait --board {s} --as {s} --unread --timeout 5m", .{ agent_cmd, board_name, peer_name });
-        try writer.print("\nPost: {s} board post --board {s} --as {s} --to <peer|all> [--reply-to SEQ] '...' (or - for stdin)", .{ agent_cmd, board_name, peer_name });
+        try writer.print("\nPost: {s} board post --board {s} --as {s} [--to NAME[,NAME]|all] [--cc NAME[,NAME]] [--reply-to SEQ] '...' (or - for stdin)", .{ agent_cmd, board_name, peer_name });
     }
-    if (can_post) try writer.writeAll("\nWriting @name in a message wakes that peer. Write the bare name to mention a peer without waking it.");
+    if (opts.access == .full and opts.seat_env) try writer.writeAll("\nIn the shell, \"$AGENT_BIN\" board read uses this executable, board and seat. Use $AGENT_SCRATCH for temporary files across turns. Closing the session removes them. Stop your own background jobs before finishing.");
+    if (can_post) {
+        try writer.writeAll("\nOnly primary recipients request a turn. @mentions are text. Replies go to the author unless redirected. Copies are passive.");
+        if (opts.post_answer == null) try writer.writeAll(" Post results needed by peers yourself. Final answers stay off the board.");
+    }
     // No turn is on record for this seat, so this is its first.
     const first_turn = for (fold.peers) |peer| {
         if (std.mem.eql(u8, peer.name, peer_name)) break peer.last_run_id == null and peer.active_run_id == null;
@@ -1738,7 +1842,8 @@ pub const ToolReply = struct { text: []const u8, failed: bool = false };
 pub const PostArgs = struct {
     pub const json_schema = .{ .require_nullable_fields = false };
 
-    to: []const u8,
+    to: ?[]const u8 = null,
+    cc: ?[]const u8 = null,
     text: []const u8,
     kind: ?[]const u8 = null,
     reply_to: ?u64 = null,
@@ -1763,7 +1868,7 @@ pub const SeatTools = struct {
 
     pub const post_name = "board_post";
     pub const read_name = "board_read";
-    pub const post_description = "Post a message to your team's board. `to` is a teammate's name, or `all` for everyone. Writing @name inside the text also wakes that teammate; write the bare name to mention one without waking it.";
+    pub const post_description = "Post once. to: comma-separated names for action or all. cc: passive inbox copies. A reply goes to the author unless to redirects it. Without recipients a plain post stays in the log. @mentions never wake anyone.";
     pub const read_description = "Read board messages addressed to you that you have not seen yet, oldest first and in full. Pass `seqs` to read specific messages in full, whoever they were for.";
     pub const kinds = "brief, note, question, answer, review, handoff, done";
     const read_budget = 24 * 1024;
@@ -1778,7 +1883,7 @@ pub const SeatTools = struct {
         if (std.mem.eql(u8, name, post_name)) {
             const args = Json(PostArgs).decode(arena, json, null) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                else => return usage("board_post needs `to` (a teammate's name, or all) and `text`. `kind` and `reply_to` are optional."),
+                else => return usage("board_post needs text. Optional to and cc are comma-separated names. kind is a string and reply_to a positive seq."),
             };
             return try self.post(arena, args);
         }
@@ -1794,30 +1899,40 @@ pub const SeatTools = struct {
 
     pub fn post(self: SeatTools, arena: Allocator, args: PostArgs) !ToolReply {
         if (std.mem.trim(u8, args.text, &std.ascii.whitespace).len == 0) return usage("`text` is empty.");
-        const to = normalizeRecipient(args.to) catch return usage("`to` is not a peer name. Use a teammate's name, or all.");
+        const to = if (args.to) |raw| primaryList(arena, raw) catch return usage("Use to: a peer name, comma-separated names, or all.") else null;
+        const cc = if (args.cc) |raw| recipientList(arena, raw) catch return usage("Use cc: comma-separated peer names.") else null;
         const kind: MessageKind = if (args.kind) |word|
             std.meta.stringToEnum(MessageKind, word) orelse return usage("`kind` is one of " ++ kinds ++ ".")
         else
             .note;
         if (args.reply_to) |seq| if (seq == 0) return usage("`reply_to` is a positive seq.");
 
-        const seq = try self.board.post(self.io, self.gpa, self.peer, .{ .to = to, .kind = kind, .reply_to = args.reply_to, .text = args.text });
+        const parent = if (args.reply_to) |seq| (try self.board.foldPeers(self.io, arena, self.gpa)).author(seq) orelse return usage("reply_to must name a message on this board.") else null;
+        const msg = routed(to, args.to != null, cc, parent, kind, args.reply_to, args.text);
+        if (msg.routing == .explicit and overlap(msg.to, cc)) return usage("A peer cannot be both recipient and copy. Remove the author from cc on a reply.");
+        const seq = try self.board.post(self.io, self.gpa, self.peer, msg);
         var out: Io.Writer.Allocating = .init(arena);
-        try out.writer.print("Posted seq {d} to {s} ({t}).", .{ seq, to orelse "all", kind });
-        if (to) |name| {
-            const fold = try self.board.foldPeers(self.io, arena, self.gpa);
-            const app = for (self.apps) |handle| {
-                if (std.mem.eql(u8, handle, name)) break true;
-            } else false;
-            if (!app and !fold.hasParticipant(name)) {
-                try out.writer.print(" Nobody named {s} has joined or posted on this board, so it may go unread. Teammates:", .{name});
-                for (fold.peers) |peer| {
-                    if (peer.active) try out.writer.print(" {s}", .{peer.name});
+        try out.writer.print("Posted seq {d} to {s} ({t}).", .{ seq, try msg.label(arena), kind });
+        if (msg.routing == .log) try out.writer.writeAll(" No turn requested. Use to for action.");
+        const fold = try self.board.foldPeers(self.io, arena, self.gpa);
+        for ([_]?[]const u8{ msg.to, msg.cc }) |list| {
+            var it = std.mem.splitScalar(u8, list orelse continue, ',');
+            while (it.next()) |name| {
+                const app = for (self.apps) |handle| {
+                    if (std.mem.eql(u8, handle, name)) break true;
+                } else false;
+                if (!app and !fold.hasParticipant(name)) {
+                    try out.writer.print(" Nobody named {s} has joined or posted on this board, so it may go unread. Teammates:", .{name});
+                    for (fold.peers) |peer| {
+                        if (peer.active) try out.writer.print(" {s}", .{peer.name});
+                    }
+                    for (fold.unseated_posters) |poster| try out.writer.print(" {s}", .{poster.name});
+                    try out.writer.writeByte('.');
                 }
-                for (fold.unseated_posters) |poster| try out.writer.print(" {s}", .{poster.name});
-                try out.writer.writeByte('.');
             }
         }
+        if (try fold.siblingSummary(arena, self.peer, msg.reply_to)) |summary| try out.writer.print(" Thread: {s}.", .{summary});
+        if (try fold.pendingSummary(arena, self.peer)) |summary| try out.writer.print(" Unread: {s}. Use board_read.", .{summary});
         return .{ .text = try out.toOwnedSlice() };
     }
 
@@ -1827,6 +1942,7 @@ pub const SeatTools = struct {
         const fold = try self.board.foldPeers(self.io, arena, self.gpa);
         const me = fold.seat(self.peer);
         var out: Io.Writer.Allocating = .init(arena);
+        if (fold.corrupt) try out.writer.writeAll("Incomplete log. Some records could not be decoded. Check the agent version and restart older MCP servers.\n");
         var shown: std.ArrayList(u64) = .empty;
         defer if (me) |seat| if (shown.items.len != 0) {
             // The answer is already written; a board that cannot be appended to is not its failure.
@@ -1839,7 +1955,12 @@ pub const SeatTools = struct {
                 try shown.append(arena, record.seq);
                 try writeToolMessage(&out.writer, record, self.peer);
             }
-            if (shown.items.len == 0) try out.writer.writeAll("None of those seqs is a message on this board.");
+            for (wanted) |seq| {
+                if (std.mem.indexOfScalar(u64, shown.items, seq) != null) continue;
+                if (seq > fold.head_seq or seq == 0) {
+                    try out.writer.print("#{d} is outside the log (head #{d}).\n", .{ seq, fold.head_seq });
+                } else if (!fold.corrupt) try out.writer.print("#{d} is a board event, not a message. See board read --all-events.\n", .{seq});
+            }
             return .{ .text = try out.toOwnedSlice() };
         }
 
@@ -1864,10 +1985,10 @@ pub const SeatTools = struct {
     }
 };
 
-fn writeToolMessage(writer: *Io.Writer, record: BoardRecord, me: []const u8) !void {
+pub fn writeToolMessage(writer: *Io.Writer, record: BoardRecord, me: []const u8) !void {
     const message = record.body.message;
-    const direct = if (message.to) |to| std.mem.eql(u8, to, me) else false;
-    try writer.print("seq {d} from {s} to {s} ({t}", .{ record.seq, record.from, if (direct) "you" else message.to orelse "all", message.kind });
+    try writer.print("seq {d} from {s} to {s} ({t}", .{ record.seq, record.from, if (message.named(me)) "you" else message.audience(), message.kind });
+    if (message.cc) |cc| try writer.print(", cc {s}", .{if (message.copied(me)) "you (FYI)" else cc});
     if (message.reply_to) |reply| try writer.print(", reply to {d}", .{reply});
     try writer.print(")\n{s}\n\n", .{message.text});
 }
@@ -2572,4 +2693,39 @@ test "a peer is taught the board conventions in its first turn only" {
     alice.last_run_id = "run_1";
     fold.peers = &.{alice};
     try testing.expect(std.mem.indexOf(u8, (try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = cmd })).text, "Board conventions") == null);
+}
+
+test "one explicit message wakes primaries, passive mail stays unread and prose never routes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const names = try recipientList(arena.allocator(), "alice, @bob,alice");
+    try testing.expectEqualStrings("alice,bob", names);
+    try testing.expectError(error.InvalidPeerName, recipientList(arena.allocator(), "alice,,bob"));
+    const records = [_]BoardRecord{
+        .{ .seq = 5, .ts_ms = 1, .from = "lead", .body = .{ .message = .direct(names, "observer", .brief, null, "@other") } },
+        .{ .seq = 6, .ts_ms = 1, .from = "lead", .body = .{ .message = routed(null, false, null, null, .note, null, "@alice") } },
+    };
+    const fold: FoldResult = .{ .messages = &records, .peers = &.{}, .head_seq = 6 };
+    var peer: PeerSnapshot = .{ .name = "bob", .active = true, .workdir = "/", .joined_seq = 1 };
+    try testing.expectEqual(@as(?u64, 5), fold.wakes(peer));
+    peer.name = "observer";
+    try testing.expectEqual(@as(?u64, null), fold.wakes(peer));
+    try testing.expectEqual(@as(usize, 1), (try fold.unread(arena.allocator(), peer, true)).len);
+    try testing.expect(!addressedTo(records[0], "other"));
+    try testing.expect(!addressedTo(records[1], "alice"));
+    var broadcast = records[0];
+    broadcast.body.message = .direct(null, null, .note, null, "@other");
+    try testing.expect(owedTo(broadcast, "other", 2));
+    try testing.expect(!owedTo(broadcast, "other", 7));
+    broadcast.body.message.routing = null;
+    try testing.expect(owedTo(broadcast, "other", 7));
+}
+
+test "cc preserves a reply's primary author unless explicitly redirected" {
+    const reply = routed(null, false, "qa", "lead", .review, 3, "done");
+    try testing.expect(reply.requests("lead") and reply.copied("qa") and !reply.requests("qa"));
+    const redirected = routed("doc", true, "qa", "lead", .review, 3, "done");
+    try testing.expect(redirected.requests("doc") and !redirected.requests("lead"));
+    try testing.expect(overlap("qa,doc", "doc"));
+    try testing.expect(overlap(null, "doc"));
 }
