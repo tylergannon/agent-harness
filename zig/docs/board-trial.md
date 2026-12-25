@@ -1,6 +1,6 @@
 # Board trial on Bob, 25 December 2026
 
-The team would use boards for a mixed-provider project. A shared request number, independent replies and the ability to correct a verdict were the most useful pieces. A direct consultation still wins for a quick question. We did not run a controlled comparison with Gemini’s native swarm.
+The team would use boards for a mixed-provider project. A shared request number, independent replies and the ability to correct a verdict were the most useful pieces. A direct consultation still wins for a quick question. We did not run a controlled comparison with Gemini’s native swarm. The [comparison plan](board-comparison.md) describes how to test that question.
 
 This is a field report on the [15 scenarios](https://gist.github.com/tylergannon/ba9bd01a65367d78f1e278e9d9689900). See [board usage](boards.md) for the actual interface. All identifiers below refer to local boards. Each number includes the board's internal events.
 
