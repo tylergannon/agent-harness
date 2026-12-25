@@ -231,7 +231,7 @@ pub const Server = struct {
                 try out.writer.writeByte('\n');
                 var shown: std.ArrayList(Board.BoardRecord) = .empty;
                 for (replies.replies) |item| {
-                    if (!seat.hasSeen(item.seq)) try shown.append(arena, item);
+                    if (replies.saved or !seat.hasSeen(item.seq)) try shown.append(arena, item);
                 }
                 try shown.appendSlice(arena, try collective.questionsFor(arena, fold, seat, seq, replies.kind));
                 records = shown.items;

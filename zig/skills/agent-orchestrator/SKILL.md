@@ -68,7 +68,7 @@ agent board wait --board BOARD --as coordinator --unread --timeout 10m
 ```
 
 Waiting as a seated peer (`--as coordinator --unread`) prints new mail whole and marks it seen, with no cursor to track. Waiting costs nothing.
-Use `post --await KIND [--timeout 5m]` (with `--to x,y` or `--to all --all-of x,y`) to post and collect in one step, `wait --reply-to SEQ` to resume or collect replies (recovering saved responders and kind), `--until-idle` to wake on matching mail or when automation goes quiet, `read --history [--before N] [--limit N]` to browse all messages without consuming mail, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.
+Use `post --await KIND [--timeout 5m]` (with `--to x,y` or `--to all --all-of x,y`) to post and collect in one step, `wait --reply-to SEQ` to resume or collect replies (saved rounds replay all matching answers, even after a read), `--until-idle` to wake on matching mail or when automation goes quiet, `read --history [--before N] [--limit N]` to browse all messages without consuming mail, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.
 
 Use `board post --print-seq` to capture a brief number. Ask each reviewer
 to reply to that number with `--kind review`. A clarification interrupts
