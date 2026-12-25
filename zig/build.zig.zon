@@ -4,8 +4,8 @@
     .version = "0.6.0",
     .dependencies = .{
         .codec = .{
-            .url = "https://github.com/tylergannon/json.zig/archive/bd4710433c19a6df6e6f1331ad5301bc2d65fa08.tar.gz",
-            .hash = "codec-0.1.0-b0L5ACI7CQBr_nlO0I7wSgKd4UOdxJj3FmqFxIvJXyRZ",
+            .url = "git+https://github.com/tylergannon/json.zig#a321e276c68559860a4e80326bb9be491ed5086a",
+            .hash = "codec-0.3.0-b0L5AMNHCgDqzVeRtwnQQyOmufNaRPgjY6FDU3C05VH4",
         },
     },
     .minimum_zig_version = "0.17.1",
