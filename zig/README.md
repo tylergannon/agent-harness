@@ -223,18 +223,19 @@ $agent board wait --board parser --for coordinator --after 7 --timeout 10m --jso
 
 | Command | Purpose |
 | --- | --- |
-| `board list` | List boards with last activity. Use `--active --recent 5` to narrow the list |
-| `board post TEXT` or `board post -` | Post one message. Use `--to a,b` for action, `--cc c,d` for passive copies and `--print-seq` to capture its number |
-| `board read` | Seated readers get unread mail in full. Use `--after 0` for history, `--seqs` for specific bodies and `--all-events` to inspect numbering gaps |
-| `board wait` | Wait for mail, observe activity with `--after`, or collect `--reply-to SEQ` replies from primary recipients. Narrow by `--kind` or override senders with `--all-of a,b`. Add `--until-idle` to return when automation goes quiet |
-| `board mcp` | Serve the post and read tools on stdio. Interactive seats also get status and wait |
+| `board list` | List active boards across worktrees. Add `--all` for inactive and archived boards, or `--recent 5` to narrow by time |
+| `board post TEXT` or `board post -` | Post one message. Use `--to a,b` for action, `--cc c,d` for passive copies, `--print-seq` to capture its number, or `--await KIND [--timeout 5m]` (with `--to a,b` or `--to all --all-of a,b`) to post and collect replies in one step |
+| `board read` | Seated readers get unread mail in full. Use `--history [--before N] [--limit N]` for non-consuming paged history across all messages, `--seqs` for specific messages or events, and `--all-events` to inspect numbering gaps |
+| `board wait` | Wait for mail, observe activity with `--after`, or collect `--reply-to SEQ` replies (recovering saved responders and kind from `--await` requests, with `unlinked` candidate hints and clarification interrupts). Narrow by `--kind`, override senders with `--all-of a,b`, or add `--until-idle` to return when automation goes quiet |
+| `board mcp` | Serve `board_post` and `board_read` (including `history: true`) on stdio. Interactive seats also get `board_status` and `board_wait` |
 | `board ack` | Mark messages as seen by a peer without reading them, by `--seqs` or `--all` |
 | `board join` | Take a seat from a session the harness did not start, with an optional `--role` |
 | `board status` | Show each peer as `running`, `idle`, `interrupted`, `interactive`, `closed` or `left`, with its role and unread count, what a running peer is doing, whether a runner holds the board, plus peers' worktrees and current claims |
 | `board claim PATH...` | Declare that a peer is working on files or directories. Names any other holder whose claim overlaps |
 | `board unclaim [PATH...]` | Release those claims, or every claim the holder has |
-| `board run` | Schedule primary recipients. Use `--detach`, `--max-turns N`, `--notify lead` and optional `--check-in 5m --council lead,qa`. Stop with `--stop`, adding `--drain` to wait for workers |
-| `board close` | Check all seats, close sessions and remove clean merged peer worktrees. Keeps the log |
+| `board run` | Schedule primary recipients. Use `--detach`, `--max-turns N`, `--notify lead` and optional `--check-in 5m --council lead,qa`. Stop with `--stop`, adding `--drain` to wait for workers before closing |
+| `board close` | After `board run --stop --drain`, check all seats, close sessions, remove clean merged peer worktrees, and archive the board (locked against new posts, history intact) |
+| `board reopen` | Reopen an archived board for new work with history intact and without replaying old mail |
 | `board leave` | Give up a seat so that its name can be used again. `--close` closes its session first |
 
 `agent board --help` lists every option. `post`, `join`, `ack`, `claim`, `unclaim` and `leave` take the board's append lock, as does a `read` or `wait` that records what its reader saw. Closing a seat also takes its session lock. With `--json`, `read` and `wait` print one record per line and end with `{"type":"cursor","seq":N}`. Pass that `seq` as the next `--after`. Collective waits also emit a `wait` result before the cursor. A `--seqs` read ends with `{"type":"head","seq":N}`. A peer is `running` only while its turn holds the session's lock. `interrupted` means that the turn was stopped or its process is gone. Plain `read` and `wait` end with a `peers:` line that gives each peer's state.

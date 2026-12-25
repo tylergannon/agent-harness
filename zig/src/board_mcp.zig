@@ -28,7 +28,7 @@ const post_json =
     \\{"name":"board_post","description":"Post once to the board. Replies go to the author unless to redirects them. cc only adds passive copies. Plain posts with no recipients stay in the log. @mentions in text never deliver mail or wake peers.","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"to":{"type":"string","description":"Request attention from comma-separated peer names, or use all to broadcast."},"cc":{"type":"string","description":"Comma-separated peer names to copy without starting a turn."},"kind":{"type":"string","enum":["brief","note","question","answer","review","handoff","done"],"description":"Default note. Use answer with reply_to for a reply, review for findings and done for a final result."},"reply_to":{"type":"integer","description":"The seq this answers"}},"required":["text"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
 ;
 const read_json =
-    \\{"name":"board_read","description":"Read and acknowledge your unread mail including cc, oldest first, in full. Pass seqs to look up specific messages for any recipient.","inputSchema":{"type":"object","properties":{"after":{"type":"integer","description":"Skip unread messages at or below this seq."},"seqs":{"type":"array","items":{"type":"integer"}}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
+    \\{"name":"board_read","description":"Read and acknowledge your unread mail including cc, oldest first, in full. Pass seqs for full messages or events. Browse all messages without acknowledging using history:true and optional before and limit.","inputSchema":{"type":"object","properties":{"history":{"type":"boolean"},"limit":{"type":"integer","minimum":1},"before":{"type":"integer","minimum":1},"after":{"type":"integer","description":"Skip unread messages at or below this seq."},"seqs":{"type":"array","items":{"type":"integer"}}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false}}
 ;
 const status_json =
     \\{"name":"board_status","description":"Show your board and seat, runner, active peers, unread counts and file claims without reading mail.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}
@@ -225,7 +225,7 @@ pub const Server = struct {
             if (seat.joined_seq != joined_seq) return usage("Your seat changed. Reconnect.");
             try out.writer.print("wait: {t}\n", .{result.end});
             if (args.reply_to) |seq| {
-                const replies = (try collective.settle(arena, fold, ask, try collective.busySeats(self.io, arena, self.gpa, state, fold))).?;
+                const replies = (try collective.settle(arena, fold, ask, try collective.liveNow(self.io, arena, self.gpa, state, self.board, fold))).?;
                 const Table = struct { reply_to: u64, replies: []const collective.Row };
                 try agent.codec.Toon(Table).encode(&out.writer, .{ .reply_to = seq, .replies = replies.rows });
                 try out.writer.writeByte('\n');
@@ -233,7 +233,7 @@ pub const Server = struct {
                 for (replies.replies) |item| {
                     if (!seat.hasSeen(item.seq)) try shown.append(arena, item);
                 }
-                try shown.appendSlice(arena, try collective.questionsFor(arena, fold, seat, seq, ask.kind));
+                try shown.appendSlice(arena, try collective.questionsFor(arena, fold, seat, seq, replies.kind));
                 records = shown.items;
             } else if (result.end == .complete) records = (try self.board.read(self.io, arena, self.gpa, filter)).records;
         } else {
@@ -250,9 +250,10 @@ pub const Server = struct {
 
         // A serial stdio connection cannot observe cancellation while it
         // waits. A discarded result must never suppress subsequent delivery.
-        const current = self.interactive(try self.board.foldPeers(self.io, arena, self.gpa)) orelse return usage("Your seat changed. Reconnect.");
+        const snapshot = try self.board.foldPeers(self.io, arena, self.gpa);
+        const current = self.interactive(snapshot) orelse return usage("Your seat changed. Reconnect.");
         if (current.joined_seq != joined_seq) return usage("Your seat changed while waiting. Reconnect with your current seat.");
-        for (records) |record| try Board.writeToolMessage(&out.writer, record, self.peer);
+        for (records) |record| try Board.writeToolMessage(&out.writer, record, self.peer, snapshot);
         if (records.len != 0) try out.writer.writeAll("No mail acknowledged. Use board_read to read and acknowledge.\n");
         return .{ .text = out.written() };
     }

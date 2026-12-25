@@ -207,9 +207,15 @@ const Runner = struct {
     /// A diagnostic is inbox mail only. Even a failed observer can't start
     /// another turn by receiving its own failure report.
     fn notify(self: *Runner, arena: Allocator, comptime fmt: []const u8, args: anytype) void {
+        self.report(arena, null, null, fmt, args);
+    }
+
+    /// `blocked` names a seat that cannot be woken for `mail`, so that a
+    /// wait on that mail can say why no reply is coming.
+    fn report(self: *Runner, arena: Allocator, blocked: ?[]const u8, mail: ?u64, comptime fmt: []const u8, args: anytype) void {
         const text = std.fmt.allocPrint(arena, fmt, args) catch return;
         self.say("notice: {s}", .{text});
-        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .routing = .log, .cc = self.opts.notify, .text = text }) catch |err|
+        _ = self.opts.board.post(self.io, self.gpa, Board.runner_name, .{ .routing = .log, .cc = self.opts.notify, .blocked_peer = blocked, .reply_to = mail, .text = text }) catch |err|
             self.say("could not post the notice ({s})", .{@errorName(err)});
     }
 
@@ -303,6 +309,16 @@ const Runner = struct {
 
     fn pass(self: *Runner, arena: Allocator) !void {
         const fold = try self.opts.board.foldPeers(self.io, arena, self.gpa);
+        // Nothing is started or posted from a log that cannot be read whole,
+        // or on a board that has been closed.
+        if (fold.corrupt) {
+            self.say("stopping: the board log has records this build cannot read", .{});
+            return error.IncompleteLog;
+        }
+        if (fold.archived) {
+            self.say("stopping: the board was closed", .{});
+            return error.BoardClosed;
+        }
         const external = fold.last_external;
         var wakes: std.ArrayList(struct { name: []const u8, seq: u64 }) = .empty;
         for (fold.peers) |peer| {
@@ -317,7 +333,7 @@ const Runner = struct {
                 .none => {},
                 .blocked => |b| if (b.seq > self.noticedThrough(peer.name)) {
                     try self.markNoticed(peer.name, b.seq);
-                    self.notify(arena, "{s} has unread mail (seq {d}) but cannot be woken: {s}. Free the name with: agent board leave --board {s} --as {s}, then seat it again with --as.", .{
+                    self.report(arena, peer.name, b.seq, "{s} has unread mail (seq {d}) but cannot be woken: {s}. Free the name with: agent board leave --board {s} --as {s}, then seat it again with --as.", .{
                         peer.name, b.seq, b.why, self.opts.board.name, peer.name,
                     });
                 },
@@ -359,7 +375,7 @@ const Runner = struct {
                 .idle, .busy => {},
                 .failed => {
                     try self.markNoticed(target.name, target.seq);
-                    self.notify(arena, "Could not start a turn for {s} on its mail through seq {d}: {s} It will not be retried until newer mail arrives for {s}.", .{
+                    self.report(arena, target.name, target.seq, "Could not start a turn for {s} on its mail through seq {d}: {s} It will not be retried until newer mail arrives for {s}.", .{
                         target.name, target.seq, admission.detail orelse "no reason given.", target.name,
                     });
                 },
@@ -407,7 +423,11 @@ pub const Active = struct {
                 last_size = size;
                 since_pass = 0;
                 _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
-                r.pass(scratch.allocator()) catch |err| r.say("pass failed ({s})", .{@errorName(err)});
+                r.pass(scratch.allocator()) catch |err| switch (err) {
+                    // Looking again cannot make such a board safe to schedule on.
+                    error.IncompleteLog, error.BoardClosed => return err,
+                    else => r.say("pass failed ({s})", .{@errorName(err)}),
+                };
             }
             io.sleep(opts.poll, .awake) catch break;
             since_pass += opts.poll.nanoseconds;
@@ -424,6 +444,13 @@ pub fn start(io: Io, gpa: Allocator, opts: Options) !Active {
     const lock = try dir.createFile(io, lock_name, .{ .truncate = false, .read = true, .permissions = .fromMode(0o600) });
     errdefer lock.close(io);
     if (!try lock.tryLock(io, .exclusive)) return error.RunnerActive;
+    {
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        const fold = try opts.board.foldPeers(io, scratch.allocator(), gpa);
+        if (fold.corrupt) return error.IncompleteLog;
+        if (fold.archived) return error.BoardClosed;
+    }
     var active: Active = .{ .lock = lock, .runner = .{
         .io = io,
         .gpa = gpa,

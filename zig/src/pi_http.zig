@@ -266,7 +266,12 @@ pub const Message = union(enum) {
     },
 };
 
-pub const ToolProperty = struct { type: []const u8, description: []const u8 };
+pub const ToolProperty = struct {
+    pub const json_schema = .{ .require_nullable_fields = false };
+    type: []const u8,
+    description: []const u8,
+    items: ?struct { type: []const u8 } = null,
+};
 pub const ToolProperties = agent.codec.Map(ToolProperty);
 pub const ToolParameters = struct {
     pub const json_schema = .{ .require_nullable_fields = false };

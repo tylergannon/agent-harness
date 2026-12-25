@@ -50,10 +50,10 @@ pub const peer: Skill = .{
         run(&.{ "board", "post", "--board", "BOARD", "--as", "ME", "--to", "alice,bob", "--cc", "lead", "YOUR MESSAGE" }),
         run(&.{ "board", "wait", "--board", "BOARD", "--as", "ME", "--unread", "--timeout", "5m" }),
         .{ .text = "```\n\n" ++
-            "- Join once with `board join` so `--as ME --unread` tracks what you have seen. Without a seat, pass `--for ME --after CURSOR` (starting at `0`). " ++ conventions.cursor ++ "\n" ++
-            "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ "\n" ++
+            "- Join once with `board join` so `--as ME --unread` tracks what you have seen. Use `board read --history [--before N] [--limit N]` to browse all messages without consuming unread mail, or `--for ME --after CURSOR` (starting at `0`) without a seat. " ++ conventions.cursor ++ "\n" ++
+            "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ " (`--seqs` also prints internal events.)\n" ++
             "- " ++ conventions.address ++ "\n" ++
-            "- `--to` wakes seated peers when the board has a runner; `--cc` delivers passive mail without waking automated peers. Nothing wakes an `interactive` seat: wait with `board wait` (or `board wait --reply-to SEQ` to wait for every addressee of `#SEQ`).\n" ++
+            "- `--to` wakes seated peers when the board has a runner; `--cc` delivers passive mail without waking automated peers. Nothing wakes an `interactive` seat: wait with `board wait`, or post and collect in one step with `post --await KIND [--timeout 5m]` (needs `--to x,y` or `--to all --all-of x,y`; `board wait --reply-to SEQ` resumes with saved responders and kind).\n" ++
             "- A seated `board read` or `board wait` uses your inbox. Use `--after 0` for history and `--seqs 3,7` for full messages.\n" ++
             "- Use `board post --print-seq` to capture the request number. For Markdown pass `-` and use a quoted heredoc like `<<'BODY'`.\n" ++
             "- `board wait` exits 3 for incomplete results. Answer a blocking question before repeating the wait.\n" ++
@@ -140,7 +140,7 @@ pub const orchestrator: Skill = .{
         run(&.{ "board", "wait", "--board", "BOARD", "--as", "coordinator", "--unread", "--timeout", "10m" }),
         .{ .text = "```\n\n" ++
             "Waiting as a seated peer (`--as coordinator --unread`) prints new mail whole and marks it seen, with no cursor to track. Waiting costs nothing.\n" ++
-            "Use `--reply-to SEQ` to wait until every direct addressee of `#SEQ` settles (or `--all-of a,b` to override), `--until-idle` to wake on matching mail or when the board goes quiet, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. " ++ conventions.cursor ++ "\n\n" ++
+            "Use `post --await KIND [--timeout 5m]` (with `--to x,y` or `--to all --all-of x,y`) to post and collect in one step, `wait --reply-to SEQ` to resume or collect replies (recovering saved responders and kind), `--until-idle` to wake on matching mail or when automation goes quiet, `read --history [--before N] [--limit N]` to browse all messages without consuming mail, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. " ++ conventions.cursor ++ "\n\n" ++
             \\Use `board post --print-seq` to capture a brief number. Ask each reviewer
             \\to reply to that number with `--kind review`. A clarification interrupts
             \\the wait. Answer it, then repeat the same wait. Seen reviews still count.
@@ -220,9 +220,12 @@ pub const orchestrator: Skill = .{
         \\  A done message is a claim. Have a verifier run it.
         \\- Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
         \\  then run the project's checks on the combined result.
-        \\- Drain the runner and let current turns finish before closing the board.
-        \\  Closing checks for active turns and unmerged work before it releases
-        \\  the seats. Keep any evidence you need outside the scratch directories.
+        \\- Drain the runner (`board run --stop --drain`) and let current turns finish
+        \\  before closing the board. Closing checks for active turns and unmerged work,
+        \\  releases the seats, and archives the board with history intact (`board reopen`
+        \\  reopens it without replaying old mail; `board list` shows active boards and
+        \\  `--all` includes inactive and archived ones). Keep any evidence you need
+        \\  outside the scratch directories.
         \\
         \\```sh
         \\

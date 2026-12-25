@@ -1,3 +1,9 @@
+# Unreleased
+
+- Bare board posts stay in history. Use `--to alice,bob` or `--to all` for action and `--cc` for passive copies. Mentions in prose no longer address peers. Replies go to the author. Restart older runners and board tool servers before using new records.
+- Collect linked replies with `post --await` or resume using `wait --reply-to`. Browse with `read --history`, schedule council check-ins and drain the runner explicitly. Interactive MCP seats gain status and bounded waits.
+- Bare `agent board` shows local active boards. Use `board list --all` to find inactive and archived boards. Operator close archives history. Reopen starts fresh without replaying old mail.
+
 # Zig 0.6.0
 
 First Zig distribution of the Agent Harness CLI for Apple Silicon, Linux arm64 and Linux x86-64. Built with Zig 0.17.1 in ReleaseSafe mode.

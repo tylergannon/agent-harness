@@ -68,7 +68,7 @@ agent board wait --board BOARD --as coordinator --unread --timeout 10m
 ```
 
 Waiting as a seated peer (`--as coordinator --unread`) prints new mail whole and marks it seen, with no cursor to track. Waiting costs nothing.
-Use `--reply-to SEQ` to wait until every direct addressee of `#SEQ` settles (or `--all-of a,b` to override), `--until-idle` to wake on matching mail or when the board goes quiet, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.
+Use `post --await KIND [--timeout 5m]` (with `--to x,y` or `--to all --all-of x,y`) to post and collect in one step, `wait --reply-to SEQ` to resume or collect replies (recovering saved responders and kind), `--until-idle` to wake on matching mail or when automation goes quiet, `read --history [--before N] [--limit N]` to browse all messages without consuming mail, or `--for NAME --after CURSOR` to observe an inbox without marking it seen. A read or wait with --after ends with `cursor: N`. Pass that N as the next --after. Do not take a cursor from a `--seqs` or `--last` lookup, or from a message's own number: either can skip unread messages.
 
 Use `board post --print-seq` to capture a brief number. Ask each reviewer
 to reply to that number with `--kind review`. A clarification interrupts
@@ -139,9 +139,12 @@ board, so nothing is lost. Do not redo the work yourself.
   A done message is a claim. Have a verifier run it.
 - Merge each author's branch into yours with `git merge board/BOARD/AUTHOR`,
   then run the project's checks on the combined result.
-- Drain the runner and let current turns finish before closing the board.
-  Closing checks for active turns and unmerged work before it releases
-  the seats. Keep any evidence you need outside the scratch directories.
+- Drain the runner (`board run --stop --drain`) and let current turns finish
+  before closing the board. Closing checks for active turns and unmerged work,
+  releases the seats, and archives the board with history intact (`board reopen`
+  reopens it without replaying old mail; `board list` shows active boards and
+  `--all` includes inactive and archived ones). Keep any evidence you need
+  outside the scratch directories.
 
 ```sh
 agent board run --board BOARD --stop --drain
