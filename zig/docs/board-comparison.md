@@ -1,6 +1,6 @@
 # Zig boards versus Antigravity Swarm
 
-**Plan for a prospective comparison. No comparative runs have been scored.** The question is which workflow gets a small team to a correct result sooner, with less operator attention. The [previous trial](board-trial.md) demonstrated the board side only.
+**Plan for a prospective comparison. No comparative runs have been scored.** The question is which workflow gets a small team to a correct result sooner, with less operator attention. The [previous trial](board-trial.md) demonstrated the board side only. Follow [ordinary product work](board-field-evaluation.md) separately.
 
 The three returning reviewers on Bob’s `forum441c` board made independent proposals on #142 and challenged the synthesis on #152. Astra (#166), Fable (#168) and Neon (#169) accepted the protocol on #162. Use fresh participants for the comparison itself.
 
