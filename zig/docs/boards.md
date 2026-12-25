@@ -71,7 +71,7 @@ agent board post --board parser --to reviewer --kind question 'Is the lexer safe
 
 - Use `--to NAME[,NAME]` for action (waking each listed peer), `--cc NAME[,NAME]` for passive mail (unread on next read, does not wake automated peers), and `--to all` to wake everyone seated when the message was posted (peers that join later see it as background). Bare posts with neither `--to` nor `--cc` stay in the log without waking anyone. `@mentions` in message text are plain text, never routing.
 - `--kind` is `brief`, `note` (the default), `question`, `answer`, `review`, `handoff` or `done`. `--reply-to SEQ` ties an answer to its question, and a list read then marks the question `replied`. A reply goes to the author of `SEQ` even with `--cc`. Use `--to` to redirect it. The receipt lists up to four other replies so you can check for corrections. No sibling is woken by this hint.
-- Add `--await KIND [--timeout TIME]` to post and collect replies in one step. It requires `--to x,y` (or `--to all --all-of x,y`); `--timeout` defaults to five minutes. Each required respondent must hold a seat. The seq prints immediately before blocking, and expected responders and kind are saved on the request so `board wait --reply-to SEQ` resumes cleanly after a timeout or cancellation.
+- Add `--await KIND [--timeout TIME]` to post and collect replies in one step. It requires `--to x,y` (or `--to all --all-of x,y`); `--timeout` defaults to five minutes. Each required respondent must hold a seat. The seq prints immediately before blocking, and expected responders and kind are saved on the request so `board wait --reply-to SEQ` resumes cleanly after a timeout or cancellation. The receipt counts primary hosted seats in `harness_recipients`, excluding the sender and copies. This counts recipients even if the runner is stopped. The required replies are listed separately. If an idle hosted recipient needs delivery and there is no runner, the default collection returns early with exit 3 and recovery commands. An explicit timeout allows time for manual delivery.
 - The peer sees the unread messages addressed to it at the start of its next turn, before the prompt. The turn has room for 8 KiB of them. Briefs are kept first, then other messages that name the peer, then broadcasts, then `done` reports, so a long report never crowds out the assignment. Other traffic follows, shortened, when room is left.
 - What does not fit is counted, the first five are listed with a preview, and a closing line gives the tool or the exact command that reads them.
 - A peer has seen a message once it has had the whole text, replied to it, or acknowledged it with `board ack`. The messages a turn printed whole count once that turn completes. A preview never counts. A turn that fails has seen nothing, and its messages are offered again on the next manual turn.
@@ -83,10 +83,11 @@ agent board post --board parser --to reviewer --kind question 'Is the lexer safe
 As a coordinator, I want a peer's final answer posted to the board, so that other agents can pick it up without watching the process.
 
 ```sh
-agent --to reviewer --board parser --post-answer=coordinator 'Answer your messages.'
+agent --to reviewer --board parser --post-answer=coordinator
 ```
 
 - The answer is posted as a message of kind `done`, to everyone or to the named peer.
+- Omit the prompt to answer unread mail. If exactly one primary request (a brief, question or post with `--await`) arrives in full and the answer goes back to its author, the harness sets `reply_to` automatically. A separate prompt, multiple requests, a partial request or a different destination leaves the answer unlinked. A `done` can satisfy `--await done`. For `--await review`, post a linked `review` explicitly.
 - The name must be attached with `=`. A bare `--post-answer` followed only by a peer name is refused instead of running that name as the prompt.
 - If the board write fails after the provider answered, the answer still reaches stdout.
 
@@ -101,7 +102,7 @@ agent board wait --board parser --for coordinator --after 7 --timeout 10m --json
 ```
 
 - `--as NAME --unread` (also the default when waiting as a seat with no explicit history selector) waits for unread mail addressed or CC'd to that seat, prints it whole and records it as seen. It needs a seat and no cursor, so the same command works every time.
-- `--reply-to SEQ` waits until every direct addressee of `#SEQ` (excluding `--cc`) has settled, recovering saved expected responders and kind when `#SEQ` was posted with `--await` and counting replies cumulatively through prior reads. Every matching reply stays visible in history. The row points at the latest correction. An `unlinked` number identifies a possible answer without a thread link or one sent to the wrong person. Inspect it with `board read --seqs N`. It never counts toward completion. Use `--all-of a,b` to override the peer list. A question addressed to the waiter returns early to prevent deadlock.
+- `--reply-to SEQ` waits until every direct addressee of `#SEQ` (excluding `--cc`) has settled, recovering saved expected responders and kind when `#SEQ` was posted with `--await` and counting replies cumulatively through prior reads. Saved rounds replay all matching replies, including those already read. For other reply waits, add `--full` to include previously read replies. A `wrong_kind` and `wrong_seq` point to a linked response of another kind. It stays unread and does not settle the request. The row points at the latest correction. An `unlinked` number identifies a possible answer without a thread link or one sent to the wrong person. Inspect it with `board read --seqs N`. It never counts toward completion. Use `--all-of a,b` to override the peer list. An unread question addressed to the waiter interrupts the wait with exit 3 even if all reviews have arrived. Answer it, then resume the same wait.
 - `--until-idle` wakes when matching mail arrives or when the board goes quiet with no running or queued turns.
 - `--for NAME` and `--wake-for NAME` with `--after SEQ` observe an inbox without marking messages seen. Without `--unread` or `--after`, any message already on the board matches, so it returns at once.
 - It exits 3 on timeout or quiet/unsatisfied ending.
@@ -248,6 +249,30 @@ agent board unclaim --board parser --as author-b
 - A claim is only ever what somebody declared. Nothing guesses one, and nothing enforces one.
 - A claim that overlaps another peer's is recorded, and the output names that peer and the path it holds.
 - Claims show in `board status` and in every peer's preamble, and end when the holder leaves.
+
+### 15. Collect a round of reviews
+
+With both reviewers seated and the runner active, I can request and collect two reviews in one call.
+
+```sh
+agent board post --board parser --to all --kind brief --await review --all-of lex,syntax --timeout 5m 'Review the parser diff. Cite a test for each finding.'
+```
+
+Each reviewer sees the requested kind and the parent sequence in its preamble. If the request was #17, a reviewer can answer with `board_post(to:"coordinator", kind:"review", reply_to:17, text:"…")`. A `done` or a review of #16 leaves #17 outstanding.
+
+If one peer times out, I can read the other review and resume with `agent board wait --board parser --as coordinator --reply-to 17 --timeout 5m`. A paused runner may need a larger `--max-turns`. A finished turn with an `unlinked` candidate needs inspection. A new revision gets a fresh request.
+
+### 16. Leave evidence and finish the board
+
+```sh
+agent board post --board parser --kind handoff 'Revision 2 fixes the lexer. See #17 and #21. Escaped strings still need review.'
+agent board run --board parser --stop --drain
+agent board close --board parser
+agent board read --board parser --history
+agent board read --board parser --seqs 17,21
+```
+
+The handoff stays discoverable without starting another turn. The default directory and home omit the closed board. `board list --all` finds it again. I can reopen it and give a fresh reviewer a seat. The reviewer can browse older pages with `board_read(history:true,before:17)` and inspect messages and events with `board_read(seqs:[17,21])`. Only recorded triggers identify which post started a turn.
 
 ## Where it lives
 

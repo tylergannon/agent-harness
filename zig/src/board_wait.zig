@@ -44,6 +44,9 @@ pub const Row = struct {
     /// A message from this peer that reads like the answer and does not
     /// count: it is not linked to the request, or it went past the asker.
     unlinked: ?u64 = null,
+    /// Delivered on this thread but not the requested kind. Keep it unread.
+    wrong_kind: ?Board.MessageKind = null,
+    wrong_seq: ?u64 = null,
 };
 
 pub const Ask = struct {
@@ -76,6 +79,8 @@ pub const State = enum {
 };
 
 pub const Settlement = struct {
+    /// A saved collection returns all its answers on every resume.
+    saved: bool,
     state: State,
     /// The kind of reply that was counted, when one was asked for.
     kind: ?Board.MessageKind = null,
@@ -101,7 +106,7 @@ fn named(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-const Weight = enum { counts, candidate, neither };
+const Weight = enum { counts, candidate, wrong_kind, neither };
 
 /// Whether `record` answers `request`. A reply counts only when it is linked
 /// to the request and delivered to whoever asked.
@@ -110,15 +115,16 @@ fn weigh(request: Board.BoardRecord, kind: ?Board.MessageKind, record: Board.Boa
     if (record.seq <= request.seq or std.mem.eql(u8, record.from, Board.runner_name)) return .neither;
     // A request for clarification interrupts a waiter. It is not the answer.
     if (message.kind == .question and kind != .question) return .neither;
-    if (kind) |wanted| if (message.kind != wanted) return .neither;
+    const matches = kind == null or message.kind == kind.?;
     const direct = message.named(request.from) or message.copied(request.from);
     if (message.reply_to == request.seq) {
         const reaches = direct or (message.to == null and message.routing != .log);
+        if (!matches) return if (reaches) .wrong_kind else .neither;
         return if (reaches) .counts else .candidate;
     }
     // Without a link, only a message of the kind asked for and sent to the
     // asker is worth pointing at.
-    return if (message.reply_to == null and kind != null and direct) .candidate else .neither;
+    return if (message.reply_to == null and kind != null and matches and direct) .candidate else .neither;
 }
 
 /// Null when `ask.reply_to` is not a message on the board.
@@ -154,6 +160,7 @@ pub fn settle(arena: Allocator, fold: Board.FoldResult, ask: Ask, live: Live) !?
             if (weigh(request, kind, record) == .counts) try counted.append(arena, record);
         }
         return .{
+            .saved = parent.expect != null,
             .state = if (counted.items.len != 0) .complete else if (through != null) .unanswered else .waiting,
             .kind = kind,
             .rows = &.{},
@@ -178,11 +185,17 @@ pub fn settle(arena: Allocator, fold: Board.FoldResult, ask: Ask, live: Live) !?
                     row.seq = record.seq;
                 },
                 .candidate => row.unlinked = record.seq,
+                .wrong_kind => {
+                    row.wrong_kind = record.body.message.kind;
+                    row.wrong_seq = record.seq;
+                },
                 .neither => {},
             }
         }
         if (row.outcome == .replied) {
             row.unlinked = null;
+            row.wrong_kind = null;
+            row.wrong_seq = null;
         } else {
             row.outcome = if (through != null) .left else standing(fold, name, request.seq, live);
             missing = true;
@@ -196,6 +209,7 @@ pub fn settle(arena: Allocator, fold: Board.FoldResult, ask: Ask, live: Live) !?
         }
     }.older);
     return .{
+        .saved = parent.expect != null,
         .state = if (!missing) .complete else if (open) .waiting else .unanswered,
         .kind = kind,
         .rows = rows.items,
@@ -227,13 +241,15 @@ fn standing(fold: Board.FoldResult, name: []const u8, seq: u64, live: Live) Outc
 const Io = std.Io;
 const inspect = @import("inspect.zig");
 const runner = @import("runner.zig");
-pub const WaitEnd = enum { complete, timed_out, unanswered, question, idle, stopped };
+pub const WaitEnd = enum { complete, timed_out, unanswered, question, idle, stopped, no_runner };
 
 pub const Options = struct {
     ask: Ask,
     joined_seq: ?u64,
     filter: Board.ReadFilter,
     until_idle: bool,
+    /// Only a new post with the implicit wait should suggest starting a runner.
+    stop_if_undelivered: bool = false,
     timeout: ?Io.Duration,
     cancel: ?*const agent.Cancel = null,
 };
@@ -326,6 +342,16 @@ pub fn wait(io: Io, gpa: Allocator, state: []const u8, board: Board.Board, optio
             if (seat) |held| if ((try questionsFor(pass, fold, held, seq, settlement.kind)).len != 0) break .question;
             if (settlement.state == .complete) break .complete;
             if (settlement.state == .unanswered) early = .unanswered;
+            if (options.stop_if_undelivered and !has_runner) {
+                for (settlement.rows) |row| {
+                    if (row.outcome != .pending) continue;
+                    const recipient = fold.seat(row.peer) orelse continue;
+                    if (recipient.harness != null) {
+                        early = .no_runner;
+                        break;
+                    }
+                }
+            }
         } else {
             filter.during_turn = filter.unread and named(busy, ask.self_name orelse "");
             if ((try board.read(io, pass, gpa, filter)).records.len != 0) break .complete;
@@ -477,6 +503,9 @@ test "a saved request, a misaddressed reply, an unlinked one and a close" {
     try testing.expectEqual(@as(?u64, 4), got.rows[0].unlinked);
     try testing.expectEqual(Outcome.paused, got.rows[0].outcome);
     try testing.expectEqual(@as(?u64, 5), got.rows[1].unlinked);
+    try testing.expect(got.saved);
+    try testing.expectEqual(@as(?u64, 6), got.rows[1].wrong_seq);
+    try testing.expectEqual(@as(?Board.MessageKind, .done), got.rows[1].wrong_kind);
     try testing.expectEqual(Outcome.blocked, got.rows[2].outcome);
     // Without a pause the unseen brief is simply still to come.
     got = (try settle(arena, fold, .{ .reply_to = 3 }, .{})).?;

@@ -820,6 +820,8 @@ pub const conventions = struct {
 };
 
 pub const PreambleResult = struct {
+    /// The sole primary request, delivered whole to a peer answering its author.
+    answer_to: ?u64 = null,
     text: []const u8,
     /// Owed messages delivered whole, and the other traffic shown.
     offered: []const u64,
@@ -1318,6 +1320,7 @@ pub const Board = struct {
         const result = try formatPreamble(tmp, self.name, fold, opts);
         return .{
             .text = try arena.dupe(u8, result.text),
+            .answer_to = result.answer_to,
             .offered = try arena.dupe(u64, result.offered),
             .stubbed = try arena.dupe(u64, result.stubbed),
         };
@@ -1712,6 +1715,8 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult
     const agent_cmd = try formatAgentCmd(arena, opts.command);
     const peer: PeerSnapshot = fold.seat(peer_name) orelse .{ .name = peer_name, .active = true, .joined_seq = 0, .workdir = "" };
 
+    var requests: usize = 0;
+    var parent: ?u64 = null;
     var mine: std.ArrayList(Owed) = .empty;
     var others: std.ArrayList(BoardRecord) = .empty;
     for (fold.messages) |record| {
@@ -1723,6 +1728,16 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult
         // An automatic turn starts above the mail a turn already failed to deliver.
         if (opts.skip_failed and peer.isHeld(record.seq)) continue;
         const message = record.body.message;
+        if (opts.post_answer) |answer| {
+            if (message.requests(peer_name) and (message.kind == .brief or message.kind == .question or message.expect != null)) {
+                requests += 1;
+                const reaches_author = switch (answer) {
+                    .broadcast => true,
+                    .peer => |target| std.mem.eql(u8, target, record.from),
+                };
+                if (reaches_author) parent = record.seq;
+            }
+        }
         const named = message.named(peer_name);
         var prefix: Io.Writer.Allocating = .init(arena);
         const failed_run = if (containsSeq(peer.last_failed_seqs, record.seq) or record.seq <= (peer.last_failed_offer orelse 0)) peer.last_failed_run_id else null;
@@ -1828,7 +1843,14 @@ pub fn formatPreamble(arena: Allocator, board_name: []const u8, fold: FoldResult
         }
     }
     if (out.written().len > opts.max_bytes) out.writer.end = truncateUtf8Prefix(out.written(), opts.max_bytes).len;
-    return .{ .text = try out.toOwnedSlice(), .offered = offered.items, .stubbed = stubbed.items };
+    // Count before trimming. Even a second request shown as a stub makes
+    // attribution ambiguous. Only the sequence number escapes this arena.
+    return .{
+        .text = try out.toOwnedSlice(),
+        .offered = offered.items,
+        .stubbed = stubbed.items,
+        .answer_to = if (requests == 1 and parent != null and std.mem.findScalar(u64, offered.items, parent.?) != null) parent else null,
+    };
 }
 
 fn writePreambleIntro(
@@ -2474,6 +2496,15 @@ test "the preamble delivers the brief whole, lists what it leaves out and prints
     const fold: FoldResult = .{ .peers = &.{alice}, .messages = &records, .head_seq = 5 };
     const command: LiteralCommand = .{ .executable = "/opt/my tools/agent", .state_dir = "/tmp/st" };
 
+    const answer: PreambleOptions = .{ .peer_name = "alice", .command = command, .max_bytes = 4096, .post_answer = .{ .peer = "coordinator" } };
+    try testing.expect((try formatPreamble(a, "swarm", fold, answer)).answer_to == null);
+    var single = fold;
+    single.messages = records[0..3];
+    try testing.expectEqual(@as(?u64, 4), (try formatPreamble(a, "swarm", single, answer)).answer_to);
+    var elsewhere = answer;
+    elsewhere.post_answer = .{ .peer = "bob" };
+    try testing.expect((try formatPreamble(a, "swarm", single, elsewhere)).answer_to == null);
+
     // The report came first and is three times the brief, and the brief still arrives whole.
     const turn = try formatPreamble(a, "swarm", fold, .{ .peer_name = "alice", .command = command, .max_bytes = 4096 });
     try testing.expect(turn.text.len <= 4096);
@@ -2505,7 +2536,8 @@ test "the preamble delivers the brief whole, lists what it leaves out and prints
     const huge = try a.alloc(u8, 9000);
     @memset(huge, 'h');
     const one = [_]BoardRecord{msg(2, "coordinator", "alice", .brief, huge)};
-    const cut = try formatPreamble(a, "swarm", .{ .peers = &.{alice}, .messages = &one, .head_seq = 2 }, .{ .peer_name = "alice", .command = .{ .executable = "agent" }, .max_bytes = 4096 });
+    const cut = try formatPreamble(a, "swarm", .{ .peers = &.{alice}, .messages = &one, .head_seq = 2 }, .{ .peer_name = "alice", .command = .{ .executable = "agent" }, .max_bytes = 4096, .post_answer = .{ .peer = "coordinator" } });
+    try testing.expect(cut.answer_to == null);
     try testing.expect(cut.text.len <= 4096);
     try testing.expectEqual(@as(usize, 0), cut.offered.len);
     try testing.expectEqualSlices(u64, &.{2}, cut.stubbed);
