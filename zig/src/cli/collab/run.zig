@@ -525,8 +525,10 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
                 doc.waiting_on_you = if (snapshot.asks) |reason|
                     try std.fmt.allocPrint(arena, "step {s} is in round {d} and its gate still says not yet: {s}", .{ snapshot.step_name, snapshot.round, try cut(arena, reason, 600, "stream.log") })
                 else
-                    try std.fmt.allocPrint(arena, "step {s} is done when: {s}", .{ snapshot.step_name, snapshot.done_means });
+                    try std.fmt.allocPrint(arena, "you are the gate of step {s}. Read the work against done_means, then answer", .{snapshot.step_name});
+                var has_workers = false;
                 for (snapshot.team) |row| if (row.kind == .worker) {
+                    has_workers = true;
                     try help.append(arena, try std.fmt.allocPrint(arena, "{s}'s report is in {s}/members/{s}/last.md", .{ row.name, shown_dir, row.name }));
                 };
                 if (snapshot.asks != null) {
@@ -535,7 +537,8 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
                     try help.append(arena, "agent collab done ['TEXT'] passes the step over its gate");
                 } else {
                     try help.append(arena, "agent collab done ['TEXT'] passes the step");
-                    try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason");
+                    // A step with no workers has nobody to send a reason back to.
+                    if (has_workers) try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason");
                 }
             } else {
                 try help.append(arena, wake.help());
