@@ -26,7 +26,7 @@ Nothing is added to `agent collab` here. This plan says what the finished CLI lo
 - The flags that existed for the board: `--as`, `--to`, `--board`, `--detach`, `--auto`, `--post-answer`, `--worktree`, `--label`, and `--steer` / `--interrupt` addressed by board and peer name. `--steer` and `--interrupt` by session ID stay as they are. `agent say --to NAME` and `agent collab say --to NAME` are collab's and stay.
 - `AGENT_BOARD` and `AGENT_PEER` mean nothing.
 - Board rows and unread board mail on bare `agent`, and anything the home view printed only so that board mail could be addressed to an open session.
-- Board mail in the Agent Harness plugin's session context. The plugin keeps session presence, a collab member's words, and telling a run's user about it.
+- Board mail in the Agent Harness plugin's session context. The plugin keeps session presence, delivering a teammate's message to a collab member, and telling a run's user about it.
 - The board section of `zig/README.md` and the board documents under `zig/docs/`. Sprint records stay as history.
 - The "Swarm boards" row of the [README feature grid](../../README.md#implementations-and-features). It would be a row of three dashes, and the grid lists what is available. The home-view, presence and skills rows are reworded to what is true afterwards.
 
@@ -43,13 +43,13 @@ Nothing is added to `agent collab` here. This plan says what the finished CLI lo
 | `board post`, `board read`, `--to`, as a team member | Nothing to type for the task: a member's first prompt holds it. `agent say`, or `agent say --to NAME`, tells the team |
 | `board post` as the coordinator | `agent collab say`, or `agent collab say --to NAME` |
 | `board wait` | `agent collab wait`, left in the background. It returns when a step waits on you or the run ends |
-| `board post --await`, `board wait --reply-to` | Retired. `agent collab wait` does not collect addressed replies. A worker's last words go to its gate; put the question in a step's task |
-| `--post-answer` | Retired. A member's last words are its report and the gate reads them |
+| `board post --await`, `board wait --reply-to` | Retired. `agent collab wait` does not collect addressed replies. A worker's report goes to its gate; put the question in a step's task |
+| `--post-answer` | Retired. A worker's last message is its report and the gate reads it |
 | `board status`, `board read --history` | `agent collab` for where the run stands; the run's `stream.log` for everything said |
 | `board list` | Retired. `agent collab` shows the run of this directory; there is one run per directory |
 | `board ack` | Retired. Delivery needs no acknowledgement |
 | `board join`, `board leave` | Retired. The team is the playbook's roles. The run's user, the session that starts it, is the outside seat |
-| `board mcp` | Retired. No separate connection is needed; the Agent Harness plugin delivers a member's words |
+| `board mcp` | Retired. No separate connection is needed; the Agent Harness plugin delivers a teammate's message |
 | `board claim`, `board unclaim` | Retired. Split the work between roles in the playbook |
 | `--worktree` | Make a Git worktree yourself and start the playbook there, or run plain turns in separate worktrees. A run shares one working directory |
 | `board close`, `board run --stop` | `agent collab stop` |
@@ -76,7 +76,7 @@ Each was looked at for a user. None has one this sprint must serve.
 | Collecting a set of addressed replies (`post --await`) | The coordinator | Let go. The gate reads every worker's report |
 | Mail to an open session that is on no team | Nobody known; it was built for the board | Let go. Collab tells its user, the one outside session it needs to reach |
 | An outside session joining as a peer, and the MCP board tools | An interactive session sitting on a board | Let go. The user is the outside seat |
-| Interrupting one member by name | The coordinator, to stop a worker gone wrong | Let go. Words reach a working member, the gate sends work back, and the user can stop the run |
+| Interrupting one member by name | The coordinator, to stop a worker gone wrong | Let go. A message reaches a working member, the gate sends work back, and the user can stop the run |
 | Runner budgets and council check-ins | The coordinator, against runaway turns | Let go. The idle timeout stands and a stuck step is handed to the user |
 | Numbered messages, kinds, threads, cursors, acknowledgements | Peers keeping track of mail | Let go. A member is handed what it needs and the stream is the record |
 | Detached single turns | The board runner | Let go |

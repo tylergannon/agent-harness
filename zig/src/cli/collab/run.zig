@@ -3,8 +3,8 @@
 //!   playbook.json            the playbook the run was started with
 //!   run.json                 the snapshot, replaced whole by the host
 //!   stream.log               one plain line for everything that happens
-//!   members/NAME/inbox/      words waiting for NAME, one `.msg` file each
-//!   members/NAME/last.md     NAME's last words in full
+//!   members/NAME/inbox/      messages waiting for NAME, one `.msg` file each
+//!   members/NAME/last.md     NAME's report: all it wrote in its last turn
 //!   requests/                what a command asks of the host, and its reply
 //!
 //! The host is the only writer of all of it except `requests/*.req`. A command
@@ -509,16 +509,16 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
                     try help.append(arena, if (everyone.len == 0)
                         "Nobody else is in this step, so there is nobody to tell"
                     else
-                        try std.fmt.allocPrint(arena, "agent say WORDS tells {s}. Use it only for what they need to know now", .{try listNames(arena, everyone)}));
-                    try help.append(arena, try std.fmt.allocPrint(arena, "Stop when your task is done. Your last message is your report to {s}. You are woken if the step is not done yet or someone has words for you", .{gateName(snapshot)}));
+                        try std.fmt.allocPrint(arena, "agent say MESSAGE tells {s}. Use it only for what they need to know now", .{try listNames(arena, everyone)}));
+                    try help.append(arena, try std.fmt.allocPrint(arena, "Stop when your task is done. Your last message is your report to {s}. You are woken if the step is not done yet or someone sends you a message", .{gateName(snapshot)}));
                 },
                 .watcher => {
                     const many = workers.len > 1;
-                    try help.append(arena, try std.fmt.allocPrint(arena, "agent say WORDS tells {s} while {s} working, and {s} always", .{ try listNames(arena, workers), if (many) "any of them is" else "it is", gateName(snapshot) }));
+                    try help.append(arena, try std.fmt.allocPrint(arena, "agent say MESSAGE tells {s} while {s} working, and {s} always", .{ try listNames(arena, workers), if (many) "any of them is" else "it is", gateName(snapshot) }));
                     try help.append(arena, try std.fmt.allocPrint(arena, "Stop when you have nothing to add. You are woken when {s}{s} stops or has done more", .{ if (many) "any of " else "", try listNames(arena, workers) }));
                 },
             }
-            if (everyone.len > 1) try help.append(arena, "agent say --to NAME WORDS reaches only that member");
+            if (everyone.len > 1) try help.append(arena, "agent say --to NAME MESSAGE reaches only that member");
         },
         .user => |wake| if (snapshot.status == .running) {
             if (snapshot.waitsOnUser()) {
@@ -532,7 +532,7 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
                     try help.append(arena, try std.fmt.allocPrint(arena, "{s}'s report is in {s}/members/{s}/last.md", .{ row.name, shown_dir, row.name }));
                 };
                 if (snapshot.asks != null) {
-                    try help.append(arena, "agent collab say WORDS gives the workers what they are missing; the gate looks again when they stop");
+                    try help.append(arena, "agent collab say MESSAGE gives the workers what they are missing; the gate looks again when they stop");
                     try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason in place of the gate's");
                     try help.append(arena, "agent collab done ['TEXT'] passes the step over its gate");
                 } else {
@@ -542,7 +542,7 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
                 }
             } else {
                 try help.append(arena, wake.help());
-                if (snapshot.team.len != 0) try help.append(arena, try std.fmt.allocPrint(arena, "agent collab say WORDS tells {s}", .{try listNames(arena, try others(arena, snapshot, null, null))}));
+                if (snapshot.team.len != 0) try help.append(arena, try std.fmt.allocPrint(arena, "agent collab say MESSAGE tells {s}", .{try listNames(arena, try others(arena, snapshot, null, null))}));
             }
             try help.append(arena, "agent collab stop ends the run");
         } else {

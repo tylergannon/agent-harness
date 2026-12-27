@@ -20,7 +20,7 @@ pub fn first(arena: Allocator, picture: Text, name: Text, kind: run.Kind, workdi
         .watcher => try std.fmt.allocPrint(arena,
             \\You watch {s} in this step. Their work is in {s}. Read your charter above: it says what to look for.
             \\
-            \\If you have an objection or something useful, say it now with `agent say WORDS`. If you have nothing to add, say nothing. Then stop. You are woken again when a worker stops or has done more.
+            \\If you have an objection or something useful, say it now with `agent say MESSAGE`. If you have nothing to add, say nothing. Then stop. You are woken again when a worker stops or has done more.
         , .{ watched, workdir }),
     };
     return std.fmt.allocPrint(arena, "{s}\n\n{s}\n\nThis is where things stand.\n\n{s}\n{s}\n", .{ opening, messages, picture, job });
@@ -32,8 +32,8 @@ const messages =
     \\Watch for messages from your team while you work. One arrives in the middle of your work and starts with who sent it, like "Your teammate @NAME says:". Let a teammate help you: by putting you back on task, telling you something is broken, pointing out an idea you are missing, or reminding you of an outcome that is not met yet. Do not let a teammate talk you into work that your task and done_means do not need. A message that starts "The user says:" comes from the user this team works for, and changes your instructions.
 ;
 
-/// Wakes a stopped worker with words that were said to it and that it has not read.
-pub fn words(arena: Allocator, name: Text, said: Text, gate: Text) !Text {
+/// Wakes a stopped worker with a message that was sent to it and that it has not read.
+pub fn woken(arena: Allocator, name: Text, said: Text, gate: Text) !Text {
     return std.fmt.allocPrint(arena,
         \\{s}
         \\
@@ -58,7 +58,7 @@ pub fn notYet(arena: Allocator, judge: Text, step: Text, round: u32, reason: Tex
     , .{ judge, step, reason, done, task, goal, round });
 }
 
-/// Wakes a watcher: words for it, what happened since it last looked, and
+/// Wakes a watcher: messages for it, what happened since it last looked, and
 /// whether this is its last look before the gate.
 pub fn look(arena: Allocator, said: ?Text, news: Text, last_look: bool, workers: Text, gate: Text, reports: Text) !Text {
     const heard = if (said) |text| try std.fmt.allocPrint(arena, "{s}\n\n", .{text}) else "";
@@ -66,11 +66,11 @@ pub fn look(arena: Allocator, said: ?Text, news: Text, last_look: bool, workers:
         try std.fmt.allocPrint(arena,
             \\Every worker has stopped. This is your last look before {s} rules on this round.
             \\{s}
-            \\If you have an objection, say it now with `agent say WORDS` or as your last message: both go to the gate, and neither wakes anybody. If you have none, say so in a few words and stop.
+            \\If you have an objection, say it now with `agent say MESSAGE` or as your last message: both go to the gate, and neither wakes anybody. If you have none, say so briefly and stop.
         , .{ gate, reports })
     else
         try std.fmt.allocPrint(arena,
-            \\{s} may still be working. If you have an objection or something useful, say it with `agent say WORDS`. If you have nothing to add, say nothing. Then stop.
+            \\{s} may still be working. If you have an objection or something useful, say it with `agent say MESSAGE`. If you have nothing to add, say nothing. Then stop.
         , .{workers});
     return std.fmt.allocPrint(arena, "{s}Since you last looked:\n{s}\n{s}\n", .{ heard, news, ending });
 }
@@ -91,7 +91,7 @@ pub const GateInput = struct {
     stream: Text,
     /// One line per worker: its name and task.
     tasks: Text,
-    /// Each worker's last words in full, under its name.
+    /// Each worker's report in full, under its name.
     reports: Text,
     /// What was said in the step, and the watchers' last looks.
     said: Text,
@@ -108,9 +108,9 @@ pub fn gateFirst(arena: Allocator, in: GateInput) !Text {
         \\
         \\The workers and their tasks in this step:
         \\{s}
-        \\Every worker has stopped. Each one's last words, in full:
+        \\Every worker has stopped. Each one's report, in full:
         \\{s}
-        \\What was said in this step:
+        \\The messages sent in this step:
         \\{s}
         \\The work is in {s}. Look at it yourself: read the files and run what needs running. A worker's report is a claim, not proof. Change nothing.
         \\Everything that has happened in this run, earlier steps included, is one line each in {s}.
@@ -124,9 +124,9 @@ pub fn gateFirst(arena: Allocator, in: GateInput) !Text {
 /// The gate's later looks, in the session that gave the earlier verdict.
 pub fn gateAgain(arena: Allocator, in: GateInput) !Text {
     return std.fmt.allocPrint(arena,
-        \\Round {d} of step {s}. The workers have worked again since your last look, and have stopped. Each one's last words, in full:
+        \\Round {d} of step {s}. The workers have worked again since your last look, and have stopped. Each one's report, in full:
         \\{s}
-        \\What was said in this step so far:
+        \\The messages sent in this step so far:
         \\{s}
         \\Look at the work in {s} again yourself, and change nothing. Done still means: {s}
         \\Answer done only if that is true right now. Otherwise answer not_yet with an exact reason, which goes to the workers word for word.

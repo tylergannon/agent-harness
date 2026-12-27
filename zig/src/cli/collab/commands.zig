@@ -31,7 +31,7 @@ const session_forms = [_]Text{
     "agent collab                     shows the run of this directory",
     "agent collab start FILE          starts a run from a playbook and returns at once",
     "agent collab wait                returns when a step waits on you or the run ends",
-    "agent collab say [--to NAME] WORDS   tells the members of the current step",
+    "agent collab say [--to NAME] MESSAGE tells the members of the current step",
     "agent collab done ['TEXT']       passes a step that waits on you",
     "agent collab not-yet 'REASON'    sends that step back to its workers",
     "agent collab stop                ends the run and leaves nothing running",
@@ -46,7 +46,7 @@ const help_text =
     \\  agent collab                     Show the run of this directory
     \\  agent collab start FILE          Start a run from a playbook. Returns at once
     \\  agent collab wait                Return when a step waits on you or the run ends
-    \\  agent collab say [--to NAME] WORDS
+    \\  agent collab say [--to NAME] MESSAGE
     \\                                   Tell the members of the current step
     \\  agent collab done ['TEXT']       Pass a step that waits on you
     \\  agent collab not-yet 'REASON'    Send that step back to its workers
@@ -118,12 +118,13 @@ const wait_help =
 ;
 
 const say_help =
-    \\agent collab say [--to NAME] WORDS
+    \\agent collab say [--to NAME] MESSAGE
     \\
-    \\Tell the members of the current step. A working member gets the words after
-    \\its current command. A stopped member is woken with them. --to NAME reaches
-    \\only that member. Plain words need no quotes. Quote anything your shell
-    \\would read, such as ( ) ; & ' or $, or pipe long words in:
+    \\Send the members of the current step a message. A working member gets it
+    \\after its current command, marked "The user says:". A stopped member is
+    \\woken with it. --to NAME reaches only that member. Plain text needs no
+    \\quotes. Quote anything your shell would read, such as ( ) ; & ' or $, or
+    \\pipe a long message in:
     \\
     \\  agent collab say the deadline moved to Friday
     \\  agent collab say --to writer 'Use the second example (the short one).'
@@ -165,14 +166,15 @@ const stop_help =
 ;
 
 const member_say_help =
-    \\agent say [--to NAME] WORDS
+    \\agent say [--to NAME] MESSAGE
     \\
-    \\Tell your team something. Who hears it follows from your role: a worker
+    \\Send your team a message. Who gets it follows from your role: a worker
     \\speaks to the rest of the step, a watcher to the workers while any is
     \\working and always to the gate. --to NAME reaches only that member.
-    \\A working member gets the words after its current command. A stopped one is
-    \\woken with them. Plain words need no quotes. Quote anything your shell
-    \\would read, such as ( ) ; & ' or $, or pipe long words in:
+    \\A working member gets it after its current command, marked with your
+    \\name. A stopped one is woken with it. Plain text needs no quotes. Quote
+    \\anything your shell would read, such as ( ) ; & ' or $, or pipe a long
+    \\message in:
     \\
     \\  agent say the schema changed, reread types.zig
     \\  agent say --to tester 'Run it with --all (it exits 0 now).'
@@ -248,7 +250,7 @@ pub fn route(init: std.process.Init, argv: Args) !?u8 {
         // A user that leaves out `collab` would otherwise be
         // told how to quote a prompt.
         if (argv.len >= 2 and eql(u8, argv[0], "say")) if (try here(init)) |found| if (found.snapshot.status == .running)
-            return try out.mistake(&.{ "agent collab say WORDS            tells everyone in the current step", "agent collab say --to NAME WORDS  reaches only that member" }, "agent say is for the members of a run. You started {s}, so write agent collab say", .{found.snapshot.name});
+            return try out.mistake(&.{ "agent collab say MESSAGE            tells everyone in the current step", "agent collab say --to NAME MESSAGE  reaches only that member" }, "agent say is for the members of a run. You started {s}, so write agent collab say", .{found.snapshot.name});
         return null;
     }
     if (argv.len == 0) return try memberPicture(init, out, dir.?, name.?);
@@ -261,14 +263,14 @@ pub fn route(init: std.process.Init, argv: Args) !?u8 {
 fn memberForms(init: std.process.Init, dir: Text, name: Text) ![]const Text {
     const arena = init.arena.allocator();
     var forms: std.ArrayList(Text) = .empty;
-    try forms.append(arena, "agent                      shows where the run stands");
+    try forms.append(arena, "agent                        shows where the run stands");
     const snapshot = run.readSnapshot(init.io, arena, dir) catch null;
     const everyone = if (snapshot) |s| try run.others(arena, s, name, null) else &.{};
     if (everyone.len == 0) {
-        try forms.append(arena, "agent say WORDS            tells your team; words need no quotes");
+        try forms.append(arena, "agent say MESSAGE            tells your team; plain text needs no quotes");
     } else {
-        try forms.append(arena, try std.fmt.allocPrint(arena, "agent say WORDS            tells your team ({s}); words need no quotes, or pipe them in", .{try run.listNames(arena, everyone)}));
-        try forms.append(arena, "agent say --to NAME WORDS  reaches only that member");
+        try forms.append(arena, try std.fmt.allocPrint(arena, "agent say MESSAGE            tells your team ({s}); plain text needs no quotes, or pipe it in", .{try run.listNames(arena, everyone)}));
+        try forms.append(arena, "agent say --to NAME MESSAGE  reaches only that member");
     }
     try forms.append(arena, "Your result is your last message when you stop. No command sends it");
     return forms.items;
@@ -285,22 +287,22 @@ fn memberPicture(init: std.process.Init, out: Out, dir: Text, name: Text) !u8 {
 const Say = union(enum) {
     help,
     mistake: Text,
-    words: struct { to: ?Text, text: Text },
+    message: struct { to: ?Text, text: Text },
 };
 
-/// Words need no quotes. `--to NAME` works before or after them. An unknown
-/// flag is refused, never sent as words.
+/// A message needs no quotes. `--to NAME` works before or after it. An unknown
+/// flag is refused, never sent as part of the message.
 fn parseSay(init: std.process.Init, args: Args) !Say {
     const arena = init.arena.allocator();
     var to: ?Text = null;
-    var words: Io.Writer.Allocating = .init(arena);
+    var message: Io.Writer.Allocating = .init(arena);
     var literal = false;
     var stdin = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg: Text = args[i];
         if (!literal) {
-            // -h among the words is a word.
+            // -h inside the message is part of it.
             if (eql(u8, arg, "--help") or (i == 0 and eql(u8, arg, "-h"))) return .help;
             if (eql(u8, arg, "--")) {
                 literal = true;
@@ -323,24 +325,24 @@ fn parseSay(init: std.process.Init, args: Args) !Say {
                 stdin = true;
                 continue;
             }
-            // A dash before the first word is a flag someone meant. Later on it is a word.
-            if (isFlag(arg) or (words.written().len == 0 and arg.len > 1 and arg[0] == '-'))
-                return .{ .mistake = try std.fmt.allocPrint(arena, "unknown flag {s}. The only flag is --to NAME. To say words that start with a dash, put -- before them", .{arg}) };
+            // A dash before the message starts is a flag someone meant. Later on it is text.
+            if (isFlag(arg) or (message.written().len == 0 and arg.len > 1 and arg[0] == '-'))
+                return .{ .mistake = try std.fmt.allocPrint(arena, "unknown flag {s}. The only flag is --to NAME. To send a message that starts with a dash, put -- before it", .{arg}) };
         }
-        if (words.written().len != 0) try words.writer.writeByte(' ');
-        try words.writer.writeAll(arg);
+        if (message.written().len != 0) try message.writer.writeByte(' ');
+        try message.writer.writeAll(arg);
     }
-    var text: Text = words.written();
-    // Long words can be piped in.
+    var text: Text = message.written();
+    // A long message can be piped in.
     if (text.len == 0 and (stdin or !(Io.File.stdin().isTty(init.io) catch true))) {
         var buffer: [4096]u8 = undefined;
         var input = Io.File.stdin().readerStreaming(init.io, &buffer);
         text = input.interface.allocRemaining(arena, .limited(1024 * 1024)) catch "";
     }
     text = std.mem.trim(u8, text, &std.ascii.whitespace);
-    if (text.len == 0) return .{ .mistake = "there are no words to say" };
-    if (!std.unicode.utf8ValidateSlice(text)) return .{ .mistake = "the words are not valid UTF-8 text" };
-    return .{ .words = .{ .to = to, .text = text } };
+    if (text.len == 0) return .{ .mistake = "there is no message to send" };
+    if (!std.unicode.utf8ValidateSlice(text)) return .{ .mistake = "the message is not valid UTF-8 text" };
+    return .{ .message = .{ .to = to, .text = text } };
 }
 
 /// A request of the user. If the run has ended by it, the
@@ -373,7 +375,7 @@ fn memberSay(init: std.process.Init, out: Out, dir: Text, name: Text, args: Args
             return 0;
         },
         .mistake => |what| return out.mistake(forms, "{s}", .{what}),
-        .words => |words| words,
+        .message => |message| message,
     };
     const snapshot = run.readSnapshot(init.io, arena, dir) catch |err|
         return out.failure(&.{}, "cannot read the run in {s} ({s})", .{ dir, @errorName(err) });
@@ -465,8 +467,8 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
                     try out.raw(say_help);
                     return 0;
                 },
-                .mistake => |what| return out.mistake(&.{ "agent collab say WORDS            tells everyone in the current step", "agent collab say --to NAME WORDS  reaches only that member", "cat FILE | agent collab say       pipes long words in" }, "{s}", .{what}),
-                .words => |words| words,
+                .mistake => |what| return out.mistake(&.{ "agent collab say MESSAGE            tells everyone in the current step", "agent collab say --to NAME MESSAGE  reaches only that member", "cat FILE | agent collab say         pipes a long message in" }, "{s}", .{what}),
+                .message => |message| message,
             };
             const found = try here(init) orelse return out.failure(&no_run_help, "no run in this directory, so nobody is there to hear it", .{});
             if (found.snapshot.status != .running)
@@ -478,7 +480,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
             var text: Io.Writer.Allocating = .init(arena);
             for (rest) |arg| {
                 if (isFlag(arg) or (text.written().len == 0 and arg.len > 1 and arg[0] == '-'))
-                    return out.mistake(form, "unknown flag {s}. {s} takes only words", .{ arg, command });
+                    return out.mistake(form, "unknown flag {s}. {s} takes only its text", .{ arg, command });
                 if (text.written().len != 0) try text.writer.writeByte(' ');
                 try text.writer.writeAll(arg);
             }
@@ -553,12 +555,12 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
         }
     }
     if (mistakes.items.len != 0) return refused(out, mistakes.items);
-    // A member is given its team's words by the Agent Harness plugin of its
+    // A member is given its team's messages by the Agent Harness plugin of its
     // app. A gate is not a member and needs none.
     var needed = apps.iterator();
     const command = try main_mod.invokedCommand(init);
     while (needed.next()) |app| if (try plugin.readiness(init, app, command)) |fix| {
-        return out.failure(&.{ fix, "Then run agent collab start FILE again. No model was called" }, "this playbook has members on {s}, and the Agent Harness plugin is not ready there, so they could not be given their team's words", .{switch (app) {
+        return out.failure(&.{ fix, "Then run agent collab start FILE again. No model was called" }, "this playbook has members on {s}, and the Agent Harness plugin is not ready there, so their team's messages could not reach them while they work", .{switch (app) {
             .claude => "Claude Code",
             .codex => "Codex",
             .agy => "Antigravity",

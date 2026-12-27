@@ -60,8 +60,8 @@ pub fn handle(io: Io, arena: Allocator, writer: *Io.Writer, target: Target, inpu
     const envelope = try std.json.parseFromSliceLeaky(Envelope, arena, input, .{ .ignore_unknown_fields = true });
     const event = envelope.hook_event_name orelse envelope.hookEventName orelse return false;
     const post_tool = eql(u8, event, "PostToolUse");
-    // Claude Code names the subagent a hook fires in. Words handed to a
-    // subagent never reach the member, so they wait for its own next command.
+    // Claude Code names the subagent a hook fires in. A message handed to a
+    // subagent never reaches the member, so it waits for the member's own next command.
     if (member) |who| if (envelope.agent_id == null) {
         const boundary = if (target == .agy) eql(u8, event, "PreInvocation") else post_tool;
         if (boundary or eql(u8, event, "Stop")) {
