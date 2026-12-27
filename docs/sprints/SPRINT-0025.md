@@ -76,7 +76,7 @@ A JSON file with a goal, roles and ordered steps. No loops and no conditions.
     },
     {
       "name": "accept",
-      "gate": { "judge": "starting-session", "done": "Tyler has read the quickstart and accepts it." }
+      "gate": { "judge": "starting-session", "done": "The person who asked has read the quickstart and accepts it." }
     }
   ]
 }
@@ -93,7 +93,7 @@ A JSON file with a goal, roles and ordered steps. No loops and no conditions.
 
 - Workers and watchers start together. Each one's first prompt is the picture below plus its task, so nobody runs a command to learn its job.
 - A member with nothing to do stops. It is woken when there is something for it. That is the whole rule, for workers and watchers alike.
-- A watcher is woken when a worker stops, when the workers have kept working for a few minutes since it last looked, and when someone speaks to it.
+- A watcher is woken when a worker stops, when someone speaks to it, and while the work is still going: often enough to object before the work is finished, and not so often that it is woken to say nothing. A few minutes of work since it last looked is the starting point, to be tuned in the live runs.
 - When every worker has stopped, the round closes. Each watcher gets one last look at what it has not seen, and what it says then goes to the gate and wakes nobody. Then the gate looks at the work, each worker's last words in full, and what was said in the step. It answers done, or not yet with a reason. Not yet goes back to the same workers in the same sessions and starts the next round. Done starts the next step.
 - The gate rules once in every round, whatever the watchers say.
 - Only words said on purpose wake a stopped member. A turn's last words wake nobody but the watchers and the gate, so two members cannot keep waking each other.
@@ -139,7 +139,7 @@ heard[2]{name,state,gets_it}:
 
 In a watcher's last look the answer names the gate instead, since that is who will read the words.
 
-`agent say --to NAME 'WORDS'` reaches only that member.
+`agent say --to NAME 'WORDS'` reaches only that member. The flag works before or after the words. Words need no quotes, so `agent say the build is broken` works, and long words can be piped in.
 
 A working member receives the words without asking, after its current command, and a turn does not end with words unread. A worker can finish a step without typing anything.
 
@@ -162,11 +162,11 @@ Everything that happens goes to one stream of plain lines a person can follow wi
 ### How every command answers
 
 - Everything is on stdout in the same compact form as the rest of the CLI, errors included. Exit status is 0 for success, 1 for a failure and 2 for a mistake in the command.
-- A mistake is fixed in one step. The error says what was wrong and prints the forms that are valid for whoever is asking, a member or the starting session. An unknown flag or a stray argument is refused, never ignored or sent as words. `--help` on any command prints that command's help and does nothing else.
+- A mistake is fixed in one step. The error says what was wrong and prints the forms that are valid for whoever is asking, a member or the starting session. An unknown flag is refused, never ignored or sent as words. `--help` on any command prints that command's help and does nothing else.
 - Asking for what is already so is not an error. Stopping a run that has ended, or answering a step that is not waiting, says so and exits 0.
 - Nothing is said plainly: no run here, nothing said yet, nobody else in the step.
 - Lists are short and say how many there are in all. Long text is cut, with its full length and where the whole of it is.
-- Every answer ends with the next commands that make sense from there, with real names filled in.
+- Where the next step is not obvious, an answer ends with the commands that make sense from there, with real names filled in.
 
 ### The plugin
 
@@ -208,14 +208,14 @@ Tyler's, in his words:
 - Delivery stays simple: "you don't need complicated synchronization logic, if you design the message delivery logic in concert with the session startup logic, so that they just don't have room to race with one another."
 - The CLI is checked against the AXI skill.
 
-The planning agents', which Tyler has seen and not objected to: JSON on disk; a role keeps its session and a gate starts fresh; a failed turn stops the run.
+The planning agents', which Tyler has seen and let pass: a role keeps its session and a gate starts fresh; a failed turn stops the run; the host picks the audience from the speaker's role; `agent say`; a watcher is woken instead of sitting in a blocking watch command; only words said on purpose wake a stopped member. JSON on disk is here too, with his words: "JSON is a horrible language for communicating with humans." He then cut the playbook viewer and let JSON stand.
 
 The planning agents', which Tyler questioned: a worker's turn ending is only its opinion, and the gate's verdict is the one completion signal. Tyler: "I'm not sold. What do we say about all of the supporting characters? What if one of them goes idle?" The rule that a stopped member is woken when there is something for it was the answer, and he let the design that keeps the gate's verdict pass. He has not said he is sold.
 
 New in this rewrite, and not yet seen by Tyler:
 
 - **`--to NAME` instead of `@name` in the words.** A flag can be checked: a wrong name is refused with the team's names. A name inside the words cannot be told from ordinary text such as `@import`.
-- **A last look for watchers before the gate,** once per round, with what they say going to the gate. Otherwise a gate can say done while a watcher's objection is still being written.
+- **A last look for watchers before the gate,** once per round, with what they say going to the gate. Otherwise a gate can say done while a watcher's objection is still being written. It replaces "watchers never hold a step up", which was an earlier agent's rule and not Tyler's.
 - **The round number in the picture.** It is how a step that is not converging shows, in place of a cap on rounds.
 - **A cold start is one of the proofs.** It is the direct test that the commands teach themselves.
 
