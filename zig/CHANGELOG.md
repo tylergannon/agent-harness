@@ -1,7 +1,7 @@
 # Unreleased
 
 - `agent collab` runs a playbook with a team of models: a JSON file with a goal, roles and ordered steps, each with workers, optional watchers and one gate. `agent collab start FILE` returns at once, `agent collab wait` returns when a step waits on you or the run ends, and `say`, `done`, `not-yet` and `stop` manage the run. Inside a run a member's plain `agent` shows where the run stands and `agent say` tells its team. Members run on Claude Code, Codex exec and Antigravity. See the [quickstart](README.md#collab-run-a-playbook-with-a-team).
-- The plugin is now one Agent Harness plugin per app. It replaces the presence plugin, hands a collab member its team's messages while it works, and tells a session at its next prompt about a run that waits on it or has ended. Run `agent plugin install codex|claude|agy` again, and approve the six hooks once in Codex `/hooks`.
+- The plugin is now one Agent Harness plugin per app. It replaces the presence plugin, hands a collab member its team's messages while it works, and tells a session at its next prompt about a run that waits on it or has ended. Run `agent plugin install codex|claude|agy`, and approve the six hooks once in Codex `/hooks`. An older presence plugin is not removed for you: remove it first with `codex plugin remove presence@agent-harness-local`, `claude plugin uninstall presence@agent-harness-local` or `agy plugin uninstall agent-harness-presence`.
 
 - Saved board rounds replay all answers and corrections. Receipts distinguish hosted recipients from required replies. An idle peer without a runner gets recovery guidance. A manual `--post-answer` turn without a prompt links one fully delivered request back to its author. Waits surface wrong-kind replies without consuming them.
 

@@ -6,10 +6,8 @@ const Io = std.Io;
 const Text = []const u8;
 pub const Target = enum { codex, claude, agy };
 const plugin_name = "agent-harness";
-const legacy_agy = "agent-harness-presence";
 const market = "agent-harness-local";
 const selector = plugin_name ++ "@" ++ market;
-const legacy_selector = "presence@" ++ market;
 const marketplace =
     \\{"name":"agent-harness-local","plugins":[{"name":"agent-harness","source":{"source":"local","path":"./plugins/agent-harness"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"},"category":"Productivity"}]}
 ;
@@ -293,14 +291,6 @@ fn installAgy(init: std.process.Init, state: Text, current: ?Installed, diagnost
 }
 
 fn installPlugin(init: std.process.Init, target: Target, state: Text, current: ?Installed, diagnostic: *?Text) !void {
-    const legacy = if (target == .agy) legacy_agy else legacy_selector;
-    if (try query(init, target, legacy, diagnostic) != null) {
-        _ = try native(init, switch (target) {
-            .codex => &.{ "codex", "plugin", "remove", legacy },
-            .claude => &.{ "claude", "plugin", "uninstall", legacy },
-            .agy => &.{ "agy", "plugin", "uninstall", legacy },
-        }, diagnostic);
-    }
     if (target == .agy) return installAgy(init, state, current, diagnostic);
     const arena = init.arena.allocator();
     const root = try std.fs.path.join(arena, &.{ state, if (target == .codex) "zig/codex-marketplace" else "zig/claude-marketplace" });
