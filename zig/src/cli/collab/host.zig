@@ -69,7 +69,10 @@ const Member = struct {
     doing_buffer: [160]u8 = undefined,
     /// Everything it wrote in the turn that is running.
     words: std.ArrayList(u8) = .empty,
-    /// Everything it wrote in its last finished turn.
+    /// Where the latest thing it wrote starts in `words`.
+    latest: usize = 0,
+    /// A worker: everything it wrote in this round, over every turn it had
+    /// in it. A watcher: what it wrote in its last finished turn.
     last_words: Text = "",
     /// A watcher: how much of the stream it has been shown.
     seen: u64 = 0,
@@ -312,6 +315,7 @@ const Host = struct {
         m.since_ms = self.now();
         m.doing = "starting";
         m.words.clearRetainingCapacity();
+        m.latest = 0;
         self.dirty = true;
     }
 
@@ -346,6 +350,7 @@ const Host = struct {
             const text = std.mem.trim(u8, line.text orelse return, &std.ascii.whitespace);
             if (text.len == 0) return;
             if (m.words.items.len != 0) try m.words.appendSlice(self.gpa, "\n\n");
+            m.latest = m.words.items.len;
             try m.words.appendSlice(self.gpa, text);
             m.doing = "writing";
         } else if (eql(u8, line.type, "tool_started")) {
@@ -414,11 +419,18 @@ const Host = struct {
         if (ended.code != 0)
             return self.fail("{s}'s turn failed: {s}", .{ m.name, ended.result.@"error" orelse "its process ended without a result" });
         const words = if (m.words.items.len != 0) m.words.items else ended.result.output orelse "";
-        m.last_words = try self.keep.dupe(u8, words);
+        // A worker woken with words writes a short follow-up. The gate still
+        // needs the report that came before it.
+        m.last_words = if (m.kind == .worker and m.last_words.len != 0)
+            try std.fmt.allocPrint(self.keep, "{s}\n\n(It was then woken with words, and wrote:)\n\n{s}", .{ m.last_words, words })
+        else
+            try self.keep.dupe(u8, words);
         const home = try self.dir.openDir(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name }), .{});
         defer home.close(self.io);
-        try run.writeWhole(self.io, home, "last.md", words);
-        try self.note(m.name, "stopped: {s}", .{try run.cut(self.scratch, try run.flatten(self.scratch, words), 300, try std.fmt.allocPrint(self.scratch, "members/{s}/last.md beside this file", .{m.name}))});
+        try run.writeWhole(self.io, home, "last.md", m.last_words);
+        // The line shows where its closing message starts, not its first aside.
+        const closing = if (m.words.items.len != 0) m.words.items[m.latest..] else words;
+        try self.note(m.name, "stopped: {s}", .{try run.cut(self.scratch, try run.flatten(self.scratch, closing), 240, try std.fmt.allocPrint(self.scratch, "members/{s}/last.md beside this file", .{m.name}))});
         // A worker with words waiting is about to be woken, so it has not
         // stopped in any sense a watcher cares about.
         if (m.kind == .worker and !try self.waiting(m)) for (self.members) |*w| {
@@ -442,6 +454,15 @@ const Host = struct {
             try all.writer.writeAll(std.mem.trim(u8, body, &std.ascii.whitespace));
         }
         return all.written();
+    }
+
+    /// A member of the step that is working, or is about to be woken with
+    /// words. No step passes while there is one.
+    fn stirring(self: *Host) !?*const Member {
+        for (self.members) |*m| {
+            if (m.in_step and (m.turn != null or try self.waiting(m))) return m;
+        }
+        return null;
     }
 
     fn waiting(self: *Host, m: *const Member) !bool {
@@ -502,6 +523,7 @@ const Host = struct {
             m.in_step = true;
             m.kind = .worker;
             m.task = worker.task;
+            m.last_words = "";
         }
         for (step.watcherList()) |watcher| {
             const m = self.member(watcher).?;
@@ -548,6 +570,7 @@ const Host = struct {
             .round = self.round,
             .done = step.gate.done,
             .workdir = self.workdir,
+            .stream = try std.fs.path.join(self.scratch, &.{ self.dir_path, "stream.log" }),
             .tasks = tasks.written(),
             .reports = reports.written(),
             .said = said.written(),
@@ -558,9 +581,11 @@ const Host = struct {
 
     fn ruled(self: *Host) !void {
         const ended = try self.reap(&self.gate);
-        if (self.gate_set_aside) {
+        // A ruling made without what a woken member is about to do or say
+        // would pass a step that is still moving.
+        if (self.gate_set_aside or try self.stirring() != null) {
             self.gate_set_aside = false;
-            return self.note("gate", "ruling set aside: a worker was woken while it was deciding, so it looks again", .{});
+            return self.note("gate", "ruling set aside: a member was woken with words while it was deciding, so it looks again", .{});
         }
         if (ended.code != 0)
             return self.fail("the gate's turn failed: {s}", .{ended.result.@"error" orelse "its process ended without a result"});
@@ -626,6 +651,7 @@ const Host = struct {
             if (!m.in_step) continue;
             m.last_look = false;
             if (m.kind != .worker) continue;
+            m.last_words = "";
             // Words that were waiting go with the reason.
             const waiting_words = try self.drain(m);
             const reason_prompt = try prompts.notYet(self.scratch, judge_name, step.name, self.round, reason, step.gate.done, m.task, self.playbook.goal);
@@ -653,6 +679,15 @@ const Host = struct {
             self.released();
             self.setPhase(.working);
         }
+        // A watcher woken with words at the gate has another last look, and
+        // the gate waits for it.
+        if (self.phase == .gate) for (self.members) |m| if (m.in_step and m.kind == .watcher and m.turn != null) {
+            if (self.gate.turn != null) self.gate_set_aside = true;
+            self.gate_due = false;
+            self.asks = null;
+            self.setPhase(.last_look);
+            break;
+        };
         switch (self.phase) {
             .working => {
                 const working = self.anyWorkerWorking();
@@ -731,6 +766,10 @@ const Host = struct {
         const command: Text = if (speaker == null) "agent collab say" else "agent say";
         var audience: std.ArrayList(*Member) = .empty;
         var to_gate = false;
+        const watcher = speaker != null and speaker.?.kind == .watcher;
+        // Once every worker has stopped, a watcher's words go to the gate
+        // and wake nobody, whoever they name.
+        const gate_only = watcher and !self.anyWorkerWorking();
         if (request.to) |name| {
             const target = self.member(name);
             if (target == null or !target.?.in_step or target == speaker) {
@@ -745,18 +784,17 @@ const Host = struct {
                     try std.fmt.allocPrint(self.scratch, "{s} WORDS, without --to, reaches everyone your role speaks to", .{command}),
                 });
             }
-            try audience.append(self.scratch, target.?);
+            if (!gate_only) try audience.append(self.scratch, target.?);
         } else {
-            const watcher = speaker != null and speaker.?.kind == .watcher;
             // A watcher speaks to the workers while any is working, and always to the gate.
-            const workers_hear = !watcher or self.anyWorkerWorking();
             to_gate = watcher;
             for (self.members) |*m| {
                 if (!m.in_step or m == speaker) continue;
-                if (watcher and (m.kind != .worker or !workers_hear)) continue;
+                if (watcher and (m.kind != .worker or gate_only)) continue;
                 try audience.append(self.scratch, m);
             }
         }
+        const named: ?Text = if (gate_only) null else request.to;
         if (speaker == null and audience.items.len == 0)
             return self.reply(stem, 0, struct { heard: Text }{ .heard = try std.fmt.allocPrint(self.scratch, "nobody is in step {s}, so nothing was delivered", .{self.current().name}) }, &.{});
         const words = std.mem.trim(u8, request.text, &std.ascii.whitespace);
@@ -765,7 +803,7 @@ const Host = struct {
         for (audience.items) |m| {
             const inbox = try self.dir.createDirPathOpen(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name, "inbox" }), .{ .permissions = .fromMode(0o700) });
             defer inbox.close(self.io);
-            const text = try std.fmt.allocPrint(self.scratch, "{s} says{s}: {s}\n", .{ from, if (request.to != null) " to you only" else "", words });
+            const text = try std.fmt.allocPrint(self.scratch, "{s} says{s}: {s}\n", .{ from, if (named != null) " to you only" else "", words });
             // Names sort by the time said. The host alone writes them, one at a time.
             try run.writeWhole(self.io, inbox, try std.fmt.allocPrint(self.scratch, "{d:0>15}-{d:0>6}.msg", .{ inbox_stamp, self.events }), text);
             try rows.append(self.scratch, .{
@@ -780,22 +818,32 @@ const Host = struct {
             .gets_it = "reads it before it rules",
         });
         try self.said.append(self.keep, try std.fmt.allocPrint(self.keep, "{s}{s}: {s}", .{
-            from, if (request.to) |name| try std.fmt.allocPrint(self.scratch, ", to {s} only", .{name}) else "", words,
+            from, if (named) |name| try std.fmt.allocPrint(self.scratch, ", to {s} only", .{name}) else "", words,
         }));
         try self.note(if (speaker) |m| m.name else pb.starting_session, "said{s}: {s}", .{
-            if (request.to) |name| try std.fmt.allocPrint(self.scratch, " to {s}", .{name}) else "", words,
+            if (named) |name| try std.fmt.allocPrint(self.scratch, " to {s}", .{name}) else "", words,
         });
-        try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, &.{});
+        try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, if (gate_only and request.to != null)
+            &.{try std.fmt.allocPrint(self.scratch, "Every worker has stopped, so {s} was not woken. The gate decides whether the workers go again", .{request.to.?})}
+        else
+            &.{});
     }
 
     fn answer(self: *Host, stem: Text, request: run.Request) !void {
         const Done = struct { collab: Text };
         const step = self.current();
-        if (!(self.phase == .gate and (self.sessionJudges() or self.asks != null))) {
+        const stirring_member = try self.stirring();
+        if (stirring_member != null or !(self.phase == .gate and (self.sessionJudges() or self.asks != null))) {
+            const asks_you = self.sessionJudges() or self.asks != null;
             return self.reply(stem, 0, Done{ .collab = try std.fmt.allocPrint(self.scratch, "step {s} is not waiting on you, so nothing changed. {s}", .{
                 step.name,
-                if (self.sessionJudges()) "It asks you once its workers have stopped" else try std.fmt.allocPrint(self.scratch, "Its gate is a model, and asks you only after {d} rounds of not yet", .{run.rounds_before_asking}),
-            }) }, &.{"agent collab shows where the run stands"});
+                if (!asks_you)
+                    try std.fmt.allocPrint(self.scratch, "Its gate is a model, and asks you only after {d} rounds of not yet", .{run.rounds_before_asking})
+                else if (stirring_member) |m|
+                    try std.fmt.allocPrint(self.scratch, "{s} is working. It asks you when everyone in it has stopped", .{m.name})
+                else
+                    "It asks you when everyone in it has stopped",
+            }) }, &.{if (asks_you) self.wake.help() else "agent collab shows where the run stands"});
         }
         const text = std.mem.trim(u8, request.text, &std.ascii.whitespace);
         if (request.ask == .not_yet and step.workerList().len == 0) {
@@ -915,9 +963,12 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
     runLoop(&host, &signals.cancel) catch |err| {
         host.fail("the host failed ({s})", .{@errorName(err)}) catch {};
     };
-    // Whoever stopped a run knows it has ended.
-    if (host.status != .stopped) host.tellSession() catch {};
     host.save() catch {};
+    // Whoever stopped a run knows it has ended.
+    if (host.status != .stopped) {
+        host.tellSession() catch {};
+        host.save() catch {};
+    }
     host.waiters.cancel(io);
     for (host.members) |*m| m.words.deinit(gpa);
     host.gate.words.deinit(gpa);

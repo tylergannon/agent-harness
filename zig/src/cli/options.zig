@@ -153,7 +153,7 @@ pub const help =
     \\                        replace them with the completed text, reasoning or
     \\                        tool_started.input_json
     \\  -h, --help            Print this help
-    \\  -v, --version         Print the version
+    \\  -v, -V, --version     Print the version
     \\
     \\Every value option also accepts --flag=VALUE, which allows a leading -.
     \\Exit status:
@@ -507,7 +507,7 @@ pub const Options = struct {
                 self.info = .help;
                 return;
             }
-            if (eql(u8, arg, "-v") or eql(u8, arg, "--version")) {
+            if (eql(u8, arg, "-v") or eql(u8, arg, "-V") or eql(u8, arg, "--version")) {
                 self.info = .version;
                 return;
             }

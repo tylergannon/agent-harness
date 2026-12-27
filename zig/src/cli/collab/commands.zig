@@ -122,10 +122,11 @@ const say_help =
     \\
     \\Tell the members of the current step. A working member gets the words after
     \\its current command. A stopped member is woken with them. --to NAME reaches
-    \\only that member. Words need no quotes, and long words can be piped in:
+    \\only that member. Plain words need no quotes. Quote anything your shell
+    \\would read, such as ( ) ; & ' or $, or pipe long words in:
     \\
     \\  agent collab say the deadline moved to Friday
-    \\  agent collab say --to writer 'Use the second example.'
+    \\  agent collab say --to writer 'Use the second example (the short one).'
     \\  cat notes.md | agent collab say
     \\
 ;
@@ -138,6 +139,9 @@ const done_help =
     \\ask your human in your own app if the step needs their word. When the step
     \\waits on you because its model gate keeps saying not yet, done overrules it.
     \\
+    \\  agent collab done
+    \\  agent collab done 'Read it and ran both examples.'
+    \\
 ;
 
 const not_yet_help =
@@ -146,6 +150,9 @@ const not_yet_help =
     \\Send a step that waits on this session back to its workers. REASON is given
     \\to them word for word as their next instruction, so say exactly what is
     \\missing.
+    \\
+    \\  agent collab not-yet 'The second example prints 15, not 14. Fix it or the text.'
+    \\  agent collab not-yet 'Add the missing test for an empty argument.'
     \\
 ;
 
@@ -164,10 +171,11 @@ const member_say_help =
     \\speaks to the rest of the step, a watcher to the workers while any is
     \\working and always to the gate. --to NAME reaches only that member.
     \\A working member gets the words after its current command. A stopped one is
-    \\woken with them. Words need no quotes, and long words can be piped in:
+    \\woken with them. Plain words need no quotes. Quote anything your shell
+    \\would read, such as ( ) ; & ' or $, or pipe long words in:
     \\
     \\  agent say the schema changed, reread types.zig
-    \\  agent say --to tester 'Run it with --all.'
+    \\  agent say --to tester 'Run it with --all (it exits 0 now).'
     \\  cat notes.md | agent say
     \\
     \\Plain `agent` shows where the run stands. Your result is never sent with a
@@ -236,7 +244,13 @@ pub fn route(init: std.process.Init, argv: Args) !?u8 {
             return try out.mistake(try memberForms(init, dir.?, name.?), "agent collab belongs to the session that started this run. You are its member {s}", .{name.?});
         return try session(init, out, argv[1..]);
     }
-    if (!is_member) return null;
+    if (!is_member) {
+        // The starting session that leaves out `collab` would otherwise be
+        // told how to quote a prompt.
+        if (argv.len >= 2 and eql(u8, argv[0], "say")) if (try here(init)) |found| if (found.snapshot.status == .running)
+            return try out.mistake(&.{ "agent collab say WORDS            tells everyone in the current step", "agent collab say --to NAME WORDS  reaches only that member" }, "agent say is for the members of a run. You started {s}, so write agent collab say", .{found.snapshot.name});
+        return null;
+    }
     if (argv.len == 0) return try memberPicture(init, out, dir.?, name.?);
     if (eql(u8, argv[0], "say")) return try memberSay(init, out, dir.?, name.?, argv[1..]);
     return null;
@@ -305,11 +319,13 @@ fn parseSay(init: std.process.Init, args: Args) !Say {
                 if (to.?.len == 0) return .{ .mistake = "--to needs a member's name after it" };
                 continue;
             }
-            if (isFlag(arg)) return .{ .mistake = try std.fmt.allocPrint(arena, "unknown flag {s}. The only flag is --to NAME. To say words that start with --, put -- before them", .{arg}) };
             if (eql(u8, arg, "-")) {
                 stdin = true;
                 continue;
             }
+            // A dash before the first word is a flag someone meant. Later on it is a word.
+            if (isFlag(arg) or (words.written().len == 0 and arg.len > 1 and arg[0] == '-'))
+                return .{ .mistake = try std.fmt.allocPrint(arena, "unknown flag {s}. The only flag is --to NAME. To say words that start with a dash, put -- before them", .{arg}) };
         }
         if (words.written().len != 0) try words.writer.writeByte(' ');
         try words.writer.writeAll(arg);
@@ -461,7 +477,8 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
             const form: []const Text = if (verb == .done) &.{"agent collab done ['TEXT']"} else &.{"agent collab not-yet 'REASON'"};
             var text: Io.Writer.Allocating = .init(arena);
             for (rest) |arg| {
-                if (isFlag(arg)) return out.mistake(form, "unknown flag {s}. {s} takes only words", .{ arg, command });
+                if (isFlag(arg) or (text.written().len == 0 and arg.len > 1 and arg[0] == '-'))
+                    return out.mistake(form, "unknown flag {s}. {s} takes only words", .{ arg, command });
                 if (text.written().len != 0) try text.writer.writeByte(' ');
                 try text.writer.writeAll(arg);
             }
@@ -516,6 +533,7 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
     var mistakes: pb.Mistakes = .empty;
     const playbook = pb.load(io, arena, init.gpa, path, &mistakes) catch |err| switch (err) {
         error.Refused => return refused(out, mistakes.items),
+        error.Unreadable => return out.mistake(&form, "{s}", .{mistakes.items[0]}),
         else => return err,
     };
     // Every model is resolved before anything starts.
@@ -538,7 +556,8 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
     // A member is given its team's words by the Agent Harness plugin of its
     // app. A gate is not a member and needs none.
     var needed = apps.iterator();
-    while (needed.next()) |app| if (try plugin.readiness(init, app)) |fix| {
+    const command = try main_mod.invokedCommand(init);
+    while (needed.next()) |app| if (try plugin.readiness(init, app, command)) |fix| {
         return out.failure(&.{ fix, "Then run agent collab start FILE again. No model was called" }, "this playbook has members on {s}, and the Agent Harness plugin is not ready there, so they could not be given their team's words", .{switch (app) {
             .claude => "Claude Code",
             .codex => "Codex",
@@ -658,6 +677,8 @@ fn seat(arena: Allocator, resolver: selection.Resolver, caller: selection.Caller
     for (resolver.catalog.families) |family| {
         for (family.members) |member| listed = listed or eql(u8, member.id, decision.model);
     }
+    // A model the user's own config pins a family to is one they vouch for.
+    for (Config.map(resolver.config.aliases).entries) |pin| listed = listed or eql(u8, pin.value, decision.model);
     if (!listed) return .{ .unusable = "is not a model this machine knows (agent models lists them)" };
     return switch (decision.transport) {
         .claude => .{ .app = .claude },

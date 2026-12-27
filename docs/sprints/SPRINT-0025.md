@@ -9,7 +9,7 @@ Chapter: `CHAPTER-0002` - [The headless Zig harness](../chapters/CHAPTER-0002-he
   - [Who needs to hear what](#who-needs-to-hear-what): the walk the design comes from.
   - [What the finished feature looks like](#what-the-finished-feature-looks-like): the playbook, a step, a member, the starting session, how every command answers.
   - [What to prove](#what-to-prove): real runs, in order.
-- **L2** — [Whose choices these are](#whose-choices-these-are) · [Not in this sprint](#not-in-this-sprint) · [what was found about each harness](../../HANDOFF-mailbox.md) · [how each app wakes an idle session](drafts/SPRINT-0025-DECISIONS.md)
+- **L2** — [Whose choices these are](#whose-choices-these-are) · [Not in this sprint](#not-in-this-sprint) · [what was found about each harness](drafts/SPRINT-0025-MAILBOX-RESEARCH.md) · [how each app wakes an idle session](drafts/SPRINT-0025-DECISIONS.md)
 
 ## Why
 
@@ -87,7 +87,7 @@ A JSON file with a goal, roles and ordered steps. No loops and no conditions.
 - A gate's `done` is the step's definition of done. Its judge is a model, or the starting session.
 - A role keeps its session from step to step. A model gate starts fresh each step.
 - Members run on Claude Code, Codex and Antigravity.
-- A playbook with a mistake in it is refused before any model is called. The refusal names the field and what would be accepted, and the help for `start` carries a whole small playbook, so an agent can write one without reading anything else.
+- A playbook with mistakes in it is refused before any model is called. The refusal names every mistake at once, each with the field and what would be accepted. The help for `start` carries a whole small playbook and the model names, so an agent can write one without reading anything else.
 
 ### A step
 
@@ -97,8 +97,8 @@ A JSON file with a goal, roles and ordered steps. No loops and no conditions.
 - When every worker has stopped, the round closes. Each watcher gets one last look at what it has not seen, and what it says then goes to the gate and wakes nobody. Then the gate looks at the work, each worker's last words in full, and what was said in the step. It answers done, or not yet with a reason. Not yet goes back to the same workers in the same sessions and starts the next round. Done starts the next step.
 - The gate rules once in every round, whatever the watchers say.
 - Only words said on purpose wake a stopped member. A turn's last words wake nobody but the watchers and the gate, so two members cannot keep waking each other.
-- If the starting session's words wake a worker while the gate is deciding, the gate looks again when that worker stops.
-- The picture says which round a step is in, so a step that keeps going round is plain to see, and `agent collab stop` ends it.
+- If words wake a member while the gate is deciding, the ruling is set aside and the gate looks again when that member stops. No step passes while a member woken with words is still working.
+- The picture says which round a step is in. A step whose model gate has said not yet three rounds running waits on the starting session, which can say what the workers are missing, answer for the gate, or stop the run.
 
 ### A member
 
@@ -107,39 +107,48 @@ A member's `agent` knows it is inside a collab and who is calling. There are no 
 Plain `agent` shows the picture:
 
 ```
-collab: plan-0026
-goal: docs/sprints/drafts/SPRINT-0026-INTENT.md
-step: build (2 of 3)
-round: 2
-done_means: The feature runs live against a real model.
-you: scope-cop
+collab: proof3
+goal: "calc.py, a command-line calculator that this team would ship: it works, it is tested, and it follows the house rules."
+step: build (1 of 2)
+round: 1
+done_means: "python3 test_calc.py exits 0, and no objection from the reviewer is left unanswered in the code."
+you: reviewer
 role: watcher
-charter: Speak up when the work takes on anything the definition of done does not need.
-team[2]{name,role,state,doing}:
-  builder,worker,working 4m,editing collab.zig
-  gate,gate,waiting for builder,""
-events: 3 of 41
-latest[3]{at,who,what}:
-  "14:02",builder,ran `zig build` (failed)
-  "14:03",builder,"said: the fold stays, the picture needs it"
-  "14:05",gate,"not yet: no live run shown"
-help[3]:
-  agent say 'WORDS' tells builder
-  Stop when you have nothing to add. You are woken when builder stops or has done more
-  Everything so far is in ~/.agent/zig/collabs/plan-0026/stream.log
+charter: "You hold the house rules, which the workers have not been told: no eval and no exec; a bad expression exits with status 2 and prints one line to stderr, never a traceback. Object, naming the line, when the work breaks one. Say nothing about style."
+team[4]{name,role,state,doing}:
+  coder,worker,working 0s,starting
+  tester,worker,working 0s,starting
+  reviewer,watcher,working 0s,starting
+  gate,gate,waiting for coder and tester,""
+events: 2 of 2
+latest[2]{at,who,what}:
+  "17:29",collab,proof3 started in ~/work/calc
+  "17:29",collab,step build (1 of 2) started
+help[4]:
+  agent say WORDS tells coder and tester while any of them is working, and the gate always
+  Stop when you have nothing to add. You are woken when any of coder and tester stops or has done more
+  agent say --to NAME WORDS reaches only that member
+  Everything so far is in ~/.agent/zig/collabs/proof3/stream.log
 ```
 
-`agent say 'WORDS'` is the one thing a member types on purpose. The host sends the words to whoever the speaker's role says should hear them, and answers with what it did:
+`agent say WORDS` is the one thing a member types on purpose. The host sends the words to whoever the speaker's role says should hear them, and answers with what it did:
 
 ```
 heard[2]{name,state,gets_it}:
   builder,working,after its current command
-  caller-2,stopped,woken now
+  tester,stopped,woken now
 ```
 
-In a watcher's last look the answer names the gate instead, since that is who will read the words.
+In a watcher's last look the answer names the gate instead, since that is who will read the words, and a `--to` there wakes nobody:
 
-`agent say --to NAME 'WORDS'` reaches only that member. The flag works before or after the words. Words need no quotes, so `agent say the build is broken` works, and long words can be piped in.
+```
+heard[1]{name,state,gets_it}:
+  starting-session,waiting,reads it before it rules
+help[1]:
+  Every worker has stopped, so writer was not woken. The gate decides whether the workers go again
+```
+
+`agent say --to NAME WORDS` reaches only that member. The flag works before or after the words. Plain words need no quotes, so `agent say the build is broken` works. Anything the shell would read needs quotes, and long words can be piped in.
 
 A working member receives the words without asking, after its current command, and a turn does not end with words unread. A worker can finish a step without typing anything.
 
@@ -149,10 +158,11 @@ A member can still start an agent of its own with `agent 'PROMPT'`. That agent i
 
 `agent collab` belongs to the session that starts the work.
 
-- `agent collab start FILE` starts the run in the background and returns at once with the picture, where the stream is, and the one thing, if any, this session must do on its app to be woken.
+- `agent collab start FILE` starts the run in the background and returns at once with the picture, where the stream is, and how this session is told when it is needed. An open Claude Code or Antigravity session leaves `agent collab wait` running in the background and is woken when it returns. An open Codex session is sent a message. A shell, or a session that ends with its turn, stays in `agent collab wait`.
 - `agent collab` shows the same picture a member sees, plus anything waiting on this session. With no run in this directory it says so and shows how to start one.
-- `agent collab say 'WORDS'` drops in on the current step.
-- `agent collab done ['TEXT']` and `agent collab not-yet 'REASON'` answer a step that is waiting on this session. The session reads the work and asks its human in its own app first if it needs to.
+- `agent collab wait` returns when a step is waiting on this session or the run has ended, with the picture and the commands that answer.
+- `agent collab say WORDS` drops in on the current step.
+- `agent collab done ['TEXT']` and `agent collab not-yet 'REASON'` answer a step that is waiting on this session: one whose gate it is, or one handed to it after three rounds of not yet. The session reads the work and asks its human in its own app first if it needs to.
 - `agent collab stop` ends the run. When a run ends, nothing is left running.
 
 The session never polls. It is woken when a step is waiting on it and when the run ends, and what wakes it carries the picture and the commands that answer. A session that missed its wake-up is told at its next prompt. Plain `agent` in a directory with a run going shows the run in one line.
@@ -216,8 +226,15 @@ New in this rewrite, and not yet seen by Tyler:
 
 - **`--to NAME` instead of `@name` in the words.** A flag can be checked: a wrong name is refused with the team's names. A name inside the words cannot be told from ordinary text such as `@import`.
 - **A last look for watchers before the gate,** once per round, with what they say going to the gate. Otherwise a gate can say done while a watcher's objection is still being written. It replaces "watchers never hold a step up", which was an earlier agent's rule and not Tyler's.
-- **The round number in the picture.** It is how a step that is not converging shows, in place of a cap on rounds.
 - **A cold start is one of the proofs.** It is the direct test that the commands teach themselves.
+
+Added while building, from what the live runs showed, and not yet seen by Tyler:
+
+- **A step is handed to the starting session after three rounds of not yet.** The agreed plan had the round number in the picture "in place of a cap on rounds". In the first two-step live run a model gate and a worker went 46 rounds on a step neither could finish: the worker had deleted the one thing the gate was asking for. Nothing stops the run at three. The session that started it is asked, and one sentence from it ended the same case in one more round.
+- **An open Codex session is told by message.** A background command's exit wakes an idle Claude Code or Antigravity session. It does not wake an idle Codex session, so the host queues it a message with `codex queue`.
+- **A model has to be one this machine lists,** in the catalog or pinned in the user's config. Before that, a gate with a mistyped model was only found out when it came to rule, after the work was done.
+- **A gate is shown everything a worker wrote in the round,** not only its last turn. A worker woken with words writes a short follow-up, and the gate was judging the follow-up alone.
+- **A watcher woken with words at the gate gets another last look,** and the step is not passed, by a model or by the starting session, while it is still looking.
 
 ## Not in this sprint
 

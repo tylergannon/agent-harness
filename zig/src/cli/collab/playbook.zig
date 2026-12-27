@@ -111,8 +111,11 @@ pub const Mistakes = std.ArrayList([]const u8);
 /// mistake that could be found in one pass.
 pub fn load(io: Io, arena: Allocator, gpa: Allocator, path: []const u8, mistakes: *Mistakes) !Playbook {
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| {
-        try mistakes.append(arena, try std.fmt.allocPrint(arena, "cannot read the playbook '{s}' ({s}); give the path of a JSON file", .{ path, @errorName(err) }));
-        return error.Refused;
+        try mistakes.append(arena, switch (err) {
+            error.FileNotFound => try std.fmt.allocPrint(arena, "there is no file '{s}'; give the path of a playbook", .{path}),
+            else => try std.fmt.allocPrint(arena, "cannot read '{s}' ({s}); give the path of a playbook", .{ path, @errorName(err) }),
+        });
+        return error.Unreadable;
     };
     return parse(arena, gpa, bytes, mistakes);
 }

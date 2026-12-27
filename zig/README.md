@@ -245,6 +245,7 @@ How a step moves:
 - A watcher is woken when a worker stops and when someone speaks to it. When every worker has stopped, each watcher gets one last look, and then the gate rules.
 - A model gate reads the work itself and each worker's report in full, and answers done or not yet with a reason. Not yet goes back to the same workers in the same sessions as the next round. Done starts the next step. A role keeps its session from step to step.
 - A step waits on the session that started the run when its gate is `starting-session`, and when a model gate has said not yet three rounds running. That session answers with `done` or `not-yet`, or gives the workers what they are missing with `say`.
+- Words that wake a member while a gate is deciding set its ruling aside, and the gate looks again when that member stops. No step passes while a member woken with words is still working.
 - A member's turn that fails or goes silent past the [idle timeout](#turn-options) fails the run.
 
 Inside a run a member's plain `agent` shows the same picture, and `agent say [--to NAME] WORDS` is the one command a member types on purpose. The host picks who hears from the speaker's role: a worker speaks to the rest of its step, a watcher to the workers while any is working and always to the gate. A working member is handed the words after its current command, and the speaker is told what happened:

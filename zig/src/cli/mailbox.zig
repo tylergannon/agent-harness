@@ -56,18 +56,20 @@ pub fn memberFromEnv(env: *const std.process.Environ.Map) ?Member {
 
 /// Delivery events run before the presence hook's headless-session filter.
 pub fn handle(io: Io, arena: Allocator, writer: *Io.Writer, target: Target, input: Text, member: ?Member) !bool {
-    const Envelope = struct { hook_event_name: ?Text = null, hookEventName: ?Text = null };
+    const Envelope = struct { hook_event_name: ?Text = null, hookEventName: ?Text = null, agent_id: ?Text = null };
     const envelope = try std.json.parseFromSliceLeaky(Envelope, arena, input, .{ .ignore_unknown_fields = true });
     const event = envelope.hook_event_name orelse envelope.hookEventName orelse return false;
     const post_tool = eql(u8, event, "PostToolUse");
-    if (member) |who| {
+    // Claude Code names the subagent a hook fires in. Words handed to a
+    // subagent never reach the member, so they wait for its own next command.
+    if (member) |who| if (envelope.agent_id == null) {
         const boundary = if (target == .agy) eql(u8, event, "PreInvocation") else post_tool;
         if (boundary or eql(u8, event, "Stop")) {
             const dir = try std.fs.path.join(arena, &.{ who.run, "members", who.name, "inbox" });
             try reply(writer, target, event, try drain(io, arena, dir));
             return true;
         }
-    }
+    };
     if (post_tool) {
         try store.line(writer, struct {}{});
         return true;

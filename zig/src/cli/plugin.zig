@@ -374,13 +374,13 @@ fn inspect(init: std.process.Init, target: Target, diagnostic: *?Text) !Inspecti
 
 /// Check the active provider home before starting any collab member turns.
 /// A non-null result is the fix to show the caller.
-pub fn readiness(init: std.process.Init, target: Target) !?Text {
+pub fn readiness(init: std.process.Init, target: Target, exe: Text) !?Text {
     var diagnostic: ?Text = null;
     const current = inspect(init, target, &diagnostic) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
-        else => return diagnostic orelse try std.fmt.allocPrint(init.arena.allocator(), "Run `agent plugin status {t}` to check the Agent Harness installation.", .{target}),
+        else => return diagnostic orelse try std.fmt.allocPrint(init.arena.allocator(), "Run `{s} plugin status {t}` to check the Agent Harness installation.", .{ exe, target }),
     };
-    return current.fix(init.arena.allocator(), target, "agent");
+    return current.fix(init.arena.allocator(), target, exe);
 }
 
 pub fn run(init: std.process.Init, target: Target, state: Text, exe: Text, install: bool, last_report_ms: ?i64, writer: *Io.Writer, diagnostic: *?Text) !bool {

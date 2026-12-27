@@ -370,7 +370,7 @@ pub const Wake = union(enum) {
         return switch (self) {
             .background => "agent collab wait returns when a step waits on you or the run ends. Run it in the background and do not poll",
             .message => "You are sent a message in this session when a step waits on you or the run ends. End your turn, and do not wait or poll",
-            .foreground => "agent collab wait returns when a step waits on you or the run ends. Do not poll",
+            .foreground => "Run agent collab wait now and stay in it: it returns when a step waits on you or the run ends. Do not poll",
         };
     }
 };
@@ -434,7 +434,9 @@ pub fn gateName(snapshot: Snapshot) Text {
 }
 
 const shown_events = 5;
-const shown_what = 300;
+/// Longer than a line the stream has already cut, so that a cut line keeps
+/// the one pointer it ends with.
+const shown_what = 400;
 
 /// The picture: where the run stands, as `viewer` should see it.
 pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: Viewer, now: i64, home: ?Text) !Text {

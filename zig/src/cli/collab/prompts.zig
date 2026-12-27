@@ -81,6 +81,8 @@ pub const GateInput = struct {
     round: u32,
     done: Text,
     workdir: Text,
+    /// The file that holds everything that has happened in the run.
+    stream: Text,
     /// One line per worker: its name and task.
     tasks: Text,
     /// Each worker's last words in full, under its name.
@@ -105,11 +107,12 @@ pub fn gateFirst(arena: Allocator, in: GateInput) !Text {
         \\What was said in this step:
         \\{s}
         \\The work is in {s}. Look at it yourself: read the files and run what needs running. A worker's report is a claim, not proof. Change nothing.
+        \\Everything that has happened in this run, earlier steps included, is one line each in {s}.
         \\
         \\Judge the step against "Done means" and nothing else. A worker finishing its own task does not make the step done.
         \\Answer done only if what done means is true right now. Otherwise answer not_yet, and make the reason exact: what is missing or wrong, and where. Your reason is sent to the workers word for word as their next instruction.
         \\
-    , .{ in.goal, in.step, in.position, in.round, in.done, in.tasks, in.reports, in.said, in.workdir });
+    , .{ in.goal, in.step, in.position, in.round, in.done, in.tasks, in.reports, in.said, in.workdir, in.stream });
 }
 
 /// The gate's later looks, in the session that gave the earlier verdict.
