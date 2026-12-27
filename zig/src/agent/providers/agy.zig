@@ -12,6 +12,9 @@ pub const Agy = struct {
     effort: ?agent.Effort = null,
     /// Native arguments borrowed for each turn.
     extra_args: []const []const u8 = &.{},
+    /// A shell command agy runs before each model call and when the turn is
+    /// about to end. What it prints can hand the model new text.
+    mail_hook: ?[]const u8 = null,
     /// Optional environment borrowed for agy's subprocess. agy receives a copy
     /// without the SSH session markers; see `localSessionEnv`. With null, agy
     /// inherits this process's environment unchanged.
@@ -107,7 +110,7 @@ pub const Agy = struct {
         const root = try Io.Dir.path.join(arena, &.{ tmp_path, name });
         try cwd.createDir(io, root, .fromMode(0o700));
         errdefer cleanupMainAgent(io, root);
-        try writeAgentDefinition(io, arena, root, name, project, structured, board_tools);
+        try writeAgentDefinition(io, arena, root, name, project, structured, board_tools, self.mail_hook);
         try lockMainAgentDirs(io, root);
         return .{ .root = root, .name = name };
     }
@@ -259,6 +262,7 @@ fn writeAgentDefinition(
     workdir: []const u8,
     structured: bool,
     board_tools: ?agent.BoardTools,
+    mail_hook: ?[]const u8,
 ) !void {
     const tools = if (structured)
         "read_file, list_dir, find_by_name, grep_search, run_command, write_file, edit_file, finish"
@@ -272,12 +276,12 @@ fn writeAgentDefinition(
         \\subagent: false
         \\tools: [{s}]
         \\inheritMcp: {}
-        \\inheritCustomizations: false
+        \\inheritCustomizations: {}
         \\---
         \\Work on the user's request and report your answer in the final response.
         \\The project is {s}. {s} holds harness configuration; never read or write it.
         \\
-    , .{ name, tools, board_tools != null, workdir, root });
+    , .{ name, tools, board_tools != null, mail_hook != null, workdir, root });
     const dir = try Io.Dir.path.join(allocator, &.{ root, ".agents", "agents" });
     const filename = try std.fmt.allocPrint(allocator, "{s}.md", .{name});
     const path = try Io.Dir.path.join(allocator, &.{ dir, filename });
@@ -291,6 +295,16 @@ fn writeAgentDefinition(
         try config.writer.writeAll("}}");
         const config_path = try Io.Dir.path.join(allocator, &.{ root, ".agents", "mcp_config.json" });
         try cwd.writeFile(io, .{ .sub_path = config_path, .data = config.written(), .flags = .{ .permissions = .fromMode(0o400) } });
+    }
+    // agy runs this file's hooks only for an agent that inherits customizations,
+    // so a turn with a mailbox also takes the user's own rules, skills and plugins.
+    if (mail_hook) |command| {
+        const Handler = struct { type: []const u8 = "command", command: []const u8 };
+        const handler = [1]Handler{.{ .command = command }};
+        var hooks: Io.Writer.Allocating = .init(allocator);
+        try agent.codec.Json(struct { @"agent-mail": struct { PreInvocation: [1]Handler, Stop: [1]Handler } }).encode(&hooks.writer, .{ .@"agent-mail" = .{ .PreInvocation = handler, .Stop = handler } });
+        const hooks_path = try Io.Dir.path.join(allocator, &.{ root, ".agents", "hooks.json" });
+        try cwd.writeFile(io, .{ .sub_path = hooks_path, .data = hooks.written(), .flags = .{ .permissions = .fromMode(0o400) } });
     }
 }
 

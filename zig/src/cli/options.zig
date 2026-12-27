@@ -96,6 +96,10 @@ pub const help =
     \\                        Request an answer matching a JSON schema. A value
     \\                        starting with { is inline JSON
     \\  --idle-timeout TIME   Longest provider silence (default 10m; units s, m, h)
+    \\  --mailbox DIR         Hand the turn what teammates leave in DIR, as it
+    \\                        works and before it ends (claude, codex and agy).
+    \\                        Inside the turn, agent tell NAME 'text' writes to
+    \\                        the mailbox beside it named NAME
     \\
     \\Sessions:
     \\  --resume ID           Continue a session, keeping its model and effort
@@ -340,6 +344,7 @@ pub const ValueOption = enum {
     @"--as",
     @"--to",
     @"--harness-args",
+    @"--mailbox",
     @"--router",
     @"--api-key-env",
 };
@@ -451,6 +456,7 @@ pub const Options = struct {
     result_file: ?[]const u8 = null,
     workdir: ?[]const u8 = null,
     state_dir: ?[]const u8 = null,
+    mailbox: ?[]const u8 = null,
     board: ?[]const u8 = null,
     as: ?[]const u8 = null,
     to: ?[]const u8 = null,
@@ -632,6 +638,7 @@ pub const Options = struct {
                 .@"--as" => self.as = try peerName(arena, name, value, diagnostic),
                 .@"--to" => self.to = try peerName(arena, name, value, diagnostic),
                 .@"--harness-args" => self.harness_args = value,
+                .@"--mailbox" => self.mailbox = value,
                 .@"--router" => self.request.router = value,
                 .@"--api-key-env" => self.request.api_key_env = value,
             }
@@ -648,7 +655,7 @@ pub const Options = struct {
         }
         if (self.steer or self.interrupt) return self.checkControl(arena, diagnostic);
         const turn_options = self.prompt != null or self.idle_timeout != null or self.schema != null or
-            self.result_file != null or self.workdir != null or self.harness_args != null;
+            self.result_file != null or self.workdir != null or self.harness_args != null or self.mailbox != null;
         const selection_options = self.request.model != null or self.request.role != null or
             self.request.effort != null or self.request.access != null or
             self.request.router != null or self.request.api_key_env != null;
@@ -715,6 +722,7 @@ pub const Options = struct {
             .{ self.result_file != null, "--result-file" },
             .{ self.idle_timeout != null, "--idle-timeout" },
             .{ self.harness_args != null, "--harness-args" },
+            .{ self.mailbox != null, "--mailbox" },
         }) |option| {
             if (option[0]) return option[1];
         }
@@ -745,6 +753,7 @@ pub const Options = struct {
             .{ self.result_file != null, "--result-file" },
             .{ self.idle_timeout != null, "--idle-timeout" },
             .{ self.harness_args != null, "--harness-args" },
+            .{ self.mailbox != null, "--mailbox" },
         }) |option| {
             if (option[0]) break option[1];
         } else null;
@@ -1017,6 +1026,7 @@ test "steer and interrupt take one target and no turn options" {
         "--model=m",         "--role=r",         "--effort=low",    "--access=full",
         "--provider=agy",    "--workdir=/w",     "--result-file=r", "--output-schema={}",
         "--idle-timeout=1m", "--harness-args=x", "--router=r",      "--api-key-env=K",
+        "--mailbox=/m",
     }) |option| {
         for ([_][]const [:0]const u8{
             &.{ "--resume", "session_1", option, "--interrupt" },

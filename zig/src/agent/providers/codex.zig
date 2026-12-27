@@ -10,6 +10,9 @@ pub const Codex = struct {
     effort: ?agent.Effort = null,
     /// Native arguments borrowed for each turn.
     extra_args: []const []const u8 = &.{},
+    /// A shell command Codex runs after each tool call and before the turn
+    /// ends. What it prints can hand the model new text.
+    mail_hook: ?[]const u8 = null,
     /// Optional environment borrowed for the provider's subprocess.
     environ_map: ?*const std.process.Environ.Map = null,
     thread_id: ?[36]u8 = null,
@@ -66,6 +69,19 @@ pub const Codex = struct {
             try args.appendSlice(arena, &.{ "-c", command.written(), "-c", argv.written() });
             inline for (agent.BoardTools.names) |name|
                 try args.appendSlice(arena, &.{ "-c", prefix ++ ".tools." ++ name ++ ".approval_mode=\"approve\"" });
+        }
+        if (self.mail_hook) |command| {
+            // For this run only, like the board tools above.
+            inline for (.{ "PostToolUse", "Stop" }) |event| {
+                var hook: Io.Writer.Allocating = .init(arena);
+                try hook.writer.writeAll("hooks." ++ event ++ "=[{hooks=[{type=\"command\",command=");
+                try agent.codec.Json([]const u8).encode(&hook.writer, command);
+                try hook.writer.writeAll("}]}]");
+                try args.appendSlice(arena, &.{ "-c", hook.written() });
+            }
+            // Codex skips a hook nobody has reviewed, and a hook that exists
+            // for one run has no one to review it.
+            try args.append(arena, "--dangerously-bypass-hook-trust");
         }
         try args.appendSlice(arena, self.extra_args);
         if (self.thread_id) |*id| {

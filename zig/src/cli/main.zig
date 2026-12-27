@@ -20,6 +20,7 @@ const Catalog = @import("catalog.zig");
 const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
 const plugin = @import("plugin.zig");
+const mailbox = @import("mailbox.zig");
 const presence = @import("presence.zig");
 const dashboard = @import("home.zig");
 const dispatch = @import("dispatch.zig");
@@ -67,6 +68,7 @@ test {
     _ = Config;
     _ = dashboard;
     _ = plugin;
+    _ = mailbox;
     _ = presence;
     _ = inspect;
     _ = skill;
@@ -238,7 +240,7 @@ pub fn childEnv(gpa: Allocator, source: *const std.process.Environ.Map, seat: ?S
         const value = env.get(name) orelse continue;
         if (value.len == 0) _ = env.swapRemove(name);
     }
-    for ([_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID", "AGENT_SCRATCH", dispatch.admission_variable }) |name| _ = env.swapRemove(name);
+    for ([_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID", "AGENT_SCRATCH", mailbox.variable, dispatch.admission_variable }) |name| _ = env.swapRemove(name);
     if (seat) |values| {
         inline for (comptime std.meta.fieldNames(SeatEnv)) |name| try env.put(name, @field(values, name));
     }

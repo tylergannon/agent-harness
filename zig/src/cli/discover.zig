@@ -9,6 +9,7 @@ const dashboard = @import("home.zig");
 const skill = @import("skill.zig");
 const plugin = @import("plugin.zig");
 const presence = @import("presence.zig");
+const mailbox = @import("mailbox.zig");
 const output_mod = @import("output.zig");
 const errors = @import("errors.zig");
 const options = @import("options.zig");
@@ -266,8 +267,8 @@ pub const BoardList = struct { boards: []const []const u8 };
 pub fn runPlugin(init: std.process.Init, output: *Output, args: []const [:0]const u8, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     for (args) |arg| if (eql(u8, arg, "--help") or eql(u8, arg, "-h")) return Io.File.stdout().writeStreamingAll(init.io, plugin_help);
-    const action = if (args.len == 2) std.meta.stringToEnum(enum { install, status, hook }, args[0]) else null;
-    const command_kind = action orelse return fail(arena, diagnostic, error.UnexpectedArgument, "Expected agent plugin install|status|hook codex|claude|agy. No flags except --help.", .{});
+    const action = if (args.len == 2) std.meta.stringToEnum(enum { install, status, hook, mail }, args[0]) else null;
+    const command_kind = action orelse return fail(arena, diagnostic, error.UnexpectedArgument, "Expected agent plugin install|status|hook|mail codex|claude|agy. No flags except --help.", .{});
     const target = std.meta.stringToEnum(plugin.Target, args[1]) orelse return fail(arena, diagnostic, error.UnexpectedArgument, "Expected codex, claude or agy. Run agent plugin --help.", .{});
     const provider: store.Provider = switch (target) {
         .codex => .codex,
@@ -276,8 +277,14 @@ pub fn runPlugin(init: std.process.Init, output: *Output, args: []const [:0]cons
     };
     // Codex reserves exit 2 for blocking a prompt or continuing a stopped
     // turn. Hook failures are diagnostics on stderr and must never do either.
-    if (command_kind == .hook) output.layout = .plain;
+    if (command_kind == .hook or command_kind == .mail) output.layout = .plain;
     const writer = output.stdout;
+    if (command_kind == .mail) {
+        const event = mailbox.eventName(arena, try readStdin(init.io, arena)) catch
+            return fail(arena, diagnostic, error.InvalidPrompt, "Expected the harness's hook JSON, with its event name, on stdin.", .{});
+        const own = Config.nonempty(init.environ_map.get(mailbox.variable));
+        return mailbox.reply(writer, target, event, if (own) |dir| try mailbox.drain(init.io, arena, dir) else null);
+    }
     const state = try stateRoot(init, null);
     const reports = try presence.Store.init(init.io, arena, state);
     if (command_kind != .hook) {
