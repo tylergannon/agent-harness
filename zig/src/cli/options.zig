@@ -45,6 +45,8 @@ pub const help =
     \\       agent --board BOARD --to NAME --interrupt [--json]
     \\       agent --as NAME | --to NAME --board BOARD [options] [PROMPT]
     \\       agent board COMMAND
+    \\       agent collab COMMAND       Run a playbook with a team of agents.
+    \\                                  See agent collab --help
     \\       agent plugin COMMAND       Install or check native session reporting
     \\       agent skill [install | show NAME]
     \\       agent --explain [selection options]

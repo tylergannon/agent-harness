@@ -1,0 +1,898 @@
+//! The host: one background process per run.
+//!
+//! It runs every member's turn as a child `agent` process and reads that
+//! child's `--events` output, so sessions, stopping and idle limits are the
+//! CLI's own. It is the only writer of the run's state. A few times a second
+//! it looks at the requests commands have left, at what its children wrote and
+//! at whether they have exited, and then moves the step along.
+//!
+//! Words never race a turn's end: the host writes them to the reader's inbox,
+//! the plugin hook hands them over while the turn runs, and once the child has
+//! exited the host starts the reader's next turn with whatever is still there.
+const std = @import("std");
+const agent = @import("agent");
+const main_mod = @import("../main.zig");
+const dispatch = @import("../dispatch.zig");
+const output_mod = @import("../output.zig");
+const pb = @import("playbook.zig");
+const run = @import("run.zig");
+const prompts = @import("prompts.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const eql = std.mem.eql;
+const Text = []const u8;
+
+const pass_interval: Io.Duration = .fromMilliseconds(200);
+/// How long workers keep working before a stopped watcher is shown what they did.
+const watch_interval_ms = 3 * 60 * 1000;
+/// Longer than the CLI gives a provider to stop.
+const stop_wait_ms = 30 * 1000;
+
+const Turn = struct {
+    child: std.process.Child,
+    /// The child's process, kept apart because `child` belongs to its waiter.
+    pid: std.process.Child.Id,
+    exited: std.atomic.Value(bool) = .init(false),
+    /// Set before `exited`.
+    code: u8 = 1,
+    events: Io.File,
+    offset: u64 = 0,
+    /// The start of a line whose end has not been written yet.
+    partial: std.ArrayList(u8) = .empty,
+    /// The label of each tool call in flight, by its ID.
+    tools: std.StringHashMapUnmanaged(Text) = .empty,
+};
+
+fn awaitExit(turn: *Turn, io: Io) void {
+    if (turn.child.wait(io)) |term| {
+        turn.code = switch (term) {
+            .exited => |code| code,
+            else => 1,
+        };
+    } else |_| {}
+    turn.exited.store(true, .release);
+}
+
+const Member = struct {
+    name: Text,
+    model: Text,
+    charter: Text = "",
+    session: ?Text = null,
+    in_step: bool = false,
+    kind: run.Kind = .worker,
+    task: Text = "",
+    turn: ?*Turn = null,
+    /// How many turns it has been given. Each prompt is kept under its number.
+    turns: u32 = 0,
+    since_ms: i64 = 0,
+    doing: Text = "",
+    doing_buffer: [160]u8 = undefined,
+    /// Everything it wrote in the turn that is running.
+    words: std.ArrayList(u8) = .empty,
+    /// Everything it wrote in its last finished turn.
+    last_words: Text = "",
+    /// A watcher: how much of the stream it has been shown.
+    seen: u64 = 0,
+    /// A watcher: a worker stopped since it last looked.
+    nudge: bool = false,
+    /// A watcher: its last turn of this round was a last look.
+    last_look: bool = false,
+};
+
+fn setDoing(m: *Member, text: Text) void {
+    const kept = agent.text.truncateUtf8Prefix(text, m.doing_buffer.len);
+    @memcpy(m.doing_buffer[0..kept.len], kept);
+    m.doing = m.doing_buffer[0..kept.len];
+}
+
+const Verdict = struct {
+    verdict: enum { done, not_yet },
+    reason: Text,
+};
+
+/// What a finished child turn printed with `--json`.
+const TurnResult = struct {
+    session_id: ?Text = null,
+    output: ?Text = null,
+    @"error": ?Text = null,
+};
+
+/// The fields of a child's event lines that the host reads.
+const Line = struct {
+    type: Text,
+    session_id: ?Text = null,
+    text: ?Text = null,
+    id: ?Text = null,
+    name: ?Text = null,
+    description: ?Text = null,
+    path: ?Text = null,
+    input_json: ?Text = null,
+    ok: ?bool = null,
+    parent: ?Text = null,
+};
+
+const Host = struct {
+    io: Io,
+    gpa: Allocator,
+    /// Lives as long as the host.
+    keep: Allocator,
+    /// Emptied after every pass.
+    scratch: Allocator,
+    scratch_state: *std.heap.ArenaAllocator,
+    environ: *const std.process.Environ.Map,
+    dir_path: Text,
+    dir: Io.Dir,
+    state: Text,
+    exe: Text,
+    playbook: pb.Playbook,
+    name: Text,
+    workdir: Text,
+    started_ms: i64,
+    status: run.Status = .running,
+    detail: ?Text = null,
+    step: usize = 0,
+    round: u32 = 1,
+    phase: run.Phase = .working,
+    phase_since_ms: i64 = 0,
+    members: []Member,
+    gate: Member,
+    /// The gate is to look once no earlier look of its is still running.
+    gate_due: bool = false,
+    /// A worker was woken while the gate was deciding, so its ruling is dropped.
+    gate_set_aside: bool = false,
+    /// What was said on purpose in this step.
+    said: std.ArrayList(Text) = .empty,
+    events: usize = 0,
+    stream: Io.File,
+    stream_len: u64 = 0,
+    waiters: Io.Group = .init,
+    written_ms: i64 = 0,
+    dirty: bool = true,
+
+    fn now(self: *Host) i64 {
+        return Io.Timestamp.now(self.io, .real).toMilliseconds();
+    }
+
+    fn current(self: *Host) pb.Step {
+        return self.playbook.steps[self.step];
+    }
+
+    fn sessionJudges(self: *Host) bool {
+        return eql(u8, self.current().gate.judge, pb.starting_session);
+    }
+
+    fn gateName(self: *Host) Text {
+        return if (self.sessionJudges()) "the session that started this run" else "the gate";
+    }
+
+    fn member(self: *Host, name: Text) ?*Member {
+        for (self.members) |*m| if (eql(u8, m.name, name)) return m;
+        return null;
+    }
+
+    fn anyWorkerWorking(self: *Host) bool {
+        for (self.members) |m| if (m.in_step and m.kind == .worker and m.turn != null) return true;
+        return false;
+    }
+
+    fn names(self: *Host, kind: ?run.Kind, except: ?Text) !Text {
+        var list: std.ArrayList(Text) = .empty;
+        for (self.members) |m| {
+            if (!m.in_step or (kind != null and m.kind != kind.?)) continue;
+            if (except != null and eql(u8, m.name, except.?)) continue;
+            try list.append(self.scratch, m.name);
+        }
+        return run.listNames(self.scratch, list.items);
+    }
+
+    // ------------------------------------------------------------ the stream
+
+    fn note(self: *Host, who: Text, comptime fmt: Text, args: anytype) !void {
+        var stamp: [8]u8 = undefined;
+        const what = try run.flatten(self.scratch, try std.fmt.allocPrint(self.scratch, fmt, args));
+        const line = try std.fmt.allocPrint(self.scratch, "{s} {s} {s}\n", .{ run.clock(&stamp, self.now()), who, what });
+        try self.stream.writePositionalAll(self.io, line, self.stream_len);
+        self.stream_len += line.len;
+        self.events += 1;
+        self.dirty = true;
+    }
+
+    fn snapshot(self: *Host, starting: bool) !run.Snapshot {
+        var team: std.ArrayList(run.MemberRow) = .empty;
+        for (self.members) |m| if (m.in_step) try team.append(self.scratch, .{
+            .name = m.name,
+            .kind = m.kind,
+            .model = m.model,
+            .charter = m.charter,
+            .task = if (m.kind == .worker) m.task else null,
+            .working = starting or m.turn != null,
+            .since_ms = m.since_ms,
+            .doing = if (starting) "starting" else m.doing,
+            .session = m.session,
+        });
+        const step = self.current();
+        return .{
+            .name = self.name,
+            .workdir = self.workdir,
+            .goal = self.playbook.goal,
+            .status = self.status,
+            .detail = self.detail,
+            .started_ms = self.started_ms,
+            .beat_ms = self.now(),
+            .step = self.step,
+            .steps = self.playbook.steps.len,
+            .step_name = step.name,
+            .round = self.round,
+            .done_means = step.gate.done,
+            .judge = step.gate.judge,
+            .phase = self.phase,
+            .phase_since_ms = self.phase_since_ms,
+            .team = team.items,
+            .events = self.events,
+        };
+    }
+
+    fn save(self: *Host) !void {
+        try run.writeSnapshot(self.io, self.scratch, self.dir, try self.snapshot(false));
+        self.written_ms = self.now();
+        self.dirty = false;
+    }
+
+    fn setPhase(self: *Host, phase: run.Phase) void {
+        self.phase = phase;
+        self.phase_since_ms = self.now();
+        self.dirty = true;
+    }
+
+    // ----------------------------------------------------------------- turns
+
+    fn memberPath(self: *Host, m: *const Member, file: Text) !Text {
+        return std.fs.path.join(self.scratch, &.{ self.dir_path, "members", m.name, file });
+    }
+
+    /// Starts `m`'s next turn on `prompt`: a first turn, or `--resume`.
+    fn start(self: *Host, m: *Member, prompt: Text, schema: ?Text) !void {
+        std.debug.assert(m.turn == null);
+        const io = self.io;
+        const folder = try self.dir.createDirPathOpen(io, try std.fs.path.join(self.scratch, &.{ "members", m.name, "inbox" }), .{ .permissions = .fromMode(0o700) });
+        folder.close(io);
+        const home = try self.dir.openDir(io, try std.fs.path.join(self.scratch, &.{ "members", m.name }), .{});
+        defer home.close(io);
+        m.turns += 1;
+        const prompt_name = try std.fmt.allocPrint(self.scratch, "prompt-{d}.md", .{m.turns});
+        try run.writeWhole(io, home, prompt_name, prompt);
+        const result_file = try home.createFile(io, "turn.json", .{});
+        defer result_file.close(io);
+        const events = try home.createFile(io, "events.jsonl", .{ .read = true });
+        errdefer events.close(io);
+
+        var argv: std.ArrayList(Text) = .empty;
+        try argv.appendSlice(self.scratch, &.{ self.exe, "--state-dir", self.state, "--json", "--events", "--prompt-file", try self.memberPath(m, prompt_name) });
+        if (m.session) |id| {
+            try argv.appendSlice(self.scratch, &.{ "--resume", id });
+        } else {
+            try argv.appendSlice(self.scratch, &.{ "--model", m.model });
+        }
+        if (schema) |json| try argv.appendSlice(self.scratch, &.{ "--output-schema", json });
+
+        var env = try self.environ.clone(self.gpa);
+        defer env.deinit();
+        _ = env.swapRemove(dispatch.admission_variable);
+        for ([_]Text{ run.collab_variable, run.member_variable, run.launch_variable }) |name| _ = env.swapRemove(name);
+        // The gate is not a member: it is told everything and types nothing.
+        if (m != &self.gate) {
+            try env.put(run.collab_variable, self.dir_path);
+            try env.put(run.member_variable, m.name);
+            try env.put(run.launch_variable, "1");
+            // A member's `agent` has to be this build, whatever is installed.
+            if (std.fs.path.dirname(self.exe)) |bin|
+                try env.put("PATH", if (env.get("PATH")) |path| try std.fmt.allocPrint(self.scratch, "{s}:{s}", .{ bin, path }) else bin);
+        }
+
+        const turn = try self.gpa.create(Turn);
+        errdefer self.gpa.destroy(turn);
+        const child = try std.process.spawn(io, .{
+            .argv = argv.items,
+            .environ_map = &env,
+            .cwd = .{ .path = self.workdir },
+            .stdin = .ignore,
+            .stdout = .{ .file = result_file },
+            .stderr = .{ .file = events },
+        });
+        turn.* = .{ .events = events, .child = child, .pid = child.id.? };
+        try self.waiters.concurrent(io, awaitExit, .{ turn, io });
+        m.turn = turn;
+        m.since_ms = self.now();
+        m.doing = "starting";
+        m.words.clearRetainingCapacity();
+        self.dirty = true;
+    }
+
+    /// Reads what `m`'s child has written since the last pass.
+    fn pump(self: *Host, m: *Member) !void {
+        const turn = m.turn.?;
+        var buffer: [16 * 1024]u8 = undefined;
+        while (true) {
+            const got = try turn.events.readPositionalAll(self.io, &buffer, turn.offset);
+            if (got == 0) break;
+            turn.offset += got;
+            var rest: Text = buffer[0..got];
+            while (std.mem.findScalar(u8, rest, '\n')) |end| {
+                try turn.partial.appendSlice(self.gpa, rest[0..end]);
+                rest = rest[end + 1 ..];
+                try self.heard(m, turn, turn.partial.items);
+                turn.partial.clearRetainingCapacity();
+            }
+            try turn.partial.appendSlice(self.gpa, rest);
+        }
+    }
+
+    fn heard(self: *Host, m: *Member, turn: *Turn, bytes: Text) !void {
+        const line = std.json.parseFromSliceLeaky(Line, self.scratch, bytes, .{ .ignore_unknown_fields = true }) catch return;
+        // What a subagent of the member writes is not the member's words.
+        if (line.parent != null) return;
+        if (eql(u8, line.type, "run_started")) {
+            if (line.session_id) |id| if (m.session == null) {
+                m.session = try self.keep.dupe(u8, id);
+            };
+        } else if (eql(u8, line.type, "text")) {
+            const text = std.mem.trim(u8, line.text orelse return, &std.ascii.whitespace);
+            if (text.len == 0) return;
+            if (m.words.items.len != 0) try m.words.appendSlice(self.gpa, "\n\n");
+            try m.words.appendSlice(self.gpa, text);
+            m.doing = "writing";
+        } else if (eql(u8, line.type, "tool_started")) {
+            const call: agent.ToolCall = .{ .id = line.id orelse return, .name = line.name orelse "tool", .description = line.description, .path = line.path, .input_json = line.input_json };
+            // Codex wraps every command in a call that says nothing, and a
+            // typed answer is the turn's last words, not something it ran.
+            if (eql(u8, call.name, "StructuredOutput")) return;
+            if (call.description == null and call.path == null and call.input_json == null) return;
+            const detail = try self.short(try run.flatten(self.scratch, try output_mod.toolDetail(self.scratch, call)));
+            const label = try std.fmt.allocPrint(self.gpa, "{s}{s}{s}", .{ call.name, if (detail.len == 0) "" else " ", agent.text.truncateUtf8Prefix(detail, 120) });
+            try turn.tools.put(self.gpa, try self.gpa.dupe(u8, call.id), label);
+            setDoing(m, label);
+        } else if (eql(u8, line.type, "tool_finished")) {
+            const label = turn.tools.get(line.id orelse return) orelse return;
+            try self.note(m.name, "ran {s}{s}", .{ label, if (line.ok orelse true) "" else " (failed)" });
+            m.doing = "thinking";
+        } else return;
+        self.dirty = true;
+    }
+
+    /// `text` with the run's working directory left out of its paths.
+    fn short(self: *Host, text: Text) !Text {
+        const inside = try std.fmt.allocPrint(self.scratch, "{s}/", .{self.workdir});
+        const relative = try std.mem.replaceOwned(u8, self.scratch, text, inside, "");
+        const quoted = try std.fmt.allocPrint(self.scratch, "cd \"{s}\" && ", .{self.workdir});
+        const bare = try std.fmt.allocPrint(self.scratch, "cd {s} && ", .{self.workdir});
+        const unquoted = try std.mem.replaceOwned(u8, self.scratch, relative, quoted, "");
+        return std.mem.replaceOwned(u8, self.scratch, unquoted, bare, "");
+    }
+
+    /// Frees `m`'s turn, which has exited, and returns its exit status.
+    fn release(self: *Host, m: *Member) u8 {
+        const turn = m.turn.?;
+        turn.events.close(self.io);
+        turn.partial.deinit(self.gpa);
+        var labels = turn.tools.iterator();
+        while (labels.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        turn.tools.deinit(self.gpa);
+        const code = turn.code;
+        self.gpa.destroy(turn);
+        m.turn = null;
+        m.since_ms = self.now();
+        m.doing = "";
+        self.dirty = true;
+        return code;
+    }
+
+    /// Frees a finished turn and returns what the child printed.
+    fn reap(self: *Host, m: *Member) !struct { code: u8, result: TurnResult } {
+        try self.pump(m);
+        const code = self.release(m);
+        const bytes = self.dir.readFileAlloc(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name, "turn.json" }), self.scratch, .limited(16 * 1024 * 1024)) catch "";
+        const result = std.json.parseFromSliceLeaky(TurnResult, self.scratch, bytes, .{ .ignore_unknown_fields = true }) catch TurnResult{};
+        if (m.session == null) if (result.session_id) |id| {
+            m.session = try self.keep.dupe(u8, id);
+        };
+        return .{ .code = code, .result = result };
+    }
+
+    /// A member's turn has ended. Its last words are everything it wrote in it.
+    fn stopped(self: *Host, m: *Member) !void {
+        const ended = try self.reap(m);
+        if (ended.code != 0)
+            return self.fail("{s}'s turn failed: {s}", .{ m.name, ended.result.@"error" orelse "its process ended without a result" });
+        const words = if (m.words.items.len != 0) m.words.items else ended.result.output orelse "";
+        m.last_words = try self.keep.dupe(u8, words);
+        const home = try self.dir.openDir(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name }), .{});
+        defer home.close(self.io);
+        try run.writeWhole(self.io, home, "last.md", words);
+        try self.note(m.name, "stopped: {s}", .{try run.cut(self.scratch, try run.flatten(self.scratch, words), 300, try std.fmt.allocPrint(self.scratch, "members/{s}/last.md beside this file", .{m.name}))});
+        // A worker with words waiting is about to be woken, so it has not
+        // stopped in any sense a watcher cares about.
+        if (m.kind == .worker and !try self.waiting(m)) for (self.members) |*w| {
+            if (w.in_step and w.kind == .watcher) w.nudge = true;
+        };
+    }
+
+    /// Takes everything out of `m`'s inbox. Only between its turns.
+    fn drain(self: *Host, m: *Member) !?Text {
+        std.debug.assert(m.turn == null);
+        const path = try run.inboxPath(self.scratch, self.dir_path, m.name);
+        const files = try run.list(self.io, self.scratch, path, ".msg");
+        if (files.len == 0) return null;
+        const inbox = try Io.Dir.cwd().openDir(self.io, path, .{});
+        defer inbox.close(self.io);
+        var all: Io.Writer.Allocating = .init(self.scratch);
+        for (files) |file| {
+            const body = try inbox.readFileAlloc(self.io, file, self.scratch, .limited(1024 * 1024));
+            try inbox.deleteFile(self.io, file);
+            if (all.written().len != 0) try all.writer.writeAll("\n\n");
+            try all.writer.writeAll(std.mem.trim(u8, body, &std.ascii.whitespace));
+        }
+        return all.written();
+    }
+
+    fn waiting(self: *Host, m: *const Member) !bool {
+        return (try run.list(self.io, self.scratch, try run.inboxPath(self.scratch, self.dir_path, m.name), ".msg")).len != 0;
+    }
+
+    /// The stream since `m` last looked, without its own lines. Empty when
+    /// nothing has happened.
+    fn news(self: *Host, m: *const Member) !Text {
+        const lines = try run.linesFrom(self.io, self.scratch, self.dir_path, m.seen);
+        var out: Io.Writer.Allocating = .init(self.scratch);
+        var others: usize = 0;
+        for (lines) |line| {
+            if (!eql(u8, line.who, m.name)) others += 1;
+        }
+        const shown = 40;
+        if (others > shown) try out.writer.print("  ({d} earlier lines are in {s}/stream.log)\n", .{ others - shown, self.dir_path });
+        var index: usize = 0;
+        for (lines) |line| {
+            if (eql(u8, line.who, m.name)) continue;
+            index += 1;
+            if (index + shown > others) try out.writer.print("  {s} {s} {s}\n", .{ line.at, line.who, line.what });
+        }
+        return out.written();
+    }
+
+    fn look(self: *Host, m: *Member) !void {
+        const said = try self.drain(m);
+        const what = try self.news(m);
+        const last = !self.anyWorkerWorking();
+        var reports: Io.Writer.Allocating = .init(self.scratch);
+        for (self.members) |w| if (w.in_step and w.kind == .worker)
+            try reports.writer.print("{s}'s report is in {s}.\n", .{ w.name, try self.memberPath(&w, "last.md") });
+        const prompt = try prompts.look(self.scratch, said, if (what.len == 0) "  nothing new\n" else what, last, try self.names(.worker, null), self.gateName(), reports.written());
+        m.seen = self.stream_len;
+        m.nudge = false;
+        m.last_look = last;
+        try self.start(m, prompt, null);
+    }
+
+    // ----------------------------------------------------------------- steps
+
+    fn begin(self: *Host, index: usize) !void {
+        const earlier: ?Text = if (index == 0) null else self.current().name;
+        self.step = index;
+        self.round = 1;
+        self.said.clearRetainingCapacity();
+        self.gate.words.deinit(self.gpa);
+        self.gate = .{ .name = "gate", .model = self.current().gate.judge, .turns = self.gate.turns };
+        self.gate_due = false;
+        self.setPhase(.working);
+        const step = self.current();
+        for (self.members) |*m| m.in_step = false;
+        for (step.workerList()) |worker| {
+            const m = self.member(worker.role).?;
+            m.in_step = true;
+            m.kind = .worker;
+            m.task = worker.task;
+        }
+        for (step.watcherList()) |watcher| {
+            const m = self.member(watcher).?;
+            m.in_step = true;
+            m.kind = .watcher;
+            m.task = "";
+            m.nudge = false;
+            m.last_look = false;
+        }
+        try self.note("collab", "step {s} ({d} of {d}) started", .{ step.name, index + 1, self.playbook.steps.len });
+        const at = self.now();
+        for (self.members) |*m| if (m.in_step) {
+            m.since_ms = at;
+        };
+        // Everyone's first prompt shows the whole team at work.
+        const shown = try self.snapshot(true);
+        for (self.members) |*m| if (m.in_step) {
+            const picture = try run.picture(self.io, self.scratch, self.dir_path, shown, .{ .member = m.name }, at, self.environ.get("HOME"));
+            const prompt = try prompts.first(self.scratch, picture, m.name, m.kind, self.workdir, try self.names(.worker, m.name), self.gateName(), if (m.session != null) earlier else null);
+            m.seen = self.stream_len;
+            try self.start(m, prompt, null);
+        };
+    }
+
+    fn judge(self: *Host) !void {
+        const step = self.current();
+        var tasks: Io.Writer.Allocating = .init(self.scratch);
+        var reports: Io.Writer.Allocating = .init(self.scratch);
+        var said: Io.Writer.Allocating = .init(self.scratch);
+        for (self.members) |m| if (m.in_step and m.kind == .worker) {
+            try tasks.writer.print("- {s}: {s}\n", .{ m.name, m.task });
+            try reports.writer.print("--- {s} ---\n{s}\n--- end of {s} ---\n", .{ m.name, if (m.last_words.len == 0) "(it wrote nothing)" else m.last_words, m.name });
+        };
+        if (tasks.written().len == 0) try tasks.writer.writeAll("(this step has no workers)\n");
+        if (reports.written().len == 0) try reports.writer.writeAll("(none)\n");
+        for (self.said.items) |line| try said.writer.print("- {s}\n", .{line});
+        for (self.members) |m| if (m.in_step and m.kind == .watcher and m.last_look and m.last_words.len != 0)
+            try said.writer.print("- {s} (watcher), in its last look: {s}\n", .{ m.name, m.last_words });
+        if (said.written().len == 0) try said.writer.writeAll("(nothing was said)\n");
+        const input: prompts.GateInput = .{
+            .goal = self.playbook.goal,
+            .step = step.name,
+            .position = try std.fmt.allocPrint(self.scratch, "{d} of {d}", .{ self.step + 1, self.playbook.steps.len }),
+            .round = self.round,
+            .done = step.gate.done,
+            .workdir = self.workdir,
+            .tasks = tasks.written(),
+            .reports = reports.written(),
+            .said = said.written(),
+        };
+        const prompt = if (self.gate.session == null) try prompts.gateFirst(self.scratch, input) else try prompts.gateAgain(self.scratch, input);
+        try self.start(&self.gate, prompt, prompts.verdict_schema);
+    }
+
+    fn ruled(self: *Host) !void {
+        const ended = try self.reap(&self.gate);
+        if (self.gate_set_aside) {
+            self.gate_set_aside = false;
+            return self.note("gate", "ruling set aside: a worker was woken while it was deciding, so it looks again", .{});
+        }
+        if (ended.code != 0)
+            return self.fail("the gate's turn failed: {s}", .{ended.result.@"error" orelse "its process ended without a result"});
+        const verdict = std.json.parseFromSliceLeaky(Verdict, self.scratch, ended.result.output orelse "", .{ .ignore_unknown_fields = true }) catch
+            return self.fail("the gate did not answer with a verdict: {s}", .{agent.text.truncateUtf8Prefix(ended.result.output orelse "", 300)});
+        switch (verdict.verdict) {
+            .done => try self.passed("gate", verdict.reason),
+            .not_yet => try self.sentBack("gate", "The gate", verdict.reason),
+        }
+    }
+
+    fn passed(self: *Host, who: Text, reason: Text) !void {
+        try self.note(who, "done: {s}", .{if (reason.len == 0) "no reason given" else reason});
+        if (self.step + 1 < self.playbook.steps.len) return self.begin(self.step + 1);
+        self.status = .done;
+        try self.note("collab", "ended: every step passed its gate", .{});
+    }
+
+    fn sentBack(self: *Host, who: Text, judge_name: Text, reason: Text) !void {
+        try self.note(who, "not yet: {s}", .{reason});
+        const step = self.current();
+        if (step.workerList().len == 0)
+            return self.fail("the gate of step {s} said not yet, and the step has no workers to send it back to: {s}", .{ step.name, reason });
+        self.round += 1;
+        self.setPhase(.working);
+        for (self.members) |*m| {
+            if (!m.in_step) continue;
+            m.last_look = false;
+            if (m.kind != .worker) continue;
+            // Words that were waiting go with the reason.
+            const waiting_words = try self.drain(m);
+            const reason_prompt = try prompts.notYet(self.scratch, judge_name, step.name, self.round, reason, step.gate.done, m.task, self.playbook.goal);
+            try self.start(m, if (waiting_words) |text| try std.fmt.allocPrint(self.scratch, "{s}\n\n{s}", .{ text, reason_prompt }) else reason_prompt, null);
+        }
+    }
+
+    /// Moves the step along. Called on every pass, after requests and turns.
+    fn advance(self: *Host) !void {
+        // Words said on purpose wake a stopped member.
+        for (self.members) |*m| {
+            if (!m.in_step or m.turn != null or !try self.waiting(m)) continue;
+            switch (m.kind) {
+                .worker => {
+                    const said = (try self.drain(m)).?;
+                    try self.note("collab", "woke {s} with words", .{m.name});
+                    try self.start(m, try prompts.words(self.scratch, m.name, said, self.gateName()), null);
+                },
+                .watcher => try self.look(m),
+            }
+        }
+        if (self.phase != .working and self.anyWorkerWorking()) {
+            if (self.gate.turn != null) self.gate_set_aside = true;
+            self.gate_due = false;
+            self.setPhase(.working);
+        }
+        switch (self.phase) {
+            .working => {
+                const working = self.anyWorkerWorking();
+                for (self.members) |*m| {
+                    if (!m.in_step or m.kind != .watcher or m.turn != null) continue;
+                    const due = m.nudge or (working and self.now() - m.since_ms >= watch_interval_ms);
+                    if (due and (try self.news(m)).len != 0) try self.look(m);
+                }
+                if (!working) {
+                    for (self.members) |*m| {
+                        if (m.in_step and m.kind == .watcher and m.turn == null) m.nudge = true;
+                    }
+                    self.setPhase(.last_look);
+                }
+            },
+            .last_look => {
+                var looking = false;
+                for (self.members) |*m| {
+                    if (!m.in_step or m.kind != .watcher) continue;
+                    if (m.turn == null and m.nudge) {
+                        if ((try self.news(m)).len != 0) try self.look(m) else m.nudge = false;
+                    }
+                    if (m.turn != null) looking = true;
+                }
+                if (!looking) {
+                    self.setPhase(.gate);
+                    if (self.sessionJudges()) {
+                        try self.note("collab", "step {s} waits on the session that started the run", .{self.current().name});
+                    } else self.gate_due = true;
+                }
+            },
+            .gate => if (self.gate_due and self.gate.turn == null) {
+                self.gate_due = false;
+                try self.judge();
+            },
+        }
+    }
+
+    // -------------------------------------------------------------- requests
+
+    const Heard = struct { name: Text, state: Text, gets_it: Text };
+
+    fn reply(self: *Host, stem: Text, code: u8, value: anytype, help: []const Text) !void {
+        const text = try run.document(self.scratch, value, help);
+        var out: Io.Writer.Allocating = .init(self.scratch);
+        try agent.codec.Json(run.Reply).encode(&out.writer, .{ .code = code, .text = text });
+        const requests = try self.dir.openDir(self.io, "requests", .{});
+        defer requests.close(self.io);
+        try run.writeWhole(self.io, requests, try std.fmt.allocPrint(self.scratch, "{s}.reply", .{stem}), out.written());
+    }
+
+    fn serve(self: *Host) !void {
+        const path = try std.fs.path.join(self.scratch, &.{ self.dir_path, "requests" });
+        for (try run.list(self.io, self.scratch, path, ".req")) |file| {
+            const stem = file[0 .. file.len - ".req".len];
+            const bytes = try self.dir.readFileAlloc(self.io, try std.fs.path.join(self.scratch, &.{ "requests", file }), self.scratch, .limited(4 * 1024 * 1024));
+            try self.dir.deleteFile(self.io, try std.fs.path.join(self.scratch, &.{ "requests", file }));
+            const request = std.json.parseFromSliceLeaky(run.Request, self.scratch, bytes, .{}) catch continue;
+            switch (request.ask) {
+                .say => try self.say(stem, request),
+                .done, .not_yet => try self.answer(stem, request),
+                .stop => {
+                    try self.stop("the session that started the run stopped it");
+                    try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Nothing is left running", .{self.name}) }, &.{});
+                },
+            }
+            if (self.status != .running) return;
+        }
+    }
+
+    fn say(self: *Host, stem: Text, request: run.Request) !void {
+        const Refusal = struct { @"error": Text };
+        const speaker: ?*Member = if (request.from) |name| self.member(name) else null;
+        const from = if (speaker) |m| try std.fmt.allocPrint(self.scratch, "{s} ({t})", .{ m.name, m.kind }) else "The session that started this run";
+        const command: Text = if (speaker == null) "agent collab say" else "agent say";
+        var audience: std.ArrayList(*Member) = .empty;
+        var to_gate = false;
+        if (request.to) |name| {
+            const target = self.member(name);
+            if (target == null or !target.?.in_step or target == speaker) {
+                const valid = try self.names(null, if (speaker) |m| m.name else null);
+                return self.reply(stem, 2, Refusal{
+                    .@"error" = if (target != null and target == speaker)
+                        "--to names you. Name another member, or leave --to out. Nothing was delivered"
+                    else
+                        try std.fmt.allocPrint(self.scratch, "nobody named '{s}' is in step {s}. Nothing was delivered", .{ name, self.current().name }),
+                }, &.{
+                    if (valid.len == 0) "Nobody else is in this step" else try std.fmt.allocPrint(self.scratch, "{s} --to NAME WORDS, where NAME is one of: {s}", .{ command, valid }),
+                    try std.fmt.allocPrint(self.scratch, "{s} WORDS, without --to, reaches everyone your role speaks to", .{command}),
+                });
+            }
+            try audience.append(self.scratch, target.?);
+        } else {
+            const watcher = speaker != null and speaker.?.kind == .watcher;
+            // A watcher speaks to the workers while any is working, and always to the gate.
+            const workers_hear = !watcher or self.anyWorkerWorking();
+            to_gate = watcher;
+            for (self.members) |*m| {
+                if (!m.in_step or m == speaker) continue;
+                if (watcher and (m.kind != .worker or !workers_hear)) continue;
+                try audience.append(self.scratch, m);
+            }
+        }
+        if (speaker == null and audience.items.len == 0)
+            return self.reply(stem, 0, struct { heard: Text }{ .heard = try std.fmt.allocPrint(self.scratch, "nobody is in step {s}, so nothing was delivered", .{self.current().name}) }, &.{});
+        const words = std.mem.trim(u8, request.text, &std.ascii.whitespace);
+        var rows: std.ArrayList(Heard) = .empty;
+        const inbox_stamp: u64 = @intCast(self.now());
+        for (audience.items) |m| {
+            const inbox = try self.dir.createDirPathOpen(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name, "inbox" }), .{ .permissions = .fromMode(0o700) });
+            defer inbox.close(self.io);
+            const text = try std.fmt.allocPrint(self.scratch, "{s} says{s}: {s}\n", .{ from, if (request.to != null) " to you only" else "", words });
+            // Names sort by the time said. The host alone writes them, one at a time.
+            try run.writeWhole(self.io, inbox, try std.fmt.allocPrint(self.scratch, "{d:0>15}-{d:0>6}.msg", .{ inbox_stamp, self.events }), text);
+            try rows.append(self.scratch, .{
+                .name = m.name,
+                .state = if (m.turn != null) "working" else "stopped",
+                .gets_it = if (m.turn != null) "after its current command" else "woken now",
+            });
+        }
+        if (to_gate or audience.items.len == 0) try rows.append(self.scratch, .{
+            .name = if (self.sessionJudges()) pb.starting_session else "gate",
+            .state = if (self.phase == .gate) "deciding" else "waiting",
+            .gets_it = "reads it before it rules",
+        });
+        try self.said.append(self.keep, try std.fmt.allocPrint(self.keep, "{s}{s}: {s}", .{
+            from, if (request.to) |name| try std.fmt.allocPrint(self.scratch, ", to {s} only", .{name}) else "", words,
+        }));
+        try self.note(if (speaker) |m| m.name else pb.starting_session, "said{s}: {s}", .{
+            if (request.to) |name| try std.fmt.allocPrint(self.scratch, " to {s}", .{name}) else "", words,
+        });
+        try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, &.{});
+    }
+
+    fn answer(self: *Host, stem: Text, request: run.Request) !void {
+        const Done = struct { collab: Text };
+        const step = self.current();
+        if (!(self.phase == .gate and self.sessionJudges())) {
+            return self.reply(stem, 0, Done{ .collab = try std.fmt.allocPrint(self.scratch, "step {s} is not waiting on you, so nothing changed. {s}", .{
+                step.name,
+                if (self.sessionJudges()) "It asks you once its workers have stopped" else "Its gate is a model",
+            }) }, &.{"agent collab shows where the run stands"});
+        }
+        const text = std.mem.trim(u8, request.text, &std.ascii.whitespace);
+        if (request.ask == .not_yet and step.workerList().len == 0) {
+            return self.reply(stem, 1, struct { @"error": Text }{
+                .@"error" = try std.fmt.allocPrint(self.scratch, "step {s} has no workers, so there is nobody to send a reason back to", .{step.name}),
+            }, &.{ "agent collab done ['TEXT'] passes the step", "agent collab stop ends the run" });
+        }
+        switch (request.ask) {
+            .done => try self.passed(pb.starting_session, if (text.len == 0) "accepted" else text),
+            .not_yet => try self.sentBack(pb.starting_session, "The session that started this run", text),
+            else => unreachable,
+        }
+        const what: Text = switch (self.status) {
+            .done => try std.fmt.allocPrint(self.scratch, "step {s} passed. That was the last step: {s} is done and nothing is left running", .{ step.name, self.name }),
+            else => if (request.ask == .done)
+                try std.fmt.allocPrint(self.scratch, "step {s} passed. Step {s} has started", .{ step.name, self.current().name })
+            else
+                try std.fmt.allocPrint(self.scratch, "step {s} went back to {s} with your reason. This is round {d}", .{ step.name, try self.names(.worker, null), self.round }),
+        };
+        try self.reply(stem, 0, Done{ .collab = what }, if (self.status == .running) &.{"agent collab wait returns when a step waits on you or the run ends"} else &.{});
+    }
+
+    // ---------------------------------------------------------------- ending
+
+    /// Stops every child and waits until none is left.
+    fn halt(self: *Host) !void {
+        var all: std.ArrayList(*Turn) = .empty;
+        for (self.members) |m| if (m.turn) |turn| try all.append(self.scratch, turn);
+        if (self.gate.turn) |turn| try all.append(self.scratch, turn);
+        for (all.items) |turn| if (!turn.exited.load(.acquire)) {
+            std.posix.kill(turn.pid, .TERM) catch {};
+        };
+        const asked = self.now();
+        var forced = false;
+        while (true) {
+            var left = false;
+            for (all.items) |turn| if (!turn.exited.load(.acquire)) {
+                left = true;
+            };
+            if (!left) break;
+            if (!forced and self.now() - asked > stop_wait_ms) {
+                forced = true;
+                for (all.items) |turn| if (!turn.exited.load(.acquire)) {
+                    std.posix.kill(turn.pid, .KILL) catch {};
+                };
+            }
+            try self.io.sleep(.fromMilliseconds(50), .awake);
+        }
+        for (self.members) |*m| if (m.turn != null) {
+            _ = self.release(m);
+        };
+        if (self.gate.turn != null) _ = self.release(&self.gate);
+    }
+
+    fn stop(self: *Host, reason: Text) !void {
+        try self.halt();
+        self.status = .stopped;
+        self.detail = try self.keep.dupe(u8, reason);
+        try self.note("collab", "stopped: {s}", .{reason});
+    }
+
+    fn fail(self: *Host, comptime fmt: Text, args: anytype) !void {
+        try self.halt();
+        self.status = .failed;
+        self.detail = try std.fmt.allocPrint(self.keep, fmt, args);
+        try self.note("collab", "failed: {s}", .{self.detail.?});
+    }
+};
+
+/// `agent collab host DIR`: runs the run in `dir_path` until it ends.
+pub fn main(init: std.process.Init, dir_path: Text) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const keep = init.arena.allocator();
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    const dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    const first = try run.readSnapshot(io, keep, dir_path);
+    var refusal: Text = "";
+    const playbook = try pb.load(io, keep, gpa, try std.fs.path.join(keep, &.{ dir_path, "playbook.json" }), &refusal);
+    const members = try keep.alloc(Member, playbook.roleList().len);
+    for (members, playbook.roleList()) |*m, role| m.* = .{ .name = role.name, .model = role.model, .charter = role.charter };
+
+    const stream = try dir.createFile(io, "stream.log", .{ .truncate = false });
+    defer stream.close(io);
+    var host: Host = .{
+        .io = io,
+        .gpa = gpa,
+        .keep = keep,
+        .scratch = scratch,
+        .scratch_state = &scratch_state,
+        .environ = init.environ_map,
+        .dir_path = dir_path,
+        .dir = dir,
+        // DIR is STATE/zig/collabs/NAME.
+        .state = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(dir_path).?).?).?,
+        .exe = try std.process.executablePathAlloc(io, keep),
+        .playbook = playbook,
+        .name = first.name,
+        .workdir = first.workdir,
+        .started_ms = first.started_ms,
+        .members = members,
+        .gate = .{ .name = "gate", .model = "" },
+        .stream = stream,
+        .stream_len = try stream.length(io),
+    };
+    var signals: main_mod.Signals = .{};
+    try signals.install();
+    defer signals.restore();
+
+    try host.note("collab", "{s} started in {s}", .{ host.name, host.workdir });
+    runLoop(&host, &signals.cancel) catch |err| {
+        host.fail("the host failed ({s})", .{@errorName(err)}) catch {};
+    };
+    host.save() catch {};
+    host.waiters.cancel(io);
+    for (host.members) |*m| m.words.deinit(gpa);
+    host.gate.words.deinit(gpa);
+    host.said.deinit(keep);
+}
+
+fn runLoop(host: *Host, cancel: *const agent.Cancel) !void {
+    try host.begin(0);
+    while (host.status == .running) {
+        if (cancel.isTriggered() catch false) {
+            try host.stop("the host was told to stop");
+            break;
+        }
+        try host.serve();
+        if (host.status != .running) break;
+        for (host.members) |*m| if (m.turn) |turn| {
+            if (turn.exited.load(.acquire)) try host.stopped(m) else try host.pump(m);
+            if (host.status != .running) return;
+        };
+        if (host.gate.turn) |turn| {
+            if (turn.exited.load(.acquire)) try host.ruled() else try host.pump(&host.gate);
+        }
+        if (host.status != .running) break;
+        try host.advance();
+        if (host.dirty or host.now() - host.written_ms >= 1000) try host.save();
+        _ = host.scratch_state.reset(.retain_capacity);
+        try host.io.sleep(pass_interval, .awake);
+    }
+}

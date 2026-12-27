@@ -9,6 +9,7 @@ const presence = @import("presence.zig");
 const mailbox = @import("mailbox.zig");
 const plugin = @import("plugin.zig");
 const dispatch = @import("dispatch.zig");
+const collab = @import("collab/commands.zig");
 const harness_args = @import("harness_args.zig");
 const output_mod = @import("output.zig");
 const errors = @import("errors.zig");
@@ -464,6 +465,11 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
     if (argv.len > 1 and eql(u8, argv[1], "plugin")) return runPlugin(init, output, argv[2..], diagnostic);
+    // `agent collab`, and a collab member's plain `agent` and `agent say`.
+    if (try collab.route(init, argv[1..])) |status| {
+        if (status != 0) std.process.exit(status);
+        return;
+    }
     // Only a turn with a mailbox has teammates. Anywhere else "tell" starts a prompt.
     if (argv.len > 1 and eql(u8, argv[1], "tell")) if (Config.nonempty(init.environ_map.get(mailbox.variable))) |own|
         return mailbox.tell(init, output, own, argv[2..], diagnostic);
