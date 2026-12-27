@@ -54,7 +54,7 @@
     {
       "name": "decisions",
       "gate": {
-        "judge": "starting-session",
+        "judge": "user",
         "done": "The choices the plans and critiques left open are answered in docs/sprints/drafts/SPRINT-0026-DECISIONS.md."
       }
     },

@@ -71,17 +71,17 @@ pub const Snapshot = struct {
     phase: Phase,
     phase_since_ms: i64,
     /// A model gate's last reason, once it has said not yet `rounds_before_asking`
-    /// rounds running. The step then waits on the starting session.
+    /// rounds running. The step then waits on the user.
     asks: ?Text = null,
     team: []const MemberRow,
     events: usize,
 
-    pub fn sessionJudges(self: Snapshot) bool {
-        return eql(u8, self.judge, "starting-session");
+    pub fn userJudges(self: Snapshot) bool {
+        return eql(u8, self.judge, "user");
     }
 
-    pub fn waitsOnSession(self: Snapshot) bool {
-        return self.status == .running and self.phase == .gate and (self.sessionJudges() or self.asks != null);
+    pub fn waitsOnUser(self: Snapshot) bool {
+        return self.status == .running and self.phase == .gate and (self.userJudges() or self.asks != null);
     }
 
     pub fn member(self: Snapshot, name: Text) ?MemberRow {
@@ -96,7 +96,7 @@ pub const Snapshot = struct {
 };
 
 /// A step whose model gate says not yet this many rounds running is not
-/// converging on its own, so it waits on the starting session.
+/// converging on its own, so it waits on the user.
 pub const rounds_before_asking = 3;
 
 /// A host that has not rewritten the snapshot for this long is gone.
@@ -159,15 +159,15 @@ pub fn alive(snapshot: Snapshot, now: i64) Snapshot {
     return gone;
 }
 
-// ------------------------------------------- what the starting session saw
+// ------------------------------------------- what the user saw
 
 fn seenStamp(arena: Allocator, s: Snapshot) !?Text {
-    if (s.waitsOnSession()) return try std.fmt.allocPrint(arena, "{d} {d} {d}", .{ s.step, s.round, s.phase_since_ms });
+    if (s.waitsOnUser()) return try std.fmt.allocPrint(arena, "{d} {d} {d}", .{ s.step, s.round, s.phase_since_ms });
     if (s.status != .running) return @tagName(s.status);
     return null;
 }
 
-/// Records that the starting session has been shown where `snapshot` stands.
+/// Records that the user has been shown where `snapshot` stands.
 pub fn markSeen(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot) !void {
     const stamp = try seenStamp(arena, snapshot) orelse return;
     const folder = try Io.Dir.cwd().openDir(io, dir, .{});
@@ -283,7 +283,7 @@ pub const Ask = enum { say, done, not_yet, stop };
 
 pub const Request = struct {
     ask: Ask,
-    /// The member that asks. Null for the starting session.
+    /// The member that asks. Null for the user.
     from: ?Text = null,
     to: ?Text = null,
     text: Text = "",
@@ -338,13 +338,13 @@ pub fn ask(io: Io, arena: Allocator, dir: Text, request: Request) !Asked {
 
 // -------------------------------------------------------------- the picture
 
-/// Who is looking: a member, or the session that started the run.
+/// Who is looking: a member, or the user, which is the session that started the run.
 pub const Viewer = union(enum) {
     member: Text,
-    session: Wake,
+    user: Wake,
 };
 
-/// How the starting session learns that a step waits on it or the run ended.
+/// How the user learns that a step waits on it or the run ended.
 pub const Wake = union(enum) {
     /// A session open in Claude Code or Antigravity leaves `agent collab wait`
     /// running in the background, and that command's exit wakes it.
@@ -430,7 +430,7 @@ pub fn others(arena: Allocator, snapshot: Snapshot, name: ?Text, kind: ?Kind) ![
 }
 
 pub fn gateName(snapshot: Snapshot) Text {
-    return if (snapshot.sessionJudges()) "the session that started this run" else "the gate";
+    return if (snapshot.userJudges()) "the user" else "the gate";
 }
 
 const shown_events = 5;
@@ -455,19 +455,19 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
     for (team.items, snapshot.team) |*shown, row| if (row.working) {
         shown.state = try std.fmt.allocPrint(arena, "working {s}", .{shown.state});
     };
-    const session_judges = snapshot.sessionJudges();
+    const user_judges = snapshot.userJudges();
     try team.append(arena, .{
-        .name = if (session_judges) "starting-session" else "gate",
+        .name = if (user_judges) "user" else "gate",
         .role = "gate",
         .state = if (snapshot.status != .running)
             "stopped"
         else switch (snapshot.phase) {
             .working => if (working.items.len == 0) "waiting" else try std.fmt.allocPrint(arena, "waiting for {s}", .{try listNames(arena, working.items)}),
             .last_look => "waiting for the watchers' last look",
-            .gate => if (session_judges)
+            .gate => if (user_judges)
                 try std.fmt.allocPrint(arena, "asked {s} ago", .{try agent.text.formatDuration(arena, now - snapshot.phase_since_ms, "")})
             else if (snapshot.asks != null)
-                try std.fmt.allocPrint(arena, "said not yet {d} rounds running, so it waits on starting-session", .{rounds_before_asking})
+                try std.fmt.allocPrint(arena, "said not yet {d} rounds running, so it waits on the user", .{rounds_before_asking})
             else
                 try std.fmt.allocPrint(arena, "deciding {s}", .{try agent.text.formatDuration(arena, now - snapshot.phase_since_ms, "")}),
         },
@@ -520,8 +520,8 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
             }
             if (everyone.len > 1) try help.append(arena, "agent say --to NAME WORDS reaches only that member");
         },
-        .session => |wake| if (snapshot.status == .running) {
-            if (snapshot.waitsOnSession()) {
+        .user => |wake| if (snapshot.status == .running) {
+            if (snapshot.waitsOnUser()) {
                 doc.waiting_on_you = if (snapshot.asks) |reason|
                     try std.fmt.allocPrint(arena, "step {s} is in round {d} and its gate still says not yet: {s}", .{ snapshot.step_name, snapshot.round, try cut(arena, reason, 600, "stream.log") })
                 else
@@ -559,7 +559,7 @@ pub fn homeLine(io: Io, arena: Allocator, state: Text, workdir: Text) !?Text {
     const s = found.snapshot;
     if (s.status != .running) return null;
     return try std.fmt.allocPrint(arena, "{s} is running here: step {s} ({d} of {d}), round {d}{s}. See agent collab", .{
-        s.name, s.step_name, s.step + 1, s.steps, s.round, if (s.waitsOnSession()) ", waiting on you" else "",
+        s.name, s.step_name, s.step + 1, s.steps, s.round, if (s.waitsOnUser()) ", waiting on you" else "",
     });
 }
 

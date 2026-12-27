@@ -26,7 +26,7 @@ Nothing is added to `agent collab` here. This plan says what the finished CLI lo
 - The flags that existed for the board: `--as`, `--to`, `--board`, `--detach`, `--auto`, `--post-answer`, `--worktree`, `--label`, and `--steer` / `--interrupt` addressed by board and peer name. `--steer` and `--interrupt` by session ID stay as they are. `agent say --to NAME` and `agent collab say --to NAME` are collab's and stay.
 - `AGENT_BOARD` and `AGENT_PEER` mean nothing.
 - Board rows and unread board mail on bare `agent`, and anything the home view printed only so that board mail could be addressed to an open session.
-- Board mail in the Agent Harness plugin's session context. The plugin keeps session presence, a collab member's words, and telling a starting session about its run.
+- Board mail in the Agent Harness plugin's session context. The plugin keeps session presence, a collab member's words, and telling a run's user about it.
 - The board section of `zig/README.md` and the board documents under `zig/docs/`. Sprint records stay as history.
 - The "Swarm boards" row of the [README feature grid](../../README.md#implementations-and-features). It would be a row of three dashes, and the grid lists what is available. The home-view, presence and skills rows are reworded to what is true afterwards.
 
@@ -48,7 +48,7 @@ Nothing is added to `agent collab` here. This plan says what the finished CLI lo
 | `board status`, `board read --history` | `agent collab` for where the run stands; the run's `stream.log` for everything said |
 | `board list` | Retired. `agent collab` shows the run of this directory; there is one run per directory |
 | `board ack` | Retired. Delivery needs no acknowledgement |
-| `board join`, `board leave` | Retired. The team is the playbook's roles. The session that starts the run is the outside seat |
+| `board join`, `board leave` | Retired. The team is the playbook's roles. The run's user, the session that starts it, is the outside seat |
 | `board mcp` | Retired. No separate connection is needed; the Agent Harness plugin delivers a member's words |
 | `board claim`, `board unclaim` | Retired. Split the work between roles in the playbook |
 | `--worktree` | Make a Git worktree yourself and start the playbook there, or run plain turns in separate worktrees. A run shares one working directory |
@@ -74,10 +74,10 @@ Each was looked at for a user. None has one this sprint must serve.
 | Access per peer (`--access read-only`) | A coordinator seating an advisor that must not write; `swarm-seats` seated its advisors this way | Let go. A playbook role has a name, a model and a charter, and no access setting. A read-only opinion is a plain `agent --model M --access read-only` turn, continued with `--resume` |
 | An open-ended team with no plan: post, see what comes back, reassign | The coordinator | Let go. The coordinator writes a playbook, and another if the first run shows it was wrong |
 | Collecting a set of addressed replies (`post --await`) | The coordinator | Let go. The gate reads every worker's report |
-| Mail to an open session that is on no team | Nobody known; it was built for the board | Let go. Collab tells its starting session, the one outside session it needs to reach |
-| An outside session joining as a peer, and the MCP board tools | An interactive session sitting on a board | Let go. The starting session is the outside seat |
-| Interrupting one member by name | The coordinator, to stop a worker gone wrong | Let go. Words reach a working member, the gate sends work back, and the starting session can stop the run |
-| Runner budgets and council check-ins | The coordinator, against runaway turns | Let go. The idle timeout stands and a stuck step is handed to the starting session |
+| Mail to an open session that is on no team | Nobody known; it was built for the board | Let go. Collab tells its user, the one outside session it needs to reach |
+| An outside session joining as a peer, and the MCP board tools | An interactive session sitting on a board | Let go. The user is the outside seat |
+| Interrupting one member by name | The coordinator, to stop a worker gone wrong | Let go. Words reach a working member, the gate sends work back, and the user can stop the run |
+| Runner budgets and council check-ins | The coordinator, against runaway turns | Let go. The idle timeout stands and a stuck step is handed to the user |
 | Numbered messages, kinds, threads, cursors, acknowledgements | Peers keeping track of mail | Let go. A member is handed what it needs and the stream is the record |
 | Detached single turns | The board runner | Let go |
 

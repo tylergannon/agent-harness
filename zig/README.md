@@ -198,7 +198,7 @@ To send one of these words, or `board`, `plugin` or `skill`, as a prompt, put `-
     },
     {
       "name": "accept",
-      "gate": { "judge": "starting-session", "done": "The person who asked has read convert.py and accepts it." }
+      "gate": { "judge": "user", "done": "The person who asked has read convert.py and accepts it." }
     }
   ]
 }
@@ -244,9 +244,11 @@ How a step moves:
 - A member with nothing to do stops. A worker's last message is its report. Words said to a stopped member wake it.
 - A watcher is woken when a worker stops and when someone speaks to it. When every worker has stopped, each watcher gets one last look, and then the gate rules.
 - A model gate reads the work itself and each worker's report in full, and answers done or not yet with a reason. Not yet goes back to the same workers in the same sessions as the next round. Done starts the next step. A role keeps its session from step to step.
-- A step waits on the session that started the run when its gate is `starting-session`, and when a model gate has said not yet three rounds running. That session answers with `done` or `not-yet`, or gives the workers what they are missing with `say`.
+- The session that starts a run is the run's user: it is who the team works for. A step waits on the user when its gate is `user`, and when a model gate has said not yet three rounds running. The user answers with `done` or `not-yet`, or gives the workers what they are missing with `say`.
 - Words that wake a member while a gate is deciding set its ruling aside, and the gate looks again when that member stops. No step passes while a member woken with words is still working.
 - A member's turn that fails or goes silent past the [idle timeout](#turn-options) fails the run.
+
+A member's first prompt opens by telling it to expect messages from its team: to let a teammate put it back on task or point out what is broken or missing, and not to be talked into work its task does not need. A teammate's message reaches it as `Your teammate @tester says: …`. The user's reads `The user says: …` and changes its instructions.
 
 Inside a run a member's plain `agent` shows the same picture, and `agent say [--to NAME] WORDS` is the one command a member types on purpose. The host picks who hears from the speaker's role: a worker speaks to the rest of its step, a watcher to the workers while any is working and always to the gate. A working member is handed the words after its current command, and the speaker is told what happened:
 
@@ -256,13 +258,13 @@ heard[1]{name,state,gets_it}:
   coder,stopped,woken now
 ```
 
-The session that started a run is told when a step waits on it and when the run ends. In an open Claude Code or Antigravity session it leaves `agent collab wait` in the background, and that command's exit wakes it. An open Codex session is not woken by a command, so the run sends it a message with `codex queue`. A shell, or a session that ends with its turn, stays in `agent collab wait`. A session that was not woken is told once at its next prompt by the Agent Harness plugin.
+The user is told when a step waits on it and when the run ends. In an open Claude Code or Antigravity session it leaves `agent collab wait` in the background, and that command's exit wakes it. An open Codex session is not woken by a command, so the run sends it a message with `codex queue`. A shell, or a session that ends with its turn, stays in `agent collab wait`. A session that was not woken is told once at its next prompt by the Agent Harness plugin.
 
 Members run on Claude Code, Codex exec and Antigravity. A member is handed its team's words by the [Agent Harness plugin](#native-presence) of its app, so `start` refuses a playbook with members on an app where the plugin is missing, disabled or, on Codex, unapproved, and prints the fix. A gate needs no plugin.
 
 Everything that happens is one plain line in `stream.log` under `<root>/zig/collabs/NAME/`, which `tail -f` follows. Each member's prompts, events and last report are beside it under `members/NAME/`.
 
-Limits: one run per directory at a time. A run whose host process dies is not recovered; it shows as failed, and `agent sessions` lists the members' sessions. There is no worktree per member, no retry, and no limit on rounds beyond the hand-off to the starting session.
+Limits: one run per directory at a time. A run whose host process dies is not recovered; it shows as failed, and `agent sessions` lists the members' sessions. There is no worktree per member, no retry, and no limit on rounds beyond the hand-off to the user.
 
 ### Native presence
 

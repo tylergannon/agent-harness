@@ -52,11 +52,11 @@ const help_text =
     \\  agent collab not-yet 'REASON'    Send that step back to its workers
     \\  agent collab stop                End the run. Nothing is left running
     \\
-    \\You are the session that starts the run. The members are started for you and
-    \\need nothing from you. Do not poll: you are told when a step waits on you
+    \\The session that starts a run is its user: the team works for you. The
+    \\members are started for you and need nothing from you. Do not poll: you are told when a step waits on you
     \\and when the run ends, and the answer to `start` says how that reaches you
     \\where you are.
-    \\A step waits on you when its gate is "starting-session", or when a model gate
+    \\A step waits on you when its gate is "user", or when a model gate
     \\has said not yet three rounds running.
     \\`agent collab start --help` shows how to write a playbook.
     \\
@@ -241,11 +241,11 @@ pub fn route(init: std.process.Init, argv: Args) !?u8 {
             return 0;
         }
         if (is_member)
-            return try out.mistake(try memberForms(init, dir.?, name.?), "agent collab belongs to the session that started this run. You are its member {s}", .{name.?});
+            return try out.mistake(try memberForms(init, dir.?, name.?), "agent collab is for the user of this run, the session that started it. You are its member {s}", .{name.?});
         return try session(init, out, argv[1..]);
     }
     if (!is_member) {
-        // The starting session that leaves out `collab` would otherwise be
+        // A user that leaves out `collab` would otherwise be
         // told how to quote a prompt.
         if (argv.len >= 2 and eql(u8, argv[0], "say")) if (try here(init)) |found| if (found.snapshot.status == .running)
             return try out.mistake(&.{ "agent collab say WORDS            tells everyone in the current step", "agent collab say --to NAME WORDS  reaches only that member" }, "agent say is for the members of a run. You started {s}, so write agent collab say", .{found.snapshot.name});
@@ -343,7 +343,7 @@ fn parseSay(init: std.process.Init, args: Args) !Say {
     return .{ .words = .{ .to = to, .text = text } };
 }
 
-/// A request of the starting session. If the run has ended by it, the
+/// A request of the user. If the run has ended by it, the
 /// session has been told so.
 fn asked(init: std.process.Init, out: Out, found: Here, request: run.Request) !u8 {
     const arena = init.arena.allocator();
@@ -384,7 +384,7 @@ fn memberSay(init: std.process.Init, out: Out, dir: Text, name: Text, args: Args
     return ask(init, out, dir, snapshot, .{ .ask = .say, .from = name, .to = said.to, .text = said.text });
 }
 
-// ------------------------------------------------------ the starting session
+// ------------------------------------------------------ the user
 
 const Here = struct {
     dir: Text,
@@ -401,10 +401,10 @@ fn here(init: std.process.Init) !?Here {
 }
 
 fn viewer(init: std.process.Init) run.Viewer {
-    return .{ .session = .detect(init.environ_map) };
+    return .{ .user = .detect(init.environ_map) };
 }
 
-/// Prints the picture for the starting session, which has then seen it.
+/// Prints the picture for the user, which has then seen it.
 fn show(init: std.process.Init, out: Out, dir: Text, snapshot: run.Snapshot, now: i64) !void {
     const arena = init.arena.allocator();
     try out.raw(try run.picture(init.io, arena, dir, snapshot, viewer(init), now, init.environ_map.get("HOME")));
@@ -510,7 +510,7 @@ fn wait(init: std.process.Init, out: Out) !u8 {
             try init.io.sleep(.fromMilliseconds(100), .awake);
             continue;
         }, now);
-        if (snapshot.status != .running or snapshot.waitsOnSession()) {
+        if (snapshot.status != .running or snapshot.waitsOnUser()) {
             try show(init, out, first.dir, snapshot, now);
             return 0;
         }
@@ -546,10 +546,10 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
         .unusable => |why| try mistakes.append(arena, try std.fmt.allocPrint(arena, "roles[{d}].model '{s}' {s}", .{ i, role.model, why })),
     };
     for (playbook.steps, 0..) |step, i| {
-        if (eql(u8, step.gate.judge, pb.starting_session)) continue;
+        if (eql(u8, step.gate.judge, pb.user)) continue;
         switch (try seat(arena, resolver, caller, step.gate.judge)) {
             .app => {},
-            .unusable => |why| try mistakes.append(arena, try std.fmt.allocPrint(arena, "steps[{d}].gate.judge '{s}' {s}, and is not \"{s}\"", .{ i, step.gate.judge, why, pb.starting_session })),
+            .unusable => |why| try mistakes.append(arena, try std.fmt.allocPrint(arena, "steps[{d}].gate.judge '{s}' {s}, and is not \"{s}\"", .{ i, step.gate.judge, why, pb.user })),
         }
     }
     if (mistakes.items.len != 0) return refused(out, mistakes.items);

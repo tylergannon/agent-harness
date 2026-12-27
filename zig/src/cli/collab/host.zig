@@ -147,7 +147,7 @@ const Host = struct {
     gate_set_aside: bool = false,
     /// How many rounds running the model gate has said not yet.
     not_yets: u32 = 0,
-    /// The gate's last reason, while the step waits on the starting session for it.
+    /// The gate's last reason, while the step waits on the user for it.
     asks: ?Text = null,
     /// What was said on purpose in this step.
     said: std.ArrayList(Text) = .empty,
@@ -166,12 +166,12 @@ const Host = struct {
         return self.playbook.steps[self.step];
     }
 
-    fn sessionJudges(self: *Host) bool {
-        return eql(u8, self.current().gate.judge, pb.starting_session);
+    fn userJudges(self: *Host) bool {
+        return eql(u8, self.current().gate.judge, pb.user);
     }
 
     fn gateName(self: *Host) Text {
-        return if (self.sessionJudges()) "the session that started this run" else "the gate";
+        return if (self.userJudges()) "the user" else "the gate";
     }
 
     fn member(self: *Host, name: Text) ?*Member {
@@ -598,36 +598,36 @@ const Host = struct {
                 if (self.not_yets < run.rounds_before_asking or self.current().workerList().len == 0)
                     return self.sentBack("gate", "The gate", verdict.reason);
                 // Sending it back again would spend another round on the same
-                // answer. Whoever started the run can say what is missing.
+                // answer. The user can say what is missing.
                 try self.note("gate", "not yet: {s}", .{verdict.reason});
                 self.asks = try self.keep.dupe(u8, verdict.reason);
                 self.setPhase(.gate);
-                try self.note("collab", "step {s} waits on the session that started the run: its gate has said not yet {d} rounds running", .{ self.current().name, self.not_yets });
-                try self.tellSession();
+                try self.note("collab", "step {s} waits on the user: its gate has said not yet {d} rounds running", .{ self.current().name, self.not_yets });
+                try self.tellUser();
             },
         }
     }
 
-    /// Called when a step starts waiting on the starting session, and when
+    /// Called when a step starts waiting on the user, and when
     /// the run ends by itself. Every other session is in `agent collab wait`.
-    fn tellSession(self: *Host) !void {
+    fn tellUser(self: *Host) !void {
         const thread = switch (self.wake) {
             .message => |thread| thread,
             .background, .foreground => return,
         };
         const shown = try self.snapshot(false);
-        const picture = try run.picture(self.io, self.scratch, self.dir_path, shown, .{ .session = self.wake }, self.now(), self.environ.get("HOME"));
+        const picture = try run.picture(self.io, self.scratch, self.dir_path, shown, .{ .user = self.wake }, self.now(), self.environ.get("HOME"));
         const message = try std.fmt.allocPrint(self.scratch, "From agent collab, about the run you started in {s}:\n\n{s}", .{ self.workdir, picture });
         const sent = if (std.process.run(self.scratch, self.io, .{
             .argv = &.{ "codex", "queue", "--thread", thread, "--message", message },
             .environ_map = self.environ,
         })) |result| result.term == .exited and result.term.exited == 0 else |_| false;
-        if (!sent) return self.note("collab", "could not send the Codex session that started the run a message. It is told at its next prompt", .{});
+        if (!sent) return self.note("collab", "could not send the user's Codex session a message. It is told at its next prompt", .{});
         try run.markSeen(self.io, self.scratch, self.dir_path, shown);
-        try self.note("collab", "sent the Codex session that started the run a message", .{});
+        try self.note("collab", "sent the user's Codex session a message", .{});
     }
 
-    /// The step no longer waits on the starting session for its model gate.
+    /// The step no longer waits on the user for its model gate.
     fn released(self: *Host) void {
         self.asks = null;
         self.not_yets = 0;
@@ -714,9 +714,9 @@ const Host = struct {
                 }
                 if (!looking) {
                     self.setPhase(.gate);
-                    if (self.sessionJudges()) {
-                        try self.note("collab", "step {s} waits on the session that started the run", .{self.current().name});
-                        try self.tellSession();
+                    if (self.userJudges()) {
+                        try self.note("collab", "step {s} waits on the user", .{self.current().name});
+                        try self.tellUser();
                     } else self.gate_due = true;
                 }
             },
@@ -751,7 +751,7 @@ const Host = struct {
                 .say => try self.say(stem, request),
                 .done, .not_yet => try self.answer(stem, request),
                 .stop => {
-                    try self.stop("the session that started the run stopped it");
+                    try self.stop("the user stopped it");
                     try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Nothing is left running", .{self.name}) }, &.{});
                 },
             }
@@ -762,7 +762,7 @@ const Host = struct {
     fn say(self: *Host, stem: Text, request: run.Request) !void {
         const Refusal = struct { @"error": Text };
         const speaker: ?*Member = if (request.from) |name| self.member(name) else null;
-        const from = if (speaker) |m| try std.fmt.allocPrint(self.scratch, "{s} ({t})", .{ m.name, m.kind }) else "The session that started this run";
+        const from = if (speaker) |m| try std.fmt.allocPrint(self.scratch, "{s} ({t})", .{ m.name, m.kind }) else "The user";
         const command: Text = if (speaker == null) "agent collab say" else "agent say";
         var audience: std.ArrayList(*Member) = .empty;
         var to_gate = false;
@@ -803,7 +803,12 @@ const Host = struct {
         for (audience.items) |m| {
             const inbox = try self.dir.createDirPathOpen(self.io, try std.fs.path.join(self.scratch, &.{ "members", m.name, "inbox" }), .{ .permissions = .fromMode(0o700) });
             defer inbox.close(self.io);
-            const text = try std.fmt.allocPrint(self.scratch, "{s} says{s}: {s}\n", .{ from, if (named != null) " to you only" else "", words });
+            // What the member reads in the middle of its work. Its first
+            // prompt told it to expect exactly these openings.
+            const text = if (speaker) |teammate|
+                try std.fmt.allocPrint(self.scratch, "Your teammate @{s} says{s}: {s}\n", .{ teammate.name, if (named != null) ", to you only" else "", words })
+            else
+                try std.fmt.allocPrint(self.scratch, "The user says{s}: {s}\n", .{ if (named != null) ", to you only" else "", words });
             // Names sort by the time said. The host alone writes them, one at a time.
             try run.writeWhole(self.io, inbox, try std.fmt.allocPrint(self.scratch, "{d:0>15}-{d:0>6}.msg", .{ inbox_stamp, self.events }), text);
             try rows.append(self.scratch, .{
@@ -813,14 +818,14 @@ const Host = struct {
             });
         }
         if (to_gate or audience.items.len == 0) try rows.append(self.scratch, .{
-            .name = if (self.sessionJudges()) pb.starting_session else "gate",
+            .name = if (self.userJudges()) pb.user else "gate",
             .state = if (self.phase == .gate) "deciding" else "waiting",
             .gets_it = "reads it before it rules",
         });
         try self.said.append(self.keep, try std.fmt.allocPrint(self.keep, "{s}{s}: {s}", .{
             from, if (named) |name| try std.fmt.allocPrint(self.scratch, ", to {s} only", .{name}) else "", words,
         }));
-        try self.note(if (speaker) |m| m.name else pb.starting_session, "said{s}: {s}", .{
+        try self.note(if (speaker) |m| m.name else pb.user, "said{s}: {s}", .{
             if (named) |name| try std.fmt.allocPrint(self.scratch, " to {s}", .{name}) else "", words,
         });
         try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, if (gate_only and request.to != null)
@@ -833,8 +838,8 @@ const Host = struct {
         const Done = struct { collab: Text };
         const step = self.current();
         const stirring_member = try self.stirring();
-        if (stirring_member != null or !(self.phase == .gate and (self.sessionJudges() or self.asks != null))) {
-            const asks_you = self.sessionJudges() or self.asks != null;
+        if (stirring_member != null or !(self.phase == .gate and (self.userJudges() or self.asks != null))) {
+            const asks_you = self.userJudges() or self.asks != null;
             return self.reply(stem, 0, Done{ .collab = try std.fmt.allocPrint(self.scratch, "step {s} is not waiting on you, so nothing changed. {s}", .{
                 step.name,
                 if (!asks_you)
@@ -853,8 +858,8 @@ const Host = struct {
         }
         self.released();
         switch (request.ask) {
-            .done => try self.passed(pb.starting_session, if (text.len == 0) "accepted" else text),
-            .not_yet => try self.sentBack(pb.starting_session, "The session that started this run", text),
+            .done => try self.passed(pb.user, if (text.len == 0) "accepted" else text),
+            .not_yet => try self.sentBack(pb.user, "The user", text),
             else => unreachable,
         }
         const what: Text = switch (self.status) {
@@ -966,7 +971,7 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
     host.save() catch {};
     // Whoever stopped a run knows it has ended.
     if (host.status != .stopped) {
-        host.tellSession() catch {};
+        host.tellUser() catch {};
         host.save() catch {};
     }
     host.waiters.cancel(io);

@@ -9,8 +9,9 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 const codec = agent.codec;
 
-/// The judge of a gate that the session which started the run answers.
-pub const starting_session = "starting-session";
+/// The judge of a gate that the run's user answers: the session that started
+/// the run, which is who the team works for.
+pub const user = "user";
 
 pub const Role = struct {
     name: []const u8,
@@ -24,7 +25,7 @@ pub const Worker = struct {
 };
 
 pub const Gate = struct {
-    /// A model, or `starting_session`.
+    /// A model, or `user`.
     judge: []const u8,
     /// The step's definition of done.
     done: []const u8,
@@ -85,7 +86,7 @@ pub const example =
     \\    },
     \\    {
     \\      "name": "accept",
-    \\      "gate": { "judge": "starting-session", "done": "The person who asked has read the quickstart and accepts it." }
+    \\      "gate": { "judge": "user", "done": "The person who asked has read the quickstart and accepts it." }
     \\    }
     \\  ]
     \\}
@@ -99,7 +100,9 @@ pub const rules =
     \\          sometimes watchers
     \\  workers  [{ "role": NAME, "task": one line for this step }]
     \\  watchers [NAME, ...] watch the step's workers and speak up
-    \\  gate    { "judge": a model or "starting-session", "done": what done means }
+    \\  gate    { "judge": a model or "user", "done": what done means }
+    \\The user is the session that starts the run. A gate it judges waits for
+    \\agent collab done or not-yet.
     \\A role keeps its session from step to step. A model gate starts fresh each step.
     \\Members run on Claude Code, Codex and Antigravity models.
 ;
@@ -177,7 +180,7 @@ fn accepted(path: []const codec.Segment) []const u8 {
         .{ "steps", "a step is { \"name\": text, \"workers\": [...], \"watchers\": [...], \"gate\": {...} }; workers and watchers may be left out" },
         .{ "workers", "a worker is { \"role\": a role's name, \"task\": text }" },
         .{ "watchers", "watchers is a list of role names, such as [\"scope-cop\"]" },
-        .{ "gate", "a gate is { \"judge\": a model or \"starting-session\", \"done\": text }" },
+        .{ "gate", "a gate is { \"judge\": a model or \"user\", \"done\": text }" },
     }) |shape| if (eql(u8, shape[0], last)) return shape[1];
     return "accepted: text";
 }
@@ -210,7 +213,7 @@ fn check(arena: Allocator, playbook: Playbook, mistakes: *Mistakes) !void {
     for (roles, 0..) |role, i| {
         if (!validName(role.name))
             try c.add("roles[{d}].name '{s}' is not accepted; use lowercase letters, digits and -, such as \"writer\" or \"scope-cop\"", .{ i, role.name });
-        for ([_][]const u8{ "gate", starting_session, "collab" }) |taken| if (eql(u8, role.name, taken))
+        for ([_][]const u8{ "gate", user, "collab" }) |taken| if (eql(u8, role.name, taken))
             try c.add("roles[{d}].name '{s}' is a name the run uses itself; choose another", .{ i, role.name });
         for (roles[0..i]) |earlier| if (eql(u8, earlier.name, role.name))
             try c.add("roles[{d}].name '{s}' is used twice; every role needs its own name", .{ i, role.name });
@@ -255,7 +258,7 @@ fn check(arena: Allocator, playbook: Playbook, mistakes: *Mistakes) !void {
         if (watchers.len != 0 and workers.len == 0)
             try c.add("steps[{d}] '{s}' has watchers and no workers; a watcher watches the step's workers, so add a worker or drop the watchers", .{ s, step.name });
         if (blank(step.gate.judge))
-            try c.add("steps[{d}].gate.judge is empty; name a model, or \"{s}\" for the session that starts the run", .{ s, starting_session });
+            try c.add("steps[{d}].gate.judge is empty; name a model, or \"{s}\" for the session that starts the run", .{ s, user });
         if (blank(step.gate.done))
             try c.add("steps[{d}].gate.done is empty; say what must be true for step '{s}' to be done", .{ s, step.name });
     }
