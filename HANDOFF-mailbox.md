@@ -80,3 +80,48 @@ Resumed sessions with `--mailbox`; read-only access; interactive or native sessi
 The sprint 0025 plan (other worktree) still says a `tell` interrupts a running turn where the provider allows and is otherwise the next prompt, limits seats to Claude and Codex exec, and has an unconfirmed "nobody is left asleep" wake rule. The mailbox changes all three: one delivery for every seat, Antigravity seats become possible, and the stop hook removes the "just missed its turn" case. The plan has not been updated, and Tyler has not approved it.
 
 The last question put to Tyler, unanswered: finish the prototype for a pull request, commit it as is, or rework the plan around it.
+
+## Research results, 2026-12-27 (second session)
+
+Each item was run live by that harness's own model through this worktree's `agent` binary, then spot-checked against its evidence files. The evidence is in a session scratch folder and may be gone; the answers are summarized here.
+
+Tyler's new direction, same day: no `--mailbox DIR` ("Why does the host not just figure that out?"); one installed plugin named Agent Harness covering everything, not a side hook; check the seat CLI against the axi skill.
+
+### 1. Antigravity inheritance (Neon)
+
+- With `inheritCustomizations: false`, no hook runs by any route tried: hooks file beside the agent, a hooks list or inline map in the definition, a plugins list, `--settings`.
+- A plugin installed at user level runs its hook only under `inheritCustomizations: true` or `inheritScopes: all`. Tested with a test plugin in a temporary HOME; six settings, one run each.
+- `inheritScopes: repo_and_org` runs a hooks file beside the generated agent but not an installed plugin's hook.
+- With inheritance off, the repo's `AGENTS.md` is not given to the model. With it on, it is.
+- Skills are present either way. `inheritMcp` is separate and stays off.
+- On Bob, full inheritance added `AGENTS.md` and nothing else, because no agy plugins or MCP servers are installed.
+- No reason for sealing the agent is recorded in the Zig code, the Go code or the git history.
+- The hook's text reaches the model only in agy's own format: `{"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}`.
+
+### 2. What the CLI reports when a hook holds a turn open (Fable, 50 turns)
+
+`answer:`, `--json`, `--result-file` and `status --full` always agree with each other. Exit status is 0 and nothing marks a held-open turn.
+
+| | Mid-task message | Message as the turn ends | Same, with `--output-schema` | Same, on `--resume` |
+|---|---|---|---|---|
+| Claude | folded into the one answer | later text only | first JSON only; message taken by the after-tool hook and not acted on | later text only |
+| Codex exec | folded in | later text only (`codex_stream.zig` `Answer.offer`: a later final replaces the earlier) | later JSON only | later text only |
+| Antigravity | folded in | both texts, joined | later JSON only | both, if turn one had a mailbox; if not, the hook never ran and the message stayed undelivered |
+
+- The harnesses' own transcripts hold both texts and the hook message, so nothing is lost from the session, only from what our CLI reports.
+- Claude with a schema: the answer is a `StructuredOutput` tool call, so the after-tool hook drains the mailbox and the turn ends without the model being called again. In one of ten tries the stop hook did block and the turn still ended.
+
+### 3. Codex without the bypass flag (Sol)
+
+- A trusted installed plugin's hooks run in headless `codex exec` through our CLI with no bypass flag. Seen with the plugin installed on Bob.
+- With hooks approved in a scratch Codex home, a plugin hook handed the model text after a tool call and at the end of a turn, no bypass.
+- Approval is per handler, stored in `config.toml` under `[hooks.state]`, keyed on plugin id, hook file, event and index, with one hash over the hook declaration and one over the installed bundle.
+- Adding a hook, changing a command, or editing a bundled script marks the existing approvals `modified`. Headless turns then skip those hooks silently and ask nobody.
+- A person approves in the interactive CLI with `/hooks`, then `t`. Approval can also be written without a person through the app-server settings call; not something to do on the user's behalf.
+
+### Checks these suggest for the end of development
+
+- A worker's report shown to a gate holds everything it wrote in the turn, on each harness, when the turn was held open.
+- A message that arrives as a schema-answer turn ends on Claude is neither swallowed nor lost.
+- An Antigravity seat still gets mail on its second and later turns.
+- A Codex seat is refused, with the fix, when the plugin's hooks are unapproved or modified.
