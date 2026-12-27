@@ -176,7 +176,7 @@ To send one of these words, or `board`, `plugin` or `skill`, as a prompt, put `-
 
 ### Native presence
 
-Run the install command for the provider you want to connect. Use a Zig binary at a path you plan to keep. Bare home and status never install anything.
+Install the Agent Harness plugin in each provider you want to connect. It replaces the earlier presence plugin. Use a Zig binary at a path you plan to keep.
 
 ```sh
 zig/zig-out/bin/agent plugin install codex
@@ -187,19 +187,19 @@ zig/zig-out/bin/agent plugin install agy
 zig/zig-out/bin/agent plugin status agy
 ```
 
-Installation uses the provider CLI. The hook command pins the selected state directory, including any `AGENT_STATE_DIR` override. It uses `agent` on PATH only when that name resolves to the installing binary. Otherwise it uses the absolute executable path. Rerun install after moving the binary. A repeat install preserves a disabled plugin.
+Installation uses the provider CLI and pins the selected state directory, including any `AGENT_STATE_DIR` override. Rerun install after moving the binary. Codex keeps the approved bundle and hook commands stable while install updates the launcher outside the bundle. A repeat install preserves a disabled plugin.
 
-Check status in the target worktree. Installation and enablement describe the provider profile. `last_report_ms` is the most recent hook observation for this provider in this worktree, in Unix milliseconds. A null value means no report here. An old timestamp can outlive a plugin or session. On home, `hook_seen` distinguishes a session with a hook report from one discovered through the Claude Code registry alone. It cannot guarantee delivery.
+Check status in the target worktree. It exits 1 with a fix when the plugin is missing, disabled, or needs Codex hook approval. `last_report_ms` is the most recent hook observation for this provider in this worktree, in Unix milliseconds. A null value means no report here. An old timestamp can outlive a plugin or session. On home, `hook_seen` distinguishes a session with a hook report from one discovered through the Claude Code registry alone. It cannot guarantee delivery.
 
 | Provider | Setup and limits |
 | --- | --- |
-| Codex | Installs `presence@agent-harness-local` through a local marketplace. Review the five hooks in Settings → Hooks or `/hooks`, then start a new chat. [Codex hook trust](https://learn.chatgpt.com/docs/hooks) is independent of shell permissions. Install and status query `hooks/list` in a temporary local app-server connection. They never start a conversation or grant trust. |
+| Codex | Installs `agent-harness@agent-harness-local` through a local marketplace. In interactive Codex, open `/hooks` and press `t` on each of the six Agent Harness hooks that needs approval. [Codex hook trust](https://learn.chatgpt.com/docs/hooks) is independent of shell permissions. Install and status query `hooks/list` in a temporary local app-server connection. They never start a conversation or grant trust. |
 | Claude Code | On Linux, home reads the selected Claude profile’s `sessions/` registry, excludes SDK entries and checks the process start time before showing a title and busy or idle state. This works before setup. The local marketplace plugin adds [session context and mail](https://code.claude.com/docs/en/hooks). Review it in Claude Code and start a new session. Other platforms rely on hook observations. |
-| Antigravity | Installs `agent-harness-presence` via `agy plugin install`. Review the plugin in the target app and start a new session. Only the first model call in a user turn delivers mail. Stop records the provider’s reason when fully idle. The documented hook supplies no final answer or session end, so rows can become stale. |
+| Antigravity | Installs `agent-harness` via `agy plugin install`. Native presence records the first model call of a turn and the fully idle stop reason. The reporting hook supplies no final answer or session end, so rows can become stale. |
 
-Trust reads `unknown` if the provider doesn't expose it or the query fails. On Bob we observed Codex desktop context, busy and idle reports and addressed mail, and saw Claude desktop activity change in its own checkout. We checked Claude and Antigravity installation in isolated profiles. Their live context injection is still unverified.
+In isolated profiles on Bob, real Claude Code, Codex exec, and Antigravity turns received collab messages during work and continued after a stop request. Antigravity retains the customization inheritance chosen on the first turn for the life of the conversation. New collab conversations inherit customizations, and new ordinary conversations start sealed. Claude checks its inbox before submitting a verdict with `StructuredOutput`. The host can pick up messages that arrive after that check.
 
-The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip reporting. Home also matches native IDs to avoid duplicates.
+The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip presence reporting. A collab member can still receive messages through the same hook. Home also matches native IDs to avoid duplicates.
 
 Address a linked app using the handle on home, for example `agent board post --board parser --to codex-UUID 'Review the grammar?'`. Substitute the full handle. An app can receive direct messages and copies on boards created in its worktree. Broadcasts require an explicitly selected `AGENT_BOARD` in the hook environment. A hook offers at most five messages across all its boards, oldest first per board. Its cursor records what it emitted. If the handle also holds a seat (`board join --as codex-UUID`), the hook skips what that seat has already seen. The log now carries receipts an older binary cannot read, so reinstall hooks that were installed from an earlier build.
  A reply uses `agent board post --board parser --as codex-UUID --to reviewer --reply-to 42 'TEXT'`. Board text grants no authority and never queues a new turn.

@@ -7,7 +7,6 @@ const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
 const presence = @import("presence.zig");
 const mailbox = @import("mailbox.zig");
-const plugin = @import("plugin.zig");
 const dispatch = @import("dispatch.zig");
 const collab = @import("collab/commands.zig");
 const harness_args = @import("harness_args.zig");
@@ -470,9 +469,6 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
         if (status != 0) std.process.exit(status);
         return;
     }
-    // Only a turn with a mailbox has teammates. Anywhere else "tell" starts a prompt.
-    if (argv.len > 1 and eql(u8, argv[1], "tell")) if (Config.nonempty(init.environ_map.get(mailbox.variable))) |own|
-        return mailbox.tell(init, output, own, argv[2..], diagnostic);
     var opts: Options = .{};
     const parsed = opts.parse(arena, argv[1..], diagnostic);
     output.events = opts.events;
@@ -656,12 +652,6 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
         return dispatch.writeReceipt(output.stdout, opts.json, receipt);
     }
     if (selection.transport == .codex_exec and fork) return error.CodexForkUnsupported;
-    const mail_target: ?plugin.Target = if (opts.mailbox == null) null else switch (selection.transport) {
-        .claude => .claude,
-        .codex_exec => .codex,
-        .agy => .agy,
-        .codex_app_server, .pi => return fail(arena, diagnostic, error.UnexpectedArgument, "--mailbox needs a harness with hooks: claude, codex or agy. This turn runs on {t}.", .{selection.transport}),
-    };
     if (selection.provider == .agy and fork) return error.AgyForkUnsupported;
     const result_file = if (opts.result_file) |path| try resultPath(io, arena, path, diagnostic) else null;
     const schema = if (opts.schema) |value| try Schema.load(io, arena, value, diagnostic) else null;
@@ -729,16 +719,6 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
     defer child_env.deinit();
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     try child_env.put("AGENT_HARNESS_SESSION_ID", owner.session.id);
-    const mail_hook: ?[]const u8 = if (mail_target) |target| hook: {
-        const box = Io.Dir.cwd().createDirPathOpen(io, opts.mailbox.?, .{ .permissions = .fromMode(0o700) }) catch |err|
-            return fail(arena, diagnostic, err, "Cannot open --mailbox '{f}' ({s}).", .{ escaped(opts.mailbox.?, .lower), @errorName(err) });
-        box.close(io);
-        try child_env.put(mailbox.variable, try main_mod.canonicalDir(io, arena, opts.mailbox.?));
-        // `agent tell` inside the turn has to be this build, whatever is installed.
-        if (std.fs.path.dirname(executable)) |bin|
-            try child_env.put("PATH", if (child_env.get("PATH")) |path| try std.fmt.allocPrint(arena, "{s}:{s}", .{ bin, path }) else bin);
-        break :hook try mailbox.hookCommand(arena, executable, target);
-    } else null;
     // Only full access can write outside the working directory.
     if (seat != null and turn.access == .full) {
         try owner.dir.createDirPath(io, scratch_name);
@@ -752,7 +732,6 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
             .environ_map = &child_env,
             .thread_id = native,
             .extra_args = selection.harness_args orelse &.{},
-            .mail_hook = mail_hook,
             .session_total = if (source) |o| o.session.session_total else null,
         } },
         .codex_app_server => .{ .codex_app_server = .{
@@ -770,7 +749,6 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
             .environ_map = &child_env,
             .session = if (native) |uuid| (if (fork) .{ .fork = uuid } else .{ .existing = uuid }) else .fresh,
             .tools = mapToolFilter(role_tools),
-            .mail_hook = mail_hook,
         } },
         .agy => agy: {
             var provider: agent.Agy = .{
@@ -779,7 +757,7 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
                 .effort = selection.effort,
                 .environ_map = &child_env,
                 .extra_args = selection.harness_args orelse &.{},
-                .mail_hook = mail_hook,
+                .collab_member = mailbox.memberFromEnv(&child_env) != null,
             };
             if (conversation) |bound| try provider.setConversationId(bound);
             break :agy .{ .agy = provider };

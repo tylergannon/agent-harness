@@ -5,23 +5,25 @@ const agent = @import("agent");
 const Io = std.Io;
 const Text = []const u8;
 pub const Target = enum { codex, claude, agy };
-const agy_name = "agent-harness-presence";
+const plugin_name = "agent-harness";
+const legacy_agy = "agent-harness-presence";
 const market = "agent-harness-local";
-const selector = "presence@" ++ market;
+const selector = plugin_name ++ "@" ++ market;
+const legacy_selector = "presence@" ++ market;
 const marketplace =
-    \\{"name":"agent-harness-local","plugins":[{"name":"presence","source":{"source":"local","path":"./plugins/presence"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"},"category":"Productivity"}]}
+    \\{"name":"agent-harness-local","plugins":[{"name":"agent-harness","source":{"source":"local","path":"./plugins/agent-harness"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"},"category":"Productivity"}]}
 ;
 const claude_marketplace =
-    \\{"name":"agent-harness-local","owner":{"name":"Agent Harness"},"metadata":{"description":"Local session presence and worktree board mail."},"plugins":[{"name":"presence","source":"./plugins/presence"}]}
+    \\{"name":"agent-harness-local","owner":{"name":"Agent Harness"},"metadata":{"description":"Agent Harness session presence and collab messages."},"plugins":[{"name":"agent-harness","source":"./plugins/agent-harness"}]}
 ;
 const claude_manifest =
-    \\{"name":"presence","version":"0.1.0","author":{"name":"Agent Harness"},"description":"Worktree sessions and board mail from Agent Harness","network":{"hosts":[]}}
+    \\{"name":"agent-harness","version":"0.1.0","author":{"name":"Agent Harness"},"description":"Agent Harness session presence and collab messages","network":{"hosts":[]}}
 ;
 const manifest =
-    \\{"name":"presence","version":"0.1.0","description":"Worktree sessions and board mail from Agent Harness"}
+    \\{"name":"agent-harness","version":"0.1.0","description":"Agent Harness session presence and collab messages","interface":{"displayName":"Agent Harness"}}
 ;
 
-fn hookCommand(init: std.process.Init, state: Text, target: Target) !Text {
+fn directHookCommand(init: std.process.Init, state: Text, target: Target) !Text {
     const arena = init.arena.allocator();
     const exe = try std.process.executablePathAlloc(init.io, arena);
     const prefix = try statePrefix(arena, state);
@@ -33,13 +35,17 @@ fn hookCommand(init: std.process.Init, state: Text, target: Target) !Text {
         if (std.mem.eql(u8, real, exe)) return std.fmt.allocPrint(arena, "{s}agent plugin hook {t}", .{ prefix, target });
         break;
     }
-    return std.fmt.allocPrint(arena, "{s}'{s}' plugin hook {t}", .{ prefix, try std.mem.replaceOwned(u8, arena, exe, "'", "'\\''"), target });
+    return std.fmt.allocPrint(arena, "{s}'{s}' plugin hook {t}", .{ prefix, try quote(arena, exe), target });
 }
 
 // Providers start hooks outside the installer's environment. Pin both the
 // report destination and the board commands offered back to that session.
 pub fn statePrefix(arena: std.mem.Allocator, state: Text) !Text {
-    return std.fmt.allocPrint(arena, "AGENT_STATE_DIR='{s}' ", .{try std.mem.replaceOwned(u8, arena, state, "'", "'\\''")});
+    return std.fmt.allocPrint(arena, "AGENT_STATE_DIR='{s}' ", .{try quote(arena, state)});
+}
+
+fn quote(arena: std.mem.Allocator, value: Text) !Text {
+    return std.mem.replaceOwned(u8, arena, value, "'", "'\\''");
 }
 
 fn publish(init: std.process.Init, root: Text, relative: Text, bytes: Text) !bool {
@@ -59,20 +65,39 @@ fn publish(init: std.process.Init, root: Text, relative: Text, bytes: Text) !boo
 }
 
 fn package(init: std.process.Init, root: Text, state: Text, target: Target) !bool {
-    const Handler = struct { hooks: [1]struct { type: Text = "command", command: Text } };
+    const Handler = struct {
+        matcher: ?Text = null,
+        hooks: [1]struct { type: Text = "command", command: Text },
+        pub const json_schema = .{ .require_nullable_fields = false };
+    };
     const Events = struct {
         SessionStart: [1]Handler,
         UserPromptSubmit: [1]Handler,
+        PostToolUse: [1]Handler,
+        PreToolUse: ?[1]Handler = null,
         Stop: [1]Handler,
         Interrupt: ?[1]Handler = null,
         SessionEnd: [1]Handler,
         pub const json_schema = .{ .require_nullable_fields = false };
     };
     const Hooks = struct { hooks: Events };
-    const handler = [1]Handler{.{ .hooks = .{.{ .command = try hookCommand(init, state, target) }} }};
+    const command = if (target == .codex) command: {
+        // Codex approves the declaration and every byte in the bundle.
+        // Keep the invocation fixed and repair the binary path outside it.
+        const arena = init.arena.allocator();
+        const executable = try std.process.executablePathAlloc(init.io, arena);
+        const launcher = try std.fs.path.join(arena, &.{ root, "hook-launcher.sh" });
+        _ = try publish(init, root, "./hook-launcher.sh", try std.fmt.allocPrint(arena, "exec '{s}' \"$@\"\n", .{try quote(arena, executable)}));
+        break :command try std.fmt.allocPrint(arena, "{s}sh '{s}' plugin hook codex", .{
+            try statePrefix(arena, state), try quote(arena, launcher),
+        });
+    } else try directHookCommand(init, state, target);
+    const handler = [1]Handler{.{ .hooks = .{.{ .command = command }} }};
     const hooks = Hooks{ .hooks = .{
         .SessionStart = handler,
         .UserPromptSubmit = handler,
+        .PostToolUse = handler,
+        .PreToolUse = if (target == .claude) .{.{ .matcher = "StructuredOutput", .hooks = handler[0].hooks }} else null,
         .Stop = handler,
         .Interrupt = if (target == .codex) handler else null,
         .SessionEnd = handler,
@@ -85,11 +110,11 @@ fn package(init: std.process.Init, root: Text, state: Text, target: Target) !boo
         .agy => unreachable,
     };
     const b = switch (target) {
-        .codex => try publish(init, root, "plugins/presence/.codex-plugin/plugin.json", manifest),
-        .claude => try publish(init, root, "plugins/presence/.claude-plugin/plugin.json", claude_manifest),
+        .codex => try publish(init, root, "plugins/agent-harness/.codex-plugin/plugin.json", manifest),
+        .claude => try publish(init, root, "plugins/agent-harness/.claude-plugin/plugin.json", claude_manifest),
         .agy => unreachable,
     };
-    const c = try publish(init, root, "plugins/presence/hooks/hooks.json", json.written());
+    const c = try publish(init, root, "plugins/agent-harness/hooks/hooks.json", json.written());
     return a or b or c;
 }
 
@@ -122,7 +147,7 @@ const CodexEntry = struct {
     source: ?struct { path: ?Text = null } = null,
 };
 
-const Trust = enum { unknown, untrusted, modified, trusted, managed, mixed, incomplete, disabled };
+const Trust = enum { unknown, untrusted, modified, trusted, managed, incomplete, disabled, feature_disabled };
 const Hook = struct {
     pluginId: ?Text = null,
     eventName: Text,
@@ -131,19 +156,21 @@ const Hook = struct {
 };
 
 fn summarize(hooks: []const Hook) Trust {
-    const Event = enum { sessionStart, userPromptSubmit, stop, interrupt, sessionEnd };
+    const Event = enum { sessionStart, userPromptSubmit, postToolUse, stop, interrupt, sessionEnd };
     var found: std.EnumSet(Event) = .empty;
-    var trust: ?Trust = null;
+    var trust: std.EnumSet(Trust) = .empty;
     for (hooks) |hook| {
         if (!std.mem.eql(u8, hook.pluginId orelse continue, selector)) continue;
-        const event = std.meta.stringToEnum(Event, hook.eventName) orelse continue;
-        found.insert(event);
+        if (std.meta.stringToEnum(Event, hook.eventName)) |event| found.insert(event);
         if (!hook.enabled) return .disabled;
-        const current = std.meta.stringToEnum(Trust, hook.trustStatus) orelse .unknown;
-        trust = if (trust == null or trust == current) current else .mixed;
+        trust.insert(std.meta.stringToEnum(Trust, hook.trustStatus) orelse .unknown);
     }
-    if (trust == null) return .unknown;
-    return if (found.count() == std.meta.fieldNames(Event).len) trust.? else .incomplete;
+    if (trust.count() == 0) return .unknown;
+    if (found.count() != std.meta.fieldNames(Event).len) return .incomplete;
+    for ([_]Trust{ .modified, .untrusted, .unknown, .trusted, .managed }) |status| {
+        if (trust.contains(status)) return status;
+    }
+    return .unknown;
 }
 
 // "plugin list" only reports the package. Ask the same Codex profile about
@@ -180,12 +207,12 @@ fn hookTrust(init: std.process.Init) !Trust {
     }
 }
 
-fn query(init: std.process.Init, target: Target, diagnostic: *?Text) !?Installed {
+fn query(init: std.process.Init, target: Target, id: Text, diagnostic: *?Text) !?Installed {
     if (target == .agy) {
         const Entry = struct { name: Text, enabled: bool, path: Text };
         const raw = try native(init, &.{ "agy", "plugin", "list", "--json" }, diagnostic);
         const list = try std.json.parseFromSliceLeaky([]const Entry, init.arena.allocator(), raw, .{ .ignore_unknown_fields = true });
-        for (list) |item| if (std.mem.eql(u8, item.name, agy_name)) return .{
+        for (list) |item| if (std.mem.eql(u8, item.name, id)) return .{
             .enabled = item.enabled,
             .source = item.path,
         };
@@ -198,7 +225,7 @@ fn query(init: std.process.Init, target: Target, diagnostic: *?Text) !?Installed
             diagnostic.* = "Unrecognized Claude Code plugin list. Check claude plugin list --json.";
             return err;
         };
-        for (list) |item| if (std.mem.eql(u8, item.id, selector)) return .{
+        for (list) |item| if (std.mem.eql(u8, item.id, id)) return .{
             .enabled = item.enabled,
             .source = item.readFromFolder,
         };
@@ -209,7 +236,7 @@ fn query(init: std.process.Init, target: Target, diagnostic: *?Text) !?Installed
         diagnostic.* = "Unrecognized Codex plugin list. Check codex plugin list --json.";
         return err;
     };
-    for (list.installed) |p| if (p.installed and std.mem.eql(u8, p.pluginId, selector)) return .{
+    for (list.installed) |p| if (p.installed and std.mem.eql(u8, p.pluginId, id)) return .{
         .enabled = p.enabled,
         .source = if (p.source) |source| source.path else null,
     };
@@ -239,21 +266,21 @@ fn installClaude(init: std.process.Init, root: Text, diagnostic: *?Text) !void {
 // files so an interrupted install can be repaired without a second marker.
 fn installAgy(init: std.process.Init, state: Text, current: ?Installed, diagnostic: *?Text) !void {
     const arena = init.arena.allocator();
-    const root = try std.fs.path.join(arena, &.{ state, "zig", agy_name });
+    const root = try std.fs.path.join(arena, &.{ state, "zig", plugin_name });
     const agy_manifest =
-        \\{"name":"agent-harness-presence","author":"Agent Harness","version":"0.1.0"}
+        \\{"name":"agent-harness","author":"Agent Harness","version":"0.1.0"}
     ;
     const Handler = struct { type: Text = "command", command: Text };
-    const Hooks = struct { presence: struct { SessionStart: [1]Handler, PreInvocation: [1]Handler, Stop: [1]Handler } };
-    const action = [1]Handler{.{ .command = try hookCommand(init, state, .agy) }};
+    const Hooks = struct { @"agent-harness": struct { SessionStart: [1]Handler, PreInvocation: [1]Handler, Stop: [1]Handler } };
+    const action = [1]Handler{.{ .command = try directHookCommand(init, state, .agy) }};
     var json: Io.Writer.Allocating = .init(arena);
-    try agent.codec.Json(Hooks).encode(&json.writer, .{ .presence = .{ .SessionStart = action, .PreInvocation = action, .Stop = action } });
+    try agent.codec.Json(Hooks).encode(&json.writer, .{ .@"agent-harness" = .{ .SessionStart = action, .PreInvocation = action, .Stop = action } });
     if (current) |installed| {
         const dir = try Io.Dir.cwd().openDir(init.io, installed.source orelse return error.PluginMissing, .{});
         defer dir.close(init.io);
         const old = try dir.readFileAlloc(init.io, "plugin.json", arena, .limited(65536));
         if (!std.mem.eql(u8, old, agy_manifest)) {
-            diagnostic.* = "Another plugin owns " ++ agy_name ++ ". Check agy plugin list --json.";
+            diagnostic.* = "Another plugin owns " ++ plugin_name ++ ". Check agy plugin list --json.";
             return error.MarketplaceConflict;
         }
         const existing = dir.readFileAlloc(init.io, "hooks.json", arena, .limited(65536)) catch |err| switch (err) {
@@ -267,101 +294,138 @@ fn installAgy(init: std.process.Init, state: Text, current: ?Installed, diagnost
     _ = try native(init, &.{ "agy", "plugin", "install", root }, diagnostic);
 }
 
-pub fn run(init: std.process.Init, target: Target, state: Text, exe: Text, install: bool, last_report_ms: ?i64, diagnostic: *?Text) !void {
+fn installPlugin(init: std.process.Init, target: Target, state: Text, current: ?Installed, diagnostic: *?Text) !void {
+    const legacy = if (target == .agy) legacy_agy else legacy_selector;
+    if (try query(init, target, legacy, diagnostic) != null) {
+        _ = try native(init, switch (target) {
+            .codex => &.{ "codex", "plugin", "remove", legacy },
+            .claude => &.{ "claude", "plugin", "uninstall", legacy },
+            .agy => &.{ "agy", "plugin", "uninstall", legacy },
+        }, diagnostic);
+    }
+    if (target == .agy) return installAgy(init, state, current, diagnostic);
     const arena = init.arena.allocator();
-    var current = try query(init, target, diagnostic);
-    if (install and target == .agy) {
-        try installAgy(init, state, current, diagnostic);
-        current = try query(init, target, diagnostic);
-        if (current == null) {
-            diagnostic.* = "Antigravity did not list " ++ agy_name ++ ". Check agy plugin list --json.";
-            return error.PluginMissing;
-        }
-    } else if (install) {
-        const root = try std.fs.path.join(arena, &.{ state, if (target == .codex) "zig/codex-marketplace" else "zig/claude-marketplace" });
-        if (current) |p| {
-            const path = p.source orelse "";
-            if (!std.mem.eql(u8, path, try std.fs.path.join(arena, &.{ root, "plugins/presence" }))) {
-                diagnostic.* = "A different marketplace owns " ++ selector ++ ". Check the provider marketplace list before installing.";
-                return error.MarketplaceConflict;
-            }
-        }
-        const changed = try package(init, root, state, target);
-        // Local publication can succeed even if Codex fails to refresh its
-        // copy. Leave the marker until the native install has been confirmed.
-        const pending = try std.fs.path.join(arena, &.{ root, ".install-pending" });
-        if (changed or current == null) _ = try publish(init, root, "./.install-pending", "");
-        const retry = if (Io.Dir.cwd().access(init.io, pending, .{})) true else |err| switch (err) {
-            error.FileNotFound => false,
-            else => return err,
-        };
-        if (retry) {
-            switch (target) {
-                .codex => {
-                    _ = try native(init, &.{ "codex", "plugin", "marketplace", "add", root, "--json" }, diagnostic);
-                    _ = try native(init, &.{ "codex", "plugin", "add", selector, "--json" }, diagnostic);
-                },
-                .claude => if (current == null) try installClaude(init, root, diagnostic),
-                .agy => unreachable,
-            }
-            current = try query(init, target, diagnostic);
-            if (current == null) {
-                diagnostic.* = "The provider did not list " ++ selector ++ " after installation. Check the native plugin list.";
-                return error.PluginMissing;
-            }
-            try Io.Dir.cwd().deleteFile(init.io, pending);
+    const root = try std.fs.path.join(arena, &.{ state, if (target == .codex) "zig/codex-marketplace" else "zig/claude-marketplace" });
+    if (current) |p| {
+        const path = p.source orelse "";
+        if (!std.mem.eql(u8, path, try std.fs.path.join(arena, &.{ root, "plugins", plugin_name }))) {
+            diagnostic.* = "A different marketplace owns " ++ selector ++ ". Check the provider marketplace list before installing.";
+            return error.MarketplaceConflict;
         }
     }
-    const Result = struct { plugin: Text = selector, installed: bool, enabled: bool, source: ?Text, state: Text, trust: Trust, last_report_ms: ?i64, help: Text };
-    var buf: [2048]u8 = undefined;
-    var out = Io.File.stdout().writerStreaming(init.io, &buf);
-    const enabled = if (current) |p| p.enabled else false;
-    const trust: Trust = if (target == .codex and enabled) hookTrust(init) catch |err| switch (err) {
+    const changed = try package(init, root, state, target);
+    switch (target) {
+        .codex => if (changed or current == null) {
+            _ = try native(init, &.{ "codex", "plugin", "marketplace", "add", root, "--json" }, diagnostic);
+            _ = try native(init, &.{ "codex", "plugin", "add", selector, "--json" }, diagnostic);
+        },
+        .claude => if (current == null) try installClaude(init, root, diagnostic),
+        .agy => unreachable,
+    }
+}
+
+const Inspection = struct {
+    installed: ?Installed,
+    trust: Trust,
+
+    fn fix(self: Inspection, arena: std.mem.Allocator, target: Target, exe: Text) !?Text {
+        const current = self.installed orelse return try std.fmt.allocPrint(arena, "Run `{s} plugin install {t}` to install Agent Harness.", .{ exe, target });
+        if (!current.enabled or self.trust == .disabled) return switch (target) {
+            .claude => "Run claude plugin enable " ++ selector ++ ".",
+            .codex => if (!current.enabled) "In Codex, open /plugins, select Agent Harness, and enable it." else "In Codex, open /hooks, select each disabled Agent Harness hook, and press Space.",
+            .agy => "Run agy plugin enable " ++ plugin_name ++ ".",
+        };
+        return switch (target) {
+            .claude, .agy => null,
+            .codex => switch (self.trust) {
+                .trusted, .managed => null,
+                .feature_disabled => "Run `codex features enable hooks`, then run /hooks in interactive Codex and approve any Agent Harness hooks that need approval.",
+                .incomplete => try std.fmt.allocPrint(arena, "Run `codex plugin remove " ++ selector ++ "`, then `{s} plugin install codex` and approve the hooks in Codex /hooks.", .{exe}),
+                else => "In interactive Codex here, run /hooks, select each Agent Harness hook that needs approval, and press t.",
+            },
+        };
+    }
+};
+
+fn codexHooksDisabled(init: std.process.Init) !bool {
+    const result = try std.process.run(init.arena.allocator(), init.io, .{ .argv = &.{ "codex", "features", "list" } });
+    if (result.term != .exited or result.term.exited != 0) return false;
+    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    while (lines.next()) |line| {
+        var columns = std.mem.tokenizeAny(u8, line, " \t\r");
+        if (!std.mem.eql(u8, columns.next() orelse continue, "hooks")) continue;
+        return std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " \t\r"), " false");
+    }
+    return false;
+}
+
+fn inspect(init: std.process.Init, target: Target, diagnostic: *?Text) !Inspection {
+    const current = try query(init, target, if (target == .agy) plugin_name else selector, diagnostic);
+    var trust: Trust = if (target == .codex and current != null and current.?.enabled) hookTrust(init) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => .unknown,
     } else .unknown;
-    const help: Text = if (current == null)
-        try std.fmt.allocPrint(arena, "{s} plugin install {t}", .{ exe, target })
-    else if (!enabled)
-        "Enable the presence plugin in the provider."
-    else switch (target) {
-        .claude => "Review the presence plugin in Claude Code and start a new session. Last report tracks hooks only.",
-        .agy => "Review the presence plugin in Antigravity and start a new session. Last report is historical.",
-        .codex => switch (trust) {
-            .trusted, .managed => if (last_report_ms == null)
-                try std.fmt.allocPrint(arena, "Start a new Codex desktop chat here, then run {s} plugin status codex and check last_report_ms.", .{exe})
-            else
-                try std.fmt.allocPrint(arena, "Last report is historical. Run {s} here for current activity.", .{exe}),
-            else => "Review hooks in Codex Settings > Hooks or /hooks, then start a new session. Last report is historical.",
-        },
+    if (target == .codex and current != null and current.?.enabled and trust == .unknown) {
+        if (codexHooksDisabled(init) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => false,
+        }) trust = .feature_disabled;
+    }
+    return .{ .installed = current, .trust = trust };
+}
+
+/// Check the active provider home before starting any collab member turns.
+/// A non-null result is the fix to show the caller.
+pub fn readiness(init: std.process.Init, target: Target) !?Text {
+    var diagnostic: ?Text = null;
+    const current = inspect(init, target, &diagnostic) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => return diagnostic orelse try std.fmt.allocPrint(init.arena.allocator(), "Run `agent plugin status {t}` to check the Agent Harness installation.", .{target}),
     };
-    try agent.codec.Toon(Result).encode(&out.interface, .{
-        .plugin = if (target == .agy) agy_name else selector,
+    return current.fix(init.arena.allocator(), target, "agent");
+}
+
+pub fn run(init: std.process.Init, target: Target, state: Text, exe: Text, install: bool, last_report_ms: ?i64, writer: *Io.Writer, diagnostic: *?Text) !bool {
+    const arena = init.arena.allocator();
+    var result = try inspect(init, target, diagnostic);
+    if (install) {
+        try installPlugin(init, target, state, result.installed, diagnostic);
+        result = try inspect(init, target, diagnostic);
+        if (result.installed == null) {
+            diagnostic.* = "The provider did not list Agent Harness after installation. Check the native plugin list.";
+            return error.PluginMissing;
+        }
+    }
+    const current = result.installed;
+    const fix = try result.fix(arena, target, exe);
+    const Result = struct { plugin: Text = "Agent Harness", installed: bool, enabled: bool, source: ?Text, state: Text, trust: Trust, last_report_ms: ?i64, help: ?Text };
+    try @import("output.zig").toonLine(writer, Result{
         .installed = current != null,
-        .enabled = enabled,
-        .trust = trust,
-        .state = state,
+        .enabled = if (current) |p| p.enabled else false,
         .source = if (current) |p| p.source else null,
+        .state = state,
+        .trust = result.trust,
         .last_report_ms = last_report_ms,
-        .help = help,
+        .help = fix,
     });
-    try out.interface.writeByte('\n');
-    try out.interface.flush();
+    return install or fix == null;
 }
 
 test "hook status is scoped to this plugin and requires every lifecycle event" {
     const t = std.testing;
-    const names = [_]Text{ "sessionStart", "userPromptSubmit", "stop", "interrupt", "sessionEnd", "stop" };
+    const names = [_]Text{ "sessionStart", "userPromptSubmit", "postToolUse", "stop", "interrupt", "sessionEnd", "stop" };
     var hooks: [names.len]Hook = undefined;
     for (&hooks, names) |*hook, name| {
         hook.* = .{ .eventName = name, .enabled = true, .trustStatus = "trusted", .pluginId = selector };
     }
-    hooks[5].pluginId = "unrelated";
-    hooks[5].enabled = false;
+    hooks[6].pluginId = "unrelated";
+    hooks[6].enabled = false;
     try t.expectEqual(Trust.trusted, summarize(&hooks));
-    try t.expectEqual(Trust.incomplete, summarize(hooks[0..4]));
+    try t.expectEqual(Trust.incomplete, summarize(hooks[0..5]));
     hooks[3].trustStatus = "modified";
-    try t.expectEqual(Trust.mixed, summarize(&hooks));
+    try t.expectEqual(Trust.modified, summarize(&hooks));
+    hooks[3].trustStatus = "managed";
+    try t.expectEqual(Trust.trusted, summarize(&hooks));
     hooks[3].enabled = false;
     try t.expectEqual(Trust.disabled, summarize(&hooks));
 }

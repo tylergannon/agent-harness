@@ -37,6 +37,8 @@ const exit_grace: Io.Duration = .fromSeconds(1);
 const poll_interval: Io.Duration = .fromMilliseconds(100);
 
 pub const Claude = struct {
+    pub const schema_turn_variable = "AGENT_HARNESS_CLAUDE_SCHEMA";
+
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
@@ -47,10 +49,6 @@ pub const Claude = struct {
 
     /// Restricts this turn's tools. MCP servers are off under an `allow`.
     tools: ?agent.ToolFilter = null,
-    /// A shell command Claude runs after each tool call and before the turn
-    /// ends. What it prints can hand the model new text.
-    mail_hook: ?[]const u8 = null,
-
     pub fn validate(access: agent.Access, effort: ?agent.Effort) !void {
         if (access == .workspace) return error.ClaudeWorkspaceUnsupported;
         if (effort == .none or effort == .minimal) return error.InvalidEffort;
@@ -82,6 +80,8 @@ pub const Claude = struct {
         if (env) |*map| {
             _ = map.swapRemove("CLAUDECODE");
             _ = map.swapRemove("CLAUDE_CODE_EFFORT_LEVEL");
+            _ = map.swapRemove(schema_turn_variable);
+            if (schema != null) try map.put(schema_turn_variable, "1");
         }
 
         // Binding changes the session, and this must not change with it.
@@ -146,14 +146,6 @@ pub const Claude = struct {
             .fork => |*id| try args.appendSlice(arena, &.{ "--resume", id, "--fork-session" }),
         }
         if (schema) |bytes| try args.appendSlice(arena, &.{ "--json-schema", bytes });
-        if (self.mail_hook) |command| {
-            // For this run only. Nothing is installed and no settings file changes.
-            const Hook = struct { hooks: [1]struct { type: []const u8 = "command", command: []const u8 } };
-            const hook = [1]Hook{.{ .hooks = .{.{ .command = command }} }};
-            var settings: Io.Writer.Allocating = .init(arena);
-            try Json(struct { hooks: struct { PostToolUse: [1]Hook, Stop: [1]Hook } }).encode(&settings.writer, .{ .hooks = .{ .PostToolUse = hook, .Stop = hook } });
-            try args.appendSlice(arena, &.{ "--settings", settings.written() });
-        }
         return args.items;
     }
 
