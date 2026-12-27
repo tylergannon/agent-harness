@@ -120,6 +120,8 @@ const Host = struct {
     scratch: Allocator,
     scratch_state: *std.heap.ArenaAllocator,
     environ: *const std.process.Environ.Map,
+    /// How the session that started the run hears from it.
+    wake: run.Wake,
     dir_path: Text,
     dir: Io.Dir,
     state: Text,
@@ -140,6 +142,10 @@ const Host = struct {
     gate_due: bool = false,
     /// A worker was woken while the gate was deciding, so its ruling is dropped.
     gate_set_aside: bool = false,
+    /// How many rounds running the model gate has said not yet.
+    not_yets: u32 = 0,
+    /// The gate's last reason, while the step waits on the starting session for it.
+    asks: ?Text = null,
     /// What was said on purpose in this step.
     said: std.ArrayList(Text) = .empty,
     events: usize = 0,
@@ -227,6 +233,7 @@ const Host = struct {
             .judge = step.gate.judge,
             .phase = self.phase,
             .phase_since_ms = self.phase_since_ms,
+            .asks = self.asks,
             .team = team.items,
             .events = self.events,
         };
@@ -485,6 +492,8 @@ const Host = struct {
         self.gate.words.deinit(self.gpa);
         self.gate = .{ .name = "gate", .model = self.current().gate.judge, .turns = self.gate.turns };
         self.gate_due = false;
+        self.not_yets = 0;
+        self.asks = null;
         self.setPhase(.working);
         const step = self.current();
         for (self.members) |*m| m.in_step = false;
@@ -559,8 +568,44 @@ const Host = struct {
             return self.fail("the gate did not answer with a verdict: {s}", .{agent.text.truncateUtf8Prefix(ended.result.output orelse "", 300)});
         switch (verdict.verdict) {
             .done => try self.passed("gate", verdict.reason),
-            .not_yet => try self.sentBack("gate", "The gate", verdict.reason),
+            .not_yet => {
+                self.not_yets += 1;
+                if (self.not_yets < run.rounds_before_asking or self.current().workerList().len == 0)
+                    return self.sentBack("gate", "The gate", verdict.reason);
+                // Sending it back again would spend another round on the same
+                // answer. Whoever started the run can say what is missing.
+                try self.note("gate", "not yet: {s}", .{verdict.reason});
+                self.asks = try self.keep.dupe(u8, verdict.reason);
+                self.setPhase(.gate);
+                try self.note("collab", "step {s} waits on the session that started the run: its gate has said not yet {d} rounds running", .{ self.current().name, self.not_yets });
+                try self.tellSession();
+            },
         }
+    }
+
+    /// Called when a step starts waiting on the starting session, and when
+    /// the run ends by itself. Every other session is in `agent collab wait`.
+    fn tellSession(self: *Host) !void {
+        const thread = switch (self.wake) {
+            .message => |thread| thread,
+            .background, .foreground => return,
+        };
+        const shown = try self.snapshot(false);
+        const picture = try run.picture(self.io, self.scratch, self.dir_path, shown, .{ .session = self.wake }, self.now(), self.environ.get("HOME"));
+        const message = try std.fmt.allocPrint(self.scratch, "From agent collab, about the run you started in {s}:\n\n{s}", .{ self.workdir, picture });
+        const sent = if (std.process.run(self.scratch, self.io, .{
+            .argv = &.{ "codex", "queue", "--thread", thread, "--message", message },
+            .environ_map = self.environ,
+        })) |result| result.term == .exited and result.term.exited == 0 else |_| false;
+        if (!sent) return self.note("collab", "could not send the Codex session that started the run a message. It is told at its next prompt", .{});
+        try run.markSeen(self.io, self.scratch, self.dir_path, shown);
+        try self.note("collab", "sent the Codex session that started the run a message", .{});
+    }
+
+    /// The step no longer waits on the starting session for its model gate.
+    fn released(self: *Host) void {
+        self.asks = null;
+        self.not_yets = 0;
     }
 
     fn passed(self: *Host, who: Text, reason: Text) !void {
@@ -605,6 +650,7 @@ const Host = struct {
         if (self.phase != .working and self.anyWorkerWorking()) {
             if (self.gate.turn != null) self.gate_set_aside = true;
             self.gate_due = false;
+            self.released();
             self.setPhase(.working);
         }
         switch (self.phase) {
@@ -635,6 +681,7 @@ const Host = struct {
                     self.setPhase(.gate);
                     if (self.sessionJudges()) {
                         try self.note("collab", "step {s} waits on the session that started the run", .{self.current().name});
+                        try self.tellSession();
                     } else self.gate_due = true;
                 }
             },
@@ -744,10 +791,10 @@ const Host = struct {
     fn answer(self: *Host, stem: Text, request: run.Request) !void {
         const Done = struct { collab: Text };
         const step = self.current();
-        if (!(self.phase == .gate and self.sessionJudges())) {
+        if (!(self.phase == .gate and (self.sessionJudges() or self.asks != null))) {
             return self.reply(stem, 0, Done{ .collab = try std.fmt.allocPrint(self.scratch, "step {s} is not waiting on you, so nothing changed. {s}", .{
                 step.name,
-                if (self.sessionJudges()) "It asks you once its workers have stopped" else "Its gate is a model",
+                if (self.sessionJudges()) "It asks you once its workers have stopped" else try std.fmt.allocPrint(self.scratch, "Its gate is a model, and asks you only after {d} rounds of not yet", .{run.rounds_before_asking}),
             }) }, &.{"agent collab shows where the run stands"});
         }
         const text = std.mem.trim(u8, request.text, &std.ascii.whitespace);
@@ -756,6 +803,7 @@ const Host = struct {
                 .@"error" = try std.fmt.allocPrint(self.scratch, "step {s} has no workers, so there is nobody to send a reason back to", .{step.name}),
             }, &.{ "agent collab done ['TEXT'] passes the step", "agent collab stop ends the run" });
         }
+        self.released();
         switch (request.ask) {
             .done => try self.passed(pb.starting_session, if (text.len == 0) "accepted" else text),
             .not_yet => try self.sentBack(pb.starting_session, "The session that started this run", text),
@@ -768,7 +816,7 @@ const Host = struct {
             else
                 try std.fmt.allocPrint(self.scratch, "step {s} went back to {s} with your reason. This is round {d}", .{ step.name, try self.names(.worker, null), self.round }),
         };
-        try self.reply(stem, 0, Done{ .collab = what }, if (self.status == .running) &.{"agent collab wait returns when a step waits on you or the run ends"} else &.{});
+        try self.reply(stem, 0, Done{ .collab = what }, if (self.status == .running) &.{self.wake.help()} else &.{});
     }
 
     // ---------------------------------------------------------------- ending
@@ -830,8 +878,8 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
     const dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     const first = try run.readSnapshot(io, keep, dir_path);
-    var refusal: Text = "";
-    const playbook = try pb.load(io, keep, gpa, try std.fs.path.join(keep, &.{ dir_path, "playbook.json" }), &refusal);
+    var mistakes: pb.Mistakes = .empty;
+    const playbook = try pb.load(io, keep, gpa, try std.fs.path.join(keep, &.{ dir_path, "playbook.json" }), &mistakes);
     const members = try keep.alloc(Member, playbook.roleList().len);
     for (members, playbook.roleList()) |*m, role| m.* = .{ .name = role.name, .model = role.model, .charter = role.charter };
 
@@ -844,6 +892,7 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
         .scratch = scratch,
         .scratch_state = &scratch_state,
         .environ = init.environ_map,
+        .wake = .detect(init.environ_map),
         .dir_path = dir_path,
         .dir = dir,
         // DIR is STATE/zig/collabs/NAME.
@@ -866,6 +915,8 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
     runLoop(&host, &signals.cancel) catch |err| {
         host.fail("the host failed ({s})", .{@errorName(err)}) catch {};
     };
+    // Whoever stopped a run knows it has ended.
+    if (host.status != .stopped) host.tellSession() catch {};
     host.save() catch {};
     host.waiters.cancel(io);
     for (host.members) |*m| m.words.deinit(gpa);

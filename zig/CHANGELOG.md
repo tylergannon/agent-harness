@@ -1,5 +1,8 @@
 # Unreleased
 
+- `agent collab` runs a playbook with a team of models: a JSON file with a goal, roles and ordered steps, each with workers, optional watchers and one gate. `agent collab start FILE` returns at once, `agent collab wait` returns when a step waits on you or the run ends, and `say`, `done`, `not-yet` and `stop` manage the run. Inside a run a member's plain `agent` shows where the run stands and `agent say` tells its team. Members run on Claude Code, Codex exec and Antigravity. See the [quickstart](README.md#collab-run-a-playbook-with-a-team).
+- The plugin is now one Agent Harness plugin per app. It replaces the presence plugin, hands a collab member its team's words during a working turn, and tells a session at its next prompt about a run that waits on it or has ended. Run `agent plugin install codex|claude|agy` again, and approve the six hooks once in Codex `/hooks`.
+
 - Saved board rounds replay all answers and corrections. Receipts distinguish hosted recipients from required replies. An idle peer without a runner gets recovery guidance. A manual `--post-answer` turn without a prompt links one fully delivered request back to its author. Waits surface wrong-kind replies without consuming them.
 
 - Bare board posts stay in history. Use `--to alice,bob` or `--to all` for action and `--cc` for passive copies. Mentions in prose no longer address peers. Replies go to the author. Restart older runners and board tool servers before using new records.

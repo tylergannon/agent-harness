@@ -37,8 +37,6 @@ const exit_grace: Io.Duration = .fromSeconds(1);
 const poll_interval: Io.Duration = .fromMilliseconds(100);
 
 pub const Claude = struct {
-    pub const schema_turn_variable = "AGENT_HARNESS_CLAUDE_SCHEMA";
-
     workdir: []const u8 = ".",
     model: ?[]const u8 = null,
     effort: ?agent.Effort = null,
@@ -80,8 +78,6 @@ pub const Claude = struct {
         if (env) |*map| {
             _ = map.swapRemove("CLAUDECODE");
             _ = map.swapRemove("CLAUDE_CODE_EFFORT_LEVEL");
-            _ = map.swapRemove(schema_turn_variable);
-            if (schema != null) try map.put(schema_turn_variable, "1");
         }
 
         // Binding changes the session, and this must not change with it.

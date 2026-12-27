@@ -94,7 +94,7 @@ pub const example =
 pub const rules =
     \\A playbook is one JSON object: goal, roles, steps. No loops, no conditions.
     \\  goal    what the whole team is working towards
-    \\  roles   name (lowercase letters, digits, -), model (see agent models), charter
+    \\  roles   name (lowercase letters, digits, -), model (listed below), charter
     \\  steps   in order. Each has a name and exactly one gate, usually workers,
     \\          sometimes watchers
     \\  workers  [{ "role": NAME, "task": one line for this step }]
@@ -104,17 +104,20 @@ pub const rules =
     \\Members run on Claude Code, Codex and Antigravity models.
 ;
 
-/// Reads and checks `path`. On `error.Refused`, `refusal` says which field is
-/// wrong and what would be accepted.
-pub fn load(io: Io, arena: Allocator, gpa: Allocator, path: []const u8, refusal: *[]const u8) !Playbook {
+/// Every mistake found in a playbook: which field, and what would be accepted.
+pub const Mistakes = std.ArrayList([]const u8);
+
+/// Reads and checks `path`. On `error.Refused`, `mistakes` holds every
+/// mistake that could be found in one pass.
+pub fn load(io: Io, arena: Allocator, gpa: Allocator, path: []const u8, mistakes: *Mistakes) !Playbook {
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| {
-        refusal.* = try std.fmt.allocPrint(arena, "cannot read the playbook '{s}' ({s}); give the path of a JSON file", .{ path, @errorName(err) });
+        try mistakes.append(arena, try std.fmt.allocPrint(arena, "cannot read the playbook '{s}' ({s}); give the path of a JSON file", .{ path, @errorName(err) }));
         return error.Refused;
     };
-    return parse(arena, gpa, bytes, refusal);
+    return parse(arena, gpa, bytes, mistakes);
 }
 
-pub fn parse(arena: Allocator, gpa: Allocator, bytes: []const u8, refusal: *[]const u8) !Playbook {
+pub fn parse(arena: Allocator, gpa: Allocator, bytes: []const u8, mistakes: *Mistakes) !Playbook {
     const Json = codec.Json(Playbook);
     var workspace: Json.Workspace = .init(gpa);
     defer workspace.deinit();
@@ -131,17 +134,24 @@ pub fn parse(arena: Allocator, gpa: Allocator, bytes: []const u8, refusal: *[]co
             .index => |n| try where.writer.print("[{d}]", .{n}),
         };
         const field = if (where.written().len == 0) "the playbook" else where.written();
-        const line = 1 + std.mem.count(u8, bytes[0..@min(diagnostic.offset, bytes.len)], "\n");
-        refusal.* = switch (err) {
-            error.Syntax, error.TrailingData, error.InvalidText => try std.fmt.allocPrint(arena, "the playbook is not valid JSON at line {d}; it must be one JSON object with goal, roles and steps", .{line}),
+        const at = @min(diagnostic.offset, bytes.len);
+        const line = 1 + std.mem.count(u8, bytes[0..at], "\n");
+        // The line itself, so the reader sees which field is meant.
+        const from = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |i| i + 1 else 0;
+        const to = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
+        const text = agent.text.truncateUtf8Prefix(std.mem.trim(u8, bytes[from..to], &std.ascii.whitespace), 80);
+        // The decoder stops at the first thing it cannot read.
+        try mistakes.append(arena, switch (err) {
+            error.Syntax, error.TrailingData, error.InvalidText => try std.fmt.allocPrint(arena, "the playbook is not valid JSON at line {d}: {s}; it must be one JSON object with goal, roles and steps", .{ line, text }),
             error.MissingKey => try std.fmt.allocPrint(arena, "{s} is missing a field (line {d}); {s}", .{ field, line, accepted(diagnostic.path) }),
-            error.UnknownKey => try std.fmt.allocPrint(arena, "{s} has a field that is not part of a playbook (line {d}); {s}", .{ field, line, accepted(diagnostic.path) }),
-            error.DuplicateKey => try std.fmt.allocPrint(arena, "{s} names a field twice (line {d}); name it once", .{ field, line }),
-            else => try std.fmt.allocPrint(arena, "{s} has the wrong kind of value (line {d}); {s}", .{ field, line, accepted(diagnostic.path) }),
-        };
+            error.UnknownKey => try std.fmt.allocPrint(arena, "{s} has a field that is not part of a playbook, at line {d}: {s}; {s}", .{ field, line, text, accepted(diagnostic.path) }),
+            error.DuplicateKey => try std.fmt.allocPrint(arena, "{s} names a field twice, at line {d}: {s}; name it once", .{ field, line, text }),
+            else => try std.fmt.allocPrint(arena, "{s} has the wrong kind of value, at line {d}: {s}; {s}", .{ field, line, text, accepted(diagnostic.path) }),
+        });
         return error.Refused;
     };
-    try check(arena, playbook, refusal);
+    try check(arena, playbook, mistakes);
+    if (mistakes.items.len != 0) return error.Refused;
     return playbook;
 }
 
@@ -169,11 +179,6 @@ fn accepted(path: []const codec.Segment) []const u8 {
     return "accepted: text";
 }
 
-fn refuse(arena: Allocator, refusal: *[]const u8, comptime fmt: []const u8, args: anytype) anyerror {
-    refusal.* = try std.fmt.allocPrint(arena, fmt, args);
-    return error.Refused;
-}
-
 fn blank(text: []const u8) bool {
     return std.mem.trim(u8, text, &std.ascii.whitespace).len == 0;
 }
@@ -184,57 +189,76 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-fn check(arena: Allocator, playbook: Playbook, refusal: *[]const u8) !void {
-    if (blank(playbook.goal)) return refuse(arena, refusal, "goal is empty; say in a sentence what the team is working towards", .{});
+const Check = struct {
+    arena: Allocator,
+    mistakes: *Mistakes,
+
+    fn add(self: Check, comptime fmt: []const u8, args: anytype) !void {
+        try self.mistakes.append(self.arena, try std.fmt.allocPrint(self.arena, fmt, args));
+    }
+};
+
+/// Finds every mistake, so one refusal is enough to fix the playbook.
+fn check(arena: Allocator, playbook: Playbook, mistakes: *Mistakes) !void {
+    const c: Check = .{ .arena = arena, .mistakes = mistakes };
+    if (blank(playbook.goal)) try c.add("goal is empty; say in a sentence what the team is working towards", .{});
     const roles = playbook.roleList();
     var names: Io.Writer.Allocating = .init(arena);
     for (roles, 0..) |role, i| {
         if (!validName(role.name))
-            return refuse(arena, refusal, "roles[{d}].name '{s}' is not accepted; use lowercase letters, digits and -, such as \"writer\" or \"scope-cop\"", .{ i, role.name });
+            try c.add("roles[{d}].name '{s}' is not accepted; use lowercase letters, digits and -, such as \"writer\" or \"scope-cop\"", .{ i, role.name });
         for ([_][]const u8{ "gate", starting_session, "collab" }) |taken| if (eql(u8, role.name, taken))
-            return refuse(arena, refusal, "roles[{d}].name '{s}' is a name the run uses itself; choose another", .{ i, role.name });
+            try c.add("roles[{d}].name '{s}' is a name the run uses itself; choose another", .{ i, role.name });
         for (roles[0..i]) |earlier| if (eql(u8, earlier.name, role.name))
-            return refuse(arena, refusal, "roles[{d}].name '{s}' is used twice; every role needs its own name", .{ i, role.name });
-        if (blank(role.model)) return refuse(arena, refusal, "roles[{d}].model is empty; name a model, such as \"fable\" or \"sol\" (agent models lists them)", .{i});
-        if (blank(role.charter)) return refuse(arena, refusal, "roles[{d}].charter is empty; say in a short plain sentence how '{s}' should work", .{ i, role.name });
+            try c.add("roles[{d}].name '{s}' is used twice; every role needs its own name", .{ i, role.name });
+        if (blank(role.model)) try c.add("roles[{d}].model is empty; name a model, such as \"fable\" or \"sol\"", .{i});
+        if (blank(role.charter)) try c.add("roles[{d}].charter is empty; say in a short plain sentence how '{s}' should work", .{ i, role.name });
         try names.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", role.name });
     }
     const known = if (roles.len == 0) "none; add it under roles" else names.written();
-    if (playbook.steps.len == 0) return refuse(arena, refusal, "steps is empty; a playbook needs at least one step with a gate", .{});
+    if (playbook.steps.len == 0) try c.add("steps is empty; a playbook needs at least one step with a gate", .{});
     const used = try arena.alloc(bool, roles.len);
     @memset(used, false);
+    var strangers = false;
     for (playbook.steps, 0..) |step, s| {
-        if (blank(step.name)) return refuse(arena, refusal, "steps[{d}].name is empty; give the step a short name, such as \"draft\"", .{s});
+        if (blank(step.name)) try c.add("steps[{d}].name is empty; give the step a short name, such as \"draft\"", .{s});
         for (playbook.steps[0..s]) |earlier| if (eql(u8, earlier.name, step.name))
-            return refuse(arena, refusal, "steps[{d}].name '{s}' is used twice; every step needs its own name", .{ s, step.name });
+            try c.add("steps[{d}].name '{s}' is used twice; every step needs its own name", .{ s, step.name });
         const workers = step.workerList();
         const watchers = step.watcherList();
         for (workers, 0..) |worker, w| {
-            const at = index(roles, worker.role) orelse
-                return refuse(arena, refusal, "steps[{d}].workers[{d}].role '{s}' is not a role in this playbook; roles: {s}", .{ s, w, worker.role, known });
-            used[at] = true;
+            if (index(roles, worker.role)) |at| {
+                used[at] = true;
+            } else {
+                strangers = true;
+                try c.add("steps[{d}].workers[{d}].role '{s}' is not a role in this playbook; roles: {s}", .{ s, w, worker.role, known });
+            }
             for (workers[0..w]) |earlier| if (eql(u8, earlier.role, worker.role))
-                return refuse(arena, refusal, "steps[{d}].workers[{d}].role '{s}' is already a worker in step '{s}'; give one role one task per step", .{ s, w, worker.role, step.name });
-            if (blank(worker.task)) return refuse(arena, refusal, "steps[{d}].workers[{d}].task is empty; say in one line what '{s}' does in step '{s}'", .{ s, w, worker.role, step.name });
+                try c.add("steps[{d}].workers[{d}].role '{s}' is already a worker in step '{s}'; give one role one task per step", .{ s, w, worker.role, step.name });
+            if (blank(worker.task)) try c.add("steps[{d}].workers[{d}].task is empty; say in one line what '{s}' does in step '{s}'", .{ s, w, worker.role, step.name });
         }
         for (watchers, 0..) |watcher, w| {
-            const at = index(roles, watcher) orelse
-                return refuse(arena, refusal, "steps[{d}].watchers[{d}] '{s}' is not a role in this playbook; roles: {s}", .{ s, w, watcher, known });
-            used[at] = true;
+            if (index(roles, watcher)) |at| {
+                used[at] = true;
+            } else {
+                strangers = true;
+                try c.add("steps[{d}].watchers[{d}] '{s}' is not a role in this playbook; roles: {s}", .{ s, w, watcher, known });
+            }
             for (workers) |worker| if (eql(u8, worker.role, watcher))
-                return refuse(arena, refusal, "steps[{d}].watchers[{d}] '{s}' is also a worker in step '{s}'; a role is a worker or a watcher in one step, not both", .{ s, w, watcher, step.name });
+                try c.add("steps[{d}].watchers[{d}] '{s}' is also a worker in step '{s}'; a role is a worker or a watcher in one step, not both", .{ s, w, watcher, step.name });
             for (watchers[0..w]) |earlier| if (eql(u8, earlier, watcher))
-                return refuse(arena, refusal, "steps[{d}].watchers[{d}] '{s}' is listed twice; list it once", .{ s, w, watcher });
+                try c.add("steps[{d}].watchers[{d}] '{s}' is listed twice; list it once", .{ s, w, watcher });
         }
         if (watchers.len != 0 and workers.len == 0)
-            return refuse(arena, refusal, "steps[{d}] '{s}' has watchers and no workers; a watcher watches the step's workers, so add a worker or drop the watchers", .{ s, step.name });
+            try c.add("steps[{d}] '{s}' has watchers and no workers; a watcher watches the step's workers, so add a worker or drop the watchers", .{ s, step.name });
         if (blank(step.gate.judge))
-            return refuse(arena, refusal, "steps[{d}].gate.judge is empty; name a model, or \"{s}\" for the session that starts the run", .{ s, starting_session });
+            try c.add("steps[{d}].gate.judge is empty; name a model, or \"{s}\" for the session that starts the run", .{ s, starting_session });
         if (blank(step.gate.done))
-            return refuse(arena, refusal, "steps[{d}].gate.done is empty; say what must be true for step '{s}' to be done", .{ s, step.name });
+            try c.add("steps[{d}].gate.done is empty; say what must be true for step '{s}' to be done", .{ s, step.name });
     }
-    for (used, roles, 0..) |in_a_step, role, i| if (!in_a_step)
-        return refuse(arena, refusal, "roles[{d}] '{s}' is in no step; add it to a step's workers or watchers, or remove it", .{ i, role.name });
+    // A step that names a role nobody defined is the likelier mistake.
+    if (!strangers) for (used, roles, 0..) |in_a_step, role, i| if (!in_a_step)
+        try c.add("roles[{d}] '{s}' is in no step; add it to a step's workers or watchers, or remove it", .{ i, role.name });
 }
 
 fn index(roles: []const Role, name: []const u8) ?usize {
@@ -247,8 +271,8 @@ test "the example playbook is accepted and mistakes are named" {
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var refusal: []const u8 = "";
-    const playbook = try parse(arena, testing.allocator, example, &refusal);
+    var mistakes: Mistakes = .empty;
+    const playbook = try parse(arena, testing.allocator, example, &mistakes);
     try testing.expectEqual(2, playbook.steps.len);
     try testing.expectEqual(0, playbook.steps[1].workerList().len);
 
@@ -259,7 +283,12 @@ test "the example playbook is accepted and mistakes are named" {
         .{ "{\"goal\":\"g\",\"steps\":[{\"name\":\"a\",\"workers\":[{\"role\":\"w\",\"task\":\"t\"}],\"gate\":{\"judge\":\"opus\",\"done\":\"d\"}}]}", "steps[0].workers[0].role 'w' is not a role" },
         .{ "{\"goal\":\"g\",\"roles\":[{\"name\":\"w\",\"model\":\"sol\",\"charter\":\"c\"}],\"steps\":[{\"name\":\"a\",\"gate\":{\"judge\":\"opus\",\"done\":\"d\"}}]}", "roles[0] 'w' is in no step" },
     }) |case| {
-        try testing.expectError(error.Refused, parse(arena, testing.allocator, case[0], &refusal));
-        try testing.expect(std.mem.find(u8, refusal, case[1]) != null);
+        mistakes.clearRetainingCapacity();
+        try testing.expectError(error.Refused, parse(arena, testing.allocator, case[0], &mistakes));
+        try testing.expect(std.mem.find(u8, mistakes.items[0], case[1]) != null);
     }
+    // Every mistake is found in one pass.
+    mistakes.clearRetainingCapacity();
+    try testing.expectError(error.Refused, parse(arena, testing.allocator, "{\"goal\":\"g\",\"roles\":[{\"name\":\"W\",\"model\":\"sol\",\"charter\":\"c\"}],\"steps\":[{\"name\":\"a\",\"workers\":[{\"role\":\"w\",\"task\":\"t\"}],\"gate\":{\"judge\":\"opus\",\"done\":\"\"}}]}", &mistakes));
+    try testing.expectEqual(3, mistakes.items.len);
 }

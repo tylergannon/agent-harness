@@ -10,8 +10,6 @@ pub const Codex = struct {
     effort: ?agent.Effort = null,
     /// Native arguments borrowed for each turn.
     extra_args: []const []const u8 = &.{},
-    /// A shell command Codex runs after each tool call and before the turn
-    /// ends. What it prints can hand the model new text.
     /// Optional environment borrowed for the provider's subprocess.
     environ_map: ?*const std.process.Environ.Map = null,
     thread_id: ?[36]u8 = null,

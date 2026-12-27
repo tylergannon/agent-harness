@@ -174,6 +174,95 @@ zig/zig-out/bin/agent roles
 
 To send one of these words, or `board`, `plugin` or `skill`, as a prompt, put `--` before it, as in `agent -- models`. `-h` or `--help` prints help. `-v` or `--version` prints the version.
 
+### Collab: run a playbook with a team
+
+`agent collab` runs a playbook with a team of real models. A playbook is one JSON file: a goal, roles, and ordered steps. Each step has workers, sometimes watchers, and one gate that decides when the step is done.
+
+```json
+{
+  "goal": "A small command-line length converter, convert.py, that passes its own tests.",
+  "roles": [
+    { "name": "designer", "model": "sonnet", "charter": "Decide names once and tell the people who depend on them." },
+    { "name": "builder", "model": "luna", "charter": "Build exactly what the design says." },
+    { "name": "tester", "model": "neon", "charter": "Run it before you believe it." }
+  ],
+  "steps": [
+    {
+      "name": "build",
+      "workers": [
+        { "role": "designer", "task": "Decide the function names and the unit table, write them to DESIGN.md, and tell the team." },
+        { "role": "builder", "task": "Write convert.py to the design the designer announces." },
+        { "role": "tester", "task": "Write test_convert.py against the design and run it. Tell builder alone what fails." }
+      ],
+      "gate": { "judge": "sonnet", "done": "python3 test_convert.py exits 0 and convert.py uses the names in DESIGN.md." }
+    },
+    {
+      "name": "accept",
+      "gate": { "judge": "starting-session", "done": "The person who asked has read convert.py and accepts it." }
+    }
+  ]
+}
+```
+
+Start it from the session you are in. The run goes on in the background, and the answer shows where it stands and what to do next:
+
+```console
+$ agent collab start convert.json
+started: convert
+collab: convert
+goal: "A small command-line length converter, convert.py, that passes its own tests."
+step: build (1 of 2)
+round: 1
+done_means: python3 test_convert.py exits 0 and convert.py uses the names in DESIGN.md.
+team[4]{name,role,state,doing}:
+  designer,worker,working 0s,starting
+  builder,worker,working 0s,starting
+  tester,worker,working 0s,starting
+  gate,gate,"waiting for designer, builder and tester",""
+events: nothing has happened yet
+help[4]:
+  agent collab wait returns when a step waits on you or the run ends. Run it in the background and do not poll
+  agent collab say WORDS tells designer, builder and tester
+  agent collab stop ends the run
+  Everything so far is in ~/.agent/zig/collabs/convert/stream.log
+```
+
+| Command | What it does |
+| --- | --- |
+| `agent collab` | Shows the run of this directory, or says there is none |
+| `agent collab start FILE` | Starts a run and returns at once. A playbook with mistakes is refused before any model is called, with every mistake named |
+| `agent collab wait` | Returns when a step waits on you or the run ends |
+| `agent collab say [--to NAME] WORDS` | Tells the members of the current step, or one of them |
+| `agent collab done ['TEXT']`, `agent collab not-yet 'REASON'` | Answer a step that waits on you |
+| `agent collab stop` | Ends the run. Nothing is left running |
+
+`agent collab start --help` holds the playbook rules, the model names and a whole playbook to copy. Every answer is on stdout. Exit status is 0 for success, 1 for a failure and 2 for a mistake in the command.
+
+How a step moves:
+
+- Workers and watchers start together. Each one's first prompt is the picture above with its own role, charter and task, so nobody runs a command to learn its job.
+- A member with nothing to do stops. A worker's last message is its report. Words said to a stopped member wake it.
+- A watcher is woken when a worker stops and when someone speaks to it. When every worker has stopped, each watcher gets one last look, and then the gate rules.
+- A model gate reads the work itself and each worker's report in full, and answers done or not yet with a reason. Not yet goes back to the same workers in the same sessions as the next round. Done starts the next step. A role keeps its session from step to step.
+- A step waits on the session that started the run when its gate is `starting-session`, and when a model gate has said not yet three rounds running. That session answers with `done` or `not-yet`, or gives the workers what they are missing with `say`.
+- A member's turn that fails or goes silent past the [idle timeout](#turn-options) fails the run.
+
+Inside a run a member's plain `agent` shows the same picture, and `agent say [--to NAME] WORDS` is the one command a member types on purpose. The host picks who hears from the speaker's role: a worker speaks to the rest of its step, a watcher to the workers while any is working and always to the gate. A working member is handed the words after its current command, and the speaker is told what happened:
+
+```console
+$ agent say --to coder 'test_calc.py: 1 of 13 fails. A leading space exits 2.'
+heard[1]{name,state,gets_it}:
+  coder,stopped,woken now
+```
+
+The session that started a run is told when a step waits on it and when the run ends. In an open Claude Code or Antigravity session it leaves `agent collab wait` in the background, and that command's exit wakes it. An open Codex session is not woken by a command, so the run sends it a message with `codex queue`. A shell, or a session that ends with its turn, stays in `agent collab wait`. A session that was not woken is told once at its next prompt by the Agent Harness plugin.
+
+Members run on Claude Code, Codex exec and Antigravity. A member is handed its team's words by the [Agent Harness plugin](#native-presence) of its app, so `start` refuses a playbook with members on an app where the plugin is missing, disabled or, on Codex, unapproved, and prints the fix. A gate needs no plugin.
+
+Everything that happens is one plain line in `stream.log` under `<root>/zig/collabs/NAME/`, which `tail -f` follows. Each member's prompts, events and last report are beside it under `members/NAME/`.
+
+Limits: one run per directory at a time. A run whose host process dies is not recovered; it shows as failed, and `agent sessions` lists the members' sessions. There is no worktree per member, no retry, and no limit on rounds beyond the hand-off to the starting session.
+
 ### Native presence
 
 Install the Agent Harness plugin in each provider you want to connect. It replaces the earlier presence plugin. Use a Zig binary at a path you plan to keep.
@@ -197,7 +286,7 @@ Check status in the target worktree. It exits 1 with a fix when the plugin is mi
 | Claude Code | On Linux, home reads the selected Claude profile’s `sessions/` registry, excludes SDK entries and checks the process start time before showing a title and busy or idle state. This works before setup. The local marketplace plugin adds [session context and mail](https://code.claude.com/docs/en/hooks). Review it in Claude Code and start a new session. Other platforms rely on hook observations. |
 | Antigravity | Installs `agent-harness` via `agy plugin install`. Native presence records the first model call of a turn and the fully idle stop reason. The reporting hook supplies no final answer or session end, so rows can become stale. |
 
-In isolated profiles on Bob, real Claude Code, Codex exec, and Antigravity turns received collab messages during work and continued after a stop request. Antigravity retains the customization inheritance chosen on the first turn for the life of the conversation. New collab conversations inherit customizations, and new ordinary conversations start sealed. Claude checks its inbox before submitting a verdict with `StructuredOutput`. The host can pick up messages that arrive after that check.
+In isolated profiles on Bob, real Claude Code, Codex exec, and Antigravity turns received collab messages during work and continued after a stop request. Antigravity retains the customization inheritance chosen on the first turn for the life of the conversation. New collab conversations inherit customizations, and new ordinary conversations start sealed.
 
 The hooks use the directory reported by the provider and keep a private snapshot under `zig/presence` in the state root, with bounded prompt and answer excerpts when available, model, state and time. Harness children skip presence reporting. A collab member can still receive messages through the same hook. Home also matches native IDs to avoid duplicates.
 

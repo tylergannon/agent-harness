@@ -11,6 +11,7 @@ const main_mod = @import("../main.zig");
 const Config = @import("../config.zig");
 const selection = @import("../selection.zig");
 const output_mod = @import("../output.zig");
+const plugin = @import("../plugin.zig");
 const pb = @import("playbook.zig");
 const run = @import("run.zig");
 const host = @import("host.zig");
@@ -52,8 +53,11 @@ const help_text =
     \\  agent collab stop                End the run. Nothing is left running
     \\
     \\You are the session that starts the run. The members are started for you and
-    \\need nothing from you. Do not poll: run `agent collab wait` in the background
-    \\and you are woken when a step waits on you or the run ends.
+    \\need nothing from you. Do not poll: you are told when a step waits on you
+    \\and when the run ends, and the answer to `start` says how that reaches you
+    \\where you are.
+    \\A step waits on you when its gate is "starting-session", or when a model gate
+    \\has said not yet three rounds running.
     \\`agent collab start --help` shows how to write a playbook.
     \\
     \\Everything is on stdout. Exit status: 0 success, 1 failure, 2 a mistake in
@@ -76,16 +80,40 @@ const start_help =
 ++ pb.example ++
     \\
     \\
-    \\Then: agent collab wait (in the background), agent collab, agent collab stop.
+    \\The answer to start says what to do next.
     \\
 ;
+
+/// The help for `start`, with the model names a member can run on here.
+fn startHelp(init: std.process.Init) !Text {
+    const arena = init.arena.allocator();
+    var diagnostic: ?Text = null;
+    const resolver = try selection.Resolver.load(try main_mod.configFile(init, &diagnostic), init.io, init.gpa);
+    var names: std.EnumArray(plugin.Target, Io.Writer.Allocating) = undefined;
+    for (&names.values) |*list| list.* = .init(arena);
+    for (resolver.catalog.families) |family| {
+        const short = resolver.catalog.shorthand(family.name) orelse continue;
+        const list = names.getPtr(switch (short.member.provider) {
+            .claude => .claude,
+            .codex => .codex,
+            .agy => .agy,
+            .@"codex-app-server", .pi => continue,
+        });
+        if (list.written().len != 0) try list.writer.writeAll(", ");
+        try list.writer.writeAll(family.name);
+    }
+    return std.fmt.allocPrint(arena, "{s}\nModels: on Claude Code {s}; on Codex {s}; on Antigravity {s}.\n", .{
+        start_help, names.getPtr(.claude).written(), names.getPtr(.codex).written(), names.getPtr(.agy).written(),
+    });
+}
 
 const wait_help =
     \\agent collab wait
     \\
     \\Block until a step waits on this session or the run ends, then print the
-    \\picture. Returns at once if that is already so. Run it in the background:
-    \\on Claude Code and Antigravity its exit wakes your session.
+    \\picture. Returns at once if that is already so. In an open Claude Code or
+    \\Antigravity session, run it in the background: its exit wakes the session.
+    \\An open Codex session is sent a message instead and needs no wait.
     \\
 ;
 
@@ -107,7 +135,8 @@ const done_help =
     \\
     \\Pass a step that waits on this session. The next step starts, or the run
     \\ends. TEXT is recorded as your reason. Read the workers' reports first, and
-    \\ask your human in your own app if the step needs their word.
+    \\ask your human in your own app if the step needs their word. When the step
+    \\waits on you because its model gate keeps saying not yet, done overrules it.
     \\
 ;
 
@@ -298,6 +327,16 @@ fn parseSay(init: std.process.Init, args: Args) !Say {
     return .{ .words = .{ .to = to, .text = text } };
 }
 
+/// A request of the starting session. If the run has ended by it, the
+/// session has been told so.
+fn asked(init: std.process.Init, out: Out, found: Here, request: run.Request) !u8 {
+    const arena = init.arena.allocator();
+    const code = try ask(init, out, found.dir, found.snapshot, request);
+    const after = run.readSnapshot(init.io, arena, found.dir) catch return code;
+    try run.markSeen(init.io, arena, found.dir, after);
+    return code;
+}
+
 /// Hands a request to the host and prints what it answered.
 fn ask(init: std.process.Init, out: Out, dir: Text, snapshot: run.Snapshot, request: run.Request) !u8 {
     switch (try run.ask(init.io, init.arena.allocator(), dir, request)) {
@@ -336,18 +375,24 @@ const Here = struct {
     snapshot: run.Snapshot,
 };
 
-/// The run of this directory. A run whose host is gone has failed.
+/// The run of this directory.
 fn here(init: std.process.Init) !?Here {
     const arena = init.arena.allocator();
     const state = try main_mod.stateRoot(init, null);
     const workdir = try main_mod.canonicalDir(init.io, arena, ".");
     const found = try run.find(init.io, arena, state, workdir) orelse return null;
-    var snapshot = found.snapshot;
-    if (snapshot.status == .running and Io.Timestamp.now(init.io, .real).toMilliseconds() - snapshot.beat_ms > run.beat_limit_ms) {
-        snapshot.status = .failed;
-        snapshot.detail = "its host stopped without ending the run. Members it started may still be running; agent sessions lists them";
-    }
-    return .{ .dir = found.dir, .snapshot = snapshot };
+    return .{ .dir = found.dir, .snapshot = found.snapshot };
+}
+
+fn viewer(init: std.process.Init) run.Viewer {
+    return .{ .session = .detect(init.environ_map) };
+}
+
+/// Prints the picture for the starting session, which has then seen it.
+fn show(init: std.process.Init, out: Out, dir: Text, snapshot: run.Snapshot, now: i64) !void {
+    const arena = init.arena.allocator();
+    try out.raw(try run.picture(init.io, arena, dir, snapshot, viewer(init), now, init.environ_map.get("HOME")));
+    try run.markSeen(init.io, arena, dir, snapshot);
 }
 
 const no_run_help = [_]Text{
@@ -359,7 +404,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
     const arena = init.arena.allocator();
     if (args.len == 0) {
         const found = try here(init) orelse return out.notice(&no_run_help, "no run in this directory", .{});
-        try out.raw(try run.picture(init.io, arena, found.dir, found.snapshot, .session, Io.Timestamp.now(init.io, .real).toMilliseconds(), init.environ_map.get("HOME")));
+        try show(init, out, found.dir, found.snapshot, Io.Timestamp.now(init.io, .real).toMilliseconds());
         return 0;
     }
     const command: Text = args[0];
@@ -383,7 +428,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
     };
     for (rest) |arg| if (isHelp(arg) and verb != .say) {
         try out.raw(switch (verb) {
-            .start => start_help,
+            .start => try startHelp(init),
             .wait => wait_help,
             .done => done_help,
             .@"not-yet" => not_yet_help,
@@ -425,36 +470,31 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
             const found = try here(init) orelse return out.notice(&no_run_help, "no run in this directory, so no step is waiting on you", .{});
             if (found.snapshot.status != .running)
                 return out.notice(&.{}, "{s} has already ended ({t}), so no step is waiting on you. Nothing changed", .{ found.snapshot.name, found.snapshot.status });
-            return ask(init, out, found.dir, found.snapshot, .{ .ask = if (verb == .done) .done else .not_yet, .text = text.written() });
+            return asked(init, out, found, .{ .ask = if (verb == .done) .done else .not_yet, .text = text.written() });
         },
         .stop => {
             if (rest.len != 0) return out.mistake(&.{"agent collab stop"}, "stop takes no arguments, and '{s}' was given", .{rest[0]});
             const found = try here(init) orelse return out.notice(&no_run_help, "no run in this directory, so there is nothing to stop", .{});
             if (found.snapshot.status != .running)
                 return out.notice(&.{}, "{s} has already ended ({t}: {s}). Nothing is running", .{ found.snapshot.name, found.snapshot.status, found.snapshot.detail orelse "every step passed its gate" });
-            return ask(init, out, found.dir, found.snapshot, .{ .ask = .stop });
+            return asked(init, out, found, .{ .ask = .stop });
         },
     }
 }
 
 fn wait(init: std.process.Init, out: Out) !u8 {
-    const arena = init.arena.allocator();
     var scratch_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer scratch_state.deinit();
     const first = try here(init) orelse return out.failure(&no_run_help, "no run in this directory, so there is nothing to wait for", .{});
     while (true) {
         _ = scratch_state.reset(.retain_capacity);
         const now = Io.Timestamp.now(init.io, .real).toMilliseconds();
-        var snapshot = run.readSnapshot(init.io, scratch_state.allocator(), first.dir) catch {
+        const snapshot = run.alive(run.readSnapshot(init.io, scratch_state.allocator(), first.dir) catch {
             try init.io.sleep(.fromMilliseconds(100), .awake);
             continue;
-        };
-        if (snapshot.status == .running and now - snapshot.beat_ms > run.beat_limit_ms) {
-            snapshot.status = .failed;
-            snapshot.detail = "its host stopped without ending the run";
-        }
+        }, now);
         if (snapshot.status != .running or snapshot.waitsOnSession()) {
-            try out.raw(try run.picture(init.io, arena, first.dir, snapshot, .session, now, init.environ_map.get("HOME")));
+            try show(init, out, first.dir, snapshot, now);
             return 0;
         }
         try init.io.sleep(.fromMilliseconds(300), .awake);
@@ -473,28 +513,38 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
     }
     const path = file orelse return out.mistake(&form, "start needs the path of a playbook", .{});
 
-    const refused = [_]Text{ "Fix that and run agent collab start FILE again. No model was called", "agent collab start --help shows the rules and a whole playbook" };
-    var refusal: Text = "";
-    const playbook = pb.load(io, arena, init.gpa, path, &refusal) catch |err| switch (err) {
-        error.Refused => return out.mistake(&refused, "playbook refused: {s}", .{refusal}),
+    var mistakes: pb.Mistakes = .empty;
+    const playbook = pb.load(io, arena, init.gpa, path, &mistakes) catch |err| switch (err) {
+        error.Refused => return refused(out, mistakes.items),
         else => return err,
     };
     // Every model is resolved before anything starts.
     var diagnostic: ?Text = null;
     const resolver = try selection.Resolver.load(try main_mod.configFile(init, &diagnostic), io, init.gpa);
     const caller: selection.Caller = .detect(init.environ_map);
-    for (playbook.roleList(), 0..) |role, i| {
-        if (try unusable(arena, resolver, caller, role.model)) |why|
-            return out.mistake(&refused, "playbook refused: roles[{d}].model '{s}' {s}", .{ i, role.model, why });
-    }
+    var apps: std.EnumSet(plugin.Target) = .empty;
+    for (playbook.roleList(), 0..) |role, i| switch (try seat(arena, resolver, caller, role.model)) {
+        .app => |app| apps.insert(app),
+        .unusable => |why| try mistakes.append(arena, try std.fmt.allocPrint(arena, "roles[{d}].model '{s}' {s}", .{ i, role.model, why })),
+    };
     for (playbook.steps, 0..) |step, i| {
         if (eql(u8, step.gate.judge, pb.starting_session)) continue;
-        if (try unusable(arena, resolver, caller, step.gate.judge)) |why|
-            return out.mistake(&refused, "playbook refused: steps[{d}].gate.judge '{s}' {s}, and is not \"{s}\"", .{ i, step.gate.judge, why, pb.starting_session });
+        switch (try seat(arena, resolver, caller, step.gate.judge)) {
+            .app => {},
+            .unusable => |why| try mistakes.append(arena, try std.fmt.allocPrint(arena, "steps[{d}].gate.judge '{s}' {s}, and is not \"{s}\"", .{ i, step.gate.judge, why, pb.starting_session })),
+        }
     }
-    // The readiness check goes here: for each harness that has members, ask
-    // plugin.zig whether the Agent Harness plugin can deliver words there, and
-    // refuse the run with the fix it returns.
+    if (mistakes.items.len != 0) return refused(out, mistakes.items);
+    // A member is given its team's words by the Agent Harness plugin of its
+    // app. A gate is not a member and needs none.
+    var needed = apps.iterator();
+    while (needed.next()) |app| if (try plugin.readiness(init, app)) |fix| {
+        return out.failure(&.{ fix, "Then run agent collab start FILE again. No model was called" }, "this playbook has members on {s}, and the Agent Harness plugin is not ready there, so they could not be given their team's words", .{switch (app) {
+            .claude => "Claude Code",
+            .codex => "Codex",
+            .agy => "Antigravity",
+        }});
+    };
 
     const state = try main_mod.stateRoot(init, null);
     const workdir = try main_mod.canonicalDir(io, arena, ".");
@@ -564,8 +614,21 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
         .pgid = 0,
     });
     try out.raw(try std.fmt.allocPrint(arena, "started: {s}\n", .{name}));
-    try out.raw(try run.picture(io, arena, dir_path, snapshot, .session, now, init.environ_map.get("HOME")));
+    try out.raw(try run.picture(io, arena, dir_path, snapshot, viewer(init), now, init.environ_map.get("HOME")));
     return 0;
+}
+
+/// Refuses a playbook with everything that is wrong with it.
+fn refused(out: Out, mistakes: []const Text) !u8 {
+    const help = [_]Text{ "Fix the playbook and run agent collab start FILE again. No model was called", "agent collab start --help shows the rules, the models and a whole playbook" };
+    if (mistakes.len == 1) return out.mistake(&help, "playbook refused: {s}", .{mistakes[0]});
+    var lines: Io.Writer.Allocating = .init(out.arena);
+    try lines.writer.print("error: playbook refused\nmistakes[{d}]:\n", .{mistakes.len});
+    for (mistakes) |mistake| try lines.writer.print("  {s}\n", .{mistake});
+    try lines.writer.print("help[{d}]:\n", .{help.len});
+    for (help) |line| try lines.writer.print("  {s}\n", .{line});
+    try out.raw(lines.written());
+    return 2;
 }
 
 /// The playbook's file name without its ending, as a folder name.
@@ -577,14 +640,29 @@ fn runName(arena: Allocator, path: Text) !Text {
     return if (name.len == 0) "collab" else name;
 }
 
-/// Why `model` cannot be a member, or null when it can.
-fn unusable(arena: Allocator, resolver: selection.Resolver, caller: selection.Caller, model: Text) !?Text {
+const Seat = union(enum) {
+    /// The app `model` runs on.
+    app: plugin.Target,
+    /// Why it cannot be a member or a gate.
+    unusable: Text,
+};
+
+fn seat(arena: Allocator, resolver: selection.Resolver, caller: selection.Caller, model: Text) !Seat {
     const decision = resolver.fresh(.{ .model = model }, caller) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return "is not a model this machine knows (agent models lists them)",
+        else => return .{ .unusable = "is not a model this machine knows (agent models lists them)" },
     };
+    // A model `agent` would pass through unchecked fails only when its turn
+    // starts, which for a gate is after the work is done.
+    var listed = false;
+    for (resolver.catalog.families) |family| {
+        for (family.members) |member| listed = listed or eql(u8, member.id, decision.model);
+    }
+    if (!listed) return .{ .unusable = "is not a model this machine knows (agent models lists them)" };
     return switch (decision.transport) {
-        .claude, .codex_exec, .agy => null,
-        .pi, .codex_app_server => try std.fmt.allocPrint(arena, "runs on {t}, and members run on Claude Code, Codex and Antigravity only", .{decision.transport}),
+        .claude => .{ .app = .claude },
+        .codex_exec => .{ .app = .codex },
+        .agy => .{ .app = .agy },
+        .pi, .codex_app_server => .{ .unusable = try std.fmt.allocPrint(arena, "runs on {t}, and members run on Claude Code, Codex and Antigravity only", .{decision.transport}) },
     };
 }

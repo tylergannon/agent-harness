@@ -12,6 +12,8 @@
 const std = @import("std");
 const agent = @import("agent");
 const output_mod = @import("../output.zig");
+const Config = @import("../config.zig");
+const selection = @import("../selection.zig");
 const views = @import("../board/views.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -68,11 +70,18 @@ pub const Snapshot = struct {
     judge: Text,
     phase: Phase,
     phase_since_ms: i64,
+    /// A model gate's last reason, once it has said not yet `rounds_before_asking`
+    /// rounds running. The step then waits on the starting session.
+    asks: ?Text = null,
     team: []const MemberRow,
     events: usize,
 
+    pub fn sessionJudges(self: Snapshot) bool {
+        return eql(u8, self.judge, "starting-session");
+    }
+
     pub fn waitsOnSession(self: Snapshot) bool {
-        return self.status == .running and self.phase == .gate and eql(u8, self.judge, "starting-session");
+        return self.status == .running and self.phase == .gate and (self.sessionJudges() or self.asks != null);
     }
 
     pub fn member(self: Snapshot, name: Text) ?MemberRow {
@@ -85,6 +94,10 @@ pub const Snapshot = struct {
         return false;
     }
 };
+
+/// A step whose model gate says not yet this many rounds running is not
+/// converging on its own, so it waits on the starting session.
+pub const rounds_before_asking = 3;
 
 /// A host that has not rewritten the snapshot for this long is gone.
 pub const beat_limit_ms = 15 * 1000;
@@ -115,7 +128,8 @@ pub fn collabsRoot(arena: Allocator, state: Text) !Text {
 
 pub const Found = struct { dir: Text, snapshot: Snapshot };
 
-/// The run most recently started from `workdir`, running or ended.
+/// The run most recently started from `workdir`, running or ended. A run
+/// whose host is gone has failed.
 pub fn find(io: Io, arena: Allocator, state: Text, workdir: Text) !?Found {
     const root = try collabsRoot(arena, state);
     const dir = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
@@ -132,7 +146,47 @@ pub fn find(io: Io, arena: Allocator, state: Text, workdir: Text) !?Found {
         if (!eql(u8, snapshot.workdir, workdir)) continue;
         if (best == null or snapshot.started_ms > best.?.snapshot.started_ms) best = .{ .dir = path, .snapshot = snapshot };
     }
+    if (best) |*found| found.snapshot = alive(found.snapshot, Io.Timestamp.now(io, .real).toMilliseconds());
     return best;
+}
+
+/// `snapshot`, or the same run failed when its host has stopped writing.
+pub fn alive(snapshot: Snapshot, now: i64) Snapshot {
+    if (snapshot.status != .running or now - snapshot.beat_ms <= beat_limit_ms) return snapshot;
+    var gone = snapshot;
+    gone.status = .failed;
+    gone.detail = "its host stopped without ending the run. Members it started may still be running; agent sessions lists them";
+    return gone;
+}
+
+// ------------------------------------------- what the starting session saw
+
+fn seenStamp(arena: Allocator, s: Snapshot) !?Text {
+    if (s.waitsOnSession()) return try std.fmt.allocPrint(arena, "{d} {d} {d}", .{ s.step, s.round, s.phase_since_ms });
+    if (s.status != .running) return @tagName(s.status);
+    return null;
+}
+
+/// Records that the starting session has been shown where `snapshot` stands.
+pub fn markSeen(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot) !void {
+    const stamp = try seenStamp(arena, snapshot) orelse return;
+    const folder = try Io.Dir.cwd().openDir(io, dir, .{});
+    defer folder.close(io);
+    try writeWhole(io, folder, "seen", stamp);
+}
+
+/// One line for a session's next prompt in `workdir`: a step of the run there
+/// waits on it, or the run has ended, and no session has been shown that yet.
+pub fn unseen(io: Io, arena: Allocator, state: Text, workdir: Text) !?Text {
+    const found = try find(io, arena, state, workdir) orelse return null;
+    const s = found.snapshot;
+    const stamp = try seenStamp(arena, s) orelse return null;
+    const seen = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ found.dir, "seen" }), arena, .limited(256)) catch "";
+    if (eql(u8, seen, stamp)) return null;
+    try markSeen(io, arena, found.dir, s);
+    if (s.status == .running)
+        return try std.fmt.allocPrint(arena, "{s}: step {s} ({d} of {d}) waits on you. Run agent collab", .{ s.name, s.step_name, s.step + 1, s.steps });
+    return try std.fmt.allocPrint(arena, "{s} has ended: {t}{s}{s}. Run agent collab", .{ s.name, s.status, if (s.detail != null) ", " else "", s.detail orelse "" });
 }
 
 // ---------------------------------------------------------------- the stream
@@ -287,7 +341,38 @@ pub fn ask(io: Io, arena: Allocator, dir: Text, request: Request) !Asked {
 /// Who is looking: a member, or the session that started the run.
 pub const Viewer = union(enum) {
     member: Text,
-    session,
+    session: Wake,
+};
+
+/// How the starting session learns that a step waits on it or the run ended.
+pub const Wake = union(enum) {
+    /// A session open in Claude Code or Antigravity leaves `agent collab wait`
+    /// running in the background, and that command's exit wakes it.
+    background,
+    /// A session open in Codex is not woken by a command that exits, so the
+    /// host queues a message in its thread.
+    message: Text,
+    /// A shell, or a session that ends with its turn, stays in the command.
+    foreground,
+
+    pub fn detect(env: *const std.process.Environ.Map) Wake {
+        // A turn `agent` itself started ends when the model stops.
+        if (env.get("AGENT_HARNESS_SESSION_ID") != null) return .foreground;
+        return switch (selection.Caller.detect(env)) {
+            .claude, .agy => .background,
+            .codex => if (Config.nonempty(env.get("CODEX_THREAD_ID"))) |thread| .{ .message = thread } else .foreground,
+            .pi, .shell, .@"conflicting-markers" => .foreground,
+        };
+    }
+
+    /// What the session does so that it hears of the next thing.
+    pub fn help(self: Wake) Text {
+        return switch (self) {
+            .background => "agent collab wait returns when a step waits on you or the run ends. Run it in the background and do not poll",
+            .message => "You are sent a message in this session when a step waits on you or the run ends. End your turn, and do not wait or poll",
+            .foreground => "agent collab wait returns when a step waits on you or the run ends. Do not poll",
+        };
+    }
 };
 
 const TeamRow = struct { name: Text, role: Text, state: Text, doing: Text };
@@ -345,11 +430,11 @@ pub fn others(arena: Allocator, snapshot: Snapshot, name: ?Text, kind: ?Kind) ![
 }
 
 pub fn gateName(snapshot: Snapshot) Text {
-    return if (eql(u8, snapshot.judge, "starting-session")) "the session that started this run" else "the gate";
+    return if (snapshot.sessionJudges()) "the session that started this run" else "the gate";
 }
 
 const shown_events = 5;
-const shown_what = 160;
+const shown_what = 300;
 
 /// The picture: where the run stands, as `viewer` should see it.
 pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: Viewer, now: i64, home: ?Text) !Text {
@@ -368,7 +453,7 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
     for (team.items, snapshot.team) |*shown, row| if (row.working) {
         shown.state = try std.fmt.allocPrint(arena, "working {s}", .{shown.state});
     };
-    const session_judges = eql(u8, snapshot.judge, "starting-session");
+    const session_judges = snapshot.sessionJudges();
     try team.append(arena, .{
         .name = if (session_judges) "starting-session" else "gate",
         .role = "gate",
@@ -379,6 +464,8 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
             .last_look => "waiting for the watchers' last look",
             .gate => if (session_judges)
                 try std.fmt.allocPrint(arena, "asked {s} ago", .{try agent.text.formatDuration(arena, now - snapshot.phase_since_ms, "")})
+            else if (snapshot.asks != null)
+                try std.fmt.allocPrint(arena, "said not yet {d} rounds running, so it waits on starting-session", .{rounds_before_asking})
             else
                 try std.fmt.allocPrint(arena, "deciding {s}", .{try agent.text.formatDuration(arena, now - snapshot.phase_since_ms, "")}),
         },
@@ -431,16 +518,25 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
             }
             if (everyone.len > 1) try help.append(arena, "agent say --to NAME WORDS reaches only that member");
         },
-        .session => if (snapshot.status == .running) {
+        .session => |wake| if (snapshot.status == .running) {
             if (snapshot.waitsOnSession()) {
-                doc.waiting_on_you = try std.fmt.allocPrint(arena, "step {s} is done when: {s}", .{ snapshot.step_name, snapshot.done_means });
+                doc.waiting_on_you = if (snapshot.asks) |reason|
+                    try std.fmt.allocPrint(arena, "step {s} is in round {d} and its gate still says not yet: {s}", .{ snapshot.step_name, snapshot.round, try cut(arena, reason, 600, "stream.log") })
+                else
+                    try std.fmt.allocPrint(arena, "step {s} is done when: {s}", .{ snapshot.step_name, snapshot.done_means });
                 for (snapshot.team) |row| if (row.kind == .worker) {
                     try help.append(arena, try std.fmt.allocPrint(arena, "{s}'s report is in {s}/members/{s}/last.md", .{ row.name, shown_dir, row.name }));
                 };
-                try help.append(arena, "agent collab done ['TEXT'] passes the step");
-                try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason");
+                if (snapshot.asks != null) {
+                    try help.append(arena, "agent collab say WORDS gives the workers what they are missing; the gate looks again when they stop");
+                    try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason in place of the gate's");
+                    try help.append(arena, "agent collab done ['TEXT'] passes the step over its gate");
+                } else {
+                    try help.append(arena, "agent collab done ['TEXT'] passes the step");
+                    try help.append(arena, "agent collab not-yet 'REASON' sends it back to the workers with your reason");
+                }
             } else {
-                try help.append(arena, "agent collab wait returns when a step waits on you or the run ends. Run it in the background and do not poll");
+                try help.append(arena, wake.help());
                 if (snapshot.team.len != 0) try help.append(arena, try std.fmt.allocPrint(arena, "agent collab say WORDS tells {s}", .{try listNames(arena, try others(arena, snapshot, null, null))}));
             }
             try help.append(arena, "agent collab stop ends the run");
