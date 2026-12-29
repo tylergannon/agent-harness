@@ -26,6 +26,18 @@ zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another desi
 zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
 
+### Axolotl invocation log
+
+The Zig CLI uses [Axolotl](https://github.com/tylergannon/axolotl) to record local invocation attempts and exit status. Axolotl determines the caller from the incoming environment, even when the invocation targets a different provider. For Claude Code, Codex exec, and Antigravity, the provider child gets `AXOLOTL_CALLER` set to `claude`, `codex`, or `antigravity` and `AXOLOTL_SESSION` set to the opaque harness session ID. Resume reuses the ID, and a supported fork gets its own ID.
+
+A nested CLI receives these diagnostic labels only if the provider permits the call and passes its environment through. Native read-only Claude Code has no Bash tool, and native read-only Antigravity denies terminal commands. Provider tool policies can restrict the child's environment, and a sandbox can deny access to the ledger. The shared Codex app-server runs tools in a daemon with its own environment and receives no per-turn Axolotl labels. Embedded Pi has no provider subprocess to label.
+
+The local ledger records raw command-line arguments, including positional prompts, any secrets passed as arguments, and prompt-file paths. It does not read stdin or prompt-file contents. Use stdin (`agent … - < prompt.txt`) or `--prompt-file` for foreground qualification. For detached turns, use `--prompt-file` because `--detach` rejects stdin prompts. Antigravity still receives the prompt in its own `--print` argument. Set `AXOLOTL_LOG=0` for an invocation to disable logging.
+
+The ledger is shared with other Axolotl CLIs at `$XDG_STATE_HOME/axolotl/invocations.log`, with the default fallback at `$HOME/.local/state/axolotl/invocations.log`. Writes are best effort. Commands retain their native status if Axolotl cannot write, for example when its state directory is inaccessible. A detached launcher's result records its submission status after the receipt is flushed. The background admission worker uses that same invocation, and each subsequent runner wake records its own submission. Harness-managed board MCP servers skip the ledger. Manual `agent board mcp` invocations follow the ordinary logging rules. Axolotl retries the shared ledger lock for up to 50 ms per write. Contention can skip an invocation or leave an attempt without a result. File I/O and scheduling can add wall time. Set `AXOLOTL_LOG=0` to skip logging.
+
+The build fetches [Axolotl v0.1.1](https://github.com/tylergannon/axolotl/tree/v0.1.1) using the commit and package hash pinned in [build.zig.zon](build.zig.zon).
+
 ### What a turn prints
 
 A turn blocks until it ends. Everything the caller needs is on stdout, and stderr is empty.

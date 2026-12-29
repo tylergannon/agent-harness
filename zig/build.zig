@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     cli.addImport("agent", agent);
+    cli.addImport("axolotl", b.dependency("axolotl", .{ .target = target, .optimize = optimize }).module("axolotl"));
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption([]const u8, "revision", b.option([]const u8, "revision", "Development build Git revision") orelse "");

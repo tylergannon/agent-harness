@@ -3,6 +3,10 @@
     .fingerprint = 0xef27534e19326b9f,
     .version = "0.6.0",
     .dependencies = .{
+        .axolotl = .{
+            .url = "git+https://github.com/tylergannon/axolotl.git#98bb47391d05da68c9ae67fb8c8607c792084ec5",
+            .hash = "axolotl-0.1.1-1MspBVKaAACYMHMRKrS3Uo50KhTvi6z-eJrK8gq4RxtI",
+        },
         .codec = .{
             .url = "git+https://github.com/tylergannon/json.zig#a321e276c68559860a4e80326bb9be491ed5086a",
             .hash = "codec-0.3.0-b0L5AMNHCgDqzVeRtwnQQyOmufNaRPgjY6FDU3C05VH4",

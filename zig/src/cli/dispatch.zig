@@ -56,8 +56,6 @@ fn awaitExit(child: *std.process.Child, io: Io, exited: *std.atomic.Value(bool))
 
 /// Starts `argv` detached and returns what its child reported. The strings
 /// belong to `arena`. `error.NoAdmission` means the child ended without a word.
-/// A caller whose child is still running has to exit the process once it has
-/// printed the receipt: the child's exit is watched from this frame.
 pub fn launch(
     io: Io,
     arena: Allocator,
@@ -91,8 +89,10 @@ pub fn launch(
     var exited: std.atomic.Value(bool) = .init(false);
     var waiter: Io.Group = .init;
     try waiter.concurrent(io, awaitExit, .{ &child, io, &exited });
-    // The child outlives the launcher, so an admitted turn is not waited for.
-    defer if (exited.load(.acquire)) waiter.cancel(io);
+    // Cancel the POSIX child wait before its stack state goes out of scope.
+    // This leaves the detached child running and lets normal CLI teardown join
+    // the I/O threads without waiting for the turn or runner to finish.
+    defer waiter.cancel(io);
 
     while (true) {
         const gone = exited.load(.acquire);

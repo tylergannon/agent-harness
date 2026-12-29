@@ -445,8 +445,6 @@ pub fn detach(init: std.process.Init, output: *Output, opts: Options, argv: []co
         output.reported = true;
         return fail(arena, diagnostic, error.DetachedTurnFailed, "{s}", .{admission.detail orelse "The background turn failed to start."});
     }
-    // The child goes on alone, so its exit is not waited for.
-    std.process.exit(0);
 }
 
 pub fn mapToolFilter(filter: ?selection_cli.ToolFilter) ?agent.ToolFilter {
@@ -708,7 +706,7 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
         .AGENT_SESSION_ID = owner.session.id,
         .AGENT_STATE_DIR = state,
         .AGENT_BIN = executable,
-    } else null);
+    } else null, selection.transport, owner.session.id);
     defer child_env.deinit();
     try child_env.put("AGENT_CALLER", @tagName(selection.provider));
     try child_env.put("AGENT_HARNESS_SESSION_ID", owner.session.id);
@@ -779,7 +777,13 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
     };
     if (seat) |s| if (offersBoardTools(selection, turn.access)) {
         turn.board_tools = .{
-            .command = try arena.dupe([]const u8, &.{ executable, "board", "mcp", "--board", s.board.name, "--as", s.name, "--state-dir", state }),
+            // Providers can filter the MCP environment. Set the opt-out in the
+            // server command so only this managed invocation skips the ledger.
+            .command = try arena.dupe([]const u8, &.{
+                "/usr/bin/env", "AXOLOTL_LOG=0", executable, "board", "mcp",
+                "--board",      s.board.name,    "--as",     s.name,  "--state-dir",
+                state,
+            }),
             .boards_root = s.board.boards_root,
             .board = s.board.name,
 
@@ -1138,7 +1142,7 @@ test "a provider sees only its own board seat" {
     for (seat_only) |name| try source.put(name, "parent");
     try source.put("AGENT_STATE_DIR", "/state");
 
-    var plain = try childEnv(testing.allocator, &source, null);
+    var plain = try childEnv(testing.allocator, &source, null, .claude, "session_1");
     defer plain.deinit();
     for (seat_only) |name| try testing.expect(plain.get(name) == null);
     try testing.expectEqualStrings("/state", plain.get("AGENT_STATE_DIR").?);
@@ -1151,9 +1155,42 @@ test "a provider sees only its own board seat" {
         .AGENT_STATE_DIR = "/s",
         .AGENT_BIN = "/bin/agent",
     };
-    var seated = try childEnv(testing.allocator, &source, values);
+    var seated = try childEnv(testing.allocator, &source, values, .claude, "session_1");
     defer seated.deinit();
     inline for (comptime std.meta.fieldNames(SeatEnv)) |name| {
         try testing.expectEqualStrings(@field(values, name), seated.get(name).?);
     }
+}
+
+test "provider Axolotl context is scoped to the child transport" {
+    const testing = std.testing;
+    var source: std.process.Environ.Map = .init(testing.allocator);
+    defer source.deinit();
+    try source.put("AXOLOTL_CALLER", "claude");
+    try source.put("AXOLOTL_SESSION", "session_parent");
+    try source.put("AXOLOTL_LOG", "0");
+    try source.put("CLAUDECODE", "1");
+
+    for ([_]struct { store.Transport, ?[]const u8 }{
+        .{ .claude, "claude" },
+        .{ .codex_exec, "codex" },
+        .{ .agy, "antigravity" },
+        .{ .codex_app_server, null },
+        .{ .pi, null },
+    }) |case| {
+        const transport, const caller = case;
+        var child = try childEnv(testing.allocator, &source, null, transport, "session_child");
+        defer child.deinit();
+        try testing.expectEqualStrings("0", child.get("AXOLOTL_LOG").?);
+        if (caller) |name| {
+            try testing.expectEqualStrings(name, child.get("AXOLOTL_CALLER").?);
+            try testing.expectEqualStrings("session_child", child.get("AXOLOTL_SESSION").?);
+        } else {
+            try testing.expectEqual(null, child.get("AXOLOTL_CALLER"));
+            try testing.expectEqual(null, child.get("AXOLOTL_SESSION"));
+            try testing.expectEqual(null, child.get("CLAUDECODE"));
+        }
+    }
+    try testing.expectEqualStrings("claude", source.get("AXOLOTL_CALLER").?);
+    try testing.expectEqualStrings("session_parent", source.get("AXOLOTL_SESSION").?);
 }
