@@ -1,0 +1,73 @@
+{
+  "goal": "docs/sprints/SPRINT-0026.md, the plan for the sprint set out in docs/sprints/drafts/SPRINT-0026-INTENT.md.",
+  "roles": [
+    {
+      "name": "claude-planner",
+      "model": "fable",
+      "charter": "Read the intent and the repository rules in AGENTS.md. Write a sprint plan for the smallest slice that works live. Plan what is needed and no more. Write only the file your task names."
+    },
+    {
+      "name": "codex-planner",
+      "model": "sol",
+      "charter": "Read the intent and the repository rules in AGENTS.md. Write a sprint plan for the smallest slice that works live. Plan what is needed and no more. Write only the file your task names."
+    },
+    {
+      "name": "librarian",
+      "model": "sol",
+      "charter": "Watch the planners. Anticipate what they need and look for it in this repository. Tell a planner when you have a reference that will help with what it is working on right now. Point at files and lines. Stay quiet otherwise. Write no files."
+    },
+    {
+      "name": "scope-cop",
+      "model": "sol",
+      "charter": "Read the intent, the repository rules and what done means for the step. Watch the work. Speak up if it takes on aims, features, proof machinery or subsystems that are not strictly needed. Write no files."
+    },
+    {
+      "name": "author",
+      "model": "fable",
+      "charter": "Read the intent, both plans, both critiques and the decisions. Write the one sprint plan. When challenged, take it seriously but do not be bullied, especially by advice that adds complexity the intent does not ask for. Write only the file your task names."
+    }
+  ],
+  "steps": [
+    {
+      "name": "drafting",
+      "workers": [
+        { "role": "claude-planner", "task": "Write your own plan to docs/sprints/drafts/SPRINT-0026-CLAUDE-DRAFT.md. Do not read the other planner's plan." },
+        { "role": "codex-planner", "task": "Write your own plan to docs/sprints/drafts/SPRINT-0026-CODEX-DRAFT.md. Do not read the other planner's plan." }
+      ],
+      "watchers": ["librarian"],
+      "gate": {
+        "judge": "opus",
+        "done": "Each planner has written its plan to its own file. Neither plan contains speculative code samples, proof machinery nobody asked for, or step-by-step instructions for the builder."
+      }
+    },
+    {
+      "name": "critique",
+      "workers": [
+        { "role": "claude-planner", "task": "Read docs/sprints/drafts/SPRINT-0026-CODEX-DRAFT.md and write your critique of it to docs/sprints/drafts/SPRINT-0026-CLAUDE-CRITIQUE.md. End with the choices that only Tyler can make." },
+        { "role": "codex-planner", "task": "Read docs/sprints/drafts/SPRINT-0026-CLAUDE-DRAFT.md and write your critique of it to docs/sprints/drafts/SPRINT-0026-CODEX-CRITIQUE.md. End with the choices that only Tyler can make." }
+      ],
+      "gate": {
+        "judge": "opus",
+        "done": "Each planner has written a critique of the other plan that says what to keep and what is wrong, with reasons a reader can check, and ends with the choices left open."
+      }
+    },
+    {
+      "name": "decisions",
+      "gate": {
+        "judge": "user",
+        "done": "The choices the plans and critiques left open are answered in docs/sprints/drafts/SPRINT-0026-DECISIONS.md."
+      }
+    },
+    {
+      "name": "synthesis",
+      "workers": [
+        { "role": "author", "task": "Write the sprint plan to docs/sprints/SPRINT-0026.md. Follow docs/sprints/drafts/SPRINT-0026-DECISIONS.md where it answers a choice, and carry what it leaves to Tyler as an open question in the plan." }
+      ],
+      "watchers": ["scope-cop"],
+      "gate": {
+        "judge": "opus",
+        "done": "docs/sprints/SPRINT-0026.md has the right level of detail to hand to a builder, follows docs/sprints/drafts/SPRINT-0026-DECISIONS.md, and contains nothing that the intent or AGENTS.md do not require."
+      }
+    }
+  ]
+}

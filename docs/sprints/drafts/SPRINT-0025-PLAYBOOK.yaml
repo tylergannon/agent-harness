@@ -1,0 +1,84 @@
+# The playbook this sprint was planned with. It was run by hand: a person-driven
+# host started each turn with the `agent` CLI and a stand-in `team` command gave
+# seats the bare view, tell, watch and the gate's signal.
+
+goal: docs/sprints/drafts/SPRINT-0025-INTENT.md
+
+roles:
+  - name: claude-planner
+    model: fable
+    charter: >-
+      Read the goal and the repository rules. Write a sprint plan for the
+      smallest slice that works live. Plan what is needed and no more.
+  - name: codex-planner
+    model: sol
+    charter: >-
+      Read the goal and the repository rules. Write a sprint plan for the
+      smallest slice that works live. Plan what is needed and no more.
+  - name: librarian
+    model: sol
+    charter: >-
+      Watch the planners. Anticipate what they need and look for it in the
+      token cache and in this repository. Tell a planner when you have a
+      reference that will help with what they are working on right now. Point
+      at files and lines. Stay quiet otherwise.
+  - name: scope-cop
+    model: sol
+    charter: >-
+      Read the goal, the repository rules and the definition of done. Watch the
+      work. Speak up if it takes on aims, features, proof machinery or
+      subsystems that are not strictly needed to reach the definition of done.
+  - name: author
+    model: fable
+    charter: >-
+      Read the goal, both plans, both critiques and Tyler's answers. Write the
+      one sprint plan. When challenged, take it seriously but do not be
+      bullied, especially by advice that adds complexity the goal does not ask
+      for.
+
+steps:
+  - name: drafting
+    gate:
+      model: opus
+      charter: >-
+        The step is done when each planner has written its plan, unless a plan
+        contains speculative code samples, proof machinery nobody asked for,
+        or detailed pedantic instructions. Say which plan and what to remove.
+    watchers: [librarian]
+    workers:
+      - role: claude-planner
+        task: Write your own plan, and do not read the other planner's plan.
+        writes: docs/sprints/drafts/SPRINT-0025-CLAUDE-DRAFT.md
+      - role: codex-planner
+        task: Write your own plan, and do not read the other planner's plan.
+        writes: docs/sprints/drafts/SPRINT-0025-CODEX-DRAFT.md
+
+  - name: critique
+    gate:
+      model: opus
+      charter: >-
+        The step is done when each planner has written a critique of the other
+        plan that says what to keep and what is wrong, with reasons a reader
+        can check.
+    workers:
+      - role: claude-planner
+        task: Read the other planner's plan and write your critique of it.
+        writes: docs/sprints/drafts/SPRINT-0025-CLAUDE-CRITIQUE.md
+      - role: codex-planner
+        task: Read the other planner's plan and write your critique of it.
+        writes: docs/sprints/drafts/SPRINT-0025-CODEX-CRITIQUE.md
+
+  - name: decisions
+    gate: tyler   # answers the choices the plans and critiques left open
+
+  - name: synthesis
+    gate:
+      model: opus
+      charter: >-
+        The step is done when the sprint plan has the right level of detail to
+        hand to a builder, follows Tyler's answers, and contains nothing the
+        goal or the repository rules do not require.
+    watchers: [scope-cop]
+    workers:
+      - role: author
+        writes: docs/sprints/SPRINT-0025.md

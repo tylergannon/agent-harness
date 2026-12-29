@@ -9,6 +9,7 @@ const dashboard = @import("home.zig");
 const skill = @import("skill.zig");
 const plugin = @import("plugin.zig");
 const presence = @import("presence.zig");
+const mailbox = @import("mailbox.zig");
 const output_mod = @import("output.zig");
 const errors = @import("errors.zig");
 const options = @import("options.zig");
@@ -262,7 +263,6 @@ pub fn runSkill(init: std.process.Init, output: *Output, opts: Options, cmd: Ski
 
 pub const BoardList = struct { boards: []const []const u8 };
 
-/// The stored form of a message, with its exact timestamp.
 pub fn runPlugin(init: std.process.Init, output: *Output, args: []const [:0]const u8, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     for (args) |arg| if (eql(u8, arg, "--help") or eql(u8, arg, "-h")) return Io.File.stdout().writeStreamingAll(init.io, plugin_help);
@@ -285,10 +285,19 @@ pub fn runPlugin(init: std.process.Init, output: *Output, args: []const [:0]cons
         const last = for (try reports.list()) |report| {
             if (report.provider == provider and try presence.isLocal(init.io, arena, here, report.workdir)) break report.updated_ms;
         } else null;
-        return plugin.run(init, target, state, try stateCommand(init, state, try invokedCommand(init)), command_kind == .install, last, diagnostic);
+        if (!try plugin.run(init, target, state, try stateCommand(init, state, try invokedCommand(init)), command_kind == .install, last, writer, diagnostic)) {
+            output.reported = true;
+            output.layout = .plain;
+            return error.PluginNotReady;
+        }
+        return;
     }
-    if (init.environ_map.get("AGENT_HARNESS_SESSION_ID") != null) return store.line(writer, struct {}{});
+    const member = mailbox.memberFromEnv(init.environ_map);
+    const headless = init.environ_map.get("AGENT_HARNESS_SESSION_ID") != null;
+    if (headless and member == null) return store.line(writer, struct {}{});
     const input = try readStdin(init.io, arena);
+    if (try mailbox.handle(init.io, arena, writer, target, input, member)) return;
+    if (headless) return store.line(writer, struct {}{});
     const allow_stop = struct { decision: []const u8 }{ .decision = "stop" };
     const event = switch (target) {
         .codex, .claude => presence.Lifecycle.parse(arena, input) catch

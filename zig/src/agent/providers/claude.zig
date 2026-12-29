@@ -47,7 +47,6 @@ pub const Claude = struct {
 
     /// Restricts this turn's tools. MCP servers are off under an `allow`.
     tools: ?agent.ToolFilter = null,
-
     pub fn validate(access: agent.Access, effort: ?agent.Effort) !void {
         if (access == .workspace) return error.ClaudeWorkspaceUnsupported;
         if (effort == .none or effort == .minimal) return error.InvalidEffort;

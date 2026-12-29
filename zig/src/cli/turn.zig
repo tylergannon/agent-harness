@@ -6,7 +6,9 @@ const Config = @import("config.zig");
 const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
 const presence = @import("presence.zig");
+const mailbox = @import("mailbox.zig");
 const dispatch = @import("dispatch.zig");
+const collab = @import("collab/commands.zig");
 const harness_args = @import("harness_args.zig");
 const output_mod = @import("output.zig");
 const errors = @import("errors.zig");
@@ -460,6 +462,11 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
     if (argv.len > 1 and eql(u8, argv[1], "plugin")) return runPlugin(init, output, argv[2..], diagnostic);
+    // `agent collab`, and a collab member's plain `agent` and `agent say`.
+    if (try collab.route(init, argv[1..])) |status| {
+        if (status != 0) std.process.exit(status);
+        return;
+    }
     var opts: Options = .{};
     const parsed = opts.parse(arena, argv[1..], diagnostic);
     output.events = opts.events;
@@ -748,6 +755,7 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
                 .effort = selection.effort,
                 .environ_map = &child_env,
                 .extra_args = selection.harness_args orelse &.{},
+                .collab_member = mailbox.memberFromEnv(&child_env) != null,
             };
             if (conversation) |bound| try provider.setConversationId(bound);
             break :agy .{ .agy = provider };
