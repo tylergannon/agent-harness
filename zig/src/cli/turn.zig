@@ -777,7 +777,13 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
     };
     if (seat) |s| if (offersBoardTools(selection, turn.access)) {
         turn.board_tools = .{
-            .command = try arena.dupe([]const u8, &.{ executable, "board", "mcp", "--board", s.board.name, "--as", s.name, "--state-dir", state }),
+            // Providers can filter the MCP environment. Set the opt-out in the
+            // server command so only this managed invocation skips the ledger.
+            .command = try arena.dupe([]const u8, &.{
+                "/usr/bin/env", "AXOLOTL_LOG=0", executable, "board", "mcp",
+                "--board",      s.board.name,    "--as",     s.name,  "--state-dir",
+                state,
+            }),
             .boards_root = s.board.boards_root,
             .board = s.board.name,
 
