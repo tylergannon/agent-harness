@@ -4,8 +4,8 @@
     .version = "0.6.0",
     .dependencies = .{
         .axolotl = .{
-            .url = "git+https://github.com/tylergannon/axolotl.git#5175d82f8bb676fbc62b1434e3b48e9edc610a28",
-            .hash = "axolotl-0.1.0-1MspBYuYAADZYpKm679e5hrj1_osBBG-KqBfT5g0tkRe",
+            .url = "git+https://github.com/tylergannon/axolotl.git#98bb47391d05da68c9ae67fb8c8607c792084ec5",
+            .hash = "axolotl-0.1.1-1MspBVKaAACYMHMRKrS3Uo50KhTvi6z-eJrK8gq4RxtI",
         },
         .codec = .{
             .url = "git+https://github.com/tylergannon/json.zig#a321e276c68559860a4e80326bb9be491ed5086a",
