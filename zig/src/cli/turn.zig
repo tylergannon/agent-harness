@@ -445,8 +445,6 @@ pub fn detach(init: std.process.Init, output: *Output, opts: Options, argv: []co
         output.reported = true;
         return fail(arena, diagnostic, error.DetachedTurnFailed, "{s}", .{admission.detail orelse "The background turn failed to start."});
     }
-    // The child goes on alone, so its exit is not waited for.
-    std.process.exit(0);
 }
 
 pub fn mapToolFilter(filter: ?selection_cli.ToolFilter) ?agent.ToolFilter {

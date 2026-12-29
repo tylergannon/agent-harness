@@ -511,7 +511,7 @@ pub fn boardRun(init: std.process.Init, output: *Output, cmd: BoardCommand, stat
             output.reported = true;
             return error.BoardUsage;
         }
-        std.process.exit(0);
+        return;
     }
     var signals: Signals = .{};
     try signals.install();

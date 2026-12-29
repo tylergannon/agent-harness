@@ -80,19 +80,25 @@ test {
 
 pub fn main(init: std.process.Init) u8 {
     // The detached admission worker continues an already recorded command.
-    if (Config.nonempty(init.environ_map.get(dispatch.admission_variable)) != null)
-        return runCli(init);
+    if (Config.nonempty(init.environ_map.get(dispatch.admission_variable))) |path| {
+        const admission = init.arena.allocator().dupe(u8, path) catch return 1;
+        _ = init.environ_map.swapRemove(dispatch.admission_variable);
+        return runCommand(init, admission);
+    }
     return axi.runStatus(init, runCli);
 }
 
 fn runCli(init: std.process.Init) u8 {
+    return runCommand(init, null);
+}
+
+fn runCommand(init: std.process.Init, admission: ?[]const u8) u8 {
     var buffer: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
-    var output: Output = .{ .io = init.io, .writer = &stderr.interface, .stdout = &stdout.interface };
+    var output: Output = .{ .io = init.io, .writer = &stderr.interface, .stdout = &stdout.interface, .admission = admission };
     var diagnostic: ?[]const u8 = null;
-    output.admission = Config.nonempty(init.environ_map.get(dispatch.admission_variable));
     run(init, &output, &diagnostic) catch |err| {
         const message = explainError(init.arena.allocator(), diagnostic, err);
         output.admit(.{ .peer = output.peer, .state = if (err == error.SessionBusy) .busy else .failed, .detail = message });
