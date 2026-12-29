@@ -1,6 +1,7 @@
 //! Process entry point, path/environment/signal setup, and CLI test discovery.
 const std = @import("std");
 const agent = @import("agent");
+const axi = @import("axolotl");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
@@ -78,6 +79,13 @@ test {
 }
 
 pub fn main(init: std.process.Init) u8 {
+    // The detached admission worker continues an already recorded command.
+    if (Config.nonempty(init.environ_map.get(dispatch.admission_variable)) != null)
+        return runCli(init);
+    return axi.runStatus(init, runCli);
+}
+
+fn runCli(init: std.process.Init) u8 {
     var buffer: [4096]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
     var stdout_buffer: [4096]u8 = undefined;
@@ -201,7 +209,7 @@ pub fn closeSession(init: std.process.Init, owner: *store.Owner, diagnostic: *?[
     if (s.state != .closed and s.selection.provider == .codex and s.nativeId() != null) {
         try checkProviderHome(init, s.selection, diagnostic);
     }
-    var env = try childEnv(init.gpa, init.environ_map, null);
+    var env = try childEnv(init.gpa, init.environ_map, null, s.selection.transport, s.id);
     defer env.deinit();
     owner.retire(init.gpa, &env) catch |err| {
         if (err == error.DaemonNotRunning)
@@ -228,9 +236,15 @@ pub const SeatEnv = struct {
 };
 
 /// The process environment as providers should see it: an empty home override
-/// counts as unset, and an inherited board seat belongs to the parent alone.
+/// counts as unset, and inherited board and Axolotl context belong to the parent.
 /// The caller owns the returned map.
-pub fn childEnv(gpa: Allocator, source: *const std.process.Environ.Map, seat: ?SeatEnv) !std.process.Environ.Map {
+pub fn childEnv(
+    gpa: Allocator,
+    source: *const std.process.Environ.Map,
+    seat: ?SeatEnv,
+    transport: store.Transport,
+    session_id: []const u8,
+) !std.process.Environ.Map {
     var env = try source.clone(gpa);
     errdefer env.deinit();
     for (std.enums.values(Provider)) |provider| {
@@ -241,6 +255,21 @@ pub fn childEnv(gpa: Allocator, source: *const std.process.Environ.Map, seat: ?S
     for ([_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID", "AGENT_SCRATCH", dispatch.admission_variable }) |name| _ = env.swapRemove(name);
     if (seat) |values| {
         inline for (comptime std.meta.fieldNames(SeatEnv)) |name| try env.put(name, @field(values, name));
+    }
+    const caller: ?[]const u8 = switch (transport) {
+        .claude => "claude",
+        .codex_exec => "codex",
+        .agy => "antigravity",
+        .codex_app_server, .pi => null,
+    };
+    if (caller) |name| {
+        try env.put("AXOLOTL_CALLER", name);
+        try env.put("AXOLOTL_SESSION", session_id);
+    } else {
+        for ([_][]const u8{
+            "AXOLOTL_CALLER",         "AXOLOTL_SESSION", "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_AGENT",
+        }) |name| _ = env.swapRemove(name);
     }
     return env;
 }

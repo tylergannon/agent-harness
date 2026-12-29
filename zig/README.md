@@ -26,6 +26,16 @@ zig/zig-out/bin/agent --fork SESSION_ID --access read-only 'Suggest another desi
 zig/zig-out/bin/agent --resume CHILD_ID --access read-only 'Expand on that alternative.'
 ```
 
+### Axolotl invocation log
+
+The Zig CLI uses [Axolotl](https://github.com/tylergannon/axolotl) to record local invocation attempts and exit status. Axolotl determines the caller from the incoming environment, even when the invocation targets a different provider. For Claude Code, Codex exec, and Antigravity, the provider child gets `AXOLOTL_CALLER` set to `claude`, `codex`, or `antigravity` and `AXOLOTL_SESSION` set to the opaque harness session ID. Resume reuses the ID, and a fork gets its own ID. The shared Codex app-server daemon and in-process Pi have no per-session provider attribution.
+
+The local log records raw command-line arguments, so a positional prompt or secret in an argument can be written to disk. Pass prompts via stdin (`agent … - < prompt.txt`) or `--prompt-file` for live qualification. Set `AXOLOTL_LOG=0` for an invocation to disable logging.
+
+The ledger is shared with other Axolotl CLIs at `$XDG_STATE_HOME/axolotl/invocations.log`, with the default fallback at `$HOME/.local/state/axolotl/invocations.log`. The internal detached admission worker continues the recorded CLI invocation. Its result row reports the CLI submission status.
+
+The build fetches [Axolotl v0.1.0](https://github.com/tylergannon/axolotl/tree/v0.1.0) using the commit and package hash pinned in [build.zig.zon](build.zig.zon).
+
 ### What a turn prints
 
 A turn blocks until it ends. Everything the caller needs is on stdout, and stderr is empty.
