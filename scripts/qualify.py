@@ -38,6 +38,9 @@ def require_checks(run_id, sha, lang):
                 'codeql / Analyze (actions)'}
     required.update(f'{job} ({p})' for p in PLATFORMS for job in ('check', 'archive', 'smoke'))
     languages = {'actions'}
+    if lang == 'zig':
+        required.remove('smoke (darwin_arm64)')
+        required.update({'Sign and notarize (darwin_arm64)', 'Homebrew cask install (darwin_arm64)'})
     if lang == 'rust':
         languages.add('rust')
         required.update({'security / RustSec (Cargo.lock)', 'security / RustSec (third_party/pi-rust/Cargo.lock)',

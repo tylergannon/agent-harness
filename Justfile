@@ -476,3 +476,8 @@ catalog-refresh:
 zig-stage sha:
     #!/bin/sh
     exec zig/release/stage.sh "$1"
+
+# Publish only after the owner approves the exact qualified Zig commit.
+zig-publish sha:
+    #!/bin/sh
+    exec zig/release/stage.sh "$1" --publish
