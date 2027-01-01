@@ -1,7 +1,7 @@
 .{
     .name = .agent_harness,
     .fingerprint = 0xef27534e19326b9f,
-    .version = "0.6.0",
+    .version = "0.6.1",
     .dependencies = .{
         .axolotl = .{
             .url = "git+https://github.com/tylergannon/axolotl.git#98bb47391d05da68c9ae67fb8c8607c792084ec5",

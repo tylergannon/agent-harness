@@ -52,6 +52,16 @@ case "$1" in
         tar czf "dist/$archive" -C "$RUNNER_TEMP" agent ;;
     esac
     (cd dist && shasum -a 256 "$archive" > SHA256SUMS && cat SHA256SUMS) | tee -a "$GITHUB_STEP_SUMMARY" ;;
+  sign-macos)
+    [[ $IMPLEMENTATION == zig && $platform == darwin_arm64 ]] || exit 2
+    (cd unsigned && shasum -a 256 -c SHA256SUMS)
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    tar xzf "unsigned/$archive" -C "$tmp"
+    bash go/scripts/notarize.sh "$tmp/agent" | tee -a "$GITHUB_STEP_SUMMARY"
+    mkdir -p dist
+    tar czf "dist/$archive" -C "$tmp" agent LICENSE-codec
+    (cd dist && shasum -a 256 "$archive" > SHA256SUMS && cat SHA256SUMS) | tee -a "$GITHUB_STEP_SUMMARY" ;;
   smoke)
     (cd dist && shasum -a 256 -c SHA256SUMS)
     tmp=$(mktemp -d)
@@ -59,7 +69,12 @@ case "$1" in
     tar xzf "dist/$archive" -C "$tmp"
     shasum -a 256 "$tmp/agent" | tee -a "$GITHUB_STEP_SUMMARY"
     case "$IMPLEMENTATION" in
-      zig) zig/release/smoke.sh "$tmp/agent" "$version" ;;
+      zig)
+        if [[ $platform == darwin_arm64 ]]; then
+          bash zig/release/macos-cask.sh "$version" "$PWD/dist/$archive" "$tmp/agent" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+        fi
+        zig/release/smoke.sh "$tmp/agent" "$version" ;;
       rust) AGENT_RELEASE_BIN="$tmp/agent" just rust-dist-smoke ;;
       go) "$tmp/agent" --version | grep -F "$version"; "$tmp/agent" --help ;;
     esac ;;

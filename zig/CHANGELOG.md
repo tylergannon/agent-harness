@@ -1,5 +1,7 @@
 # Unreleased
 
+- Qualify the Apple Silicon archive with Developer ID signing, Apple notarization and a clean Homebrew cask install.
+
 - Saved board rounds replay all answers and corrections. Receipts distinguish hosted recipients from required replies. An idle peer without a runner gets recovery guidance. A manual `--post-answer` turn without a prompt links one fully delivered request back to its author. Waits surface wrong-kind replies without consuming them.
 
 - Bare board posts stay in history. Use `--to alice,bob` or `--to all` for action and `--cc` for passive copies. Mentions in prose no longer address peers. Replies go to the author. Restart older runners and board tool servers before using new records.

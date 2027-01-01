@@ -16,9 +16,13 @@ Rust operators on a trusted Mac set `AGENT_RELEASE_BIN` to the absolute extracte
 
 ## Zig distribution
 
-1. With the review complete, run `just zig-stage SHA`. It only prepares an unpublished draft and verifies its downloads against the retained manifest. On interrupted upload, repeat it. Identical assets are reused and mismatches stop staging.
-2. After explicit publication approval, confirm the draft target, archive digests and tag from `checks.json`. Publish with `gh release edit "$tag" --draft=false`. Verify the remote tag resolves to the selected SHA and rerun `python3 zig/release/verify.py "$tag" "$sha"` against the public downloads.
-3. Only then update the existing Homebrew cask with the verified Darwin arm64 archive digest. Exercise the Go-to-Zig upgrade, clean install, version and provider selection on Apple Silicon. Check PATH for a shadowing development installation.
+1. The Apple Silicon archive job builds natively. A separate signing worker verifies that build's archive checksum, uses the existing Apple Developer ID and App Store Connect mechanism, and retains the archive containing the signed, notarized executable. The canonical repository's protected `release` environment must admit the owner-dispatched `main` qualification workflow and provide the six inputs named in the signing step in [qualify.yml](../../.github/workflows/qualify.yml). Missing inputs fail qualification.
+2. A separate clean Apple Silicon worker verifies the final archive checksum and Apple's signature and notarization requirement. It installs the exact archive through Homebrew using the cask's `binary "agent"` layout and a local URL for the retained bytes. It verifies the installed executable's checksum and Homebrew-applied quarantine, then runs the linked command's `--version` and `--help` with Gatekeeper enabled. The standalone executable uses Apple's online notarization ticket.
+3. Use a new Zig version for the replacement archive. With the live review complete, run `just zig-stage SHA`. It prepares an unpublished draft and verifies its downloads against the retained manifest. On interrupted upload, repeat it. Identical assets are reused and mismatches stop staging.
+4. After explicit publication approval, run `just zig-publish SHA`. It rechecks the signing and Homebrew jobs, retained bytes and draft downloads, and refuses a conflicting remote tag before publishing. It then verifies the public tag and downloads. Repeat the command to verify an already published release after an interrupted readback.
+5. Update the existing Homebrew cask's version, set its URL to `https://github.com/tylergannon/agent-harness/releases/download/zig/v#{version}/agent_#{version}_darwin_arm64.tar.gz`, and use the verified `agent_VERSION_darwin_arm64.tar.gz` entry from `SHA256SUMS` for the cask checksum. Read back the tap's expanded URL and checksum. Exercise a clean install from the published tap and the Go-to-Zig upgrade on Apple Silicon with Gatekeeper enabled. Check `--version`, `--help` and provider selection using the exact Homebrew link.
+
+A development build from pinned Zig can run on the Mac that built it. Keep its absolute path distinct from the Homebrew link. Its local linker signature and development smoke results do not qualify a downloadable release.
 
 ## Runner routing
 
