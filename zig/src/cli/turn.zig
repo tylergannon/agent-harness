@@ -6,7 +6,9 @@ const Config = @import("config.zig");
 const selection_cli = @import("selection.zig");
 const inspect = @import("inspect.zig");
 const presence = @import("presence.zig");
+const mailbox = @import("mailbox.zig");
 const dispatch = @import("dispatch.zig");
+const collab = @import("collab/commands.zig");
 const harness_args = @import("harness_args.zig");
 const output_mod = @import("output.zig");
 const errors = @import("errors.zig");
@@ -455,10 +457,16 @@ pub fn mapToolFilter(filter: ?selection_cli.ToolFilter) ?agent.ToolFilter {
     };
 }
 
-pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !void {
+pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !u8 {
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    if (try collab.route(init, argv[1..])) |status| return status;
+    try runCommand(init, output, argv, diagnostic);
+    return 0;
+}
+
+fn runCommand(init: std.process.Init, output: *Output, argv: []const [:0]const u8, diagnostic: *?[]const u8) !void {
     const arena = init.arena.allocator();
     const io = init.io;
-    const argv = try init.minimal.args.toSlice(arena);
     if (argv.len > 1 and eql(u8, argv[1], "plugin")) return runPlugin(init, output, argv[2..], diagnostic);
     var opts: Options = .{};
     const parsed = opts.parse(arena, argv[1..], diagnostic);
@@ -748,6 +756,7 @@ pub fn run(init: std.process.Init, output: *Output, diagnostic: *?[]const u8) !v
                 .effort = selection.effort,
                 .environ_map = &child_env,
                 .extra_args = selection.harness_args orelse &.{},
+                .collab_member = mailbox.memberFromEnv(&child_env) != null,
             };
             if (conversation) |bound| try provider.setConversationId(bound);
             break :agy .{ .agy = provider };

@@ -24,6 +24,8 @@ const plugin = @import("plugin.zig");
 const presence = @import("presence.zig");
 const dashboard = @import("home.zig");
 const dispatch = @import("dispatch.zig");
+const collab_run = @import("collab/run.zig");
+const collab = @import("collab/commands.zig");
 const harness_args = @import("harness_args.zig");
 const claude_sessions = @import("claude_sessions.zig");
 
@@ -45,7 +47,6 @@ const Output = output_mod.Output;
 const fail = errors.fail;
 const explainError = errors.explainError;
 const statusOf = errors.statusOf;
-const run = turn.run;
 const boardName = options.boardName;
 const formatShellArg = board_views.formatShellArg;
 const collapseHome = board_views.collapseHome;
@@ -54,6 +55,7 @@ test {
     _ = store;
     _ = runner;
     _ = dispatch;
+    _ = collab;
     _ = claude_sessions;
     _ = board_mcp;
     _ = board_wait;
@@ -99,7 +101,7 @@ fn runCommand(init: std.process.Init, admission: ?[]const u8) u8 {
     var stdout = Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     var output: Output = .{ .io = init.io, .writer = &stderr.interface, .stdout = &stdout.interface, .admission = admission };
     var diagnostic: ?[]const u8 = null;
-    run(init, &output, &diagnostic) catch |err| {
+    const status = turn.run(init, &output, &diagnostic) catch |err| {
         const message = explainError(init.arena.allocator(), diagnostic, err);
         output.admit(.{ .peer = output.peer, .state = if (err == error.SessionBusy) .busy else .failed, .detail = message });
         output.fail(err, message) catch {
@@ -115,7 +117,7 @@ fn runCommand(init: std.process.Init, admission: ?[]const u8) u8 {
         return if (statusOf(err) == .usage) 2 else 1;
     };
     output.admit(.{ .peer = output.peer, .state = .idle });
-    return 0;
+    return status;
 }
 
 pub fn canonicalDir(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -259,6 +261,12 @@ pub fn childEnv(
         if (value.len == 0) _ = env.swapRemove(name);
     }
     for ([_][]const u8{ "AGENT_BOARD", "AGENT_BOARD_DIR", "AGENT_PEER", "AGENT_SESSION_ID", "AGENT_SCRATCH", dispatch.admission_variable }) |name| _ = env.swapRemove(name);
+    // Only a turn the collab host started is a member. An agent that a member
+    // starts on its own is not, so it does not inherit who the member is.
+    if (!env.swapRemove(collab_run.launch_variable)) {
+        _ = env.swapRemove(collab_run.collab_variable);
+        _ = env.swapRemove(collab_run.member_variable);
+    }
     if (seat) |values| {
         inline for (comptime std.meta.fieldNames(SeatEnv)) |name| try env.put(name, @field(values, name));
     }
@@ -278,6 +286,29 @@ pub fn childEnv(
         }) |name| _ = env.swapRemove(name);
     }
     return env;
+}
+
+test "collab member identity is consumed before a nested turn" {
+    const testing = std.testing;
+    var launch: std.process.Environ.Map = .init(testing.allocator);
+    defer launch.deinit();
+    try launch.put(collab_run.launch_variable, "1");
+    try launch.put(collab_run.collab_variable, "/state/zig/collabs/notes");
+    try launch.put(collab_run.member_variable, "writer");
+
+    var member = try childEnv(testing.allocator, &launch, null, .codex_exec, "session_member");
+    defer member.deinit();
+    try testing.expectEqual(null, member.get(collab_run.launch_variable));
+    try testing.expectEqualStrings("/state/zig/collabs/notes", member.get(collab_run.collab_variable).?);
+    try testing.expectEqualStrings("writer", member.get(collab_run.member_variable).?);
+    try testing.expectEqualStrings("session_member", member.get("AXOLOTL_SESSION").?);
+
+    var nested = try childEnv(testing.allocator, &member, null, .codex_exec, "session_nested");
+    defer nested.deinit();
+    try testing.expectEqual(null, nested.get(collab_run.collab_variable));
+    try testing.expectEqual(null, nested.get(collab_run.member_variable));
+    try testing.expectEqualStrings("codex", nested.get("AXOLOTL_CALLER").?);
+    try testing.expectEqualStrings("session_nested", nested.get("AXOLOTL_SESSION").?);
 }
 
 /// Published for `handleSignal` while `Signals` is installed.
