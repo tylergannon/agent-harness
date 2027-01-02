@@ -252,8 +252,7 @@ pub fn route(init: std.process.Init, argv: Args) !?u8 {
     const is_member = dir != null and name != null and env.get(run.launch_variable) == null;
     if (argv.len >= 1 and eql(u8, argv[0], "collab")) {
         if (argv.len == 3 and eql(u8, argv[1], "host")) {
-            try host.main(init, argv[2]);
-            return 0;
+            return try host.main(init, argv[2]);
         }
         if (is_member)
             return try out.mistake(try memberForms(init, dir.?, name.?), "agent collab is for the user of this run, the session that started it. You are its member {s}", .{name.?});
@@ -293,6 +292,8 @@ fn memberPicture(init: std.process.Init, out: Out, dir: Text, name: Text) !u8 {
     const arena = init.arena.allocator();
     const snapshot = run.readSnapshot(init.io, arena, dir) catch |err|
         return out.failure(&.{}, "cannot read the run in {s} ({s})", .{ dir, @errorName(err) });
+    if (snapshot.member(name) == null)
+        return out.notice(&.{}, "{s} has no assignment in the current step", .{name});
     try out.raw(try run.picture(init.io, arena, dir, snapshot, .{ .member = name }, Io.Timestamp.now(init.io, .real).toMilliseconds(), init.environ_map.get("HOME")));
     return 0;
 }
@@ -442,6 +443,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
     const rest = args[1..];
     if (isHelp(command)) {
         if (rest.len != 0) return out.mistake(&session_forms, "--help takes nothing after it. For one command, write agent collab COMMAND --help", .{});
+        try showExecutable(init, out);
         try out.raw(help_text);
         return 0;
     }
@@ -458,6 +460,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
         return out.mistake(&session_forms, "unknown collab command '{s}'", .{command});
     };
     for (rest) |arg| if (isHelp(arg) and verb != .say) {
+        try showExecutable(init, out);
         try out.raw(switch (verb) {
             .start => try startHelp(init),
             .wait => wait_help,
@@ -477,6 +480,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
         .say => {
             const said = switch (try parseSay(init, rest)) {
                 .help => {
+                    try showExecutable(init, out);
                     try out.raw(say_help);
                     return 0;
                 },
@@ -512,6 +516,12 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
             return asked(init, out, found, .{ .ask = .stop });
         },
     }
+}
+
+fn showExecutable(init: std.process.Init, out: Out) !void {
+    const exe = try main_mod.invokedCommand(init);
+    if (!eql(u8, exe, "agent"))
+        try out.raw(try std.fmt.allocPrint(out.arena, "Use {s} as agent in these commands.\n\n", .{exe}));
 }
 
 fn wait(init: std.process.Init, out: Out) !u8 {
@@ -583,21 +593,40 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
 
     const state = try main_mod.stateRoot(init, null);
     const workdir = try main_mod.canonicalDir(io, arena, ".");
+    const root = try run.collabsRoot(arena, state);
+    const runs = try Io.Dir.cwd().createDirPathOpen(io, root, .{ .permissions = .fromMode(0o700) });
+    defer runs.close(io);
+    const hash = std.hash.Wyhash.hash(0, workdir);
+    const lock_name = try std.fmt.allocPrint(arena, ".workdir-{x}.lock", .{hash});
+    const lock = runs.createFile(io, lock_name, .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+        .truncate = false,
+        .permissions = .fromMode(0o600),
+    }) catch |err| switch (err) {
+        error.WouldBlock => return out.failure(&.{ "agent collab shows the run", "agent collab stop ends it" }, "a run is starting or active in this directory. One run at a time", .{}),
+        else => return err,
+    };
+    defer lock.close(io);
     if (try here(init)) |found| if (found.snapshot.status == .running)
         return out.failure(&.{ "agent collab shows it", "agent collab stop ends it" }, "{s} is already running in this directory. One run at a time", .{found.snapshot.name});
 
-    const root = try run.collabsRoot(arena, state);
-    try Io.Dir.cwd().createDirPath(io, root);
     const stem = try runName(arena, path);
     var name = stem;
-    var attempt: usize = 2;
-    while (true) : (attempt += 1) {
-        if (Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ root, name }), .{})) |_| {
-            name = try std.fmt.allocPrint(arena, "{s}-{d}", .{ stem, attempt });
-        } else |_| break;
+    var attempt: usize = 1;
+    while (true) {
+        runs.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                attempt += 1;
+                name = try std.fmt.allocPrint(arena, "{s}-{d}", .{ stem, attempt });
+                continue;
+            },
+            else => return err,
+        };
+        break;
     }
     const dir_path = try std.fs.path.join(arena, &.{ root, name });
-    const dir = try Io.Dir.cwd().createDirPathOpen(io, dir_path, .{ .permissions = .fromMode(0o700) });
+    const dir = try runs.openDir(io, name, .{});
     defer dir.close(io);
     try run.writeWhole(io, dir, "playbook.json", loaded.bytes);
     (try dir.createFile(io, "stream.log", .{})).close(io);
@@ -643,7 +672,9 @@ fn start(init: std.process.Init, out: Out, args: Args) !u8 {
     _ = try std.process.spawn(io, .{
         .argv = &.{ try std.process.executablePathAlloc(io, arena), "collab", "host", dir_path },
         .environ_map = &env,
-        .stdin = .ignore,
+        // The host never reads stdin. This duplicate keeps the workdir lock
+        // alive until the host exits. Member and gate turns get their own stdin.
+        .stdin = .{ .file = lock },
         .stdout = .ignore,
         .stderr = .{ .file = log },
         .pgid = 0,

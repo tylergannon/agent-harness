@@ -276,7 +276,7 @@ The user is told when a step waits on it and when the run ends. In an open Claud
 
 Members run on Claude Code, Codex exec and Antigravity. A member is handed its team's messages while it works by the [Agent Harness plugin](#native-presence) of its app, so `start` refuses a playbook with members on an app where the plugin is missing, disabled or, on Codex, unapproved, and prints the fix. A gate needs no plugin.
 
-Everything that happens is one plain line in `stream.log` under `<root>/zig/collabs/NAME/`, which `tail -f` follows. Each member's prompts, events and last report are beside it under `members/NAME/`.
+Everything that happens is one plain line in `stream.log` under `<root>/zig/collabs/NAME/`, which `tail -f` follows. Directed messages record their routing in the shared stream. Each member's prompts, events and last report are beside it under `members/NAME/`.
 
 Limits: one run per directory at a time. A run whose host process dies is not recovered; it shows as failed, and `agent sessions` lists the members' sessions. There is no worktree per member, no retry, and no limit on rounds beyond the hand-off to the user.
 

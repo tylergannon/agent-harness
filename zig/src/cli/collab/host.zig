@@ -25,9 +25,6 @@ const Text = []const u8;
 const pass_interval: Io.Duration = .fromMilliseconds(200);
 /// How long workers keep working before a stopped watcher is shown what they did.
 const watch_interval_ms = 3 * 60 * 1000;
-/// Longer than the CLI gives a provider to stop.
-const stop_wait_ms = 30 * 1000;
-
 const Turn = struct {
     child: std.process.Child,
     /// The child's process, kept apart because `child` belongs to its waiter.
@@ -360,7 +357,10 @@ const Host = struct {
             if (eql(u8, call.name, "StructuredOutput")) return;
             if (call.description == null and call.path == null and call.input_json == null) return;
             const detail = try self.short(try run.flatten(self.scratch, try output_mod.toolDetail(self.scratch, call)));
-            const label = try std.fmt.allocPrint(self.gpa, "{s}{s}{s}", .{ call.name, if (detail.len == 0) "" else " ", agent.text.truncateUtf8Prefix(detail, 120) });
+            // Message bodies already travel through the inbox. Keep the shell
+            // command that sent one out of the shared activity stream.
+            const visible = if (std.mem.find(u8, detail, " say ") != null) "" else detail;
+            const label = try std.fmt.allocPrint(self.gpa, "{s}{s}{s}", .{ call.name, if (visible.len == 0) "" else " ", agent.text.truncateUtf8Prefix(visible, 120) });
             try turn.tools.put(self.gpa, try self.gpa.dupe(u8, call.id), label);
             setDoing(m, label);
         } else if (eql(u8, line.type, "tool_finished")) {
@@ -540,6 +540,7 @@ const Host = struct {
         };
         // Everyone's first prompt shows the whole team at work.
         const shown = try self.snapshot(true);
+        try run.writeSnapshot(self.io, self.scratch, self.dir, shown);
         for (self.members) |*m| if (m.in_step) {
             const picture = try run.picture(self.io, self.scratch, self.dir_path, shown, .{ .member = m.name }, at, self.environ.get("HOME"));
             const prompt = try prompts.first(self.scratch, picture, m.name, m.kind, self.workdir, try self.names(.worker, m.name), self.gateName(), if (m.session != null) earlier else null);
@@ -784,7 +785,10 @@ const Host = struct {
                     try std.fmt.allocPrint(self.scratch, "{s} MESSAGE, without --to, reaches everyone your role speaks to", .{command}),
                 });
             }
-            if (!gate_only) try audience.append(self.scratch, target.?);
+            if (gate_only) return self.reply(stem, 1, Refusal{
+                .@"error" = "the workers have stopped. A watcher can send its findings to the gate",
+            }, &.{"Use agent say MESSAGE to tell the gate"});
+            try audience.append(self.scratch, target.?);
         } else {
             // A watcher speaks to the workers while any is working, and always to the gate.
             to_gate = watcher;
@@ -794,7 +798,7 @@ const Host = struct {
                 try audience.append(self.scratch, m);
             }
         }
-        const named: ?Text = if (gate_only) null else request.to;
+        const named = request.to;
         if (speaker == null and audience.items.len == 0)
             return self.reply(stem, 0, struct { heard: Text }{ .heard = try std.fmt.allocPrint(self.scratch, "nobody is in step {s}, so nothing was delivered", .{self.current().name}) }, &.{});
         const message = std.mem.trim(u8, request.text, &std.ascii.whitespace);
@@ -822,16 +826,14 @@ const Host = struct {
             .state = if (self.phase == .gate) "deciding" else "waiting",
             .gets_it = "reads it before it rules",
         });
-        try self.said.append(self.keep, try std.fmt.allocPrint(self.keep, "{s}{s}: {s}", .{
-            from, if (named) |name| try std.fmt.allocPrint(self.scratch, ", to {s} only", .{name}) else "", message,
-        }));
-        try self.note(if (speaker) |m| m.name else pb.user, "said{s}: {s}", .{
-            if (named) |name| try std.fmt.allocPrint(self.scratch, " to {s}", .{name}) else "", message,
-        });
-        try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, if (gate_only and request.to != null)
-            &.{try std.fmt.allocPrint(self.scratch, "Every worker has stopped, so {s} was not woken. The gate decides whether the workers go again", .{request.to.?})}
-        else
-            &.{});
+        const who = if (speaker) |m| m.name else pb.user;
+        if (named) |name| {
+            try self.note(who, "sent a message to {s}", .{name});
+        } else {
+            try self.said.append(self.keep, try std.fmt.allocPrint(self.keep, "{s}: {s}", .{ from, message }));
+            try self.note(who, "said: {s}", .{message});
+        }
+        try self.reply(stem, 0, struct { heard: []const Heard }{ .heard = rows.items }, &.{});
     }
 
     fn answer(self: *Host, stem: Text, request: run.Request) !void {
@@ -881,21 +883,17 @@ const Host = struct {
         if (self.gate.turn) |turn| try all.append(self.scratch, turn);
         for (all.items) |turn| if (!turn.exited.load(.acquire)) {
             std.posix.kill(turn.pid, .TERM) catch {};
+            // A suspended turn still owns its provider group. Let it handle
+            // termination and finish cleaning up that group.
+            std.posix.kill(turn.pid, .CONT) catch {};
         };
-        const asked = self.now();
-        var forced = false;
         while (true) {
             var left = false;
             for (all.items) |turn| if (!turn.exited.load(.acquire)) {
                 left = true;
             };
             if (!left) break;
-            if (!forced and self.now() - asked > stop_wait_ms) {
-                forced = true;
-                for (all.items) |turn| if (!turn.exited.load(.acquire)) {
-                    std.posix.kill(turn.pid, .KILL) catch {};
-                };
-            }
+            if (self.now() - self.written_ms >= 1000) try self.save();
             try self.io.sleep(.fromMilliseconds(50), .awake);
         }
         for (self.members) |*m| if (m.turn != null) {
@@ -920,7 +918,7 @@ const Host = struct {
 };
 
 /// `agent collab host DIR`: runs the run in `dir_path` until it ends.
-pub fn main(init: std.process.Init, dir_path: Text) !void {
+pub fn main(init: std.process.Init, dir_path: Text) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const keep = init.arena.allocator();
@@ -979,6 +977,7 @@ pub fn main(init: std.process.Init, dir_path: Text) !void {
     for (host.members) |*m| m.written.deinit(gpa);
     host.gate.written.deinit(gpa);
     host.said.deinit(keep);
+    return if (host.status == .failed) 1 else 0;
 }
 
 fn runLoop(host: *Host, cancel: *const agent.Cancel) !void {

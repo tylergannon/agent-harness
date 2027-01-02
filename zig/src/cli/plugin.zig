@@ -303,9 +303,22 @@ fn installPlugin(init: std.process.Init, target: Target, state: Text, current: ?
     }
     const changed = try package(init, root, state, target);
     switch (target) {
-        .codex => if (changed or current == null) {
+        .codex => {
+            // Publishing the source and refreshing Codex's copy are separate.
+            // Keep the retry marker until Codex reports the installation.
+            const pending = try std.fs.path.join(arena, &.{ root, ".install-pending" });
+            if (changed or current == null) _ = try publish(init, root, "./.install-pending", "");
+            Io.Dir.cwd().access(init.io, pending, .{}) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
             _ = try native(init, &.{ "codex", "plugin", "marketplace", "add", root, "--json" }, diagnostic);
             _ = try native(init, &.{ "codex", "plugin", "add", selector, "--json" }, diagnostic);
+            if (try query(init, .codex, selector, diagnostic) == null) {
+                diagnostic.* = "Codex did not list Agent Harness after installation. Check codex plugin list --json.";
+                return error.PluginMissing;
+            }
+            try Io.Dir.cwd().deleteFile(init.io, pending);
         },
         .claude => if (current == null) try installClaude(init, root, diagnostic),
         .agy => unreachable,

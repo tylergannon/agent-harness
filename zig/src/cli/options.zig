@@ -209,6 +209,12 @@ pub const plugin_help =
     \\agent plugin status codex|claude|agy    Check readiness and last hook in this worktree
     \\agent plugin hook codex|claude|agy      Receive lifecycle JSON on stdin
     \\
+    \\When replacing the earlier presence plugin, remove it from that profile first:
+    \\  codex plugin remove presence@agent-harness-local
+    \\  claude plugin uninstall presence@agent-harness-local
+    \\  agy plugin uninstall agent-harness-presence
+    \\Then run agent plugin install for that provider and check its status.
+    \\
 ;
 
 pub fn duration(value: []const u8) !Io.Duration {
