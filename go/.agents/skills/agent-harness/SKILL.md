@@ -3,6 +3,10 @@ name: agent-harness
 description: Use the agent-harness CLI to run a prompt with Codex, Claude Code, Pi, or Google Antigravity, resume or close a retained native session, or request a schema-validated answer.
 ---
 
+For an explicit request to build and distribute an Agent Harness version, follow
+the [release runbook](../../../../zig/release/README.md) and finish its checks before
+publishing that version.
+
 # Run a provider session
 
 Check `agent --version` and `agent --help`. If the binary is missing, use
