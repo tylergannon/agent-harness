@@ -14,7 +14,7 @@ Go and Rust build offline tables from the [shared catalog](catalog/README.md). T
 
 | Capability | Go | Rust | Zig |
 | --- | --- | --- | --- |
-| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.6.1](zig/build.zig.zon) in development |
+| **Current version** | [v0.6.0](https://pkg.go.dev/github.com/tylergannon/agent-harness/go@v0.6.0) | [0.1.0](Cargo.toml) in development | [0.7.0](zig/build.zig.zon) in development |
 | Headless library and CLI | [Go API](go/harness.go) | [Rust API](crates/agent-harness) | [Zig API and CLI](zig/README.md) |
 | Codex CLI and app-server, Claude Code, Antigravity | Yes | Yes | Yes |
 | On-demand Codex app-server supervisor | — | [Linux and macOS user services with lifecycle log](crates/agent-cli/services) | — |
