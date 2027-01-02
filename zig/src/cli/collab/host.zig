@@ -569,6 +569,8 @@ const Host = struct {
 
     fn ruled(self: *Host) !void {
         const ended = try self.reap(&self.gate);
+        if (self.gate.unconfirmed_turn_pid != null)
+            return self.fail("the gate's turn ended without confirming cleanup", .{});
         // A ruling made without what a woken member is about to do or say
         // would pass a step that is still moving.
         if (self.gate_set_aside or try self.stirring() != null) {
