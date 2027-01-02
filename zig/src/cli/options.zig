@@ -45,7 +45,9 @@ pub const help =
     \\       agent --board BOARD --to NAME --interrupt [--json]
     \\       agent --as NAME | --to NAME --board BOARD [options] [PROMPT]
     \\       agent board COMMAND
-    \\       agent plugin COMMAND       Install or check native session reporting
+    \\       agent collab COMMAND       Run a playbook with a team of agents.
+    \\                                  See agent collab --help for the workflow
+    \\       agent plugin COMMAND       Install or check native reporting and delivery
     \\       agent skill [install | show NAME]
     \\       agent --explain [selection options]
     \\       agent --create-config
@@ -151,7 +153,7 @@ pub const help =
     \\                        replace them with the completed text, reasoning or
     \\                        tool_started.input_json
     \\  -h, --help            Print this help
-    \\  -v, --version         Print the version
+    \\  -v, -V, --version     Print the version
     \\
     \\Every value option also accepts --flag=VALUE, which allows a leading -.
     \\Exit status:
@@ -204,8 +206,14 @@ pub const skill_help =
 
 pub const plugin_help =
     \\agent plugin install codex|claude|agy   Install or repair through the native CLI
-    \\agent plugin status codex|claude|agy    Check installation and last hook in this worktree
+    \\agent plugin status codex|claude|agy    Check readiness and last hook in this worktree
     \\agent plugin hook codex|claude|agy      Receive lifecycle JSON on stdin
+    \\
+    \\When replacing the earlier presence plugin, remove it from that profile first:
+    \\  codex plugin remove presence@agent-harness-local
+    \\  claude plugin uninstall presence@agent-harness-local
+    \\  agy plugin uninstall agent-harness-presence
+    \\Then run agent plugin install for that provider and check its status.
     \\
 ;
 
@@ -505,7 +513,7 @@ pub const Options = struct {
                 self.info = .help;
                 return;
             }
-            if (eql(u8, arg, "-v") or eql(u8, arg, "--version")) {
+            if (eql(u8, arg, "-v") or eql(u8, arg, "-V") or eql(u8, arg, "--version")) {
                 self.info = .version;
                 return;
             }
