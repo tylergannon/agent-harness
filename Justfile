@@ -477,7 +477,7 @@ zig-stage sha:
     #!/bin/sh
     exec zig/release/stage.sh "$1"
 
-# Publish only after the owner approves the exact qualified Zig commit.
+# Publish the exact qualified Zig commit for an authorized release.
 zig-publish sha:
     #!/bin/sh
     exec zig/release/stage.sh "$1" --publish
