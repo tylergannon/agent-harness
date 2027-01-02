@@ -13,7 +13,6 @@ const std = @import("std");
 const agent = @import("agent");
 const main_mod = @import("../main.zig");
 const dispatch = @import("../dispatch.zig");
-const output_mod = @import("../output.zig");
 const pb = @import("playbook.zig");
 const run = @import("run.zig");
 const prompts = @import("prompts.zig");
@@ -25,13 +24,16 @@ const Text = []const u8;
 const pass_interval: Io.Duration = .fromMilliseconds(200);
 /// How long workers keep working before a stopped watcher is shown what they did.
 const watch_interval_ms = 3 * 60 * 1000;
+const stop_grace: Io.Duration = .fromSeconds(30);
+const cleanup_unknown = "a turn did not confirm provider cleanup. Check agent sessions for any remaining turns";
+
 const Turn = struct {
     child: std.process.Child,
     /// The child's process, kept apart because `child` belongs to its waiter.
     pid: std.process.Child.Id,
     exited: std.atomic.Value(bool) = .init(false),
     /// Set before `exited`.
-    code: u8 = 1,
+    code: ?u8 = null,
     events: Io.File,
     offset: u64 = 0,
     /// The start of a line whose end has not been written yet.
@@ -44,7 +46,7 @@ fn awaitExit(turn: *Turn, io: Io) void {
     if (turn.child.wait(io)) |term| {
         turn.code = switch (term) {
             .exited => |code| code,
-            else => 1,
+            else => null,
         };
     } else |_| {}
     turn.exited.store(true, .release);
@@ -104,9 +106,6 @@ const Line = struct {
     text: ?Text = null,
     id: ?Text = null,
     name: ?Text = null,
-    description: ?Text = null,
-    path: ?Text = null,
-    input_json: ?Text = null,
     ok: ?bool = null,
     parent: ?Text = null,
 };
@@ -154,6 +153,7 @@ const Host = struct {
     waiters: Io.Group = .init,
     written_ms: i64 = 0,
     dirty: bool = true,
+    cleanup_unconfirmed: bool = false,
 
     fn now(self: *Host) i64 {
         return Io.Timestamp.now(self.io, .real).toMilliseconds();
@@ -351,17 +351,13 @@ const Host = struct {
             try m.written.appendSlice(self.gpa, text);
             m.doing = "writing";
         } else if (eql(u8, line.type, "tool_started")) {
-            const call: agent.ToolCall = .{ .id = line.id orelse return, .name = line.name orelse "tool", .description = line.description, .path = line.path, .input_json = line.input_json };
-            // Codex wraps every command in a call that says nothing, and a
-            // typed answer is what the turn ends on, not something it ran.
-            if (eql(u8, call.name, "StructuredOutput")) return;
-            if (call.description == null and call.path == null and call.input_json == null) return;
-            const detail = try self.short(try run.flatten(self.scratch, try output_mod.toolDetail(self.scratch, call)));
-            // Message bodies already travel through the inbox. Keep the shell
-            // command that sent one out of the shared activity stream.
-            const visible = if (std.mem.find(u8, detail, " say ") != null) "" else detail;
-            const label = try std.fmt.allocPrint(self.gpa, "{s}{s}{s}", .{ call.name, if (visible.len == 0) "" else " ", agent.text.truncateUtf8Prefix(visible, 120) });
-            try turn.tools.put(self.gpa, try self.gpa.dupe(u8, call.id), label);
+            const id = line.id orelse return;
+            const name = line.name orelse "tool";
+            if (eql(u8, name, "StructuredOutput")) return;
+            // Tool inputs belong to the member's events. Shared activity only
+            // names the tool, so shell quoting cannot expose a directed message.
+            const label = try self.gpa.dupe(u8, name);
+            try turn.tools.put(self.gpa, try self.gpa.dupe(u8, id), label);
             setDoing(m, label);
         } else if (eql(u8, line.type, "tool_finished")) {
             const label = turn.tools.get(line.id orelse return) orelse return;
@@ -371,17 +367,7 @@ const Host = struct {
         self.dirty = true;
     }
 
-    /// `text` with the run's working directory left out of its paths.
-    fn short(self: *Host, text: Text) !Text {
-        const inside = try std.fmt.allocPrint(self.scratch, "{s}/", .{self.workdir});
-        const relative = try std.mem.replaceOwned(u8, self.scratch, text, inside, "");
-        const quoted = try std.fmt.allocPrint(self.scratch, "cd \"{s}\" && ", .{self.workdir});
-        const bare = try std.fmt.allocPrint(self.scratch, "cd {s} && ", .{self.workdir});
-        const unquoted = try std.mem.replaceOwned(u8, self.scratch, relative, quoted, "");
-        return std.mem.replaceOwned(u8, self.scratch, unquoted, bare, "");
-    }
-
-    /// Frees `m`'s turn, which has exited, and returns its exit status.
+    /// Frees `m`'s turn once its waiter is done, and returns its exit status.
     fn release(self: *Host, m: *Member) u8 {
         const turn = m.turn.?;
         turn.events.close(self.io);
@@ -392,7 +378,10 @@ const Host = struct {
             self.gpa.free(entry.value_ptr.*);
         }
         turn.tools.deinit(self.gpa);
-        const code = turn.code;
+        const code = turn.code orelse unconfirmed: {
+            self.cleanup_unconfirmed = true;
+            break :unconfirmed 1;
+        };
         self.gpa.destroy(turn);
         m.turn = null;
         m.since_ms = self.now();
@@ -753,7 +742,11 @@ const Host = struct {
                 .done, .not_yet => try self.answer(stem, request),
                 .stop => {
                     try self.stop("the user stopped it");
-                    try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Nothing is left running", .{self.name}) }, &.{});
+                    if (self.status == .stopped) {
+                        try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Nothing is left running", .{self.name}) }, &.{});
+                    } else {
+                        try self.reply(stem, 1, struct { @"error": Text }{ .@"error" = self.detail.? }, &.{});
+                    }
                 },
             }
             if (self.status != .running) return;
@@ -876,7 +869,8 @@ const Host = struct {
 
     // ---------------------------------------------------------------- ending
 
-    /// Stops every child and waits until none is left.
+    /// Lets the turn owners clean up their provider groups. If an owner dies
+    /// or does not finish within the grace period, cleanup is unconfirmed.
     fn halt(self: *Host) !void {
         var all: std.ArrayList(*Turn) = .empty;
         for (self.members) |m| if (m.turn) |turn| try all.append(self.scratch, turn);
@@ -887,12 +881,17 @@ const Host = struct {
             // termination and finish cleaning up that group.
             std.posix.kill(turn.pid, .CONT) catch {};
         };
+        const deadline = Io.Clock.Timestamp.fromNow(self.io, .{ .raw = stop_grace, .clock = .awake });
         while (true) {
             var left = false;
             for (all.items) |turn| if (!turn.exited.load(.acquire)) {
                 left = true;
             };
             if (!left) break;
+            if (deadline.durationFromNow(self.io).raw.nanoseconds <= 0) {
+                self.waiters.cancel(self.io);
+                break;
+            }
             if (self.now() - self.written_ms >= 1000) try self.save();
             try self.io.sleep(.fromMilliseconds(50), .awake);
         }
@@ -904,6 +903,11 @@ const Host = struct {
 
     fn stop(self: *Host, reason: Text) !void {
         try self.halt();
+        if (self.cleanup_unconfirmed) {
+            self.status = .failed;
+            self.detail = cleanup_unknown;
+            return self.note("collab", "failed: {s}", .{cleanup_unknown});
+        }
         self.status = .stopped;
         self.detail = try self.keep.dupe(u8, reason);
         try self.note("collab", "stopped: {s}", .{reason});
@@ -913,6 +917,8 @@ const Host = struct {
         try self.halt();
         self.status = .failed;
         self.detail = try std.fmt.allocPrint(self.keep, fmt, args);
+        if (self.cleanup_unconfirmed)
+            self.detail = try std.fmt.allocPrint(self.keep, "{s}; {s}", .{ self.detail.?, cleanup_unknown });
         try self.note("collab", "failed: {s}", .{self.detail.?});
     }
 };

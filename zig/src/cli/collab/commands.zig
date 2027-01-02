@@ -512,7 +512,7 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
             if (rest.len != 0) return out.mistake(&.{"agent collab stop"}, "stop takes no arguments, and '{s}' was given", .{rest[0]});
             const found = try here(init) orelse return out.notice(&no_run_help, "no run in this directory, so there is nothing to stop", .{});
             if (found.snapshot.status != .running)
-                return out.notice(&.{}, "{s} has already ended ({t}: {s}). Nothing is running", .{ found.snapshot.name, found.snapshot.status, found.snapshot.detail orelse "every step passed its gate" });
+                return out.notice(&.{}, "{s} has already ended ({t}: {s})", .{ found.snapshot.name, found.snapshot.status, found.snapshot.detail orelse "every step passed its gate" });
             return asked(init, out, found, .{ .ask = .stop });
         },
     }
