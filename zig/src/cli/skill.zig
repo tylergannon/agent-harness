@@ -65,22 +65,24 @@ pub const peer: Skill = .{
 
 pub const orchestrator: Skill = .{
     .name = "agent-orchestrator",
-    .description = "Coordinate several agents (Claude, Codex, Gemini) on one task with the `agent` CLI. Use when you are asked to orchestrate, delegate to or run a team of agents - split the work, seat workers on a board, wait cheaply, verify, reassign on failure and land the result.",
+    .description = "Use the built-in `agent` CLI guidance when asked to orchestrate, delegate to or run a team of agents. Includes a walkthrough for explicit board workflows.",
     .parts = &.{
+        .{ .text = "# Coordinating agents with `agent`\n\n" },
+        inlined("- Start with `", &.{"--help"}, "` to discover the orchestration workflows.\n"),
+        inlined("- For a Collab playbook, run `", &.{ "collab", "--help" }, "` and follow its guidance for starting and working with the run.\n"),
+        inlined("- When the task explicitly calls for a board, run `", &.{ "board", "--help" }, "`. The walkthrough below applies to that workflow.\n\n"),
         .{ .text =
-        \\# Coordinating agents with `agent`
+        \\## Coordinating an explicit board workflow
         \\
         \\You are the coordinator. Workers are separate Claude, Codex and Gemini
         \\sessions seated on a shared board. A runner wakes each worker when a
         \\message is addressed to it. The user talks only to you.
         \\
-        \\## Do not do the work
-        \\
         \\Every piece of real work goes to a worker: code, investigation, review, test
         \\runs. You split the task, brief the workers, read what comes back, decide
         \\what happens next, and land the result.
         \\
-        \\## Plan
+        \\### Plan
         \\
         \\- Split the task into pieces that do not touch the same files. One author per
         \\  piece, and one verifier for every two to four authors.
@@ -92,7 +94,7 @@ pub const orchestrator: Skill = .{
         inlined("  `", &.{"models"}, "` lists what is available.\n"),
         .{ .text =
         \\
-        \\## Start
+        \\### Start
         \\
         \\Run these from the repository. Seat every worker, start the runner, then
         \\post the briefs. Seating calls no model.
@@ -132,7 +134,7 @@ pub const orchestrator: Skill = .{
         \\  alerts (default `coordinator`), and `--check-in DURATION --council a,b`
         \\  schedules recurring council check-ins when new non-council work arrives.
         \\
-        \\## Wait
+        \\### Wait
         \\
         \\```sh
         \\
@@ -164,7 +166,7 @@ pub const orchestrator: Skill = .{
         \\worktree holds. A worker that is idle with its work unfinished needs a
         \\message from you.
         \\
-        \\## Keep the work moving
+        \\### Keep the work moving
         \\
         ++ "- " ++ conventions.cite ++ " " ++ conventions.lookup ++ "\n" ++
             "  Briefs, handoffs and reviews point at #SEQ and at commits, never at pasted diffs.\n" ++
@@ -198,7 +200,7 @@ pub const orchestrator: Skill = .{
         \\- Stop your own background jobs. Cleanup varies by provider. Full access
         \\  seats with their own process get $AGENT_SCRATCH across turns until close.
         \\
-        \\## When a worker fails or runs out of quota
+        \\### When a worker fails or runs out of quota
         \\
         \\The runner reports a failed turn to you once, as a message from `runner`. The
         \\worker's commits and edits are in its worktree and its messages are on the
@@ -214,7 +216,7 @@ pub const orchestrator: Skill = .{
         \\   read first. Tell the other workers the new name in the same message or
         \\   another.
         \\
-        \\## Land and clean up
+        \\### Land and clean up
         \\
         \\- Look at each result yourself with `git -C PATH log` and `git -C PATH diff`.
         \\  A done message is a claim. Have a verifier run it.

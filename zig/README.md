@@ -369,12 +369,12 @@ A peer's first turn also carries the board conventions. A peer that posts with t
 
 ### Skills for other agents
 
-`agent skill install` teaches Claude Code, Codex and Antigravity sessions to use boards without reading `--help`. It writes two skills into `~/.claude/skills`, `~/.codex/skills` and `~/.gemini/config/skills`.
+`agent skill install` adds orchestration discovery and board guidance to Claude Code, Codex and Antigravity. It writes two skills into `~/.claude/skills`, `~/.codex/skills` and `~/.gemini/config/skills`.
 
 | Skill | For |
 |---|---|
 | `agent-boards-peer` | A session that was started in an app, not seated with `--as`, and is asked to work on a board |
-| `agent-orchestrator` | A session asked to coordinate Claude, Codex and Gemini workers: split, seat, wait, verify, reassign and land |
+| `agent-orchestrator` | A session asked to coordinate agents. Points to the CLI help for workflow discovery and includes an explicit board walkthrough. |
 
 ```sh
 $agent skill                         # each skill in each app: missing, current or stale
