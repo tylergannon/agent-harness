@@ -8,7 +8,8 @@ expected_agent=$3
 
 spctl --status | grep -Fx 'assessments enabled'
 requirement='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized'
-codesign --verify --strict -R="$requirement" "$expected_agent"
+# Fetch the online ticket on a fresh worker before verifying the installed copy.
+codesign --verify --strict --check-notarization -R="$requirement" "$expected_agent"
 
 prefix=$(brew --prefix)
 caskroom=$(brew --caskroom)
