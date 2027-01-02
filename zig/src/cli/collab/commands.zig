@@ -237,6 +237,12 @@ fn isHelp(arg: Text) bool {
     return eql(u8, arg, "--help") or eql(u8, arg, "-h");
 }
 
+/// Null when the first argument asks for something other than Collab help.
+pub fn parseSessionHelp(args: Args) ?bool {
+    if (args.len == 0 or !isHelp(args[0])) return null;
+    return args.len == 1;
+}
+
 fn isFlag(arg: Text) bool {
     return std.mem.startsWith(u8, arg, "--") and arg.len > 2;
 }
@@ -442,8 +448,8 @@ fn session(init: std.process.Init, out: Out, args: Args) !u8 {
     }
     const command: Text = args[0];
     const rest = args[1..];
-    if (isHelp(command)) {
-        if (rest.len != 0) return out.mistake(&session_forms, "--help takes nothing after it. For one command, write agent collab COMMAND --help", .{});
+    if (parseSessionHelp(args)) |valid| {
+        if (!valid) return out.mistake(&session_forms, "--help takes nothing after it. For one command, write agent collab COMMAND --help", .{});
         try showExecutable(init, out);
         try out.raw(help_text);
         return 0;

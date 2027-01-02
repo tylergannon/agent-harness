@@ -176,7 +176,7 @@ pub const help =
 ;
 
 pub const skill_help =
-    \\Usage: agent skill [COMMAND] [options]   Teach other agents to use agent boards
+    \\Usage: agent skill [COMMAND] [options]   Install guidance for other agents
     \\
     \\  (no command)                         Show each skill's state in each app:
     \\                                       missing, current or stale
@@ -186,7 +186,7 @@ pub const skill_help =
     \\
     \\Skills:
     \\  agent-boards-peer     Read, post and wait on a board as one of its peers
-    \\  agent-orchestrator    Coordinate Claude, Codex and Gemini workers on a board
+    \\  agent-orchestrator    Discover orchestration workflows through agent --help
     \\
     \\Options:
     \\  --target APP          claude, codex, agy or all (default all)
@@ -857,6 +857,12 @@ test "the committed skills are what this CLI generates, and every command in the
         .command => |example| {
             var argv: std.ArrayList([:0]const u8) = .empty;
             for (example.argv) |word| try argv.append(arena, try skillArg(arena, word));
+            // Collab dispatches before the general options parser.
+            if (eql(u8, argv.items[0], "collab")) {
+                try testing.expect(@import("collab/commands.zig").parseSessionHelp(argv.items[1..]) == true);
+                commands += 1;
+                continue;
+            }
             var diagnostic: ?[]const u8 = null;
             const opts = parseForTest(arena, argv.items, &diagnostic) catch |err| {
                 std.debug.print("{s}: {s} does not parse: {t} {?s}\n", .{ one.name, try std.mem.join(arena, " ", example.argv), err, diagnostic });
