@@ -48,6 +48,7 @@ pub const MemberRow = struct {
     since_ms: i64,
     doing: Text = "",
     session: ?Text = null,
+    unconfirmed_turn_pid: ?i64 = null,
 };
 
 pub const Snapshot = struct {
@@ -75,6 +76,7 @@ pub const Snapshot = struct {
     asks: ?Text = null,
     team: []const MemberRow,
     events: usize,
+    gate_unconfirmed_turn_pid: ?i64 = null,
 
     pub fn userJudges(self: Snapshot) bool {
         return eql(u8, self.judge, "user");
@@ -448,8 +450,15 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
         try team.append(arena, .{
             .name = row.name,
             .role = @tagName(row.kind),
-            .state = if (row.working) try agent.text.formatDuration(arena, now - row.since_ms, "") else "stopped",
-            .doing = if (row.working) row.doing else "",
+            .state = if (row.unconfirmed_turn_pid != null)
+                "cleanup unconfirmed"
+            else if (row.working)
+                try agent.text.formatDuration(arena, now - row.since_ms, "")
+            else
+                "stopped",
+            .doing = if (row.unconfirmed_turn_pid) |pid|
+                try std.fmt.allocPrint(arena, "turn controller PID {d}", .{pid})
+            else if (row.working) row.doing else "",
         });
     }
     for (team.items, snapshot.team) |*shown, row| if (row.working) {
@@ -459,7 +468,9 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
     try team.append(arena, .{
         .name = if (user_judges) "user" else "gate",
         .role = "gate",
-        .state = if (snapshot.status != .running)
+        .state = if (snapshot.gate_unconfirmed_turn_pid != null)
+            "cleanup unconfirmed"
+        else if (snapshot.status != .running)
             "stopped"
         else switch (snapshot.phase) {
             .working => if (working.items.len == 0) "waiting" else try std.fmt.allocPrint(arena, "waiting for {s}", .{try listNames(arena, working.items)}),
@@ -471,7 +482,10 @@ pub fn picture(io: Io, arena: Allocator, dir: Text, snapshot: Snapshot, viewer: 
             else
                 try std.fmt.allocPrint(arena, "deciding {s}", .{try agent.text.formatDuration(arena, now - snapshot.phase_since_ms, "")}),
         },
-        .doing = "",
+        .doing = if (snapshot.gate_unconfirmed_turn_pid) |pid|
+            try std.fmt.allocPrint(arena, "turn controller PID {d}", .{pid})
+        else
+            "",
     });
 
     const stream = try std.fs.path.join(arena, &.{ shown_dir, "stream.log" });

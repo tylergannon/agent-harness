@@ -35,7 +35,7 @@ const session_forms = [_]Text{
     "agent collab say [--to NAME] MESSAGE tells the members of the current step",
     "agent collab done ['TEXT']       passes a step that waits on you",
     "agent collab not-yet 'REASON'    sends that step back to its workers",
-    "agent collab stop                ends the run and leaves nothing running",
+    "agent collab stop                stops scheduling and asks active turns to exit",
     "agent collab COMMAND --help      explains one command",
 };
 
@@ -51,7 +51,7 @@ const help_text =
     \\                                   Tell the members of the current step
     \\  agent collab done ['TEXT']       Pass a step that waits on you
     \\  agent collab not-yet 'REASON'    Send that step back to its workers
-    \\  agent collab stop                End the run. Nothing is left running
+    \\  agent collab stop                Stop scheduling and ask active turns to exit
     \\
     \\From the directory where the team should work, run
     \\  agent collab start --help   Copy the JSON example and adapt its goal, roles and steps.
@@ -173,8 +173,9 @@ const not_yet_help =
 const stop_help =
     \\agent collab stop
     \\
-    \\End the run of this directory. Every member's turn is stopped and nothing is
-    \\left running. The members' sessions are kept and listed by agent sessions.
+    \\Stop scheduling in this directory and ask active turns to exit. A failed
+    \\stop lists the turn controllers whose provider cleanup could not be
+    \\confirmed. The members' sessions are kept.
     \\
 ;
 

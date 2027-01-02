@@ -248,7 +248,7 @@ help[4]:
 | `agent collab wait` | Returns when a step waits on you or the run ends |
 | `agent collab say [--to NAME] MESSAGE` | Sends the members of the current step, or one of them, a message |
 | `agent collab done ['TEXT']`, `agent collab not-yet 'REASON'` | Answer a step that waits on you |
-| `agent collab stop` | Ends the run. Nothing is left running |
+| `agent collab stop` | Stops scheduling and asks active turns to exit. A failed stop identifies turns whose cleanup could not be confirmed |
 
 `agent collab start --help` holds the playbook rules, the model names and a whole playbook to copy. Every answer is on stdout. Exit status is 0 for success, 1 for a failure and 2 for a mistake in the command.
 

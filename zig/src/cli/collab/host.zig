@@ -25,8 +25,6 @@ const pass_interval: Io.Duration = .fromMilliseconds(200);
 /// How long workers keep working before a stopped watcher is shown what they did.
 const watch_interval_ms = 3 * 60 * 1000;
 const stop_grace: Io.Duration = .fromSeconds(30);
-const cleanup_unknown = "a turn did not confirm provider cleanup. Check agent sessions for any remaining turns";
-
 const Turn = struct {
     child: std.process.Child,
     /// The child's process, kept apart because `child` belongs to its waiter.
@@ -61,6 +59,7 @@ const Member = struct {
     kind: run.Kind = .worker,
     task: Text = "",
     turn: ?*Turn = null,
+    unconfirmed_turn_pid: ?i64 = null,
     /// How many turns it has been given. Each prompt is kept under its number.
     turns: u32 = 0,
     since_ms: i64 = 0,
@@ -153,7 +152,6 @@ const Host = struct {
     waiters: Io.Group = .init,
     written_ms: i64 = 0,
     dirty: bool = true,
-    cleanup_unconfirmed: bool = false,
 
     fn now(self: *Host) i64 {
         return Io.Timestamp.now(self.io, .real).toMilliseconds();
@@ -215,6 +213,7 @@ const Host = struct {
             .since_ms = m.since_ms,
             .doing = if (starting) "starting" else m.doing,
             .session = m.session,
+            .unconfirmed_turn_pid = m.unconfirmed_turn_pid,
         });
         const step = self.current();
         return .{
@@ -236,6 +235,7 @@ const Host = struct {
             .asks = self.asks,
             .team = team.items,
             .events = self.events,
+            .gate_unconfirmed_turn_pid = self.gate.unconfirmed_turn_pid,
         };
     }
 
@@ -378,10 +378,8 @@ const Host = struct {
             self.gpa.free(entry.value_ptr.*);
         }
         turn.tools.deinit(self.gpa);
-        const code = turn.code orelse unconfirmed: {
-            self.cleanup_unconfirmed = true;
-            break :unconfirmed 1;
-        };
+        if (turn.code == null) m.unconfirmed_turn_pid = @intCast(turn.pid);
+        const code = turn.code orelse 1;
         self.gpa.destroy(turn);
         m.turn = null;
         m.since_ms = self.now();
@@ -743,7 +741,7 @@ const Host = struct {
                 .stop => {
                     try self.stop("the user stopped it");
                     if (self.status == .stopped) {
-                        try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Nothing is left running", .{self.name}) }, &.{});
+                        try self.reply(stem, 0, struct { collab: Text }{ .collab = try std.fmt.allocPrint(self.scratch, "{s} stopped. Its turn controllers exited", .{self.name}) }, &.{});
                     } else {
                         try self.reply(stem, 1, struct { @"error": Text }{ .@"error" = self.detail.? }, &.{});
                     }
@@ -858,7 +856,7 @@ const Host = struct {
             else => unreachable,
         }
         const what: Text = switch (self.status) {
-            .done => try std.fmt.allocPrint(self.scratch, "step {s} passed. That was the last step: {s} is done and nothing is left running", .{ step.name, self.name }),
+            .done => try std.fmt.allocPrint(self.scratch, "step {s} passed. That was the last step: {s} is done", .{ step.name, self.name }),
             else => if (request.ask == .done)
                 try std.fmt.allocPrint(self.scratch, "step {s} passed. Step {s} has started", .{ step.name, self.current().name })
             else
@@ -903,10 +901,10 @@ const Host = struct {
 
     fn stop(self: *Host, reason: Text) !void {
         try self.halt();
-        if (self.cleanup_unconfirmed) {
+        if (try self.unconfirmedCleanup()) |detail| {
             self.status = .failed;
-            self.detail = cleanup_unknown;
-            return self.note("collab", "failed: {s}", .{cleanup_unknown});
+            self.detail = detail;
+            return self.note("collab", "failed: {s}", .{detail});
         }
         self.status = .stopped;
         self.detail = try self.keep.dupe(u8, reason);
@@ -917,9 +915,19 @@ const Host = struct {
         try self.halt();
         self.status = .failed;
         self.detail = try std.fmt.allocPrint(self.keep, fmt, args);
-        if (self.cleanup_unconfirmed)
-            self.detail = try std.fmt.allocPrint(self.keep, "{s}; {s}", .{ self.detail.?, cleanup_unknown });
+        if (try self.unconfirmedCleanup()) |detail|
+            self.detail = try std.fmt.allocPrint(self.keep, "{s}; {s}", .{ self.detail.?, detail });
         try self.note("collab", "failed: {s}", .{self.detail.?});
+    }
+
+    fn unconfirmedCleanup(self: *Host) !?Text {
+        var affected: std.ArrayList(Text) = .empty;
+        for (self.members) |m| if (m.unconfirmed_turn_pid != null) try affected.append(self.scratch, m.name);
+        if (self.gate.unconfirmed_turn_pid != null) try affected.append(self.scratch, "gate");
+        if (affected.items.len == 0) return null;
+        return try std.fmt.allocPrint(self.keep, "provider cleanup is unconfirmed for {s}; see the turn controller PIDs in the team view", .{
+            try run.listNames(self.scratch, affected.items),
+        });
     }
 };
 
